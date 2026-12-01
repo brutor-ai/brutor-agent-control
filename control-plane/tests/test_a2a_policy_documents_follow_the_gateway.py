@@ -129,17 +129,31 @@ def test_a_card_is_saved_with_documents_the_gateway_reads(harness):  # noqa: F81
     assert _stored(harness, card_id) == (READABLE_GOVERNANCE[2], READABLE_LIMITS[3])
 
 
+def _skill(**extra):
+    return {"id": "lookup", "name": "lookup", "description": "d", "tags": ["t"], **extra}
+
+
 @pytest.mark.parametrize("value", [0, -3, 1.5, "60", True])
-@pytest.mark.parametrize("key", ["skills", "capabilities"])
-def test_a_capabilitys_hourly_rate_is_a_positive_whole_number(key, value):
-    card = {**VALID_CARD_BODY, "skills": None, "capabilities": None}
-    card = {k: v for k, v in card.items() if v is not None}
-    card[key] = [{"name": "lookup", "id": "lookup", "rate_limit_per_hour": value}]
-    with pytest.raises(InvalidCardError, match="rate_limit_per_hour"):
-        validate_card_json(card)
+def test_a_skills_hourly_rate_is_a_positive_whole_number(value):
+    from pydantic import ValidationError
+
+    from app.api.v1.models.admin.agent_card import AgentCardSkillSettings
+
+    # The route validates each `skill_settings` entry as the entry model
+    # (`skill_settings.checked`).
+    with pytest.raises(ValidationError, match="rate_limit_per_hour"):
+        AgentCardSkillSettings.model_validate({"rate_limit_per_hour": value})
 
 
 def test_a_positive_hourly_rate_and_none_are_accepted():
+    from app.api.v1.models.admin.agent_card import AgentCardSkillSettings
+
     for value in (1, 600, None):
-        card = {**VALID_CARD_BODY, "skills": [{"name": "lookup", "id": "lookup", "rate_limit_per_hour": value}]}
+        AgentCardSkillSettings.model_validate({"rate_limit_per_hour": value})
+
+
+@pytest.mark.parametrize("value", [1, 600, 0, "60", None])
+def test_an_hourly_rate_in_the_card_body_is_refused(value):
+    card = {**VALID_CARD_BODY, "skills": [_skill(rate_limit_per_hour=value)]}
+    with pytest.raises(InvalidCardError, match="not an A2A v1.0 AgentCard"):
         validate_card_json(card)

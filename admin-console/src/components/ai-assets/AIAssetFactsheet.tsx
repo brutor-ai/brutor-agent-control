@@ -46,6 +46,7 @@ import type {
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { Pagination } from '../ui/Pagination';
 
 interface AIAssetFactsheetProps {
     assetId: string;
@@ -54,6 +55,9 @@ interface AIAssetFactsheetProps {
 }
 
 // ---- helpers ----------------------------------------------------------
+
+/** Snapshots per page: the route's default (`limit` 50, at most 200). */
+const SNAPSHOTS_PAGE = 50;
 
 function formatDate(s?: string | null): string {
     if (!s) return '—';
@@ -410,6 +414,8 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
     const [exportOpen, setExportOpen] = useState(false);
 
     const [snapshots, setSnapshots] = useState<FactsheetSnapshot[]>([]);
+    const [snapshotsTotal, setSnapshotsTotal] = useState(0);
+    const [snapshotsOffset, setSnapshotsOffset] = useState(0);
     const [snapshotsLoading, setSnapshotsLoading] = useState(false);
     const [readFailure, reads] = useReadFailures<'snapshots'>();
 
@@ -435,17 +441,22 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
     const refreshSnapshots = useCallback(async () => {
         setSnapshotsLoading(true);
         try {
-            const res = await gatewayClient.listFactsheetSnapshots(assetId);
+            const res = await gatewayClient.listFactsheetSnapshots(assetId, {
+                limit: SNAPSHOTS_PAGE,
+                offset: snapshotsOffset,
+            });
             setSnapshots(res.snapshots);
+            setSnapshotsTotal(res.total);
             reads.loaded('snapshots');
         } catch (err) {
             // The page stays; the history says it could not be loaded.
             setSnapshots([]);
+            setSnapshotsTotal(0);
             reads.lost('snapshots', 'Failed to load the snapshot history', err);
         } finally {
             setSnapshotsLoading(false);
         }
-    }, [gatewayClient, assetId, reads]);
+    }, [gatewayClient, assetId, reads, snapshotsOffset]);
 
     useEffect(() => {
         runBackground(refresh(), 'refresh');
@@ -460,7 +471,9 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
         try {
             await gatewayClient.captureFactsheetSnapshot(assetId, periodHours);
             toast.success('Snapshot captured');
-            await refreshSnapshots();
+            // The new snapshot is the newest: show the first page, where it lands.
+            if (snapshotsOffset === 0) await refreshSnapshots();
+            else setSnapshotsOffset(0);
         } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : String(e);
             toast.error('Snapshot failed', msg);
@@ -683,6 +696,17 @@ const AIAssetFactsheet: React.FC<AIAssetFactsheetProps> = ({
                             </tbody>
                         </table>
                     </div>
+                )}
+                {!readFailure('snapshots') && snapshotsTotal > SNAPSHOTS_PAGE && (
+                    <Pagination
+                        className="mt-3"
+                        offset={snapshotsOffset}
+                        pageSize={SNAPSHOTS_PAGE}
+                        total={snapshotsTotal}
+                        onChange={setSnapshotsOffset}
+                        testIdPrefix="snapshots-pager"
+                        noun="snapshots"
+                    />
                 )}
             </Card>
         </div>

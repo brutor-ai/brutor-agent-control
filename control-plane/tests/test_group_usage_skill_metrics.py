@@ -16,7 +16,6 @@ Run: pytest tests/test_group_usage_skill_metrics.py -q
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.models.admin.resource_group import (  # noqa: E402

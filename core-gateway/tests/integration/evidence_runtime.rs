@@ -60,7 +60,7 @@ where
     T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
 {
     for _ in 0..120 {
-        if let Some(r) = sqlx::query_as::<_, T>(sql)
+        if let Some(r) = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql))
             .bind(bind)
             .fetch_optional(pool)
             .await
@@ -359,9 +359,9 @@ async fn approval_expiry_seals_expired_superseding_the_awaiting_record(pool: PgP
     // The request lapses.
     sqlx::query(
         "INSERT INTO tool_approval_requests \
-         (id, tenant_id, server_config_id, server_name, capability_type, capability_name, \
+         (originating_delegation_depth, id, tenant_id, server_config_id, server_name, capability_type, capability_name, \
           requester_type, requester_group_id, status, timeout_seconds, expires_at, created_at) \
-         VALUES ($1, $2, 'srv-1', 'payments', 'tool', 'send_payment', 'user', 'rg-1', \
+         VALUES (0, $1, $2, 'srv-1', 'payments', 'tool', 'send_payment', 'user', 'rg-1', \
                  'pending', 60, NOW() - INTERVAL '5 minutes', NOW() - INTERVAL '6 minutes')",
     )
     .bind(&apr)
@@ -450,14 +450,14 @@ async fn hold_skill_execution(pool: &PgPool, t: &str, rg: &str, user: i32) -> (S
         &approval,
     )
     .await;
-    let (status, expires): (String, chrono::DateTime<chrono::Utc>) =
+    let (status, expires): (String, brutor_time::UtcDateTime) =
         sqlx::query_as("SELECT status, expires_at FROM tool_approval_requests WHERE id = $1")
             .bind(&approval)
             .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(status, "pending");
-    let left = (expires - crate::common::db_now()).num_seconds();
+    let left = (expires - crate::common::db_now()).as_secs();
     assert!(
         (100..=121).contains(&left),
         "group window honoured: {left}s"

@@ -6,8 +6,8 @@
 /**
  * A delete the Control Plane refused because the row is in use.
  *
- * The refusal is a 409 whose `detail` holds the sentence (`message`) and
- * what uses the row, by kind (`used_by`: `virtual_servers`,
+ * The refusal is the 409 coded refusal `in_use`: the sentence (`message`)
+ * and what uses the row, by kind (`used_by`: `virtual_servers`,
  * `server_configs`, `administrators`, `oauth_app_clients`, `mcp_servers`,
  * `agent_identities`), each a list of `{id, name}`. A kind nothing of which
  * uses the row is left out. The console lists what uses the row from this
@@ -15,7 +15,11 @@
  */
 
 import type { components } from './generated/control-plane-api';
-import { errorStatus, getArray, getRecord, getString, isRecord } from './narrow';
+import { errorStatus, getArray, getRecord, getString } from './narrow';
+import { serverRefusal } from './serverRefusal';
+
+/** The code of the Control Plane's refusal to delete a row in use. */
+export const IN_USE = 'in_use';
 
 /** A row that depends on the one that was to be deleted. */
 export type InUseRow = components['schemas']['UsedBy'];
@@ -57,10 +61,11 @@ function rowsOf(value: unknown): InUseRow[] {
  * delete for that reason; null for any other error.
  */
 export function inUseRefusalOf(error: unknown): InUseRefusal | null {
-    if (errorStatus(error) !== 409 || !isRecord(error)) return null;
-    const detail = getRecord(error.details, 'detail');
-    const usedBy = getRecord(detail, 'used_by');
-    if (!detail || !usedBy) return null;
+    if (errorStatus(error) !== 409) return null;
+    const refusal = serverRefusal(error);
+    if (refusal?.code !== IN_USE) return null;
+    const usedBy = getRecord(refusal.context, 'used_by');
+    if (!usedBy) return null;
     const known = KIND_LABELS.map(([kind]) => kind);
     const kinds = [...known.filter((kind) => kind in usedBy), ...Object.keys(usedBy).filter((kind) => !known.includes(kind))];
     const groups = kinds
@@ -70,5 +75,5 @@ export function inUseRefusalOf(error: unknown): InUseRefusal | null {
             rows: rowsOf(getArray(usedBy, kind)),
         }))
         .filter((group) => group.rows.length > 0);
-    return { message: getString(detail, 'message') ?? '', groups };
+    return { message: refusal.message ?? '', groups };
 }

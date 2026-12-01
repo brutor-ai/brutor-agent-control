@@ -52,6 +52,7 @@ import {
     LINK_BUTTON,
 } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 type Panel = { kind: 'none' } | { kind: 'create' } | { kind: 'detail'; id: string };
 
@@ -65,7 +66,7 @@ export default function IncidentsPage({ framework, frameworks, setActiveTab }: C
     const [createError, setCreateError] = useState('');
     const [lastChange, setLastChange] = useState<IncidentChangeResponse | null>(null);
 
-    const systemsLoader = useCallback(() => fetchAISystems({ limit: 200 }), [fetchAISystems]);
+    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
     const systems = (useKeyedLoad('systems', systemsLoader).data?.systems ?? []).map((s) => ({ id: s.id, name: s.display_name || s.name }));
     const systemName = (id: string | null | undefined) => (id ? (systems.find((s) => s.id === id)?.name ?? id) : '—');
 

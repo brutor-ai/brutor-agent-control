@@ -12,6 +12,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "common/copies.rs"]
+mod copies;
 #[path = "common/private_references.rs"]
 mod private_references;
 #[path = "common/workflows.rs"]
@@ -162,6 +164,12 @@ fn the_manifest_and_the_readme_name_the_product() {
 const NOT_SCANNED_FOR_REFERENCES: &[&str] = &[
     "tests/common/private_references.rs",
     "tests/readable_names.rs",
+    // Upstream licence texts, generated verbatim from the pinned scanner
+    // wheels (`scanners/regenerate.sh`): they are quoted, not written here,
+    // and may not be reworded. Each file by its exact path; every other file
+    // under `scanners/` is scanned (`the_scanner_licence_texts_alone_are_left_out`).
+    "scanners/cisco-skill-scanner/THIRD_PARTY_LICENSES",
+    "scanners/skillspector/THIRD_PARTY_LICENSES",
 ];
 
 /// Private repositories a reader of this one can open, each with the reason.
@@ -179,6 +187,79 @@ fn nothing_cites_a_record_the_reader_cannot_open() {
     );
 }
 
+/// Plant: a reference in a scanner's licence text is left out, and the same
+/// reference in any other file under `scanners/` (its NOTICE, a new file, a
+/// licence text of a scanner not listed) is still reported.
+#[test]
+fn the_scanner_licence_texts_alone_are_left_out() {
+    let left_out: Vec<&str> = NOT_SCANNED_FOR_REFERENCES
+        .iter()
+        .copied()
+        .filter(|p| p.starts_with("scanners/"))
+        .collect();
+    for path in &left_out {
+        assert!(
+            path.ends_with("/THIRD_PARTY_LICENSES") && !path.ends_with('/'),
+            "{path}: only a scanner's licence text, by its exact path, is left out"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "brutor-readable-names-plant-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let planted = [
+        "scanners/cisco-skill-scanner/THIRD_PARTY_LICENSES",
+        "scanners/skillspector/THIRD_PARTY_LICENSES",
+        "scanners/cisco-skill-scanner/NOTICE",
+        "scanners/skillspector/NOTICE",
+        "scanners/another-scanner/THIRD_PARTY_LICENSES",
+        "scanners/regenerate.sh",
+    ];
+    for file in planted {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("plant dir");
+        fs::write(&path, "see RFC 0021 \u{a7}10\n").expect("plant file");
+    }
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?} in the plant");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+
+    let (report, read) = private_references::scan(&dir, NOT_SCANNED_FOR_REFERENCES, DECLARED);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(read, 4, "the plant's other four files are read: {report:?}");
+    for reported in [
+        "scanners/cisco-skill-scanner/NOTICE",
+        "scanners/skillspector/NOTICE",
+        "scanners/another-scanner/THIRD_PARTY_LICENSES",
+        "scanners/regenerate.sh",
+    ] {
+        assert!(
+            report.iter().any(|r| r.contains(reported)),
+            "{reported} is not scanned: {report:?}"
+        );
+    }
+    for skipped in left_out {
+        assert!(
+            !report.iter().any(|r| r.contains(skipped)),
+            "{skipped} was scanned: {report:?}"
+        );
+    }
+}
+
 #[test]
 fn the_reference_scan_finds_each_kind_and_leaves_public_standards_alone() {
     private_references::check_the_scanner();
@@ -186,20 +267,19 @@ fn the_reference_scan_finds_each_kind_and_leaves_public_standards_alone() {
 
 #[test]
 fn the_reference_scanner_is_the_same_in_every_rust_repository() {
-    let file = "tests/common/private_references.rs";
-    let mine = fs::read_to_string(root().join(file)).unwrap();
-    for sibling in [
-        "brutor-skill-runner",
-        "brutor-gateway-kb-uploader",
-        "brutor-kb-connector-sync",
-        "brutor-license",
-    ] {
-        match fs::read_to_string(root().join("..").join(sibling).join(file)) {
-            Ok(theirs) => assert!(mine == theirs, "{file} differs from {sibling}'s copy"),
-            // A checkout of this repository alone (CI) has no siblings.
-            Err(_) => eprintln!("SKIPPED: {sibling} is not checked out beside this repository"),
-        }
-    }
+    // The other services' copies beside this directory, and the Core
+    // Gateway's, which every copy in this repository is held to, byte for
+    // byte after the licence header (`common/copies.rs`).
+    copies::same_in(
+        &root(),
+        "tests/common/private_references.rs",
+        &[
+            "skill-runner",
+            "kb-uploader",
+            "kb-connectors",
+            "core-gateway",
+        ],
+    );
 }
 
 /// The workflows read above are found where this tree's layout keeps them,
@@ -207,4 +287,11 @@ fn the_reference_scanner_is_the_same_in_every_rust_repository() {
 #[test]
 fn the_workflows_it_reads_are_found_in_either_layout() {
     workflows::check_the_layouts();
+}
+
+/// A copy is compared after its licence header, and only an exact header is
+/// taken off (`common/copies.rs`).
+#[test]
+fn a_copy_differs_from_the_others_only_in_its_licence_header() {
+    copies::check_the_headers();
 }

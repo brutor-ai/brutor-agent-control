@@ -44,6 +44,7 @@ import { runSubject, type OverlayAction, type RunOverlay } from '../../lib/compo
 import { errorMessage } from '../../lib/narrow';
 import { TABLE_CONTAINER, TABLE_TH_TYPE, TABLE_THEAD } from '../ui/tableStyles';
 import { RunBadge, type OverlayHighlight } from './CompositionSimpleGraph';
+import { CredentialAttributionChip } from './CredentialAttributionChip';
 
 // ---------------------------------------------------------------------------
 // Picker
@@ -68,6 +69,7 @@ function RunOptionLine({ run }: { run: RunSummary }) {
                 {TERMINAL_STATE_LABELS[run.terminal_state] ?? run.terminal_state}
             </span>
             {release && <code className="truncate font-mono text-secondary">{releaseLabel(release)}</code>}
+            <CredentialAttributionChip run={run} id={run.id} />
             <span className="text-muted">
                 {run.action_count} action{run.action_count === 1 ? '' : 's'}
             </span>

@@ -28,6 +28,7 @@ from typing import Any, Dict
 
 from pydantic import ValidationError
 
+from app.core import validation_errors
 from app.services.a2a_v1.models import AgentCard
 
 
@@ -57,13 +58,17 @@ def validate_card_v1(card_json: Dict[str, Any]) -> AgentCard:
             f"card_json must be a JSON object, got {type(card_json).__name__}"
         )
     try:
-        return AgentCard.model_validate(card_json)
+        # By the wire names only: the models also take their Python names
+        # (`default_input_modes`), which are no member of the published card.
+        return AgentCard.model_validate(card_json, by_alias=True, by_name=False)
     except ValidationError as e:
         # Take the first error, render just enough to be actionable
         # in the admin UI without dumping the whole Pydantic tree.
-        first = e.errors()[0] if e.errors() else None
+        # Where and what, never what the card holds (app/core/validation_errors.py).
+        found = validation_errors.problems(e, card_json, AgentCard)
+        first = found[0] if found else None
         if first:
-            loc = ".".join(str(x) for x in first.get("loc", ()))
+            loc = validation_errors.dotted(first.get("loc", ()))
             msg = first.get("msg", "validation failed")
             kind = first.get("type", "invalid")
             summary = (

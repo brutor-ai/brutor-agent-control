@@ -1,0 +1,19 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The serde_json features of the Community gateway and of the Enterprise
+# gateway (normal and build dependencies: what reaches each binary). Both
+# workspaces must give exactly this set (scripts/serde-json-features-guard.sh);
+# a feature followed by "community" or "enterprise" belongs to that binary only.
+# A feature changes how every crate in a binary reads, orders or prints JSON;
+# one is added here only by a recorded decision, with its reason.
+# alloc (Enterprise binary only): enabled by regorus; inert while std is on,
+# which the guard requires in both binaries.
+alloc enterprise
+default
+# float_roundtrip: exact float parsing (the nearest double). Evidence hashing
+# refuses non-integral numbers or writes them in the ECMAScript form, so no
+# evidence hash depends on it (tests/serde_json_float_roundtrip.rs).
+float_roundtrip
+raw_value
+std

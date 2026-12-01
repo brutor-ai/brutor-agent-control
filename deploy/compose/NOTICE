@@ -25,3 +25,28 @@ container images, each under its own license:
     Copyright (c) 2006-2020, Redis Ltd.
     BSD 3-Clause License.
     https://github.com/valkey-io/valkey/blob/unstable/COPYING
+
+  With the spire profile: SPIRE Server, SPIRE Agent and the OIDC Discovery
+  Provider, and a sample agent built from spire/sample-agent/. Each is
+  under its own license; spire/NOTICE lists them.
+
+Cloud IP ranges
+
+  Neither this package nor any Brutor image contains a cloud provider's IP
+  range file. The start scripts run the core gateway's own fetch
+  (brutor-gateway-core --fetch-cloud-ip-ranges): the tool downloads files
+  published by AWS, Google and Microsoft under their terms, on your machine,
+  into cloud-ip-ranges/:
+
+    AWS     https://ip-ranges.amazonaws.com/ip-ranges.json
+    Google  https://www.gstatic.com/ipranges/cloud.json
+    Azure   only the Service Tags file you download from Microsoft
+            yourself and give to the start script with --azure-file
+
+  Those files are not part of this package and are not offered under its
+  license: each provider's terms apply to your download. ./start.sh
+  --no-cloud-ranges downloads nothing.
+
+  No IP database (ASN or country) is in this package or in any image: no
+  third-party IP database is distributed. The gateway reads one only if you
+  obtain it yourself, under its own license, and configure it.

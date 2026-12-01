@@ -31,7 +31,7 @@ import { timeRangeToBody } from './timeRangeToBody';
  * that a stray value in the column (an empty string) does not make the
  * control plane refuse the whole search.
  */
-export const PROXY_TYPE_VALUES = ['mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a', 'batch', 'portal'] as const;
+export const PROXY_TYPE_VALUES = ['mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a', 'batch', 'portal', 'run'] as const;
 export type ProxyType = typeof PROXY_TYPE_VALUES[number];
 export const isProxyType = (v: unknown): v is ProxyType =>
     (PROXY_TYPE_VALUES as readonly unknown[]).includes(v);
@@ -39,7 +39,7 @@ export const isProxyType = (v: unknown): v is ProxyType =>
 /**
  * The two only an Enterprise gateway writes: the batch surface and the
  * Portal API are mounted by its extensions. A Community gateway writes the
- * other six, so a Community console's facet, which lists what is stored,
+ * other seven (the opening of a run, `run`, among them), so a Community console's facet, which lists what is stored,
  * never offers these.
  */
 export const ENTERPRISE_GATEWAY_PROXY_TYPES = ['batch', 'portal'] as const satisfies readonly ProxyType[];
@@ -68,19 +68,19 @@ export interface ProxyLogFilterEnvelope {
     hours_ago?: number;
     start_time?: string;
     end_time?: string;
-    proxy_types?: readonly ProxyType[];
+    proxy_types?: ProxyType[];
     success?: boolean;
-    server_ids?: readonly string[];
-    gateway_user_ids?: readonly string[];
-    idp_user_usernames?: readonly string[];
-    target_urls?: readonly string[];
-    mcp_capability_names?: readonly string[];
+    server_ids?: string[];
+    gateway_user_ids?: string[];
+    idp_user_usernames?: string[];
+    target_urls?: string[];
+    mcp_capability_names?: string[];
     correlation_id?: string;
     session_id?: string;
     min_duration_ms?: number;
     max_duration_ms?: number;
-    compliance_tags_any?: readonly string[];
-    region_routed_to?: readonly string[];
+    compliance_tags_any?: string[];
+    region_routed_to?: string[];
     http_status_codes?: number[];
     q?: string;
 }
@@ -90,28 +90,28 @@ export function buildProxyLogFilterEnvelope(
 ): ProxyLogFilterEnvelope {
     return {
         ...timeRangeToBody(s.timeRange),
-        proxy_types: s.proxyTypesFilter.length > 0 ? s.proxyTypesFilter : undefined,
+        proxy_types: s.proxyTypesFilter.length > 0 ? [...s.proxyTypesFilter] : undefined,
         // Sidebar facet values come back as the strings 'true'/'false'.
         // One selected → bool; both or empty → no filter.
         success: s.successFilter.length === 1
             ? s.successFilter[0] === 'true'
             : undefined,
-        server_ids: s.serverFilter.length > 0 ? s.serverFilter : undefined,
-        gateway_user_ids: s.gatewayUserFilter.length > 0 ? s.gatewayUserFilter : undefined,
-        idp_user_usernames: s.idpUserFilter.length > 0 ? s.idpUserFilter : undefined,
-        target_urls: s.targetUrlFilter.length > 0 ? s.targetUrlFilter : undefined,
-        mcp_capability_names: s.capabilityFilter.length > 0 ? s.capabilityFilter : undefined,
+        server_ids: s.serverFilter.length > 0 ? [...s.serverFilter] : undefined,
+        gateway_user_ids: s.gatewayUserFilter.length > 0 ? [...s.gatewayUserFilter] : undefined,
+        idp_user_usernames: s.idpUserFilter.length > 0 ? [...s.idpUserFilter] : undefined,
+        target_urls: s.targetUrlFilter.length > 0 ? [...s.targetUrlFilter] : undefined,
+        mcp_capability_names: s.capabilityFilter.length > 0 ? [...s.capabilityFilter] : undefined,
         correlation_id: s.correlationIdFilter || undefined,
         session_id: s.sessionIdFilter || undefined,
         min_duration_ms: s.minDuration ? parseFloat(s.minDuration) : undefined,
         max_duration_ms: s.maxDuration ? parseFloat(s.maxDuration) : undefined,
         // Plural: backend treats `compliance_tags_any` as
         // OR-overlap against the JSONB array column.
-        compliance_tags_any: s.complianceTagFilter.length > 0 ? s.complianceTagFilter : undefined,
+        compliance_tags_any: s.complianceTagFilter.length > 0 ? [...s.complianceTagFilter] : undefined,
         // Region is a string column; HTTP status is an int column, so
         // coerce the facet's string values to numbers for the backend's
         // `http_status_codes: List[int]`.
-        region_routed_to: s.regionFilter.length > 0 ? s.regionFilter : undefined,
+        region_routed_to: s.regionFilter.length > 0 ? [...s.regionFilter] : undefined,
         http_status_codes: s.httpStatusFilter.length > 0
             ? s.httpStatusFilter.map(Number).filter((n) => Number.isFinite(n))
             : undefined,

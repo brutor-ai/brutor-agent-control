@@ -18,7 +18,7 @@ too, through the same helper.
 
 The binding is checked the way the gateway reads it: the gateway's own query
 for the models of a set of resource groups (`group_cache.rs`, read from the
-core's committed HEAD when `BRUTOR_CORE_REPO` is set) is run against the
+core's committed HEAD, `tests/core_repo.py`) is run against the
 database the import wrote, with the Default group as the set. With
 `BRUTOR_PG_TESTS=1` the database is a throwaway Postgres and the query runs
 verbatim; on SQLite it runs with `= ANY(...)` spelled as `IN (...)`.
@@ -39,7 +39,7 @@ from app.database.models.llm_provider import LlmProvider
 from app.database.models.resource_group import GroupType, ResourceGroup, resource_group_llm_models
 from app.services.llm.model.llm_models_manager import LLModelsManager
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
-from tests.core_repo import core_checkout_or_none, core_source
+from tests.core_repo import core_source
 
 ENTRY = "llmcat-test-chat"
 IMPORT = f"/v1/admin/llm-catalog/{ENTRY}/import"
@@ -159,15 +159,12 @@ def test_the_audit_record_names_the_groups_bound(h):
         rows = s.query(TenantAdminAuditLog).filter(TenantAdminAuditLog.action == "llm_catalog.import").all()
     finally:
         s.close()
-    if not rows:
-        pytest.skip("the audit row is written on its own connection, which SQLite in memory may drop")
+    assert rows, "the import wrote no llm_catalog.import audit row"
     assert rows[-1].details["group_ids"] == [DEFAULT_GROUP]
 
 
 def test_the_query_is_the_gateways():
     """The query above is the gateway's, at the core's committed HEAD."""
-    if core_checkout_or_none() is None:
-        pytest.skip("BRUTOR_CORE_REPO is not set: the core's query cannot be read")
     source = core_source("services", "cache", "group_cache.rs").read_text()
     flat = re.sub(r"\s+", " ", source)
     assert GATEWAY_QUERY in flat, "group_cache.rs no longer holds the query this test runs"

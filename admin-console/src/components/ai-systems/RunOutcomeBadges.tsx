@@ -15,6 +15,9 @@
 
 import type { OutcomeConformance, RunSummary } from '../../lib/aiSystemTypes';
 import {
+    BASIS_CONFORMANCE_CLASSES,
+    BASIS_CONFORMANCE_HELP,
+    BASIS_CONFORMANCE_LABELS,
     CONFORMANCE_CLASSES,
     CONFORMANCE_HELP,
     CONFORMANCE_LABELS,
@@ -22,9 +25,16 @@ import {
     RUN_CLASS_CLASSES,
     RUN_CLASS_HELP,
     RUN_CLASS_LABELS,
+    SIGNATURE_VERDICT_HELP,
     errorCauseLabel,
     isErrorCause,
     isRunClass,
+    sealedIdDigits,
+    signatureVerdictText,
+    type BasisConformance,
+    type BasisSignature,
+    type ClearBasis,
+    type SealedBasis,
 } from '../../lib/runOutcomes';
 
 const CHIP = 'inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap';
@@ -114,5 +124,130 @@ export function ErrorCauseText({ cause, testId }: { cause: string | null | undef
         >
             {errorCauseLabel(cause)}
         </span>
+    );
+}
+
+/** How the gateway judged the basis a delegate reported beside its outcome.
+ *  Shown only when there is a value. */
+export function BasisConformanceBadge({
+    conformance,
+    testId,
+}: {
+    conformance: BasisConformance | null | undefined;
+    testId?: string;
+}) {
+    if (!conformance) return null;
+    return (
+        <span
+            className={`${CHIP} ${BASIS_CONFORMANCE_CLASSES[conformance]}`}
+            title={BASIS_CONFORMANCE_HELP[conformance]}
+            data-testid={testId}
+            data-conformance={conformance}
+        >
+            {BASIS_CONFORMANCE_LABELS[conformance]}
+        </span>
+    );
+}
+
+/** The verdict on the delegate's signature over its basis. Shown only when there is one. */
+export function BasisSignatureBadge({ signature, testId }: { signature: BasisSignature | null | undefined; testId?: string }) {
+    if (!signature) return null;
+    return (
+        <span
+            className={`${CHIP} ${SIGNATURE_CLASSES[signature.verdict]}`}
+            title={SIGNATURE_VERDICT_HELP[signature.verdict]}
+            data-testid={testId}
+            data-verdict={signature.verdict}
+        >
+            {signatureVerdictText(signature)}
+        </span>
+    );
+}
+
+/** Invalid reads as a deviation, verified as sound, absent as neutral. */
+const SIGNATURE_CLASSES: Record<BasisSignature['verdict'], string> = {
+    verified: CONFORMANCE_CLASSES.declared,
+    invalid: CONFORMANCE_CLASSES.undeclared,
+    absent: CONFORMANCE_CLASSES.unreported,
+};
+
+interface BasisDetailsProps {
+    /** `clear`: an outbound action (the clear id when the API returned it);
+     *  `sealed`: a segment, which holds only the keyed hash. */
+    mode: 'clear' | 'sealed';
+    sealed: SealedBasis | null;
+    clear?: ClearBasis | null;
+    erased?: boolean;
+    withheld?: boolean;
+    unreadable?: boolean;
+    testId: string;
+}
+
+/** One record of a basis: kind, version and the id as far as it may be shown. */
+function recordText(props: BasisDetailsProps, i: number): string {
+    const rec = props.sealed?.records[i];
+    if (!rec) return '';
+    if (props.mode === 'clear') {
+        const clearId = props.clear?.records[i];
+        if (clearId) return `${clearId.kind} · ${clearId.id} · version ${clearId.version}`;
+        if (props.erased) return `record id erased · ${rec.kind} · version ${rec.version}`;
+        if (props.withheld) return `record id withheld (needs permission to read stored bodies) · ${rec.kind} · version ${rec.version}`;
+    }
+    return `${rec.kind} · version ${rec.version} · ${sealedIdDigits(rec.idHmac)} sealed id`;
+}
+
+/** The basis a delegate reported, expandable. Every value is text, never markup. */
+export function BasisDetails(props: BasisDetailsProps) {
+    const { sealed, clear, erased, withheld, unreadable, testId, mode } = props;
+    const rows: [string, string, string][] = [];
+    if (sealed?.asOf) rows.push(['as-of', 'As of', sealed.asOf]);
+    if (sealed?.ruleset) rows.push(['ruleset', 'Ruleset', sealed.ruleset]);
+    if (sealed?.expires) rows.push(['expires', 'Reported expiry', sealed.expires]);
+    if (sealed?.expiresEffective) rows.push(['effective', 'Effective expiry', sealed.expiresEffective]);
+    if (sealed?.receivedAt) rows.push(['received', 'Received at', sealed.receivedAt]);
+    if (sealed?.carrier) rows.push(['carrier', 'Carrier', sealed.carrier]);
+    const showRaw = mode === 'clear' && sealed?.problem && (sealed.rawHmac || clear?.raw);
+    return (
+        <details
+            className="text-[11px] text-secondary"
+            data-testid={testId}
+            onClick={(e) => e.stopPropagation()}
+        >
+            <summary className="cursor-pointer text-muted">Basis</summary>
+            <div className="mt-1 space-y-0.5">
+                {unreadable && <p className="text-amber-700">The stored basis is not readable; nothing of it is shown.</p>}
+                {sealed?.records.map((_, i) => (
+                    <p key={i} data-testid={`${testId}-record-${i}`}>
+                        {recordText(props, i)}
+                    </p>
+                ))}
+                {rows.map(([key, label, value]) => (
+                    <p key={key} data-testid={`${testId}-${key}`}>
+                        <span className="text-muted">{label}</span> {value}
+                    </p>
+                ))}
+                {sealed?.signature && (
+                    <p data-testid={`${testId}-signature`} title={SIGNATURE_VERDICT_HELP[sealed.signature.verdict]}>
+                        {signatureVerdictText(sealed.signature)}
+                    </p>
+                )}
+                {sealed && sealed.missing.length > 0 && (
+                    <p className="text-red-700 dark:text-red-300" data-testid={`${testId}-missing`}>
+                        Missing: {sealed.missing.join(', ')}
+                    </p>
+                )}
+                {sealed?.problem && (
+                    <p className="text-red-700 dark:text-red-300" data-testid={`${testId}-problem`}>
+                        Problem: {sealed.problem}
+                    </p>
+                )}
+                {showRaw && (
+                    <p data-testid={`${testId}-raw`}>
+                        <span className="text-muted">Reported text</span>{' '}
+                        {clear?.raw ? <code className="font-mono break-all">{clear.raw}</code> : erased ? 'erased' : withheld ? 'withheld' : 'not kept'}
+                    </p>
+                )}
+            </div>
+        </details>
     );
 }

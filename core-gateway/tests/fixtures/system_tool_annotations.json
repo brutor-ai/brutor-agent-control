@@ -24,6 +24,11 @@
     "skills__run_script": {
       "readOnlyHint": false
     },
+    "skills__close": {
+      "readOnlyHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "skill__<name>": {
       "readOnlyHint": true,
       "idempotentHint": true,

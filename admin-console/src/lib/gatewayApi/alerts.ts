@@ -12,6 +12,7 @@
  */
 
 import type {
+    AssuranceInboxCategoriesResponse,
     AssuranceInboxCounts,
     AssuranceInboxItem,
     AssuranceInboxItemDetail,
@@ -19,17 +20,13 @@ import type {
 } from '../assuranceInboxTypes';
 import type {
     NotificationChannel,
-    NotificationChannelConfigInput,
-    NotificationChannelKind,
     NotificationDelivery,
     NotificationDeliveryListResponse,
-    NotificationEventClass,
     NotificationSubscription,
     NotificationTestSendResponse,
 } from '../notificationTypes';
 import type {
     AssuranceCheck,
-    AssuranceCheckCreate,
     AssuranceCheckVersion,
     CheckBacktestResponse,
     CheckCompileAssistResponse,
@@ -48,7 +45,24 @@ import {
     SystemAlertResolveResponse,
 } from '../groupTypes';
 import { GatewayApiBase } from './base';
-import type { ApiBodyExactly } from '../api/controlPlaneTypes';
+import { everyPage, pageQuery } from '../paging';
+
+/** The usage-alert routes' largest pages. */
+const USAGE_ALERTS_PAGE_MAX = 500;
+const GROUP_USAGE_ALERTS_PAGE_MAX = 200;
+const SYSTEM_ALERTS_PAGE_MAX = 500;
+
+function usageAlertQuery(params: UsageAlertQueryParams | undefined, page: { limit: number; offset: number }): string {
+    const q = new URLSearchParams();
+    if (params?.status) q.append('status', params.status);
+    if (params?.resource_type) q.append('resource_type', params.resource_type);
+    if (params?.alert_type) q.append('alert_type', params.alert_type);
+    if (params?.group_id) q.append('group_id', params.group_id);
+    q.append('limit', String(page.limit));
+    q.append('offset', String(page.offset));
+    return q.toString();
+}
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 
 export class AlertsApi extends GatewayApiBase {
 
@@ -57,45 +71,40 @@ export class AlertsApi extends GatewayApiBase {
     // =============================================================================
 
     /**
-     * Fetch all usage alerts across the tenant
+     * Every usage alert of the tenant matching `params`, read page after page
+     * (the route pages at most 500), with the counts of every match.
      * GET /v1/admin/resource-groups/usage-alerts
      */
     async fetchAllUsageAlerts(
         params?: UsageAlertQueryParams
     ): Promise<TenantAlertsResponse> {
-        const searchParams = new URLSearchParams();
-
-        if (params?.status) searchParams.append('status', params.status);
-        if (params?.resource_type) searchParams.append('resource_type', params.resource_type);
-        if (params?.alert_type) searchParams.append('alert_type', params.alert_type);
-        if (params?.group_id) searchParams.append('group_id', params.group_id);
-        if (params?.limit) searchParams.append('limit', String(params.limit));
-
-        const queryString = searchParams.toString();
-        const endpoint = `/v1/admin/resource-groups/usage-alerts${queryString ? `?${queryString}` : ''}`;
-
-        return this.request<TenantAlertsResponse>(endpoint);
+        const { rows, last } = await everyPage(
+            (page) => this.request<TenantAlertsResponse>(
+                `/v1/admin/resource-groups/usage-alerts?${usageAlertQuery(params, page)}`,
+            ),
+            (r) => r.alerts,
+            USAGE_ALERTS_PAGE_MAX,
+        );
+        return { ...last, alerts: rows, limit: rows.length, offset: 0 };
     }
 
     /**
-     * Fetch usage alerts for a specific resource group
+     * Every usage alert of one resource group matching `params`, read page
+     * after page (the route pages at most 200), with the counts of every match.
      * GET /v1/admin/resource-groups/{groupId}/usage-alerts
      */
     async fetchGroupAlerts(
         groupId: string,
         params?: UsageAlertQueryParams
     ): Promise<GroupAlertResponse> {
-        const searchParams = new URLSearchParams();
-
-        if (params?.status) searchParams.append('status', params.status);
-        if (params?.resource_type) searchParams.append('resource_type', params.resource_type);
-        if (params?.alert_type) searchParams.append('alert_type', params.alert_type);
-        if (params?.limit) searchParams.append('limit', String(params.limit));
-
-        const queryString = searchParams.toString();
-        const endpoint = `/v1/admin/resource-groups/${groupId}/usage-alerts${queryString ? `?${queryString}` : ''}`;
-
-        return this.request<GroupAlertResponse>(endpoint);
+        const { rows, last } = await everyPage(
+            (page) => this.request<GroupAlertResponse>(
+                `/v1/admin/resource-groups/${groupId}/usage-alerts?${usageAlertQuery({ ...params, group_id: undefined }, page)}`,
+            ),
+            (r) => r.alerts,
+            GROUP_USAGE_ALERTS_PAGE_MAX,
+        );
+        return { ...last, alerts: rows, limit: rows.length, offset: 0 };
     }
 
     /**
@@ -129,12 +138,7 @@ export class AlertsApi extends GatewayApiBase {
     /**
      * POST /v1/admin/notifications/channels
      */
-    async createNotificationChannel(body: {
-        name: string;
-        kind: NotificationChannelKind;
-        config: NotificationChannelConfigInput;
-        enabled?: boolean;
-    }): Promise<NotificationChannel> {
+    async createNotificationChannel<Sent>(body: ApiBodyExactly<'/v1/admin/notifications/channels', 'post', Sent>): Promise<NotificationChannel> {
         return this.request<NotificationChannel>('/v1/admin/notifications/channels', {
             method: 'POST',
             body: JSON.stringify(body),
@@ -189,15 +193,7 @@ export class AlertsApi extends GatewayApiBase {
     /**
      * POST /v1/admin/notifications/subscriptions
      */
-    async createNotificationSubscription(body: {
-        channel_id: string;
-        event_class?: NotificationEventClass;
-        severity_floor?: 'info' | 'warning' | 'critical';
-        categories?: string[] | null;
-        ai_system_id?: string | null;
-        coalesce_seconds?: number;
-        enabled?: boolean;
-    }): Promise<NotificationSubscription> {
+    async createNotificationSubscription<Sent>(body: ApiBodyExactly<'/v1/admin/notifications/subscriptions', 'post', Sent>): Promise<NotificationSubscription> {
         return this.request<NotificationSubscription>(
             '/v1/admin/notifications/subscriptions',
             { method: 'POST', body: JSON.stringify(body) },
@@ -261,6 +257,8 @@ export class AlertsApi extends GatewayApiBase {
         severity?: 'info' | 'warning' | 'critical';
         category?: string;
         ai_system_id?: string;
+        /** `native` (Brutor's own), `external` (every partner's) or `external:<name>` (one partner's). */
+        source?: string;
         limit?: number;
         offset?: number;
     }): Promise<AssuranceInboxListResponse> {
@@ -268,6 +266,7 @@ export class AlertsApi extends GatewayApiBase {
         if (params?.state) qs.append('state', params.state);
         if (params?.severity) qs.append('severity', params.severity);
         if (params?.category) qs.append('category', params.category);
+        if (params?.source) qs.append('source', params.source);
         if (params?.ai_system_id) qs.append('ai_system_id', params.ai_system_id);
         if (params?.limit) qs.append('limit', String(params.limit));
         if (params?.offset) qs.append('offset', String(params.offset));
@@ -275,6 +274,16 @@ export class AlertsApi extends GatewayApiBase {
         return this.request<AssuranceInboxListResponse>(
             `/v1/admin/assurance-inbox${q ? `?${q}` : ''}`,
         );
+    }
+
+    /**
+     * The inbox categories: the built-in ones, then those an extension
+     * registers, each with its title and the severities it may be raised with.
+     *
+     * GET /v1/admin/assurance-inbox/categories
+     */
+    async getAssuranceInboxCategories(): Promise<AssuranceInboxCategoriesResponse> {
+        return this.request<AssuranceInboxCategoriesResponse>('/v1/admin/assurance-inbox/categories');
     }
 
     /**
@@ -316,7 +325,7 @@ export class AlertsApi extends GatewayApiBase {
     ): Promise<AssuranceInboxItem> {
         return this.request<AssuranceInboxItem>(
             `/v1/admin/assurance-inbox/${itemId}/assign`,
-            { method: 'POST', body: JSON.stringify({ assignee }) },
+            { method: 'POST', body: JSON.stringify({ assignee } satisfies ApiRequestBody<'/v1/admin/assurance-inbox/{item_id}/assign', 'post'>) },
         );
     }
 
@@ -333,7 +342,7 @@ export class AlertsApi extends GatewayApiBase {
     ): Promise<AssuranceInboxItem> {
         return this.request<AssuranceInboxItem>(
             `/v1/admin/assurance-inbox/${itemId}/resolve`,
-            { method: 'POST', body: JSON.stringify({ disposition, note }) },
+            { method: 'POST', body: JSON.stringify({ disposition, note } satisfies ApiRequestBody<'/v1/admin/assurance-inbox/{item_id}/resolve', 'post'>) },
         );
     }
 
@@ -346,7 +355,7 @@ export class AlertsApi extends GatewayApiBase {
     ): Promise<AssuranceInboxItem> {
         return this.request<AssuranceInboxItem>(
             `/v1/admin/assurance-inbox/${itemId}/reopen`,
-            { method: 'POST', body: JSON.stringify({ reason }) },
+            { method: 'POST', body: JSON.stringify({ reason } satisfies ApiRequestBody<'/v1/admin/assurance-inbox/{item_id}/reopen', 'post'>) },
         );
     }
 
@@ -355,10 +364,10 @@ export class AlertsApi extends GatewayApiBase {
      */
     async bulkAcknowledgeAssuranceInbox(
         itemIds: string[],
-    ): Promise<AssuranceInboxCounts> {
-        return this.request<AssuranceInboxCounts>(
+    ): Promise<ApiResponse<'/v1/admin/assurance-inbox/bulk-acknowledge', 'post'>> {
+        return this.request(
             '/v1/admin/assurance-inbox/bulk-acknowledge',
-            { method: 'POST', body: JSON.stringify({ item_ids: itemIds }) },
+            { method: 'POST', body: JSON.stringify({ item_ids: itemIds } satisfies ApiRequestBody<'/v1/admin/assurance-inbox/bulk-acknowledge', 'post'>) },
         );
     }
 
@@ -370,7 +379,7 @@ export class AlertsApi extends GatewayApiBase {
     }
 
     /** POST /v1/admin/assurance-checks — creates version 1, disabled. */
-    async createAssuranceCheck(body: AssuranceCheckCreate): Promise<AssuranceCheck> {
+    async createAssuranceCheck<Sent>(body: ApiBodyExactly<'/v1/admin/assurance-checks', 'post', Sent>): Promise<AssuranceCheck> {
         return this.request<AssuranceCheck>('/v1/admin/assurance-checks', {
             method: 'POST',
             body: JSON.stringify(body),
@@ -418,20 +427,21 @@ export class AlertsApi extends GatewayApiBase {
     ): Promise<CheckBacktestResponse> {
         return this.request<CheckBacktestResponse>(
             `/v1/admin/assurance-checks/${checkId}/backtest`,
-            { method: 'POST', body: JSON.stringify({ window_days: windowDays }) },
+            { method: 'POST', body: JSON.stringify({ window_days: windowDays } satisfies ApiRequestBody<'/v1/admin/assurance-checks/{check_id}/backtest', 'post'>) },
         );
     }
 
     /** GET /v1/admin/assurance-checks/{id}/results */
     async listAssuranceCheckResults(
         checkId: string,
-        params?: { backtest?: boolean; limit?: number },
+        params?: { backtest?: boolean; limit?: number; offset?: number },
     ): Promise<CheckResultListResponse> {
         const qs = new URLSearchParams();
         if (params?.backtest !== undefined) {
             qs.append('backtest', String(params.backtest));
         }
-        if (params?.limit) qs.append('limit', String(params.limit));
+        if (params?.limit !== undefined) qs.append('limit', String(params.limit));
+        if (params?.offset !== undefined) qs.append('offset', String(params.offset));
         const q = qs.toString();
         return this.request<CheckResultListResponse>(
             `/v1/admin/assurance-checks/${checkId}/results${q ? `?${q}` : ''}`,
@@ -448,7 +458,7 @@ export class AlertsApi extends GatewayApiBase {
     ): Promise<CheckCompileResponse> {
         return this.request<CheckCompileResponse>(
             '/v1/admin/assurance-checks/compile',
-            { method: 'POST', body: JSON.stringify({ expression, output }) },
+            { method: 'POST', body: JSON.stringify({ expression, output } satisfies ApiRequestBody<'/v1/admin/assurance-checks/compile', 'post'>) },
         );
     }
 
@@ -464,17 +474,16 @@ export class AlertsApi extends GatewayApiBase {
             '/v1/admin/assurance-checks/compile-assist',
             {
                 method: 'POST',
-                body: JSON.stringify({ question, scope_hint: scopeHint }),
+                body: JSON.stringify({ question, scope_hint: scopeHint } satisfies ApiRequestBody<'/v1/admin/assurance-checks/compile-assist', 'post'>),
             },
         );
     }
 
     // ── Weekly assurance digest ──────────────────────
 
-    /** GET /v1/admin/assurance-digest — stored digests, newest first. */
-    async listAssuranceDigests(limit?: number): Promise<DigestListResponse> {
-        const q = limit ? `?limit=${limit}` : '';
-        return this.request<DigestListResponse>(`/v1/admin/assurance-digest${q}`);
+    /** GET /v1/admin/assurance-digest — one page of the stored digests (limit 1 to 52), newest first. */
+    async listAssuranceDigests(page?: { limit?: number; offset?: number }): Promise<DigestListResponse> {
+        return this.request<DigestListResponse>(`/v1/admin/assurance-digest${pageQuery(page)}`);
     }
 
     /** POST /v1/admin/assurance-digest/preview — current week, live. */
@@ -503,17 +512,23 @@ export class AlertsApi extends GatewayApiBase {
             | 'resource_health'
             | 'infrastructure_threshold'
             | 'internal_error';
-        limit?: number;
     }): Promise<SystemAlertsListResponse> {
-        const qs = new URLSearchParams();
-        if (params?.status) qs.append('status', params.status);
-        if (params?.severity) qs.append('severity', params.severity);
-        if (params?.category) qs.append('category', params.category);
-        if (params?.limit) qs.append('limit', String(params.limit));
-        const q = qs.toString();
-        return this.request<SystemAlertsListResponse>(
-            `/v1/admin/system-alerts${q ? `?${q}` : ''}`,
+        const filter = new URLSearchParams();
+        if (params?.status) filter.append('status', params.status);
+        if (params?.severity) filter.append('severity', params.severity);
+        if (params?.category) filter.append('category', params.category);
+        // Every page: the drawer and its bell hold every alert matching.
+        const { rows, last } = await everyPage(
+            (page) => {
+                const q = new URLSearchParams(filter);
+                q.append('limit', String(page.limit));
+                q.append('offset', String(page.offset));
+                return this.request<SystemAlertsListResponse>(`/v1/admin/system-alerts?${q.toString()}`);
+            },
+            (r) => r.alerts,
+            SYSTEM_ALERTS_PAGE_MAX,
         );
+        return { ...last, alerts: rows, limit: rows.length, offset: 0 };
     }
 
     /**
@@ -547,13 +562,12 @@ export class AlertsApi extends GatewayApiBase {
         alertId: string,
         resolutionNote?: string,
     ): Promise<SystemAlertResolveResponse> {
+        const body = { resolution_note: resolutionNote ?? null } satisfies ApiRequestBody<'/v1/admin/system-alerts/{alert_id}/resolve', 'post'>;
         return this.request<SystemAlertResolveResponse>(
             `/v1/admin/system-alerts/${alertId}/resolve`,
             {
                 method: 'POST',
-                body: JSON.stringify({
-                    resolution_note: resolutionNote ?? null,
-                }),
+                body: JSON.stringify(body),
             },
         );
     }

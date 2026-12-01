@@ -28,7 +28,8 @@ Two response shapes + one request shape:
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # Discriminator for which pool kinds the recycle endpoint accepts.
@@ -37,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 RecyclablePoolKind = Literal["postgres", "redis"]
 
 
-class ConnectionPool(BaseModel):
+class ConnectionPool(BrutorModel):
     """One row on the Connections page.
 
     Fields are nullable across the board because no single pool type
@@ -106,9 +107,8 @@ class ConnectionPool(BaseModel):
     recyclable: bool = Field(
         description=(
             "True when the recycle button should be enabled for this "
-            "pool. Postgres is the only kind that actually disposes "
-            "today; Redis is recyclable=False until the persistent "
-            "client lands."
+            "pool: Postgres (the Control Plane's pool) and Redis (every "
+            "gateway replica's connection, acknowledged per replica)."
         ),
     )
 
@@ -133,7 +133,7 @@ class ConnectionPool(BaseModel):
     )
 
 
-class ConnectionListResponse(BaseModel):
+class ConnectionListResponse(BrutorModel):
     """GET /v1/admin/system/connections response body."""
 
     model_config = ConfigDict(extra="forbid")
@@ -151,7 +151,7 @@ class ConnectionListResponse(BaseModel):
     pools: List[ConnectionPool]
 
 
-class PoolRecycleRequest(BaseModel):
+class PoolRecycleRequest(BrutorModel):
     """POST /v1/admin/system/connections/recycle body.
 
     The endpoint allows only `postgres` and `redis` — the only two
@@ -164,9 +164,9 @@ class PoolRecycleRequest(BaseModel):
 
     kind: RecyclablePoolKind = Field(
         description=(
-            "Which pool to dispose. 'postgres' calls "
-            "engine.dispose(); 'redis' is currently a noop with a "
-            "clear status line."
+            "Which pool to recycle. 'postgres' disposes the Control "
+            "Plane's pool; 'redis' reopens every gateway replica's "
+            "Redis connection, acknowledged per replica."
         ),
     )
     reason: Optional[str] = Field(

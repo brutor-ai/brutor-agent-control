@@ -19,8 +19,11 @@ verdicts evidence rather than opinion:
 2. **Every judged verdict is an `ai.brutor.assessment` record** (verdict
    `assessment`), the value in `controls[]`, the rubric digest in
    `references[]`, chained `assesses` → the run's last action record when
-   one exists. Best-effort by construction: a seal failure is logged and
-   the check run continues — the verdict is still stored, just unsealed.
+   one exists. A seal failure never stops the check run: the verdict is
+   stored with its seal retry state, retried (`retry_due_seals`) and raised
+   in the Inbox (`judged_seal`). Under the `fail_closed` seal policy an
+   unsealed verdict does not count until it is sealed, and is not sealed
+   before its rubric.
 3. **A weekly deterministic, stratified, blind sample** of judged verdicts
    is queued for a human (`assurance_check_reviews`). The sample is seeded
    by `(check, week)` so the same inputs always draw the same sample, and
@@ -30,7 +33,8 @@ verdicts evidence rather than opinion:
    False)`). A grade seals an `ai.brutor.adjudication` record (disposition
    accept/reject — whether the human's independent grade agrees with the
    judge — approver human, `human_disposed: true`, authority = the review
-   id) chained `adjudicates` → the assessment.
+   id) chained `adjudicates` → the assessment. Under `fail_closed` a
+   grade whose adjudication cannot be sealed is not accepted (503).
 
 Agreement per `(check, evaluator_fingerprint)` over 30 days is computed by
 `app/services/compliance/agreement.py` (observed agreement, κ / MAE, Wilson
@@ -73,7 +77,13 @@ from app.database.models.assurance_check_calibration import (
     AssuranceCheckReview,
     AssuranceCheckRubric,
 )
-from app.services.compliance import sealing
+from app.database.models.evidence_columns import (
+    SEAL_STATE_EXHAUSTED,
+    SEAL_STATE_PENDING,
+    SEAL_STATE_SEALED,
+    number,
+)
+from app.services.compliance import judged_seal, sealing
 
 log = logging.getLogger("brutor.compliance.judged")
 
@@ -97,9 +107,17 @@ _CONTROL_RESULT = {RESULT_MET: "pass", RESULT_NOT_MET: "fail", RESULT_NA: "n/a"}
 
 
 class ReviewError(Exception):
-    def __init__(self, message: str, status_code: int = 422):
+    """A grade that is not accepted. `error` is a stable code when the
+    caller should tell it apart (the seal ones); `retry_after` (seconds)
+    when the same grade can succeed later."""
+
+    def __init__(self, message: str, status_code: int = 422, *, error: Optional[str] = None,
+                 retry_after: Optional[int] = None, seal_error: Optional[str] = None):
         super().__init__(message)
         self.status_code = status_code
+        self.error = error
+        self.retry_after = retry_after
+        self.seal_error = seal_error
 
 
 def _now() -> datetime:
@@ -187,11 +205,13 @@ class RubricFreeze:
     seal: Optional[sealing.SealOutcome]
 
 
-def freeze_rubric(db: Session, check: AssuranceCheck, *, today: Optional[date] = None) -> RubricFreeze:
+def freeze_rubric(db: Session, check: AssuranceCheck, *, today: Optional[date] = None,
+                  now: Optional[datetime] = None) -> RubricFreeze:
     """Idempotently freeze the check's current rubric for the current
-    period. Re-seals a row that exists but was never sealed (e.g. the
-    core was unreachable last time)."""
-    today = today or _now().date()
+    period. A row whose seal failed is left to the retry pass
+    (`retry_due_seals`), which keeps its backoff."""
+    now = now or _now()
+    today = today or now.date()
     body = rubric_body(check)
     digest = sealing.json_digest(body)
     start = period_start(today)
@@ -206,12 +226,7 @@ def freeze_rubric(db: Session, check: AssuranceCheck, *, today: Optional[date] =
         .first()
     )
     if current is not None and current.rubric_digest == digest and current.period_start >= start:
-        outcome = None
-        if current.record_id is None:
-            outcome = _seal_rubric(check, current)
-            current.record_id = outcome.record_id
-            db.flush()
-        return RubricFreeze(current, False, outcome)
+        return RubricFreeze(current, False, None)
 
     if current is not None:
         if current.rubric_digest == digest:
@@ -250,25 +265,36 @@ def freeze_rubric(db: Session, check: AssuranceCheck, *, today: Optional[date] =
     )
     db.add(row)
     db.flush()
-    outcome = _seal_rubric(check, row)
-    row.record_id = outcome.record_id
-    db.flush()
+    outcome = seal_rubric(db, check, row, now=now)
     return RubricFreeze(row, True, outcome)
 
 
-def _seal_rubric(check: AssuranceCheck, row: AssuranceCheckRubric) -> sealing.SealOutcome:
+def rubric_record(check: AssuranceCheck, row: AssuranceCheckRubric, *, late: bool = False) -> Dict[str, Any]:
     template = template_of(check)
-    return sealing.seal(
-        check.tenant_id,
+    return sealing.build_record(
         sealing.RECORD_RUBRIC,
-        context={
+        action_id=judged_seal.action_id(sealing.RECORD_RUBRIC, row.id),
+        context=judged_seal.late_context({
             "check_id": check.id,
             "period_start": row.period_start.isoformat(),
             "tags": [f"judge.{template}"] if template else None,
-        },
+        }, late),
         payload=row.rubric,
         references=sealing.references(sealing.reference("ai.brutor.rubric", row.rubric_digest, "rubric")),
     )
+
+
+def seal_rubric(db: Session, check: AssuranceCheck, row: AssuranceCheckRubric, *, now: Optional[datetime] = None,
+                late: bool = False) -> sealing.SealOutcome:
+    """Seal (or, from the retry pass, re-seal) one rubric row and settle
+    its retry state."""
+    now = now or _now()
+    since = judged_seal.aware(row.created_at) or now
+    outcome = judged_seal.seal_one(db, check.tenant_id, rubric_record(check, row, late=late), since=since, late=late)
+    if outcome.sealed:
+        row.record_id = outcome.record_id
+    judged_seal.settle(db, check, row, outcome, now=now)
+    return outcome
 
 
 def current_rubric(db: Session, check_id: str) -> Optional[AssuranceCheckRubric]:
@@ -310,6 +336,7 @@ def assessment_record(
     root_task_id: Optional[str],
     ai_system_id: Optional[str],
     rubric: Optional[AssuranceCheckRubric],
+    late: bool = False,
 ) -> Dict[str, Any]:
     value = (result.value or {}).get("value")
     outcome = judged_result(check, value)
@@ -326,12 +353,13 @@ def assessment_record(
         verdict=VERDICT_ASSESSMENT,
         kind="fyi",
         ai_system_id=ai_system_id,
-        context={
+        action_id=judged_seal.action_id(sealing.RECORD_ASSESSMENT, result.id),
+        context=judged_seal.late_context({
             "check_id": check.id,
             "evaluator_fingerprint": result.evaluator_fingerprint,
             "root_task_id": root_task_id,
             "tags": [f"judge.{template}"] if template else None,
-        },
+        }, late),
         controls=[control],
         # The judged value and result — a score or label can be free-ish
         # text, so it enters as a digest; the met/not-met reading is the
@@ -352,31 +380,79 @@ def seal_assessment(
     root_task_id: Optional[str],
     ai_system_id: Optional[str],
     rubric: Optional[AssuranceCheckRubric] = None,
+    now: Optional[datetime] = None,
+    late: bool = False,
 ) -> sealing.SealOutcome:
-    """Seal one judged verdict and stamp `assessment_record_id` (and the
-    rubric digest) into the result's evidence pointers. NEVER raises —
-    called from the judge loop, which must not fail over evidence."""
+    """Seal one judged verdict, stamp `assessment_record_id` (and the
+    rubric digest) into the result's evidence pointers and settle its seal
+    retry state (`judged_seal.settle`: backoff, Inbox). `late` is the retry
+    pass. Under `fail_closed` a verdict is not sealed while its rubric is
+    not. NEVER raises — called from the judge loop, which must not fail
+    over evidence."""
+    now = now or _now()
     try:
         if check.tier != CHECK_TIER_SEMANTIC:
             return sealing.SealOutcome(error="not_judged", detail="deterministic checks are recomputed, not judged")
         rubric = rubric or current_rubric(db, check.id)
-        record = assessment_record(
-            db, check, result, root_task_id=root_task_id, ai_system_id=ai_system_id, rubric=rubric
-        )
-        outcome = sealing.seal_many(check.tenant_id, [record])[0]
         evidence = dict(result.evidence or {})
         evidence["judged_result"] = judged_result(check, (result.value or {}).get("value"))
         if rubric is not None:
             evidence["rubric_digest"] = rubric.rubric_digest
+        if judged_seal.fail_closed() and rubric is not None and rubric.record_id is None:
+            outcome = sealing.SealOutcome(
+                error=judged_seal.ERROR_RUBRIC_UNSEALED,
+                detail="the rubric this verdict was judged against is not sealed yet",
+            )
+        else:
+            record = assessment_record(
+                db, check, result, root_task_id=root_task_id, ai_system_id=ai_system_id, rubric=rubric, late=late
+            )
+            since = judged_seal.aware(result.evaluated_at) or now
+            outcome = judged_seal.seal_one(db, check.tenant_id, record, since=since, late=late)
         if outcome.sealed:
             evidence["assessment_record_id"] = outcome.record_id
         result.evidence = evidence
         flag_modified(result, "evidence")
-        db.flush()
+        judged_seal.settle(db, check, result, outcome, now=now)
+        if outcome.sealed:
+            _assessment_sealed(db, check, result, ai_system_id=ai_system_id)
         return outcome
-    except Exception as exc:  # noqa: BLE001 — best-effort by contract
-        log.warning("assessment seal skipped for check %s: %s", check.id, exc)
-        return sealing.SealOutcome(error="internal", detail=str(exc)[:300])
+    except Exception as exc:  # noqa: BLE001 — evidence never fails the judge loop
+        log.warning("assessment seal failed for check %s: %s", check.id, exc)
+        outcome = sealing.SealOutcome(error="internal", detail=str(exc)[:300])
+        try:
+            judged_seal.stamp(result, outcome, now=now)
+            db.flush()
+        except Exception:  # noqa: BLE001 — the session itself is broken; the caller rolls back
+            pass
+        return outcome
+
+
+def _assessment_sealed(db: Session, check: AssuranceCheck, result: AssuranceCheckResult, *,
+                       ai_system_id: Optional[str]) -> None:
+    """What waited for the seal: the blind review drawn of this verdict
+    learns its record, and a breach withheld under `fail_closed` is
+    raised now."""
+    record_id = (result.evidence or {}).get("assessment_record_id")
+    (
+        db.query(AssuranceCheckReview)
+        .filter(
+            AssuranceCheckReview.check_id == check.id,
+            AssuranceCheckReview.evaluator_fingerprint == result.evaluator_fingerprint,
+            AssuranceCheckReview.sample_key == result.run_id,
+            AssuranceCheckReview.assessment_record_id.is_(None),
+        )
+        .update({AssuranceCheckReview.assessment_record_id: record_id}, synchronize_session="fetch")
+    )
+    if (result.evidence or {}).get("breach_withheld"):
+        from app.services.assurance_checks.judge import raise_breach
+
+        evidence = dict(result.evidence)
+        evidence.pop("breach_withheld", None)
+        result.evidence = evidence
+        flag_modified(result, "evidence")
+        raise_breach(db, check, result, ai_system_id=ai_system_id)
+    db.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +515,11 @@ def sample_week(db: Session, check: AssuranceCheck, week: date) -> List[Assuranc
             AssuranceCheckResult.evaluated_at >= start,
             AssuranceCheckResult.evaluated_at < end,
         )
-        .all()
     )
+    if judged_seal.fail_closed():
+        # An unsealed verdict does not count: it is not sampled until sealed.
+        results = results.filter(AssuranceCheckResult.seal_state == SEAL_STATE_SEALED)
+    results = results.all()
     if not results:
         return []
     by_key: Dict[str, AssuranceCheckResult] = {}
@@ -495,41 +574,31 @@ class Grade:
     agrees: bool
 
 
-def grade_review(
-    db: Session,
+def adjudication_record(
     check: AssuranceCheck,
     review: AssuranceCheckReview,
     *,
     human_result: str,
-    human_score: Optional[float] = None,
-    reviewer: Optional[str] = None,
-) -> Grade:
-    if review.status != REVIEW_STATUS_PENDING:
-        raise ReviewError(f"Review is already {review.status}", 409)
-    if human_result not in REVIEW_RESULTS:
-        raise ReviewError(f"human_result must be one of {sorted(REVIEW_RESULTS)}")
-    if human_score is not None and not (0.0 <= float(human_score) <= 1.0):
-        raise ReviewError("human_score must be within 0..1")
-    agrees = human_result == review.judged_result
-    review.human_result = human_result
-    review.human_score = Decimal(str(human_score)) if human_score is not None else None
-    review.status = REVIEW_STATUS_GRADED
-    review.reviewer_id = reviewer  # CP-only; never enters the record
-    review.reviewed_at = _now()
-    db.flush()
-
+    human_score: Optional[float],
+    late: bool = False,
+) -> Dict[str, Any]:
+    """The `ai.brutor.adjudication` record of one grade. Its `action_id`
+    names the review AND the grade, so a different grade of the same review
+    is a different act, and the same grade sent again is the same one."""
     template = template_of(check)
     parent = review.assessment_record_id
-    outcome = sealing.seal(
-        review.tenant_id,
+    grade_digest = sealing.json_digest({"human_result": human_result, "human_score": human_score})[:16]
+    agrees = human_result == review.judged_result
+    return sealing.build_record(
         sealing.RECORD_ADJUDICATION,
         verdict=VERDICT_ADJUDICATION,
         kind="decide",
-        context={
+        action_id=judged_seal.action_id(sealing.RECORD_ADJUDICATION, review.id, grade_digest),
+        context=judged_seal.late_context({
             "check_id": check.id,
             "evaluator_fingerprint": review.evaluator_fingerprint,
             "tags": [f"judge.{template}"] if template else None,
-        },
+        }, late),
         disposition={
             "decision": "accept" if agrees else "reject",
             "approver": "human",
@@ -557,9 +626,109 @@ def grade_review(
             else None
         ),
     )
+
+
+def reviewed_result(db: Session, review: AssuranceCheckReview) -> Optional[AssuranceCheckResult]:
+    """The judged verdict a review was drawn of."""
+    return (
+        db.query(AssuranceCheckResult)
+        .filter(
+            AssuranceCheckResult.check_id == review.check_id,
+            AssuranceCheckResult.run_id == review.sample_key,
+            AssuranceCheckResult.evaluator_fingerprint == review.evaluator_fingerprint,
+            AssuranceCheckResult.backtest.is_(False),
+        )
+        .order_by(AssuranceCheckResult.evaluated_at.desc())
+        .first()
+    )
+
+
+def _require_sealed_assessment(db: Session, review: AssuranceCheckReview) -> None:
+    """Under `fail_closed` a grade adjudicates a sealed verdict only."""
+    if review.assessment_record_id:
+        return
+    result = reviewed_result(db, review)
+    state = result.seal_state if result is not None else None
+    if state in (SEAL_STATE_PENDING, SEAL_STATE_EXHAUSTED):
+        raise ReviewError(
+            "The judged verdict this review was drawn of is not sealed yet; it does not count until it is, "
+            "and neither can a grade of it. Grade it again once it is sealed.",
+            503, error="assessment_not_sealed", retry_after=judged_seal.GRADE_RETRY_AFTER_SECONDS,
+            seal_error=result.seal_error if result is not None else None,
+        )
+    raise ReviewError(
+        "The judged verdict this review was drawn of has no sealed record and will not have one "
+        f"(seal state {state or 'none'}); under the fail_closed seal policy it cannot be graded.",
+        409, error="assessment_not_sealed", seal_error=result.seal_error if result is not None else None,
+    )
+
+
+def grade_review(
+    db: Session,
+    check: AssuranceCheck,
+    review: AssuranceCheckReview,
+    *,
+    human_result: str,
+    human_score: Optional[float] = None,
+    reviewer: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Grade:
+    """Grade one review and seal its adjudication. Under `fail_closed` the
+    seal comes first: a grade whose record cannot be sealed is refused
+    (`ReviewError` 503 with `retry_after`, the review left pending) and the
+    Inbox is told; under `best_effort` the grade is kept and its seal
+    retried. The caller commits (also after a refusal: the Inbox item)."""
+    now = now or _now()
+    if review.status != REVIEW_STATUS_PENDING:
+        raise ReviewError(f"Review is already {review.status}", 409)
+    if human_result not in REVIEW_RESULTS:
+        raise ReviewError(f"human_result must be one of {sorted(REVIEW_RESULTS)}")
+    if human_score is not None and not (0.0 <= float(human_score) <= 1.0):
+        raise ReviewError("human_score must be within 0..1")
+    closed = judged_seal.fail_closed()
+    if closed:
+        _require_sealed_assessment(db, review)
+
+    record = adjudication_record(check, review, human_result=human_result, human_score=human_score)
+    outcome = judged_seal.seal_one(db, review.tenant_id, record, since=now, late=False)
+    if closed and not outcome.sealed:
+        judged_seal.alert(db, check, reason=judged_seal.REASON_GRADE_REFUSED, error=outcome.error,
+                          detail=outcome.detail)
+        retryable = sealing.retry_class(outcome.error) != sealing.RETRY_NEVER
+        raise ReviewError(
+            "The grade was not accepted: its adjudication record could not be sealed "
+            f"({outcome.error}), and under the fail_closed seal policy an unsealed grade does not count."
+            + (" Send the same grade again later." if retryable else ""),
+            503 if retryable else 500,
+            error="adjudication_not_sealed",
+            retry_after=judged_seal.GRADE_RETRY_AFTER_SECONDS if retryable else None,
+            seal_error=outcome.error,
+        )
+
+    agrees = human_result == review.judged_result
+    review.human_result = human_result
+    review.human_score = Decimal(str(human_score)) if human_score is not None else None
+    review.status = REVIEW_STATUS_GRADED
+    review.reviewer_id = reviewer  # CP-only; never enters the record
+    review.reviewed_at = now
     review.adjudication_record_id = outcome.record_id
-    db.flush()
+    judged_seal.settle(db, check, review, outcome, now=now)
     return Grade(review=review, seal=outcome, agrees=agrees)
+
+
+def seal_adjudication(db: Session, check: AssuranceCheck, review: AssuranceCheckReview, *,
+                      now: Optional[datetime] = None) -> sealing.SealOutcome:
+    """The retry pass: seal a kept grade's adjudication late."""
+    now = now or _now()
+    record = adjudication_record(
+        check, review, human_result=review.human_result, human_score=number(review.human_score), late=True
+    )
+    since = judged_seal.aware(review.reviewed_at) or now
+    outcome = judged_seal.seal_one(db, review.tenant_id, record, since=since, late=True)
+    if outcome.sealed:
+        review.adjudication_record_id = outcome.record_id
+    judged_seal.settle(db, check, review, outcome, now=now)
+    return outcome
 
 
 # ---------------------------------------------------------------------------
@@ -588,16 +757,16 @@ def graded_pairs(
     window_days: int = AGREEMENT_WINDOW_DAYS,
 ) -> List[AssuranceCheckReview]:
     since = (now or _now()) - timedelta(days=window_days)
-    return (
-        db.query(AssuranceCheckReview)
-        .filter(
-            AssuranceCheckReview.check_id == check_id,
-            AssuranceCheckReview.evaluator_fingerprint == fingerprint,
-            AssuranceCheckReview.status == REVIEW_STATUS_GRADED,
-            AssuranceCheckReview.reviewed_at >= since,
-        )
-        .all()
+    q = db.query(AssuranceCheckReview).filter(
+        AssuranceCheckReview.check_id == check_id,
+        AssuranceCheckReview.evaluator_fingerprint == fingerprint,
+        AssuranceCheckReview.status == REVIEW_STATUS_GRADED,
+        AssuranceCheckReview.reviewed_at >= since,
     )
+    if judged_seal.fail_closed():
+        # A grade counts once its adjudication is sealed.
+        q = q.filter(AssuranceCheckReview.adjudication_record_id.isnot(None))
+    return q.all()
 
 
 def agreement_for(
@@ -736,6 +905,69 @@ def queue_counts(db: Session, tenant_id: str, check_ids: Optional[Sequence[str]]
 # ---------------------------------------------------------------------------
 
 
+#: Rows of each kind one retry pass seals at most (the rest wait a tick).
+RETRY_BATCH_LIMIT = 200
+
+
+def _retry_one(db: Session, kind: str, row: Any, now: datetime) -> sealing.SealOutcome:
+    check = db.get(AssuranceCheck, row.check_id)
+    if kind == judged_seal.KIND_RUBRIC:
+        return seal_rubric(db, check, row, now=now, late=True)
+    if kind == judged_seal.KIND_ADJUDICATION:
+        return seal_adjudication(db, check, row, now=now)
+    from app.database.models.ai_system_run import AISystemRun
+
+    run = (
+        db.query(AISystemRun)
+        .filter(AISystemRun.id == row.run_id, AISystemRun.tenant_id == row.tenant_id)
+        .first()
+        if row.run_id else None
+    )
+    digest = (row.evidence or {}).get("rubric_digest")
+    rubric = (
+        db.query(AssuranceCheckRubric)
+        .filter(AssuranceCheckRubric.check_id == row.check_id, AssuranceCheckRubric.rubric_digest == digest)
+        .order_by(AssuranceCheckRubric.period_start.desc())
+        .first()
+        if digest else None
+    )
+    return seal_assessment(
+        db, check, row,
+        root_task_id=run.root_task_id if run else None,
+        ai_system_id=run.ai_system_id if run else None,
+        rubric=rubric, now=now, late=True,
+    )
+
+
+def retry_due_seals(db: Session, *, now: Optional[datetime] = None,
+                    limit: int = RETRY_BATCH_LIMIT) -> Dict[str, int]:
+    """The durable retry: seal every judged-evidence row whose next attempt
+    is due, rubrics first (a verdict cites its rubric), then verdicts, then
+    grades. One row at a time, each locked and committed on its own, so a
+    failing row never holds back the others."""
+    now = now or _now()
+    stats = {"rubrics_sealed": 0, "assessments_sealed": 0, "adjudications_sealed": 0, "still_unsealed": 0}
+    for kind, model in judged_seal.KINDS:
+        seen: List[str] = []
+        while len(seen) < limit:
+            row = judged_seal.due(db, model, now=now, exclude=seen)
+            if row is None:
+                break
+            seen.append(row.id)
+            try:
+                outcome = _retry_one(db, kind, row, now)
+                db.commit()
+            except Exception:  # noqa: BLE001 — one row must not stop the pass
+                db.rollback()
+                log.exception("judged seal retry failed for %s %s", kind, row.id)
+                continue
+            if outcome.sealed:
+                stats[f"{kind}s_sealed"] += 1
+            else:
+                stats["still_unsealed"] += 1
+    return stats
+
+
 def run_judged_cycle(db: Session, *, now: Optional[datetime] = None) -> Dict[str, int]:
     """For every enabled semantic check: freeze the rubric, queue last
     week's sample, evaluate calibration. Each check commits on its own; one
@@ -767,11 +999,13 @@ __all__ = [
     "AGREEMENT_WINDOW_DAYS",
     "Grade",
     "MIN_PER_STRATUM",
+    "RETRY_BATCH_LIMIT",
     "ReviewError",
     "RubricFreeze",
     "STALLED_AFTER_DAYS",
     "UNCALIBRATED_BELOW",
     "WEEKLY_SAMPLE_TARGET",
+    "adjudication_record",
     "agreement_for",
     "allocate",
     "current_fingerprint",
@@ -782,11 +1016,16 @@ __all__ = [
     "grade_review",
     "judged_result",
     "queue_counts",
+    "retry_due_seals",
+    "reviewed_result",
     "run_judged_cycle",
     "rubric_body",
+    "rubric_record",
     "sample_seed",
     "sample_week",
+    "seal_adjudication",
     "seal_assessment",
+    "seal_rubric",
     "template_of",
     "week_start",
 ]

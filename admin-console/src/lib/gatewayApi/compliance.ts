@@ -116,9 +116,9 @@ export class ComplianceApi extends GatewayApiBase {
         );
     }
 
-    /** `ai_system_id: 'estate'` lists estate-wide reports only. */
+    /** One page of the reports (`limit` from `offset`, with the `total`). `ai_system_id: 'estate'` lists estate-wide reports only. */
     async listComplianceReports(
-        params: { framework?: string; ai_system_id?: string; cadence?: string; limit?: number } = {},
+        params: { framework?: string; ai_system_id?: string; cadence?: string; limit?: number; offset?: number } = {},
     ): Promise<ApiResponse<'/v1/admin/compliance/reports', 'get'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/reports', 'get'>>(
             `/v1/admin/compliance/reports${this.complianceQuery(params)}`,
@@ -132,8 +132,8 @@ export class ComplianceApi extends GatewayApiBase {
     }
 
     /** Idempotent per period; `force` regenerates in place. */
-    async generateComplianceReport(
-        body: ApiRequestBody<'/v1/admin/compliance/reports', 'post'>,
+    async generateComplianceReport<Sent>(
+        body: ApiBodyExactly<'/v1/admin/compliance/reports', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/compliance/reports', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/reports', 'post'>>(`/v1/admin/compliance/reports`, {
             method: 'POST',
@@ -168,8 +168,8 @@ export class ComplianceApi extends GatewayApiBase {
         );
     }
 
-    async createComplianceIncident(
-        body: ApiRequestBody<'/v1/admin/compliance/incidents', 'post'>,
+    async createComplianceIncident<Sent>(
+        body: ApiBodyExactly<'/v1/admin/compliance/incidents', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/compliance/incidents', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/incidents', 'post'>>(`/v1/admin/compliance/incidents`, {
             method: 'POST',
@@ -187,9 +187,9 @@ export class ComplianceApi extends GatewayApiBase {
         );
     }
 
-    async reportComplianceIncident(
+    async reportComplianceIncident<Sent>(
         incidentId: string,
-        body: ApiRequestBody<'/v1/admin/compliance/incidents/{incident_id}/report', 'post'>,
+        body: ApiBodyExactly<'/v1/admin/compliance/incidents/{incident_id}/report', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/report', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/report', 'post'>>(
             `/v1/admin/compliance/incidents/${encodeURIComponent(incidentId)}/report`,
@@ -198,9 +198,9 @@ export class ComplianceApi extends GatewayApiBase {
     }
 
     /** Record the submission of one stage of a staged report (DORA, NIS2). */
-    async recordComplianceIncidentSubmission(
+    async recordComplianceIncidentSubmission<Sent>(
         incidentId: string,
-        body: ApiRequestBody<'/v1/admin/compliance/incidents/{incident_id}/submissions', 'post'>,
+        body: ApiBodyExactly<'/v1/admin/compliance/incidents/{incident_id}/submissions', 'post', Sent>,
     ): Promise<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/submissions', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/submissions', 'post'>>(
             `/v1/admin/compliance/incidents/${encodeURIComponent(incidentId)}/submissions`,
@@ -214,7 +214,7 @@ export class ComplianceApi extends GatewayApiBase {
     ): Promise<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/close', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/close', 'post'>>(
             `/v1/admin/compliance/incidents/${encodeURIComponent(incidentId)}/close`,
-            { method: 'POST', body: JSON.stringify({ note: note || null }) },
+            { method: 'POST', body: JSON.stringify({ note: note || null } satisfies ApiRequestBody<'/v1/admin/compliance/incidents/{incident_id}/close', 'post'>) },
         );
     }
 
@@ -224,7 +224,7 @@ export class ComplianceApi extends GatewayApiBase {
     ): Promise<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/events', 'post'>> {
         return this.request<ApiResponse<'/v1/admin/compliance/incidents/{incident_id}/events', 'post'>>(
             `/v1/admin/compliance/incidents/${encodeURIComponent(incidentId)}/events`,
-            { method: 'POST', body: JSON.stringify({ note }) },
+            { method: 'POST', body: JSON.stringify({ note } satisfies ApiRequestBody<'/v1/admin/compliance/incidents/{incident_id}/events', 'post'>) },
         );
     }
 
@@ -236,7 +236,7 @@ export class ComplianceApi extends GatewayApiBase {
     ): Promise<import('../complianceEvidenceTypes').EvidenceVerifyResult> {
         const raw = await this.request<unknown>(`/v1/admin/evidence/verify`, {
             method: 'POST',
-            body: JSON.stringify({ record, statement_b64: statementB64 }),
+            body: JSON.stringify({ record, statement_b64: statementB64 } satisfies ApiRequestBody<'/v1/admin/evidence/verify', 'post'>),
         });
         return normalizeVerifyResult(raw);
     }

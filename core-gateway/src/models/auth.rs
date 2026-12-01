@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 /// Decoded JWT claims from the Gateway authorization header.
 ///
 /// `typ` and `token_type` exist so the verifier can tell session tokens
-/// apart from the other tokens that are minted with the same
-/// `JWT_SECRET` (admin/portal 2FA challenges, service tokens). See
+/// apart from every other token (admin/portal 2FA challenges, service
+/// tokens). See
 /// [`crate::services::auth::decode_gateway_jwt`] for the rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayJwtClaims {
@@ -156,9 +156,14 @@ impl AuthContext {
     }
 
     /// Whether the caller is an agent that authenticated with its own
-    /// IdP-issued token (workload identity), not with an API key.
+    /// IdP-issued token (workload identity), with the Brutor token it was
+    /// issued in exchange for one, or with its X.509-SVID, not with an API
+    /// key.
     pub fn is_workload_agent(&self) -> bool {
-        self.auth_type == AuthType::IdpOauth && self.actor_agent_id.is_some()
+        matches!(
+            self.auth_type,
+            AuthType::IdpOauth | AuthType::BrutorToken | AuthType::X509Svid
+        ) && self.actor_agent_id.is_some()
     }
 
     /// The ONE resource group this caller is bound to, if it is bound to
@@ -207,16 +212,22 @@ pub enum AuthType {
     ApiKey,
     GatewayJwt,
     IdpOauth,
+    BrutorToken,
+    X509Svid,
+    McpOAuth,
     Anonymous,
 }
 
 impl AuthType {
     /// Every variant, in declaration order. The class-level test in this
     /// file holds it equal to the declaration.
-    pub const ALL: [AuthType; 4] = [
+    pub const ALL: [AuthType; 7] = [
         AuthType::ApiKey,
         AuthType::GatewayJwt,
         AuthType::IdpOauth,
+        AuthType::BrutorToken,
+        AuthType::X509Svid,
+        AuthType::McpOAuth,
         AuthType::Anonymous,
     ];
 
@@ -234,6 +245,15 @@ impl AuthType {
                 CredentialKind::PlatformService,
             ],
             AuthType::IdpOauth => &[CredentialKind::WorkloadToken],
+            // The token the gateway issued in exchange for a workload
+            // credential (`POST /v1/auth/token`).
+            AuthType::BrutorToken => &[CredentialKind::BrutorToken],
+            // A workload's X.509-SVID, presented over mutual TLS (directly,
+            // or forwarded by a pinned proxy).
+            AuthType::X509Svid => &[CredentialKind::X509Svid],
+            // The access token the gateway's OAuth facade issued to a
+            // person's MCP client, on the one route it was issued for.
+            AuthType::McpOAuth => &[CredentialKind::McpOAuthToken],
             AuthType::Anonymous => &[CredentialKind::Anonymous],
         }
     }
@@ -245,6 +265,9 @@ impl std::fmt::Display for AuthType {
             AuthType::ApiKey => write!(f, "api_key"),
             AuthType::GatewayJwt => write!(f, "gateway_jwt"),
             AuthType::IdpOauth => write!(f, "idp_oauth"),
+            AuthType::BrutorToken => write!(f, "brutor_token"),
+            AuthType::X509Svid => write!(f, "x509_svid"),
+            AuthType::McpOAuth => write!(f, "mcp_oauth"),
             AuthType::Anonymous => write!(f, "anonymous"),
         }
     }
@@ -263,14 +286,19 @@ pub enum CredentialKind {
     PlatformService,
     /// A workload token verified against an identity provider of the tenant.
     WorkloadToken,
-    /// An X.509 workload certificate presented over mutual TLS. The judge
-    /// knows it; no listener authenticates with it yet.
+    /// An X.509 workload certificate (X.509-SVID) presented over mutual
+    /// TLS: in the gateway's own handshake, or forwarded by a pinned proxy.
     X509Svid,
-    /// A token the gateway issued in exchange for a workload credential. The
-    /// judge knows it; no route issues one yet.
+    /// A token the gateway issued in exchange for a workload credential
+    /// (`POST /v1/auth/token`), verified on every use.
     BrutorToken,
     /// A person's session (administrator, portal). Outside the ladder.
     HumanSession,
+    /// The access token the gateway's OAuth facade issued to a person's MCP
+    /// client: valid only on the MCP or virtual MCP route it was issued for,
+    /// and the credential of the end user its subject maps to. A person's
+    /// credential, outside the ladder like their session.
+    McpOAuthToken,
     /// No credential, on a route that lets one in.
     Anonymous,
 }
@@ -284,6 +312,7 @@ impl CredentialKind {
             CredentialKind::X509Svid => "x509_svid",
             CredentialKind::BrutorToken => "brutor_token",
             CredentialKind::HumanSession => "human_session",
+            CredentialKind::McpOAuthToken => "mcp_oauth_token",
             CredentialKind::Anonymous => "anonymous",
         }
     }
@@ -297,6 +326,7 @@ impl CredentialKind {
             "x509_svid" => CredentialKind::X509Svid,
             "brutor_token" => CredentialKind::BrutorToken,
             "human_session" => CredentialKind::HumanSession,
+            "mcp_oauth_token" => CredentialKind::McpOAuthToken,
             "anonymous" => CredentialKind::Anonymous,
             _ => return None,
         })
@@ -315,7 +345,9 @@ impl CredentialKind {
     pub const fn is_exempt(self) -> bool {
         matches!(
             self,
-            CredentialKind::HumanSession | CredentialKind::PlatformService
+            CredentialKind::HumanSession
+                | CredentialKind::McpOAuthToken
+                | CredentialKind::PlatformService
         )
     }
 }
@@ -363,10 +395,6 @@ impl CredentialAssurance {
 /// The longest credential reference: the evidence column's width.
 pub const CREDENTIAL_REF_MAX: usize = 512;
 
-/// The reference of a first-party service token: the token type is the
-/// principal, so it names no id.
-pub const GATEWAY_TOKEN_REF: &str = "gateway_token";
-
 /// The three credential facts of an authenticated caller, made by one
 /// constructor per kind so every place that builds an [`AuthContext`] states
 /// them the same way.
@@ -407,14 +435,36 @@ impl Credential {
         })
     }
 
-    /// A first-party service token (a gateway session token of the
-    /// `gateway` type, signed with the installation's secret).
-    pub fn gateway_token() -> Self {
-        Self {
-            kind: CredentialKind::PlatformService,
-            assurance: None,
-            reference: Some(GATEWAY_TOKEN_REF.to_string()),
+    /// A Brutor token, by its reference (`brutor_token:<jti>\u{2190}<parent>`).
+    /// `None` when the reference would be longer than its column.
+    pub fn brutor_token(credential_ref: String) -> Option<Self> {
+        Some(Self {
+            kind: CredentialKind::BrutorToken,
+            assurance: Some(CredentialAssurance::Workload),
+            reference: Some(reference(credential_ref)?),
+        })
+    }
+
+    /// A workload's X.509-SVID: `x509:<spiffe_id>#<first 16 lowercase hex of
+    /// SHA-256(leaf DER)>`. `None` when the reference would be longer than
+    /// its column (such a certificate is refused, never recorded shortened).
+    pub fn x509_svid(spiffe_id: &str, leaf_sha256_hex: &str) -> Option<Self> {
+        let prefix = leaf_sha256_hex.get(..16)?;
+        Some(Self {
+            kind: CredentialKind::X509Svid,
+            assurance: Some(CredentialAssurance::WorkloadPop),
+            reference: Some(reference(format!("x509:{spiffe_id}#{prefix}"))?),
+        })
+    }
+
+    /// This credential, with the private key it proves possession of: a
+    /// bearer whose possession was proven (a DPoP proof, or a verified client
+    /// certificate whose agent the bearer names) reaches `workload_pop`.
+    pub fn with_possession(mut self) -> Self {
+        if self.assurance.is_some() {
+            self.assurance = Some(CredentialAssurance::WorkloadPop);
         }
+        self
     }
 
     /// A person's session, by its type and user when known.
@@ -427,6 +477,16 @@ impl Credential {
                 None => reference(format!("session:{user}")),
             }),
         }
+    }
+
+    /// An MCP access token of the OAuth facade, by its identity provider and
+    /// subject. `None` when the reference would be longer than its column.
+    pub fn mcp_oauth_token(idp_server_id: &str, subject: &str) -> Option<Self> {
+        Some(Self {
+            kind: CredentialKind::McpOAuthToken,
+            assurance: None,
+            reference: Some(reference(format!("mcp_oauth:{idp_server_id}:{subject}"))?),
+        })
     }
 
     pub const fn anonymous() -> Self {
@@ -444,12 +504,199 @@ fn reference(value: String) -> Option<String> {
 }
 
 /// What else authentication learned about the credential, for the
-/// identity judge: the identity provider of a workload credential and the
-/// lifetime (`exp - iat`) of a workload token.
+/// identity judge: the identity provider of a workload credential, the
+/// lifetime (`exp - iat`) of a workload token, and the network binding of an
+/// API key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialDetail {
     pub idp_server_id: Option<String>,
     pub token_lifetime_s: Option<i64>,
+    /// An API key with `allowed_cidrs`, used from inside them.
+    pub key_binding: Option<KeyBinding>,
+    /// An MCP access token of the OAuth facade, as it was verified: the
+    /// stored credential it stands for (`services::mcp_access_token`).
+    pub mcp_access: Option<crate::services::mcp_access_token::McpTokenClaims>,
+    /// How the credential proved a private key, when it did. Recorded on the
+    /// context, never in a column.
+    pub possession: Possession,
+}
+
+/// How a credential proved possession of a private key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Possession {
+    /// A verified client certificate, and where it came from.
+    pub certificate: Option<crate::mtls::CertificateSource>,
+    /// A DPoP proof, by the thumbprint (`jkt`) of the key that signed it.
+    pub dpop_jkt: Option<String>,
+    /// What the verification of that certificate established: what a
+    /// virtual MCP server carries to each member it delegates the call to
+    /// (`services::carried_possession`, method `mtls`). Set exactly when
+    /// `certificate` is.
+    pub certificate_identity: Option<std::sync::Arc<crate::mtls::svid::SvidIdentity>>,
+}
+
+impl Possession {
+    /// Whether anything proved possession.
+    pub fn is_proven(&self) -> bool {
+        self.certificate.is_some() || self.dpop_jkt.is_some()
+    }
+}
+
+/// Which credential forms authenticate an agent identity
+/// (`agent_identities.credential_binding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredentialBinding {
+    /// Every form.
+    Any,
+    /// Bearer tokens only: a certificate never authenticates the agent alone.
+    Token,
+    /// Only on a verified certificate: a bearer token alone is refused even
+    /// when it verifies.
+    Mtls,
+    /// Only forms with proof of possession.
+    Pop,
+}
+
+impl CredentialBinding {
+    pub const ALL: [CredentialBinding; 4] = [Self::Any, Self::Token, Self::Mtls, Self::Pop];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Token => "token",
+            Self::Mtls => "mtls",
+            Self::Pop => "pop",
+        }
+    }
+
+    /// The binding a stored value names. An unknown value is the most
+    /// restrictive binding a stored value could be read as: `None`, and the
+    /// caller refuses the agent.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.as_str() == name)
+    }
+
+    /// Whether this binding admits `form` on a governed route.
+    pub const fn admits(self, form: PresentedForm) -> bool {
+        use PresentedForm::*;
+        match self {
+            Self::Any => true,
+            Self::Token => !matches!(form, Certificate),
+            Self::Mtls => matches!(form, Certificate | BearerOnMtls),
+            Self::Pop => matches!(form, Dpop | Certificate | BearerOnMtls),
+        }
+    }
+
+    /// What the agent must authenticate with, in a refusal's sentence.
+    pub const fn requirement(self) -> &'static str {
+        match self {
+            Self::Any => "any credential",
+            Self::Token => "a token",
+            Self::Mtls => "a certificate",
+            Self::Pop => "proof of possession",
+        }
+    }
+}
+
+/// The form of credential a governed request presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresentedForm {
+    /// A bearer token (workload JWT, or a Brutor token without DPoP), no
+    /// certificate.
+    Bearer,
+    /// A DPoP-bound Brutor token with its proof, no certificate.
+    Dpop,
+    /// A verified client certificate alone.
+    Certificate,
+    /// A bearer token on a request with a verified certificate of the same
+    /// agent.
+    BearerOnMtls,
+}
+
+impl PresentedForm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::Dpop => "dpop",
+            Self::Certificate => "certificate",
+            Self::BearerOnMtls => "bearer_on_mtls",
+        }
+    }
+
+    /// What the request presented, in a refusal's sentence.
+    pub const fn phrase(self) -> &'static str {
+        match self {
+            Self::Bearer => "a bearer token",
+            Self::Dpop => "a DPoP-bound token",
+            Self::Certificate => "a certificate",
+            Self::BearerOnMtls => "a bearer token with a client certificate",
+        }
+    }
+}
+
+/// The documentation anchor of a credential binding refusal.
+pub const CREDENTIAL_BINDING_DOCS_PATH: &str =
+    "/build-an-agent/identity/errors/#credential_binding_required";
+
+/// A governed request refused because the agent's credential binding does
+/// not admit the form it presented (403 `CREDENTIAL_BINDING_REQUIRED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingRefusal {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub required: CredentialBinding,
+    pub presented: PresentedForm,
+}
+
+impl BindingRefusal {
+    /// `Agent '<name>' must authenticate with <…>; this request presented <…>`.
+    pub fn sentence(&self) -> String {
+        format!(
+            "Agent '{}' must authenticate with {}; this request presented {}",
+            self.agent_name,
+            self.required.requirement(),
+            self.presented.phrase()
+        )
+    }
+
+    /// The `credential_binding` member of the refusal body.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "agent_id": self.agent_id,
+            "required": self.required.as_str(),
+            "presented": self.presented.as_str(),
+            "docs_path": CREDENTIAL_BINDING_DOCS_PATH,
+            "docs_url": format!(
+                "{}{CREDENTIAL_BINDING_DOCS_PATH}",
+                crate::services::identity_policy::DOCS_BASE_URL
+            ),
+        })
+    }
+}
+
+/// What the token exchange answers an agent of `binding`: `Ok` to issue (a
+/// DPoP-bound token with a proof, a Bearer one without), else the
+/// `brutor_code` of the `400 invalid_request`.
+pub const fn exchange_admits(
+    binding: CredentialBinding,
+    with_proof: bool,
+) -> Result<(), &'static str> {
+    match (binding, with_proof) {
+        (CredentialBinding::Mtls, _) => Err("credential_binding_mtls"),
+        (CredentialBinding::Pop, false) => Err("dpop_proof_required"),
+        _ => Ok(()),
+    }
+}
+
+/// A network-bound API key's binding, as authentication read it: where the
+/// level it reached at authentication may still drop, once the call's
+/// policy is known (`identity_policy::finalize_level`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// The key's allowed networks (never empty).
+    pub allowed_cidrs: Vec<crate::services::trusted_proxies::Cidr>,
+    /// The key's expiry (epoch seconds), `None` for a key that never expires.
+    pub expires_at: Option<i64>,
 }
 
 /// Admin JWT claims for admin-only endpoints (reload router, stats, etc.)
@@ -472,6 +719,17 @@ pub(crate) fn make_auth_context(auth_type: AuthType, tenant_id: &str) -> AuthCon
         AuthType::GatewayJwt => Credential::human_session(None, None),
         AuthType::IdpOauth => {
             Credential::workload_token("test-idp", "test-subject").expect("a short reference")
+        }
+        AuthType::BrutorToken => {
+            Credential::brutor_token("brutor_token:test\u{2190}token:test-idp:test-subject".into())
+                .expect("a short reference")
+        }
+        AuthType::X509Svid => {
+            Credential::x509_svid("spiffe://test.example/agent", "0123456789abcdef0123")
+                .expect("a short reference")
+        }
+        AuthType::McpOAuth => {
+            Credential::mcp_oauth_token("test-idp", "test-subject").expect("a short reference")
         }
         AuthType::Anonymous => Credential::anonymous(),
     };
@@ -515,6 +773,8 @@ mod tests {
         assert_eq!(AuthType::ApiKey.to_string(), "api_key");
         assert_eq!(AuthType::GatewayJwt.to_string(), "gateway_jwt");
         assert_eq!(AuthType::IdpOauth.to_string(), "idp_oauth");
+        assert_eq!(AuthType::BrutorToken.to_string(), "brutor_token");
+        assert_eq!(AuthType::X509Svid.to_string(), "x509_svid");
         assert_eq!(AuthType::Anonymous.to_string(), "anonymous");
     }
 
@@ -582,9 +842,75 @@ mod tests {
             &[CredentialKind::WorkloadToken]
         );
         assert_eq!(
+            AuthType::BrutorToken.credential_kinds(),
+            &[CredentialKind::BrutorToken]
+        );
+        assert_eq!(
+            AuthType::X509Svid.credential_kinds(),
+            &[CredentialKind::X509Svid]
+        );
+        assert_eq!(
+            AuthType::McpOAuth.credential_kinds(),
+            &[CredentialKind::McpOAuthToken]
+        );
+        assert_eq!(
             AuthType::Anonymous.credential_kinds(),
             &[CredentialKind::Anonymous]
         );
+    }
+
+    #[test]
+    fn a_certificate_is_workload_pop_with_its_reference() {
+        let c = Credential::x509_svid(
+            "spiffe://acme.com/agent",
+            "ab2d0f3c9e7b1a55cafe0123456789ab",
+        )
+        .expect("fits");
+        assert_eq!(c.kind, CredentialKind::X509Svid);
+        assert_eq!(c.assurance, Some(CredentialAssurance::WorkloadPop));
+        assert_eq!(
+            c.reference.as_deref(),
+            Some("x509:spiffe://acme.com/agent#ab2d0f3c9e7b1a55")
+        );
+        // 512 characters at most: "x509:" + id + "#" + 16.
+        let id = format!("spiffe://a/{}", "p".repeat(490 - "spiffe://a/".len()));
+        assert!(Credential::x509_svid(&id, &"0".repeat(64)).is_some());
+        let id = format!("{id}p");
+        assert!(Credential::x509_svid(&id, &"0".repeat(64)).is_none());
+        // A bearer whose possession was proven.
+        let t = Credential::workload_token("i", "s")
+            .unwrap()
+            .with_possession();
+        assert_eq!(t.assurance, Some(CredentialAssurance::WorkloadPop));
+        assert_eq!(Credential::anonymous().with_possession().assurance, None);
+    }
+
+    /// Every cell of the binding table, governed routes and the exchange.
+    #[test]
+    fn what_each_binding_admits() {
+        use CredentialBinding::*;
+        use PresentedForm::*;
+        let table = [
+            (Bearer, [true, true, false, false]),
+            (Dpop, [true, true, false, true]),
+            (Certificate, [true, false, true, true]),
+            (BearerOnMtls, [true, true, true, true]),
+        ];
+        for (form, row) in table {
+            for (binding, admitted) in [Any, Token, Mtls, Pop].into_iter().zip(row) {
+                assert_eq!(binding.admits(form), admitted, "{binding:?} {form:?}");
+            }
+        }
+        assert_eq!(exchange_admits(Any, false), Ok(()));
+        assert_eq!(exchange_admits(Token, true), Ok(()));
+        assert_eq!(exchange_admits(Mtls, true), Err("credential_binding_mtls"));
+        assert_eq!(exchange_admits(Mtls, false), Err("credential_binding_mtls"));
+        assert_eq!(exchange_admits(Pop, false), Err("dpop_proof_required"));
+        assert_eq!(exchange_admits(Pop, true), Ok(()));
+        for b in CredentialBinding::ALL {
+            assert_eq!(CredentialBinding::parse(b.as_str()), Some(b));
+        }
+        assert_eq!(CredentialBinding::parse("ANY"), None);
     }
 
     #[test]
@@ -617,10 +943,19 @@ mod tests {
             None
         );
 
-        let service = Credential::gateway_token();
-        assert_eq!(service.kind, CredentialKind::PlatformService);
-        assert_eq!(service.assurance, None);
-        assert_eq!(service.reference.as_deref(), Some("gateway_token"));
+        let brutor =
+            Credential::brutor_token("brutor_token:j\u{2190}token:idp-1:s".into()).expect("fits");
+        assert_eq!(brutor.kind, CredentialKind::BrutorToken);
+        assert_eq!(brutor.assurance, Some(CredentialAssurance::Workload));
+        assert!(Credential::brutor_token("b".repeat(CREDENTIAL_REF_MAX + 1)).is_none());
+
+        // A person's credential, outside the ladder like their session.
+        let mcp = Credential::mcp_oauth_token("idp-1", "alice").expect("fits");
+        assert_eq!(mcp.kind, CredentialKind::McpOAuthToken);
+        assert_eq!(mcp.assurance, None);
+        assert!(mcp.kind.is_exempt());
+        assert_eq!(mcp.reference.as_deref(), Some("mcp_oauth:idp-1:alice"));
+        assert!(Credential::mcp_oauth_token("idp-1", &"s".repeat(CREDENTIAL_REF_MAX)).is_none());
 
         let anonymous = Credential::anonymous();
         assert_eq!(anonymous.kind, CredentialKind::Anonymous);
@@ -638,6 +973,7 @@ mod tests {
             (CredentialKind::X509Svid, "x509_svid"),
             (CredentialKind::BrutorToken, "brutor_token"),
             (CredentialKind::HumanSession, "human_session"),
+            (CredentialKind::McpOAuthToken, "mcp_oauth_token"),
             (CredentialKind::Anonymous, "anonymous"),
         ] {
             assert_eq!(kind.as_str(), name);
@@ -730,6 +1066,11 @@ mod tests {
         assert!(ctx.is_workload_agent());
         assert_eq!(ctx.bound_group_id(), Some("member-group"));
         assert_eq!(ctx.guardrail_group_id(), Some("member-group"));
+        // An agent with a Brutor token: the token's group, which
+        // authentication held to the agent's memberships.
+        ctx.auth_type = AuthType::BrutorToken;
+        assert!(ctx.is_workload_agent());
+        assert_eq!(ctx.bound_group_id(), Some("member-group"));
         ctx.resolved_group_id = None;
         assert_eq!(ctx.bound_group_id(), None);
     }

@@ -5,7 +5,7 @@
 
 /**
  * Theme hook — a re-export of the shared implementation in
- * `brutor-ui-style`, which the portal uses too.
+ * `@brutor/ui-style`, which the portal uses too.
  *
  * At this path so the components that import it do not need to know
  * where the implementation lives.
@@ -21,7 +21,7 @@ export {
     type ThemeContextValue,
     type ThemeName,
     type ThemeSettings,
-} from '../ui-style/react/index';
+} from '@brutor/ui-style';
 
 /** `localStorage` key for the operator's theme choice. */
 export const STORAGE_KEY = 'admin-theme';

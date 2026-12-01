@@ -17,17 +17,19 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 const mockFetch = vi.fn();
 const mockPut = vi.fn();
 const mockOutcomes = vi.fn();
+const mockGroup = vi.fn();
 
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => ({
         fetchAISystemEnvelope: mockFetch,
         putAISystemEnvelope: mockPut,
         fetchAISystemOutcomes: mockOutcomes,
+        fetchResourceGroup: mockGroup,
     }),
 }));
 
@@ -79,6 +81,7 @@ function resp(envelope: Record<string, number> | null, drifted = false) {
 beforeEach(() => {
     vi.clearAllMocks();
     mockFetch.mockResolvedValue(resp(null));
+    mockGroup.mockResolvedValue({ server_configs: [] });
     mockPut.mockResolvedValue(resp({ max_avg_cost_per_completed_task_usd: 0.15 }, true));
     mockOutcomes.mockResolvedValue({
         ai_system_id: 'sys-1',
@@ -115,7 +118,8 @@ describe('EnvelopePanel', () => {
     it('saves declared terms and reports the signature consequence', async () => {
         const onChanged = vi.fn();
         render(<EnvelopePanel aiSystemId="sys-1" onChanged={onChanged} />);
-        await waitFor(() => expect(mockFetch).toHaveBeenCalled());
+        // The panel renders nothing until the envelope has loaded.
+        await screen.findByTestId('envelope-panel');
 
         fireEvent.change(
             screen.getByTestId('envelope-max_avg_cost_per_completed_task_usd'),
@@ -201,7 +205,8 @@ describe('EnvelopePanel', () => {
     it('surfaces a server refusal', async () => {
         mockPut.mockRejectedValue(new Error('unknown envelope term'));
         render(<EnvelopePanel aiSystemId="sys-1" />);
-        await waitFor(() => expect(mockFetch).toHaveBeenCalled());
+        // The panel renders nothing until the envelope has loaded.
+        await screen.findByTestId('envelope-panel');
         fireEvent.change(screen.getByTestId('envelope-min_completion_rate'), {
             target: { value: '0.9' },
         });
@@ -312,8 +317,12 @@ const ENFORCED_ONLY_TERMS = {
         signal: 'cost', enforced: true, graded: false, help: 'No single conversation may spend more than this, across every message in it.',
     },
     max_new_runs_per_window: {
-        direction: 'max', unit: 'count', label: 'New runs per credential in a window',
-        signal: 'cost', enforced: true, graded: false, help: 'The most runs one credential may start in a window.',
+        direction: 'max', unit: 'count', label: 'New runs per principal in a window',
+        signal: 'cost', enforced: true, graded: false, help: 'The most runs one principal may start in a window.',
+    },
+    max_open_runs_per_principal: {
+        direction: 'max', unit: 'count', label: 'Open runs per principal',
+        signal: 'cost', enforced: true, graded: false, help: 'Runs one principal may hold open at once while acting in this AI System.',
     },
     new_runs_window_seconds: {
         direction: 'max', unit: 'seconds', label: 'Window for new runs',
@@ -362,12 +371,22 @@ describe('EnvelopePanel — terms that are enforced and not graded', () => {
         render(<EnvelopePanel aiSystemId="sys-1" />);
         await screen.findByTestId('envelope-panel');
         const newRuns = screen.getByTestId('envelope-group-new-runs');
-        expect(newRuns).toHaveTextContent('Limit on new runs');
+        expect(newRuns).toHaveTextContent('Limits per principal');
         expect(newRuns).toContainElement(screen.getByTestId('envelope-max_new_runs_per_window'));
         expect(newRuns).toContainElement(screen.getByTestId('envelope-new_runs_window_seconds'));
-        expect(screen.getByLabelText('New runs per credential in a window')).toBe(screen.getByTestId('envelope-max_new_runs_per_window'));
+        expect(screen.getByLabelText('New runs per principal in a window')).toBe(screen.getByTestId('envelope-max_new_runs_per_window'));
         expect(screen.getByLabelText('Window for new runs')).toBe(screen.getByTestId('envelope-new_runs_window_seconds'));
         expect(screen.getByRole('button', { name: 'Help: Window for new runs' })).toBeInTheDocument();
+        // The limits are per principal, and their defaults apply whatever the run continuity.
+        fireEvent.click(within(newRuns).getAllByRole('button', { name: 'What does this mean?' })[0]);
+        const help = screen.getByText(/A principal is the agent identity/);
+        expect(help).toHaveTextContent('agent identity, API key or signed-in person');
+        expect(help).toHaveTextContent('200 new runs an hour and 50 open runs apply to the terms not declared here, whatever the run continuity');
+        expect(help).not.toHaveTextContent('while run continuity is enforced');
+        expect(newRuns).not.toHaveTextContent('credential');
+        // The runs one principal holds open are limited in the same section.
+        expect(newRuns).toContainElement(screen.getByTestId('envelope-max_open_runs_per_principal'));
+        expect(screen.getByTestId('envelope-group-enforced')).not.toContainElement(screen.getByTestId('envelope-max_open_runs_per_principal'));
         // Neither is a ceiling of one run.
         expect(screen.getByTestId('envelope-group-enforced')).not.toContainElement(screen.getByTestId('envelope-max_new_runs_per_window'));
         expect(screen.getByTestId('envelope-group-enforced')).not.toContainElement(screen.getByTestId('envelope-new_runs_window_seconds'));
@@ -391,7 +410,7 @@ describe('EnvelopePanel — terms that are enforced and not graded', () => {
         const window = screen.getByTestId('envelope-new_runs_window_seconds');
         expect(window).toBeDisabled();
         expect(screen.getByTestId('envelope-window-needs-maximum')).toHaveTextContent(
-            'Declared only together with New runs per credential in a window.',
+            'Declared only together with New runs per principal in a window.',
         );
         fireEvent.change(screen.getByTestId('envelope-max_new_runs_per_window'), { target: { value: '40' } });
         expect(window).toBeEnabled();
@@ -423,5 +442,11 @@ describe('EnvelopePanel — terms that are enforced and not graded', () => {
         fireEvent.change(screen.getByTestId('envelope-new_runs_window_seconds'), { target: { value: '9999999' } });
         fireEvent.click(screen.getByTestId('envelope-save'));
         expect(await screen.findByText('new_runs_window_seconds must be at most 2678400 (31 days)')).toBeInTheDocument();
+    });
+
+    it('says the actions of the AI System could not be read, with what the other side said', async () => {
+        mockGroup.mockRejectedValue(new Error('The gateway is not reachable'));
+        render(<EnvelopePanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('read-failed')).toHaveTextContent(/Failed to load the actions of the AI System.*not reachable/);
     });
 });

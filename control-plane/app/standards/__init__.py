@@ -33,10 +33,10 @@ from pathlib import Path
 from typing import Any, Dict
 
 CONTRACT_SPEC = "ai.brutor/ai-system-contract"
-CONTRACT_SPEC_VERSION = "1.0"
+CONTRACT_SPEC_VERSION = "1.1"  # 1.1 closure.composition.skills[].version + content_hash, ai_system.enforce_declared_skills (additive)
 
 REPORT_SPEC = "ai.brutor/ai-system-assurance-report"
-REPORT_SPEC_VERSION = "1.10"  # 1.1 baselines/recommended_controls; 1.2 assurance_summary/verdict.basis/drift values; 1.3 status vocab + exec rows + level.scale; 1.4 why_it_matters; 1.5 obligation_evidence; 1.6 composition; 1.7 composition.agents + agent_findings; 1.8 judgement_exclusions + coverage.excluded_period; 1.9 judgement_exclusions.measurement_changes + measurement_change epochs; 1.10 judgement_exclusions.excluded_approval_requests + coverage.excluded_period.excluded_approval_requests (all additive)
+REPORT_SPEC_VERSION = "1.17"  # 1.1 baselines/recommended_controls; 1.2 assurance_summary/verdict.basis/drift values; 1.3 status vocab + exec rows + level.scale; 1.4 why_it_matters; 1.5 obligation_evidence; 1.6 composition; 1.7 composition.agents + agent_findings; 1.8 judgement_exclusions + coverage.excluded_period; 1.9 judgement_exclusions.measurement_changes + measurement_change epochs; 1.10 judgement_exclusions.excluded_approval_requests + coverage.excluded_period.excluded_approval_requests; 1.11 identity_assurance, with its network findings and guardrail; 1.12 tool_spend, the ceiling claim and the met_partial term status; 1.13 identity findings, networks, external findings, and in the same minor 1.13 extension_sections with the level caps (the classification `level`); 1.14 delegate outcome basis + composition.edges[].outcome_basis + the delegate_basis health signal; 1.15 run_policies; 1.16 consumptions; 1.17 an optional extension section (a Community report carries 1.17 without it) (all additive)
 
 _HERE = Path(__file__).parent
 

@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import (
@@ -28,7 +29,7 @@ from app.database.models.assurance_check import AssuranceDigest
 from app.services.assurance_digest import build_digest, current_week_start
 
 
-class DigestResponse(BaseModel):
+class DigestResponse(BrutorModel):
     id: str
     tenant_id: str
     week_start: str
@@ -36,9 +37,13 @@ class DigestResponse(BaseModel):
     generated_at: Optional[str] = None
 
 
-class DigestListResponse(BaseModel):
+class DigestListResponse(BrutorModel):
+    """One page of the stored digests, the latest week first."""
+
     digests: List[DigestResponse]
-    total: int
+    total: int = Field(description="Every stored digest, not only this page's.")
+    limit: int
+    offset: int
 
 
 def create_assurance_digest_router(logger: BrutorLogger) -> APIRouter:
@@ -53,6 +58,7 @@ def create_assurance_digest_router(logger: BrutorLogger) -> APIRouter:
     def list_digests(
         tenant_id: Optional[str] = Query(None),
         limit: int = Query(12, ge=1, le=52),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.ASSURANCE_CHECK_READ)),
@@ -63,9 +69,14 @@ def create_assurance_digest_router(logger: BrutorLogger) -> APIRouter:
             AssuranceDigest.tenant_id == tenant_id
         )
         total = q.count()
-        rows = q.order_by(AssuranceDigest.week_start.desc()).limit(limit).all()
+        rows = (
+            q.order_by(AssuranceDigest.week_start.desc(), AssuranceDigest.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
         return DigestListResponse(
-            digests=[DigestResponse(**r.to_dict()) for r in rows], total=total
+            digests=[DigestResponse(**r.to_dict()) for r in rows], total=total, limit=limit, offset=offset
         )
 
     @router.post("/preview", summary="Compute the current week's digest live")

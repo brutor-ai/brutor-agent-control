@@ -82,7 +82,14 @@ const answer = (results: ReturnType<typeof result>[], archives: { zip_filename: 
     };
 };
 
-const LIMITS: AgentSkillLimits = { skill_max_bytes: 30_000_000, archive_max_bytes: 300_000_000, archive_max_skills: 50 };
+const LIMITS: AgentSkillLimits = {
+    skill_max_bytes: 30_000_000,
+    skill_max_files: 512,
+    file_max_bytes: 10_000_000,
+    archive_max_bytes: 300_000_000,
+    archive_max_entries: 5_120,
+    archive_max_skills: 50,
+};
 
 describe('AgentSkillImportModal — choosing files', () => {
     it('starts with nothing selected and nothing importable', () => {

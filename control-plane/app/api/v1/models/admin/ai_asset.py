@@ -11,7 +11,8 @@ so the response field names MUST stay in lockstep with the to_dict keys
 
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import Field, ConfigDict, field_validator
+from app.core.model_base import BrutorModel
 
 from app.services import release_scope
 
@@ -38,7 +39,7 @@ _STATUSES = sorted(STATUSES)
 # =============================================================================
 
 
-class AiAssetCreateRequest(BaseModel):
+class AiAssetCreateRequest(BrutorModel):
     """Create a manual AI asset.
 
     `asset_kind` + `ref_id` are required; everything else is optional
@@ -46,6 +47,8 @@ class AiAssetCreateRequest(BaseModel):
     enforced at the model layer) and rejects a duplicate
     (tenant, asset_kind, ref_id).
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     asset_kind: str = Field(
         ...,
@@ -99,7 +102,7 @@ class AiAssetCreateRequest(BaseModel):
         return value
 
 
-class AiAssetUpdateRequest(BaseModel):
+class AiAssetUpdateRequest(BrutorModel):
     """Partial update — every field is optional and applied only when set.
 
     Only governance metadata is mutable; `asset_kind` / `ref_id` /
@@ -143,7 +146,7 @@ class AiAssetUpdateRequest(BaseModel):
 # =============================================================================
 
 
-class AiAssetResponse(BaseModel):
+class AiAssetResponse(BrutorModel):
     """Full AI asset row. Field names mirror `AiAsset.to_dict()`."""
 
     id: str
@@ -175,7 +178,7 @@ class AiAssetResponse(BaseModel):
     derived_risk_tier: Optional[str] = None
 
 
-class OwningSystemRef(BaseModel):
+class OwningSystemRef(BrutorModel):
     """An AI System that binds this asset (the register's edge view)."""
 
     id: str
@@ -183,12 +186,12 @@ class OwningSystemRef(BaseModel):
     eu_ai_act_risk_tier: Optional[str] = None
 
 
-class AiAssetListResponse(BaseModel):
+class AiAssetListResponse(BrutorModel):
     assets: List[AiAssetResponse]
     total: int
 
 
-class AssetSyncResponse(BaseModel):
+class AssetSyncResponse(BrutorModel):
     """Outcome of an auto-discovery sync run."""
 
     created: int

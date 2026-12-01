@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.database.models.resource_group import GroupType, ResourceGroup
@@ -25,7 +25,7 @@ from app.services.compliance.sealing import SealOutcome
 from app.middleware.trusted_proxies import client_ip
 
 
-class SealStatus(BaseModel):
+class SealStatus(BrutorModel):
     """Whether the write was sealed into the tenant log. `sealed: false`
     with `seal_error` (`evidence_disabled`, `core_unreachable`, …) means
     the change is saved but no record exists for it."""
@@ -34,6 +34,21 @@ class SealStatus(BaseModel):
     record_id: Optional[str] = None
     seal_error: Optional[str] = None
     seal_detail: Optional[str] = None
+
+
+class SealRetryState(BrutorModel):
+    """Where the seal of a judged-evidence row stands: `sealed`, `pending`
+    (a retry is due at `next_attempt_at`), `exhausted` (the retries gave
+    up; they resume when a seal for the tenant succeeds) or `refused` (the
+    core refused the record). `counted` is false while the row does not
+    count (the `fail_closed` seal policy and not sealed)."""
+
+    state: str
+    counted: bool
+    attempts: int = 0
+    next_attempt_at: Optional[str] = None
+    error: Optional[str] = None
+    detail: Optional[str] = None
 
 
 def seal_status(outcome: Optional[SealOutcome], *, record_id: Optional[str] = None) -> SealStatus:

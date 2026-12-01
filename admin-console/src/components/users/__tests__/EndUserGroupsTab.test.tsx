@@ -398,8 +398,16 @@ describe('EndUserGroupsTab', () => {
             const BOB = { id: 2, username: 'bob', email: 'bob@acme.test' };
             const CAROL = { id: 3, username: 'carol', email: 'carol@acme.test' };
 
-            async function openPicker() {
-                gatewayClient.fetchEndUsers.mockResolvedValue({ users: [ALICE, BOB, CAROL] });
+            /** The end-users route as it answers: `search` matched on the server, one page, the total. */
+            const serveUsers = (all: Array<{ id: number; username: string; email: string }>) =>
+                ({ search, limit = 100 }: { search?: string; limit?: number }) => {
+                    const needle = (search ?? '').toLowerCase();
+                    const hits = all.filter((u) => !needle || u.username.includes(needle) || u.email.includes(needle));
+                    return Promise.resolve({ users: hits.slice(0, limit), pagination: { total: hits.length } });
+                };
+
+            async function openPicker(users = [ALICE, BOB, CAROL]) {
+                gatewayClient.fetchEndUsers.mockImplementation(serveUsers(users));
                 render(<EndUserGroupsTab />);
                 await openPanel();
                 await screen.findByText('Members (1)');
@@ -411,14 +419,31 @@ describe('EndUserGroupsTab', () => {
                 const box = await openPicker();
 
                 expect(await within(box).findByRole('checkbox', { name: /bob/ })).toBeInTheDocument();
-                expect(gatewayClient.fetchEndUsers).toHaveBeenCalledWith({ limit: 500 });
+                expect(gatewayClient.fetchEndUsers).toHaveBeenCalledWith({ limit: 100 });
                 expect(within(box).queryByRole('checkbox', { name: /alice/ })).not.toBeInTheDocument();
 
                 fireEvent.change(within(box).getByPlaceholderText('Search users…'), {
-                    target: { value: 'CAROL@' },
+                    target: { value: 'carol@' },
                 });
+                await waitFor(() =>
+                    expect(within(box).queryByRole('checkbox', { name: /bob/ })).not.toBeInTheDocument(),
+                );
                 expect(within(box).getByRole('checkbox', { name: /carol/ })).toBeInTheDocument();
-                expect(within(box).queryByRole('checkbox', { name: /bob/ })).not.toBeInTheDocument();
+                expect(gatewayClient.fetchEndUsers).toHaveBeenLastCalledWith({ limit: 100, search: 'carol@' });
+            });
+
+            it('finds a user past the first page on the server, and says when more match', async () => {
+                const many = Array.from({ length: 300 }, (_, i) => ({ id: 100 + i, username: `user${i}`, email: `user${i}@acme.test` }));
+                const box = await openPicker([ALICE, ...many]);
+                expect(await within(box).findByRole('checkbox', { name: /user0@/ })).toBeInTheDocument();
+                expect(within(box).queryByRole('checkbox', { name: /user250@/ })).not.toBeInTheDocument();
+                expect(within(box).getByTestId('end-user-matches-note')).toHaveTextContent('of 301 matching end users');
+
+                fireEvent.change(within(box).getByPlaceholderText('Search users…'), { target: { value: 'user250' } });
+                fireEvent.click(await within(box).findByRole('checkbox', { name: /user250@/ }));
+                gatewayClient.addEndUserGroupMembers.mockResolvedValue(detail({ members: [ALICE] }));
+                fireEvent.click(within(box).getByRole('button', { name: 'Add 1' }));
+                await waitFor(() => expect(gatewayClient.addEndUserGroupMembers).toHaveBeenCalledWith('eug-1', [350]));
             });
 
             it('sends exactly the ticked ids and shows the roster the server returned', async () => {

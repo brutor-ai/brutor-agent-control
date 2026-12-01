@@ -7,7 +7,7 @@
 #
 #     scripts/record_linux_resolution.sh            (from the repository root; needs Docker)
 #
-# The images are built on linux/amd64 and linux/arm64 from python:3.13-slim
+# The images are built on linux/amd64 and linux/arm64 from python:3.14-slim-trixie
 # (`Dockerfile`, `enterprise/Dockerfile`). Some dependencies are there only on
 # Linux (SQLAlchemy needs greenlet on x86_64 and aarch64, not on macOS arm64),
 # so a lock frozen on a developer's Mac misses them and the image's licence
@@ -25,7 +25,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-IMAGE=python:3.13-slim
+IMAGE=python:3.14-slim-trixie
 EDITIONS=community
 [ -d enterprise ] && EDITIONS="community enterprise"
 

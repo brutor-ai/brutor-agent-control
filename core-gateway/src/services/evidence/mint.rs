@@ -55,7 +55,7 @@ pub struct Minted {
     pub kind: String,
     pub surface: String,
     pub epoch: Option<String>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: brutor_time::UtcDateTime,
     pub tags: Option<Value>,
     /// Approval request id an `awaiting_human` record was raised for, so a
     /// later outcome can chain to it.
@@ -151,12 +151,16 @@ const DENY_SUBTYPES: &[&str] = &[
     st::RESIDENCY_VIOLATION,
     st::RUN_ABORTED,
     st::RUN_CAP_REACHED,
+    st::TOOL_PRICE_REQUIRED,
+    st::TOOL_PRICE_ABOVE_LIMIT,
     st::ACCESS_DENIED,
     st::SKILL_QUOTA_EXCEEDED,
     st::SKILL_CONCURRENCY_LIMIT,
     st::APPROVAL_TOKEN_INVALID,
     st::UNACCEPTED_CALLER,
     st::LLM_GOVERNANCE_BLOCK,
+    st::SKILL_CONTRACT_UNDECLARED,
+    st::SKILL_REVOKED,
 ];
 
 fn is_refusal(log: &ProxyLogInsert) -> bool {
@@ -373,14 +377,41 @@ fn controls(log: &ProxyLogInsert) -> Vec<Control> {
             evidence_digest: None,
         });
     }
+    // The run policies that judged the step: a refusal by one (or by its
+    // history, unreadable for an enforced policy) fails it; a step they let
+    // through passes it, an enforced `warn` or an audit verdict included.
+    let run_policy_refused = matches!(
+        log.error_type.as_deref(),
+        Some(
+            crate::services::run_policy::ROW_ERROR_POLICY
+                | crate::services::run_policy::ROW_ERROR_HISTORY
+        )
+    );
+    if log.run_policy_decisions.is_some() || run_policy_refused {
+        out.push(gate(
+            "ai.brutor.run_policy",
+            "run_policy",
+            run_policy_refused,
+            None,
+        ));
+    }
     let refusal = |id: &str, kind: &str| gate(id, kind, true, None);
     match subtype {
         Some(st::RESIDENCY_VIOLATION) => out.push(refusal("ai.brutor.residency", "residency")),
         Some(st::RUN_ABORTED) => out.push(refusal("ai.brutor.run_abort", "intervention")),
         Some(st::RUN_CAP_REACHED) => out.push(refusal("ai.brutor.run_cap", "run_budget")),
+        Some(st::TOOL_PRICE_REQUIRED) => {
+            out.push(refusal("ai.brutor.tool_price_required", "run_budget"))
+        }
         Some(st::ACCESS_DENIED) => out.push(refusal("ai.brutor.access", "access")),
         // The service did not accept this caller system.
         Some(st::UNACCEPTED_CALLER) => out.push(refusal("ai.brutor.accepted_caller", "access")),
+        // The contract does not declare the skill version and refuses it.
+        Some(st::SKILL_CONTRACT_UNDECLARED) => {
+            out.push(refusal("ai.brutor.skill_contract", "contract"))
+        }
+        // The skill version is revoked.
+        Some(st::SKILL_REVOKED) => out.push(refusal("ai.brutor.skill_lifecycle", "access")),
         Some(st::ENGINE_FAILURE) => out.push(refusal("ai.brutor.engine", "engine_failure")),
         Some(st::SKILL_QUOTA_EXCEEDED) => out.push(refusal("ai.brutor.skill_quota", "rate_limit")),
         Some(st::SKILL_CONCURRENCY_LIMIT) => {
@@ -459,7 +490,7 @@ pub fn build_with(
     let (v, dec, appr, human) = classify(log);
     let timestamp = log
         .timestamp
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        .to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true);
     let mut b = RecordBuilder::new(
         format!("{surface}/{}", log.id),
         log.tenant_id.clone(),
@@ -608,6 +639,20 @@ pub fn build_with(
             ctx.insert(refused::META_REFUSALS.into(), json!(n));
         }
     }
+    // The skill the row names, as the gateway resolved it: typed and
+    // versioned (`skill_evidence`), re-validated, and only the row's own.
+    let skill = crate::services::skill_evidence::of_row(
+        log.skill_id.as_deref(),
+        log.custom_metadata.as_ref(),
+    );
+    if let Some(s) = &skill {
+        ctx.insert(crate::services::skill_evidence::KEY.into(), s.to_context());
+    }
+    // The skill activation the step acted under, and how it was
+    // attributed (`skill_activation::stamp_row`), re-validated.
+    if let Some(a) = crate::services::skill_activation::of_row(log.custom_metadata.as_ref()) {
+        ctx.insert(crate::services::skill_activation::ROW_KEY.into(), a);
+    }
     b.context = ctx;
 
     // The outcome of a two-phase action confirms its planned record.
@@ -627,6 +672,13 @@ pub fn build_with(
     refs.extend(contract_ref(attr));
     if let Some(h) = hex64(&log.tool_definition_hash) {
         refs.push(sha_ref("ai.brutor.mcp-tool-definition", h, None));
+    }
+    if let Some(h) = skill.as_ref().and_then(|s| s.content_hash.clone()) {
+        refs.push(sha_ref(
+            crate::services::skill_evidence::CONTENT_REFERENCE,
+            h,
+            None,
+        ));
     }
     // The conversation's assistant turn cites the notice rendered
     // before it; `notice.before_first_turn` checks order in the log.
@@ -675,7 +727,7 @@ pub struct PlannedAction {
     pub root_task_id: Option<String>,
     /// An approval whose token authorised this dispatch.
     pub consumed_approval_request_id: Option<String>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: brutor_time::UtcDateTime,
 }
 
 /// The `planned` record of a two-phase action : the gates
@@ -685,7 +737,7 @@ pub struct PlannedAction {
 pub fn build_planned(p: &PlannedAction, attr: Option<&Attribution>) -> Result<Minted, RecordError> {
     let timestamp = p
         .timestamp
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        .to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true);
     let mut b = RecordBuilder::new(
         format!("{}/{}", p.surface, p.proxy_log_id),
         p.tenant_id.clone(),
@@ -1158,6 +1210,49 @@ mod tests {
         assert_policy_denial(&arg, "ai.brutor.argument_policy");
     }
 
+    /// A step a run policy refused (or whose history could not be read for
+    /// an enforced policy) is denied by policy under `ai.brutor.run_policy`;
+    /// a step the policies let through carries the control as a pass.
+    #[test]
+    fn row_run_policy_refusals_and_passes_name_the_control() {
+        for error_type in ["run_policy", "run_history"] {
+            let mut r = mcp_row(403, false);
+            r.proxy_subtype = Some(st::ACCESS_DENIED.into());
+            r.error_type = Some(error_type.into());
+            assert_policy_denial(&r, "ai.brutor.run_policy");
+            let m = built(&r);
+            let c = m.record["controls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == "ai.brutor.run_policy")
+                .unwrap()
+                .clone();
+            assert_eq!(c["result"], "fail");
+            assert_eq!(c["blocking"], true);
+        }
+        let mut passed = mcp_row(200, true);
+        passed.run_policy_decisions = Some(serde_json::json!([{"seq": 1}]));
+        let m = built(&passed);
+        let c = m.record["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "ai.brutor.run_policy")
+            .expect("the control is named")
+            .clone();
+        assert_eq!(c["result"], "pass");
+        assert_eq!(c["blocking"], false);
+        // No run policy judged the step: no control.
+        let none = built(&mcp_row(200, true));
+        assert!(
+            !none.record["controls"]
+                .as_array()
+                .map(|a| a.iter().any(|c| c["id"] == "ai.brutor.run_policy"))
+                .unwrap_or(false)
+        );
+    }
+
     #[test]
     fn row_aborted_run_step_is_denied_by_policy_not_by_a_human() {
         // The abort itself is the CP's `resolved`/human record; the
@@ -1175,6 +1270,7 @@ mod tests {
             (st::SKILL_CONCURRENCY_LIMIT, "ai.brutor.skill_concurrency"),
             (st::APPROVAL_TOKEN_INVALID, "ai.brutor.approval_token"),
             (st::RUN_CAP_REACHED, "ai.brutor.run_cap"),
+            (st::TOOL_PRICE_REQUIRED, "ai.brutor.tool_price_required"),
         ] {
             let mut s = mcp_row(403, false);
             s.proxy_type = "skill".into();
@@ -1189,6 +1285,85 @@ mod tests {
         let mut failed = mcp_row(500, false);
         failed.proxy_subtype = Some(st::SKILL_RUN.into());
         assert_eq!(built(&failed).verdict, verdict::ERRORED);
+    }
+
+    fn skill_facts(skill_id: &str) -> crate::services::skill_evidence::SkillFacts {
+        use crate::services::skill_evidence::{conformance, delivery, event};
+        crate::services::skill_evidence::SkillFacts {
+            skill_id: skill_id.into(),
+            version: "1.2.0".into(),
+            content_hash: Some("c0".repeat(32)),
+            delivery_mode: delivery::REMOTE_EXEC,
+            event: event::RETRIEVAL,
+            conformance: conformance::UNDECLARED,
+            reason: Some(conformance::reason::VERSION),
+            activation_id: None,
+        }
+    }
+
+    #[test]
+    fn a_skill_row_seals_its_typed_skill_block_and_content_reference() {
+        let mut row = mcp_row(200, true);
+        row.skill_id = Some("sk-1".into());
+        row.proxy_subtype = Some(st::SKILL_READ.into());
+        row.custom_metadata = Some(json!({"skill": skill_facts("sk-1").to_row()}));
+        let m = built(&row);
+        let s = &m.record["context"]["skill"];
+        assert_eq!(s["schema"], "ai.brutor/skill-evidence/v1");
+        assert_eq!(s["skill_id"], "sk-1");
+        assert_eq!(s["version"], "1.2.0");
+        assert_eq!(s["content_hash"], "c0".repeat(32));
+        assert_eq!(s["delivery_mode"], "remote_exec");
+        assert_eq!(s["event"], "retrieval");
+        assert_eq!(
+            s["contract"],
+            json!({"conformance": "undeclared", "reason": "version"})
+        );
+        let refs = m.record["references"].as_array().expect("references");
+        assert!(
+            refs.iter().any(|r| r["type"] == "ai.brutor.skill-content"
+                && r["digest"] == "c0".repeat(32)
+                && r["digest_alg"] == "SHA-256"),
+            "{refs:?}"
+        );
+        // The record still verifies: the block carries nothing the
+        // never-enters class forbids.
+        verified(&m);
+    }
+
+    #[test]
+    fn a_row_never_seals_another_skills_facts() {
+        let mut row = mcp_row(200, true);
+        row.skill_id = Some("sk-1".into());
+        row.custom_metadata = Some(json!({"skill": skill_facts("sk-2").to_row()}));
+        let m = built(&row);
+        assert!(m.record["context"].get("skill").is_none());
+        let refs = m.record["references"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!refs.iter().any(|r| r["type"] == "ai.brutor.skill-content"));
+    }
+
+    #[test]
+    fn a_malformed_skill_block_is_not_sealed() {
+        let mut row = mcp_row(200, true);
+        row.skill_id = Some("sk-1".into());
+        let mut facts = skill_facts("sk-1").to_row();
+        facts["content_hash"] = json!("not-a-digest");
+        row.custom_metadata = Some(json!({ "skill": facts }));
+        assert!(built(&row).record["context"].get("skill").is_none());
+    }
+
+    #[test]
+    fn an_undeclared_skill_version_refusal_is_a_contract_denial() {
+        let mut s = mcp_row(403, false);
+        s.proxy_type = "skill".into();
+        s.mcp_method = None;
+        s.mcp_capability_name = None;
+        s.skill_id = Some("sk-1".into());
+        s.proxy_subtype = Some(st::SKILL_CONTRACT_UNDECLARED.into());
+        assert_policy_denial(&s, "ai.brutor.skill_contract");
     }
 
     #[test]
@@ -1417,7 +1592,7 @@ mod tests {
             effect_type: "write_order".into(),
             root_task_id: Some("run-1".into()),
             consumed_approval_request_id: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: brutor_time::UtcDateTime::now(),
         }
     }
 
@@ -1476,6 +1651,9 @@ mod tests {
     const NON_ACTION_PROXY_TYPES: &[&str] = &[
         crate::constants::proxy::OAUTH,
         crate::constants::proxy::PORTAL,
+        // A run's opening is no action and no inference: its rows are in the
+        // audit chain, not in the evidence records.
+        crate::constants::proxy::RUN,
     ];
 
     /// Every way a row says "the gateway refused": each subtype the writer
@@ -1659,6 +1837,18 @@ mod tests {
     }
 
     #[test]
+    fn no_credential_grant_row_reads_as_a_refusal() {
+        // Every row an exchange's writer can type (`mark_credential_grant`
+        // takes only a `CredentialGrant`) is no refusal, refused or not: the
+        // OAuth surface stays one with nothing to seal.
+        for grant in crate::services::proxy_logger::CredentialGrant::ALL {
+            let mut row = refused_row(crate::constants::proxy::OAUTH);
+            crate::services::proxy_logger::mark_credential_grant(&mut row, grant);
+            assert!(!is_refusal(&row), "{grant:?} reads as a refusal");
+        }
+    }
+
+    #[test]
     fn the_non_action_surfaces_write_no_refusal() {
         // OAuth and Portal are exempt from sealing only because nothing on
         // them refuses: their row writers stamp no refusal marker. A gate
@@ -1674,9 +1864,32 @@ mod tests {
                 root.join(enterprise).join("src/routes/portal_auth.rs"),
             ));
         }
+        // The one subtype OAuth rows carry is the credential exchange's grant
+        // (`proxy_logger::mark_credential_grant`): never a refusal.
+        for grant in st::CREDENTIAL_EXCHANGES {
+            let mut row = refused_row(crate::constants::proxy::OAUTH);
+            row.proxy_subtype = Some(grant.into());
+            assert!(
+                !is_refusal(&row),
+                "credential exchange {grant} reads as a refusal"
+            );
+        }
         for (file, path) in files {
             let src = std::fs::read_to_string(path).expect("read source");
             let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+            // Naming a credential-exchange constant is the only use of
+            // `proxy_subtype` allowed here; any other mention is a marker.
+            let mut src = src.replace("use crate::constants::proxy_subtype;", "");
+            for grant in [
+                "TOKEN_EXCHANGE",
+                "AUTHORIZATION_CODE",
+                "REFRESH_TOKEN",
+                "CLIENT_CREDENTIALS",
+                "TOKEN_REQUEST",
+            ] {
+                src = src.replace(&format!("proxy_subtype::{grant}"), "");
+            }
+            let src = src.as_str();
             for marker in [
                 "proxy_subtype",
                 "guardrail_blocked",

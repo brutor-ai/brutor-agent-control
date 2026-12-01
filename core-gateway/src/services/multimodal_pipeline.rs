@@ -42,17 +42,20 @@
 //! shape every time. The `record_multimodal_outcome` call doubles
 //! as the audit row that admins see in the proxy-logs UI.
 
+use crate::services::err_response::ErrResponse;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::Utc;
+use brutor_time::UtcDateTime;
 use sqlx::types::Uuid;
 
 use crate::models::auth::AuthContext;
 use crate::models::db::{LlmModel, ResourceGroup, UsageLogInsert};
 use crate::models::proxy::UsageEnforcementResult;
 use crate::services::SharedState;
+use crate::services::llm_preflight::chat_view::{self, MediaShape, Unsupported};
 use crate::services::llm_preflight::{
-    LlmAuditTarget, PreflightOptions, apply_guardrails_with_redaction, run_preflight,
+    ChatView, LlmAuditTarget, PreflightOptions, RedactableInput, apply_guardrails_with_redaction,
+    run_preflight,
 };
 use crate::services::llm_refusal::{self, Refusal, RefusalScope, RunAttribution};
 use crate::services::llm_resilience::{self, DispatchGuard, GateRejection};
@@ -74,17 +77,16 @@ pub struct MultimodalPreflight {
     /// the `enforcement` warning headers (e.g. budget-at-80%) onto
     /// the response.
     pub enforcement: UsageEnforcementResult,
-    /// If the input guardrail fired a Redact action, this carries
-    /// the rewritten prompt. The route MUST use this in place of
-    /// its original prompt when building the upstream body —
-    /// otherwise the operator's `pii_action: redact` policy is
-    /// a no-op on the multimodal surface (image gen / TTS / video).
-    /// `None` means the original prompt is unchanged.
-    pub redacted_prompt: Option<String>,
-    /// Where this request sits in its run (the call chain), parsed or
-    /// minted at entry. Every row the route writes — refusal or outcome —
-    /// lands on it.
-    pub run: RunAttribution,
+    /// The step the response side asks the policy attachments about
+    /// (`llm_preflight::judge_model_response`); `None` on a gateway whose
+    /// seam asks nothing, or for a call with no AI System.
+    pub attachments: Option<crate::services::policy_attachments::StepScope>,
+    /// The run this request belongs to, resolved by the preflight once the
+    /// caller was authenticated and judged. Every row the route writes —
+    /// refusal or outcome — lands on it.
+    pub run: crate::services::run_identity::RunResolution,
+    /// [`Self::run`] as the refusal rows carry it.
+    pub run_attribution: RunAttribution,
     /// True when the input redaction above was driven by a PII-category
     /// check. The route threads this into
     /// `MultimodalOutcome.pii_detected` so the success audit row carries
@@ -101,6 +103,42 @@ pub struct MultimodalPreflight {
     /// records name it as the model used and `model` as the one requested.
     /// Admissions were reserved against `model` and are settled against it.
     pub served_model: Option<LlmModel>,
+    /// The request's headers, as the caller sent them: every row the request
+    /// writes carries them (credentials redacted) and its user agent, the
+    /// rows of a gate that refuses it before the route sees it again too.
+    pub request_headers: HeaderMap,
+}
+
+/// A media route's request: what the policy attachments read of it, and the
+/// type a transform (or an input-guardrail redaction) is written back into.
+/// The preflight takes the request by `&mut` and rewrites it in place, so a
+/// route forwards what was judged without a step of its own.
+pub trait MediaRequest: serde::Serialize + serde::de::DeserializeOwned + Sync {
+    /// The request's prompt and parameters, as the view exposes them.
+    const SHAPE: MediaShape;
+}
+
+/// Whether a written request reads as an `R` (a parameter of the wrong
+/// type cannot be carried).
+fn parses<R: MediaRequest>(written: &serde_json::Value) -> Result<(), Unsupported> {
+    serde_json::from_value::<R>(written.clone())
+        .map(|_| ())
+        .map_err(|_| Unsupported("a parameter has a value the call cannot carry"))
+}
+
+/// The request a policy transform writes (`view`) into `body`: its JSON and
+/// the route's request read back from it. What the route forwards, and what
+/// its cost is estimated on.
+fn written<R: MediaRequest>(
+    body: &serde_json::Value,
+    shape: MediaShape,
+    view: &serde_json::Value,
+) -> Result<(serde_json::Value, R), Unsupported> {
+    let mut b = body.clone();
+    chat_view::write_media(&mut b, shape, view)?;
+    let r = serde_json::from_value::<R>(b.clone())
+        .map_err(|_| Unsupported("a parameter has a value the call cannot carry"))?;
+    Ok((b, r))
 }
 
 /// Run the canonical preflight pipeline for a multimodal route.
@@ -125,61 +163,119 @@ pub struct MultimodalPreflight {
 /// quota path writes its own proxy_logs row before short-circuiting).
 /// Runs the canonical pipeline for a multimodal route.
 ///
-/// The `prompt` argument is the user-supplied text payload to
-/// scan against input guardrails. Pass `None` when the user
-/// input isn't textual at the request boundary (e.g. STT — the
-/// audio itself is the input; output guardrails handle the
-/// transcribed text instead).
-pub async fn multimodal_preflight(
+/// `request` is the route's request. The policy attachments judge its
+/// prompt and parameters ([`MediaRequest::SHAPE`]) and the input
+/// guardrails its prompt (an empty prompt is not scanned: a transcription's
+/// input is the audio, and its transcript is scanned on the way out); a
+/// transform and a redaction are written back into `request`, which is what
+/// the route forwards and what every later step judges.
+pub async fn multimodal_preflight<R: MediaRequest>(
     state: &SharedState,
     headers: &HeaderMap,
     tenant_id: &str,
     model_name: &str,
     expected_mode: &str,
-    prompt: Option<&str>,
-    client_ip: Option<String>,
+    request: &mut R,
+    // What an approval of the call is bound to, where the request's JSON is
+    // not all of it (a transcription's audio, by its hash); `None`: the
+    // request as the route forwards it.
+    binding: Option<&serde_json::Value>,
+    caller: &crate::routes::request::Caller,
+    // The call's estimated cost (USD) at the resolved model: reserved on
+    // the group's budgets, the run's spend and the conversation's in the
+    // call's admission, and settled to its actual cost.
+    media_cost: &(dyn Fn(&crate::models::db::LlmModel, &R) -> f64 + Sync),
     error_fn: fn(StatusCode, &str) -> Response,
-) -> Result<MultimodalPreflight, Response> {
+) -> Result<MultimodalPreflight, ErrResponse> {
     let correlation_id = Uuid::new_v4().to_string();
-
-    // The call chain, as on every other LLM surface, so
-    // this request's rows (refusals included) land on the run they belong to.
-    let tenant_key = crate::services::a2a_delegation::derive_tenant_key(
-        state.config.encryption_key.as_bytes(),
-        tenant_id,
-    );
-    let (chain, current_task_id, continuity) = crate::services::a2a_delegation::parse_or_mint(
-        |n| {
-            headers
-                .get(n)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        },
-        &tenant_key,
-    );
-    let run = RunAttribution::chain(&chain, &current_task_id.to_string(), continuity);
+    let shape = R::SHAPE;
+    // The request as JSON: what the view reads and a transform is written
+    // into, then read back as the route's request.
+    let Ok(mut body) = serde_json::to_value(&*request) else {
+        return Err(error_fn(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the request could not be read for its policies",
+        )
+        .into());
+    };
 
     // Steps 1-2 + 4-5: auth, model resolve, access, quota.
     // Guardrails are off for multimodal — text-only prompts are
     // captured in the upstream payload (image prompt, TTS input)
     // and applied in a follow-on patch when the canonical pipeline
     // gets an output-scan helper too.
-    let pre = run_preflight(
+    // The estimate is of what is forwarded: the request, or the request a
+    // policy transform writes, whichever costs more (a transform that does
+    // not parse is refused after the preflight, so the request's stands).
+    let original = serde_json::from_value::<R>(body.clone()).ok();
+    let estimate = |m: &crate::models::db::LlmModel, transformed: Option<&serde_json::Value>| {
+        let base = original.as_ref().map_or(0.0, |r| media_cost(m, r));
+        let written = transformed.and_then(|view| written::<R>(&body, shape, view).ok());
+        written.map_or(base, |(_, r)| base.max(media_cost(m, &r)))
+    };
+    let pre = Box::pin(run_preflight(
         state,
         headers,
         tenant_id,
         &correlation_id,
         Some(model_name),
         None,
-        &PreflightOptions::quota_only(run.clone())
-            .not_run_accounted()
-            .no_output(),
+        // A media call is spend of the run, not one of its model calls.
+        &PreflightOptions::quota_only()
+            .run_spend_only()
+            .no_output()
+            // The request as the route forwards it: what an approval of the
+            // call is bound to.
+            .request(binding.unwrap_or(&body))
+            .media_cost(&estimate)
+            .chat_view(ChatView::Media {
+                body: &body,
+                shape,
+                parse: parses::<R>,
+            }),
         error_fn,
-        client_ip,
+        caller,
         None,
         None,
-    )
+    ))
     .await?;
+    // A transform of the policy attachments, already checked to be one
+    // the request can carry, is written back: the route forwards it.
+    if let Some(view) = &pre.transformed_messages {
+        match written::<R>(&body, shape, view) {
+            Ok((b, r)) => {
+                body = b;
+                *request = r;
+            }
+            Err(Unsupported(detail)) => {
+                return Err(crate::services::llm_preflight::refuse_inexpressible(
+                    state,
+                    &RefusalScope::new(
+                        &pre.auth_ctx,
+                        headers,
+                        &correlation_id,
+                        "preflight_policy_attachment",
+                        &pre.run.run_attribution(),
+                    )
+                    .model(&pre.model, Some(model_name.to_string())),
+                    "request",
+                    crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+                    detail,
+                    error_fn,
+                )
+                .await
+                .into());
+            }
+        }
+    }
+    let prompt = body
+        .get(shape.prompt)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let prompt = prompt.as_deref();
+    // The run the preflight resolved: every row below lands on it.
+    let run = pre.run.clone();
+    let run_attribution = run.run_attribution();
 
     // Step 3: mode check. We do this AFTER `run_preflight` so the
     // user's quota counter doesn't get charged for a "wrong mode"
@@ -194,7 +290,8 @@ pub async fn multimodal_preflight(
                 pre.model.mode.as_deref().unwrap_or("unknown"),
                 expected_mode
             ),
-        ));
+        )
+        .into());
     }
 
     // The actor planes of the chat routes (`enforce_actor_planes`): the
@@ -223,10 +320,8 @@ pub async fn multimodal_preflight(
         headers,
         &correlation_id,
         std::time::Instant::now(),
-        &chain,
-        &current_task_id.to_string(),
-        continuity,
-        proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, chain.depth == 0),
+        &run,
+        proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, run.is_root_step()),
         error_fn,
     )
     .await?;
@@ -237,12 +332,8 @@ pub async fn multimodal_preflight(
     // applies — keeps PII / prompt-injection policy uniform
     // across modalities. Skipped when the route has no textual
     // request payload (audio_transcribe — its "input" is bytes).
-    // On Redact we surface the rewritten prompt via
-    // `MultimodalPreflight.redacted_prompt`; the caller route MUST
-    // use it in place of the original when building the upstream
-    // body — otherwise the operator's `pii_action: redact` policy
-    // is a no-op for image / TTS / video.
-    let mut redacted_prompt: Option<String> = None;
+    // On Redact the rewritten prompt is written into the request,
+    // which is what the route forwards.
     let mut input_pii_redacted = false;
     if let Some(text) = prompt {
         let trimmed = text.trim();
@@ -284,17 +375,30 @@ pub async fn multimodal_preflight(
                     headers,
                     &correlation_id,
                     upstream_endpoint,
-                    &run,
+                    &run_attribution,
                 )
                 .model(&pre.model, Some(model_name.to_string())),
-                trimmed,
+                RedactableInput {
+                    text: trimmed,
+                    // The redacted prompt is what the route forwards: a
+                    // request that cannot hold it is refused.
+                    write_back: |r| {
+                        body[shape.prompt] = serde_json::Value::from(r);
+                        match serde_json::from_value::<R>(body.clone()) {
+                            Ok(written) => {
+                                *request = written;
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    },
+                },
                 surface,
                 None,
                 Some(&guard_target),
             )
             .await?
             {
-                redacted_prompt = Some(redaction.content);
                 input_pii_redacted = redaction.pii;
             }
         }
@@ -306,11 +410,13 @@ pub async fn multimodal_preflight(
         target_group: pre.target_group,
         correlation_id,
         enforcement: pre.enforcement,
-        redacted_prompt,
+        attachments: pre.attachments,
         input_pii_redacted,
         media_reservation: None,
         served_model: None,
         run,
+        run_attribution,
+        request_headers: headers.clone(),
     })
 }
 
@@ -329,7 +435,7 @@ impl MultimodalPreflight {
             started: None,
             model: Some((&self.model, Some(self.model.model_name.clone()))),
             group_id: self.target_group.as_ref().map(|g| g.id.clone()),
-            run: Some(&self.run),
+            run: Some(&self.run_attribution),
             request_body: None,
         }
     }
@@ -402,20 +508,25 @@ impl MultimodalPreflight {
         )
     }
 
-    /// A per-mode media quota refused the request (429).
+    /// A per-mode media quota refused the request: 429 when it was reached,
+    /// 503 when it cannot be checked.
     pub fn refuse_quota(
         &self,
         state: &SharedState,
         headers: &HeaderMap,
         endpoint: &str,
-        message: &str,
+        refusal: &crate::services::usage::MediaQuotaRefusal,
         error_fn: fn(StatusCode, &str) -> Response,
     ) -> Response {
+        let message = format!("quota: {refusal}");
         llm_refusal::refuse(
             state,
             &self.refusal_scope(headers, endpoint),
-            Refusal::rate_limit(crate::services::llm_preflight::MEDIA_QUOTA_SCOPE, message),
-            error_fn(StatusCode::TOO_MANY_REQUESTS, message),
+            Refusal::rate_limit(crate::services::llm_preflight::MEDIA_QUOTA_SCOPE, &message),
+            error_fn(
+                crate::services::limits::refusal_status(Some(refusal.limit_type())),
+                &message,
+            ),
         )
     }
 }
@@ -527,7 +638,7 @@ pub struct MediaUnitCounters {
 pub async fn acquire_gate(
     state: &SharedState,
     pre: &MultimodalPreflight,
-) -> Result<DispatchGuard, Response> {
+) -> Result<DispatchGuard, ErrResponse> {
     match llm_resilience::gate_dispatch(
         state,
         &pre.model,
@@ -549,7 +660,7 @@ pub async fn acquire_gate(
                 reason = %rej,
                 "Multimodal dispatch gated out — returning resilience error",
             );
-            Err(_record_gate_rejection(state, pre, &rej, headers_for_log()))
+            Err(_record_gate_rejection(state, pre, &rej, &pre.request_headers).into())
         }
     }
 }
@@ -564,7 +675,7 @@ fn _record_gate_rejection(
     state: &SharedState,
     pre: &MultimodalPreflight,
     rej: &GateRejection,
-    headers: HeaderMap,
+    headers: &HeaderMap,
 ) -> Response {
     // A concurrency ceiling is a governed refusal (the operator's
     // `max_concurrent` on the model or resource group): the single refusal
@@ -580,7 +691,7 @@ fn _record_gate_rejection(
         };
         return llm_refusal::refuse(
             state,
-            &pre.refusal_scope(&headers, endpoint_label),
+            &pre.refusal_scope(headers, endpoint_label),
             Refusal::rate_limit(
                 crate::services::llm_preflight::CONCURRENCY_SCOPE,
                 rej.to_string(),
@@ -607,38 +718,21 @@ fn _record_gate_rejection(
         Some(&rej.to_string()),
         &pre.correlation_id,
     );
-    log.user_agent = proxy_logger::extract_user_agent(&headers);
+    log.user_agent = proxy_logger::extract_user_agent(headers);
+    log.request_headers = Some(proxy_logger::sanitize_headers(headers));
     log.llm_model_requested = Some(pre.model.model_name.clone());
     log.llm_model_used = Some(pre.model.model_name.clone());
     log.llm_provider = Some(pre.model.provider.clone());
     log.resource_group_id = pre.target_group.as_ref().map(|g| g.id.clone());
-    if let RunAttribution::Chain {
-        chain,
-        current_task_id,
-        continuity,
-    } = &pre.run
-    {
-        proxy_logger::apply_call_chain(
-            &mut log,
-            chain,
-            current_task_id,
-            *continuity,
-            proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, chain.depth == 0),
-        );
-    }
+    pre.run.apply_to_row(
+        &mut log,
+        proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, pre.run.is_root_step()),
+    );
     state
         .background_writer
         .write_proxy_log(state.db.clone(), log);
 
     llm_resilience::gate_rejection_response(rej)
-}
-
-// Returns an empty header map — used by the gate-rejection log
-// path which doesn't have request headers in scope. Keeping the
-// stub in one place so a future enhancement (capturing user-agent
-// on rejected requests) only needs one edit.
-fn headers_for_log() -> HeaderMap {
-    HeaderMap::new()
 }
 
 /// Abandon a gate guard on an early-return path that ISN'T an
@@ -736,6 +830,7 @@ pub fn record_multimodal_outcome(
         &pre.correlation_id,
     );
     log.user_agent = user_agent.clone();
+    log.request_headers = Some(proxy_logger::sanitize_headers(headers));
     log.llm_model_requested = Some(pre.model.model_name.clone());
     log.llm_model_used = Some(used.model_name.clone());
     log.llm_provider = Some(used.provider.clone());
@@ -772,20 +867,10 @@ pub fn record_multimodal_outcome(
         proxy_logger::apply_pii_detected(&mut log);
     }
     // The outcome lands on the run it belongs to, like its refusals.
-    if let RunAttribution::Chain {
-        chain,
-        current_task_id,
-        continuity,
-    } = &pre.run
-    {
-        proxy_logger::apply_call_chain(
-            &mut log,
-            chain,
-            current_task_id,
-            *continuity,
-            proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, chain.depth == 0),
-        );
-    }
+    pre.run.apply_to_row(
+        &mut log,
+        proxy_logger::root_kind_for_auth(&pre.auth_ctx.auth_type, pre.run.is_root_step()),
+    );
     state
         .background_writer
         .write_proxy_log(state.db.clone(), log);
@@ -851,7 +936,7 @@ pub fn record_multimodal_outcome(
         user_agent: user_agent.clone(),
         is_inherited: false,
         inherited_from_group_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     };
     state
         .background_writer
@@ -873,6 +958,18 @@ pub fn record_multimodal_outcome(
             units,
             outcome.cost_usd,
         );
+        // The mode's day and month limits, judged for their alerts.
+        if let Some(group) = pre.target_group.as_ref() {
+            crate::services::usage::spawn_media_alert_evaluation(
+                state.db.clone(),
+                state.usage_state.clone(),
+                pre.auth_ctx.tenant_id.clone(),
+                group.clone(),
+                reserved.mode.clone(),
+                pre.model.id.clone(),
+                Some(pre.correlation_id.clone()),
+            );
+        }
     }
     // Settle the call's admission with what it cost, so the group's (and
     // the tenant's, the ancestors') spend counters carry media spend live —

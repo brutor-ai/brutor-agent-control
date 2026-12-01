@@ -27,11 +27,10 @@ SQLite, FastAPI TestClient, seeded system admin + tenants.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from typing import Dict
 
@@ -42,6 +41,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.assurance_inbox import create_assurance_inbox_router
 from app.core.admin_user.permissions import Permission
@@ -69,7 +69,6 @@ from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 from app.services.assurance_inbox import AssuranceInboxService
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -146,6 +145,8 @@ def harness():
         cursor.close()
 
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -167,7 +168,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -284,12 +285,22 @@ class TestDedup:
         assert created.detail == {"previous_item_id": first.id}
         s.close()
 
-    def test_raise_never_raises_even_on_garbage(self, harness):
+    def test_an_unregistered_category_is_refused_not_dropped(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        with pytest.raises(ValueError, match="unknown inbox category"):
+            svc.raise_item(
+                s, tenant_id="t1", category="not_a_category", severity="warning",
+                fingerprint="x", title="x",
+            )
+        s.close()
+
+    def test_raise_never_raises_on_store_trouble(self, harness):
         svc = AssuranceInboxService()
         s = harness.Factory()
         assert (
             svc.raise_item(
-                s, tenant_id="t1", category="not_a_category", severity="warning",
+                s, tenant_id="t1", category="drift", severity="not_a_severity",
                 fingerprint="x", title="x",
             )
             is None
@@ -402,6 +413,46 @@ class TestEndpoints:
         assert harness.list("t1", severity="weird").status_code == 422
         assert harness.list("t1", category="weird").status_code == 422
 
+    def test_categories_read_lists_builtin_then_registered(self, harness):
+        from app.composition.inbox import INBOX_CATEGORY_REGISTRY, InboxCategorySpec
+        from app.database.models.assurance_inbox import INBOX_CATEGORIES
+
+        spec = InboxCategorySpec(
+            name="demo_findings", title="Demo findings", severities=("warning", "critical")
+        )
+        with mock.patch.object(INBOX_CATEGORY_REGISTRY, "_specs", {"demo_findings": spec}):
+            r = harness.client.get(
+                "/v1/admin/assurance-inbox/categories", headers=harness.login("t1")
+            )
+            assert r.status_code == 200, r.text
+            cats = r.json()["categories"]
+            assert [c["name"] for c in cats] == [*INBOX_CATEGORIES, "demo_findings"]
+            demo = cats[-1]
+            assert demo == {
+                "name": "demo_findings",
+                "title": "Demo findings",
+                "severities": ["warning", "critical"],
+                "builtin": False,
+            }
+            assert all(c["builtin"] for c in cats[:-1])
+            assert cats[0]["title"] is None
+            assert cats[0]["severities"] == ["info", "warning", "critical"]
+
+            # A registered category reaches the list with its title; a built-in has none.
+            svc = AssuranceInboxService()
+            s = harness.Factory()
+            _add_system(s, "sys-1", "t1")
+            _raise(s, svc, fingerprint="f1", category="demo_findings", severity="warning")
+            _raise(s, svc, fingerprint="f2", category="drift", severity="warning")
+            s.close()
+            items = {i["fingerprint"]: i for i in harness.list("t1").json()["items"]}
+            assert items["f1"]["category_title"] == "Demo findings"
+            assert items["f2"]["category_title"] is None
+
+    def test_categories_read_requires_the_inbox_read_permission(self, harness):
+        r = harness.client.get("/v1/admin/assurance-inbox/categories")
+        assert r.status_code in (401, 403)
+
     def test_counts_track_open_critical(self, harness):
         svc = AssuranceInboxService()
         s = harness.Factory()
@@ -432,9 +483,9 @@ class TestEndpoints:
         assert r.status_code == 200, r.text
         assert r.json()["state"] == "acknowledged"
 
-        r = harness.action("t1", item_id, "assign", json={"assignee": "carol"})
+        r = harness.action("t1", item_id, "assign", json={"assignee": "admin_t1"})
         assert r.status_code == 200
-        assert r.json()["assignee_admin"] == "carol"
+        assert r.json()["assignee_admin"] == "admin_t1"
 
         # Resolve without a note is rejected by schema (min_length).
         r = harness.action(
@@ -476,6 +527,77 @@ class TestEndpoints:
             "assurance_inbox.reopen",
         }
 
+    # ── Assign: to an active administrator of the item's tenant only ──────
+
+    def _item(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        item_id = _raise(s, svc).id
+        s.close()
+        return item_id
+
+    def _assignee(self, harness, item_id):
+        s = harness.Factory()
+        try:
+            return s.get(AssuranceInboxItem, item_id).assignee_admin
+        finally:
+            s.close()
+
+    def test_assign_to_an_active_administrator_of_the_tenant_is_audited_with_before_and_after(self, harness):
+        item_id = self._item(harness)
+        r = harness.action("t1", item_id, "assign", json={"assignee": "admin_t1"})
+        assert r.status_code == 200, r.text
+        assert r.json()["assignee_admin"] == "admin_t1"
+        s = harness.Factory()
+        try:
+            (row,) = s.query(TenantAdminAuditLog).filter_by(action="assurance_inbox.assign").all()
+        finally:
+            s.close()
+        assert row.resource_id == item_id and row.tenant_id == "t1"
+        assert row.details["before"]["assignee_admin"] is None
+        assert row.details["after"]["assignee_admin"] == "admin_t1"
+        assert row.details["changes"]["assignee_admin"] == {"before": None, "after": "admin_t1"}
+
+    def test_the_assignee_is_named_without_regard_to_case_and_stored_as_the_account_holds_it(self, harness):
+        # Administrators' names are case-blind (`app/database/names.py`): `ADMIN_T1` is
+        # the administrator `admin_t1`, and the item names them as their account does.
+        item_id = self._item(harness)
+        r = harness.action("t1", item_id, "assign", json={"assignee": " ADMIN_T1 "})
+        assert r.status_code == 200, r.text
+        assert r.json()["assignee_admin"] == "admin_t1"
+        assert self._assignee(harness, item_id) == "admin_t1"
+
+    @pytest.mark.parametrize(
+        "assignee",
+        [
+            "carol",  # nobody of that name
+            "admin_t2",  # an administrator of another tenant
+            "retired_t1",  # an administrator of the tenant who is no longer active
+        ],
+    )
+    def test_assign_to_anyone_else_is_a_coded_refusal_and_changes_nothing(self, harness, assignee):
+        s = harness.Factory()
+        UnifiedAuthService().create_tenant_admin(
+            username="retired_t1", email="retired@t1.example", password="Secret123!",
+            tenant_id="t1", db=s, role_id="role-t1-admin",
+        )
+        s.query(TenantAdmin).filter_by(username="retired_t1").one().is_active = False
+        s.commit()
+        s.close()
+        item_id = self._item(harness)
+
+        r = harness.action("t1", item_id, "assign", json={"assignee": assignee})
+        assert r.status_code == 422, r.text
+        assert r.json()["detail"]["code"] == "assignee_not_tenant_administrator"
+        assert r.json()["detail"]["assignee"] == assignee
+        assert self._assignee(harness, item_id) is None
+        s = harness.Factory()
+        try:
+            assert s.query(TenantAdminAuditLog).filter_by(action="assurance_inbox.assign").count() == 0
+        finally:
+            s.close()
+
     def test_cross_tenant_item_access_is_404(self, harness):
         svc = AssuranceInboxService()
         s = harness.Factory()
@@ -491,6 +613,30 @@ class TestEndpoints:
             ).status_code
             == 404
         )
+
+    def test_bulk_acknowledge_says_how_many_it_acknowledged(self, harness):
+        # The answer names how many this request acknowledged, beside the
+        # counts: an item already acknowledged, or of another tenant, is not
+        # among them, so the console can say what the click did.
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        a = _raise(s, svc, fingerprint="f1")
+        b = _raise(s, svc, fingerprint="f2")
+        done = _raise(s, svc, fingerprint="f3")
+        svc.acknowledge(s, done, admin="someone")
+        s.commit()
+        ids = [a.id, b.id, done.id, "inbox-nonexistent"]
+        s.close()
+
+        r = harness.client.post(
+            "/v1/admin/assurance-inbox/bulk-acknowledge",
+            headers=harness.login("t1"),
+            json={"item_ids": ids},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["acknowledged_now"] == 2
+        assert r.json()["acknowledged"] == 3
 
     def test_bulk_acknowledge_only_touches_open_own_tenant_items(self, harness):
         svc = AssuranceInboxService()
@@ -537,3 +683,77 @@ class TestEndpoints:
         assert section["dispositions"] == {"true_positive": 1}
         assert section["sla_met"] is True
         assert section["median_hours_to_disposition"] is not None
+
+
+class TestSourceAndHealthExemption:
+    """Items a partner posted carry `source` (`external:<name>`) and may be
+    `health_exempt`; Brutor's own carry neither. The list filters by source,
+    and health and review debt skip exempt items."""
+
+    def test_raise_takes_the_source_and_the_exemption(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        native = _raise(s, svc, fingerprint="f-native")
+        partner = _raise(s, svc, fingerprint="f-partner", source="external:acme-sec", health_exempt=True)
+        assert native.source is None and native.health_exempt is False
+        assert partner.source == "external:acme-sec" and partner.health_exempt is True
+        # A reoccurrence keeps both.
+        again = _raise(s, svc, fingerprint="f-partner", source="external:acme-sec", health_exempt=True)
+        assert again.id == partner.id and again.health_exempt is True
+        s.close()
+
+    def test_an_invalid_source_or_a_native_exemption_is_refused(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        for i, over in enumerate(({"source": "partner"}, {"source": "external:Bad_Name"}, {"health_exempt": True})):
+            assert svc.raise_item(s, tenant_id="t1", ai_system_id="sys-1", category="drift", severity="warning",
+                                  fingerprint=f"f-bad-{i}", title="t", **over) is None, over
+        assert s.query(AssuranceInboxItem).count() == 0
+        s.close()
+
+    def test_the_list_filters_by_source_and_returns_both_fields(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        _raise(s, svc, fingerprint="f-native")
+        _raise(s, svc, fingerprint="f-acme", source="external:acme-sec", health_exempt=True)
+        _raise(s, svc, fingerprint="f-other", source="external:other-sec")
+        s.close()
+
+        def fps(**params):
+            r = harness.list("t1", **params)
+            assert r.status_code == 200, r.text
+            return sorted(i["fingerprint"] for i in r.json()["items"])
+
+        assert fps() == ["f-acme", "f-native", "f-other"]
+        assert fps(source="native") == ["f-native"]
+        assert fps(source="external") == ["f-acme", "f-other"]
+        assert fps(source="external:acme-sec") == ["f-acme"]
+        items = {i["fingerprint"]: i for i in harness.list("t1").json()["items"]}
+        assert items["f-native"]["source"] is None and items["f-native"]["health_exempt"] is False
+        assert items["f-acme"]["source"] == "external:acme-sec" and items["f-acme"]["health_exempt"] is True
+        assert items["f-other"]["health_exempt"] is False
+        for bad in ("partner", "external:", "external:Bad_Name", "EXTERNAL"):
+            assert harness.list("t1", source=bad).status_code == 422, bad
+
+    def test_an_exempt_critical_past_the_sla_never_lowers_health(self, harness):
+        svc = AssuranceInboxService()
+        s = harness.Factory()
+        _add_system(s, "sys-1", "t1")
+        item = _raise(s, svc, fingerprint="f-exempt", severity="critical", source="external:acme-sec",
+                      health_exempt=True)
+        item.first_seen_at = item.first_seen_at - timedelta(days=30)
+        s.commit()
+        # Only exempt items: health is unmeasured, not degraded.
+        assert svc.review_score(s, tenant_id="t1", ai_system_id="sys-1") is None
+        _raise(s, svc, fingerprint="f-native", severity="warning")
+        s.commit()
+        assert svc.review_score(s, tenant_id="t1", ai_system_id="sys-1") == 1.0
+        # The same critical without the exemption degrades it.
+        counted = _raise(s, svc, fingerprint="f-counted", severity="critical", source="external:acme-sec")
+        counted.first_seen_at = counted.first_seen_at - timedelta(days=30)
+        s.commit()
+        assert svc.review_score(s, tenant_id="t1", ai_system_id="sys-1") == 0.5
+        s.close()

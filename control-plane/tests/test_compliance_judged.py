@@ -24,7 +24,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import hashlib
@@ -134,14 +133,19 @@ class TestRubricFreeze:
         ).all()
         assert [r.id for r in open_rows] == [c.id]
 
-    def test_unsealed_rubric_is_resealed_later(self, db, core):
+    def test_unsealed_rubric_is_resealed_by_the_retry_pass(self, db, core):
         check = make_check(db)
         core.mode = fakes.MODE_UNREACHABLE
-        first = judged.freeze_rubric(db, check, today=date(2026, 9, 10))
-        assert first.rubric.record_id is None
+        at = datetime(2026, 9, 10, 9, tzinfo=timezone.utc)
+        first = judged.freeze_rubric(db, check, today=at.date(), now=at)
+        assert first.rubric.record_id is None and first.rubric.seal_state == "pending"
         core.mode = fakes.MODE_OK
         again = judged.freeze_rubric(db, check, today=date(2026, 9, 11))
-        assert again.rubric.id == first.rubric.id and again.rubric.record_id
+        assert again.rubric.id == first.rubric.id and again.rubric.record_id is None
+        db.commit()
+        judged.retry_due_seals(db, now=at + timedelta(hours=1))
+        db.refresh(first.rubric)
+        assert first.rubric.record_id and first.rubric.seal_state == "sealed"
 
 
 class TestAssessment:
@@ -197,8 +201,7 @@ class TestAssessment:
             db.add(AISystemRun(
                 id=f"run-{ULID()}", tenant_id="t1", root_task_id=f"task-j{i}-{uuid.uuid4().hex[:6]}",
                 ai_system_id="sys-a", started_at=now - timedelta(minutes=10), ended_at=now - timedelta(minutes=5),
-                terminal_state="completed", finalized_by="explicit", total_cost_usd=0, is_replay=False,
-            ))
+                terminal_state="completed", finalized_by="explicit", total_cost_usd=0, ))
         db.commit()
         ex = JudgeExecutor(BrutorLogger("judge"))
         monkeypatch.setattr(
@@ -248,6 +251,27 @@ class TestSampling:
         assert body["total"] == len(created)
         assert all(i["judged_result"] is None for i in body["items"])
         assert body["counts"]["pending"] == len(created)
+
+
+class TestReviewPages:
+    def test_every_review_is_reachable_page_by_page(self, harness, db):
+        from tests.page_walk import refuses_out_of_range, walk
+
+        check = make_check(db)
+        # Seven reviews over two weeks: within a week the id ends the order.
+        for i in range(7):
+            db.add(AssuranceCheckReview(
+                id=f"rev-{ULID()}".lower(), tenant_id="t1", check_id=check.id, evaluator_fingerprint=FP,
+                week=WEEK if i % 2 else WEEK + timedelta(days=7), sample_key=f"run-{i}",
+                assessment_record_id="cd" * 32, judged_result="met", status="pending", blind=True,
+            ))
+        db.commit()
+        url = f"/v1/admin/assurance-checks/{check.id}/reviews"
+        keys, total = walk(harness.client, url, harness.headers(), items="items", limit=3)
+        assert total == 7
+        pending, ptotal = walk(harness.client, f"{url}?status=pending", harness.headers(), items="items", limit=4)
+        assert ptotal == 7 and set(pending) == set(keys)
+        refuses_out_of_range(harness.client, url, harness.headers(), max_limit=500)
 
 
 class TestGradingAndAgreement:

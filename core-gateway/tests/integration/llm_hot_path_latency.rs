@@ -54,8 +54,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 async fn redis_conn() -> redis::aio::ConnectionManager {
-    let url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string());
+    let url = common::test_redis_url();
     let client = redis::Client::open(url.as_str()).expect("redis url");
     redis::aio::ConnectionManager::new(client)
         .await
@@ -149,16 +148,13 @@ async fn llm_hot_path_latency(pool: PgPool) {
     common::bind_llm_model_to_rg(&pool, MODEL, GROUP).await;
     let api_key = common::seed_api_key(&pool, TENANT, GROUP, None, "bench").await;
 
-    // `BRUTOR_BENCH_ENVELOPE` (a JSON object) declares the group's operating
-    // envelope, to measure the request path with run ceilings and the limit
-    // on new runs armed. Unset: no envelope, the shape the protocol compares.
-    if let Ok(envelope) = std::env::var("BRUTOR_BENCH_ENVELOPE") {
-        let envelope: serde_json::Value =
-            serde_json::from_str(&envelope).expect("BRUTOR_BENCH_ENVELOPE");
-        common::set_rg_operating_envelope(&pool, GROUP, envelope).await;
-    }
+    // Every measured request is a run of its own: the group's envelope
+    // declares principal ceilings that admit them all, plus whatever
+    // `BRUTOR_BENCH_ENVELOPE` (a JSON object) adds (`common::bench_envelope`).
+    common::set_rg_operating_envelope(&pool, GROUP, common::bench_envelope(warmup + requests))
+        .await;
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
         pool.clone(),
         Some(redis_conn().await),
@@ -167,6 +163,10 @@ async fn llm_hot_path_latency(pool: PgPool) {
             prometheus_handle: None,
         },
     );
+    // `BRUTOR_BENCH_AUDIT_WAL=<dir>`: the writer has a spill and an intent
+    // log there, as a served gateway does, so every measured call writes its
+    // intent (group-committed) before it is sent.
+    state.background_writer = common::bench_audit_wal(state.background_writer);
     // The protocol measures the Community shape (no extension installed),
     // whichever edition runs the suite. `BRUTOR_BENCH_EDITION=1` assembles
     // the extensions of the edition running it instead (in the Enterprise

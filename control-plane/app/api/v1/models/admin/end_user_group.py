@@ -25,15 +25,18 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
 
 
-class EndUserGroupCreate(BaseModel):
+class EndUserGroupCreate(BrutorModel):
     """Admin-console payload for creating a manual EndUserGroup.
 
     `source` is always 'manual' and is NOT accepted in the request
     body. Same for `source_external_id` and `idp_server_id`.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(
         ...,
@@ -74,7 +77,7 @@ class EndUserGroupCreate(BaseModel):
         return v
 
 
-class EndUserGroupUpdate(BaseModel):
+class EndUserGroupUpdate(BrutorModel):
     """Partial update — only the operator-controllable fields. Source
     provenance fields (source/source_external_id/idp_server_id) are
     intentionally absent."""
@@ -101,11 +104,13 @@ class EndUserGroupUpdate(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class AddMembersRequest(BaseModel):
+class AddMembersRequest(BrutorModel):
     """Idempotent additive membership change.
 
     Members already in the group are silently skipped — the endpoint
     returns the resulting roster so the caller can diff."""
+
+    model_config = ConfigDict(extra="forbid")
 
     end_user_ids: List[int] = Field(
         ...,
@@ -114,7 +119,7 @@ class AddMembersRequest(BaseModel):
     )
 
 
-class RemoveMembersRequest(BaseModel):
+class RemoveMembersRequest(BrutorModel):
     """Idempotent subtractive membership change."""
 
     end_user_ids: List[int] = Field(
@@ -124,7 +129,7 @@ class RemoveMembersRequest(BaseModel):
     )
 
 
-class SetMembersRequest(BaseModel):
+class SetMembersRequest(BrutorModel):
     """Replaces the entire member roster. Use for the UI's
     multi-select-then-save flow where the client doesn't track a diff.
 
@@ -147,7 +152,7 @@ class SetMembersRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class EndUserGroupMember(BaseModel):
+class EndUserGroupMember(BrutorModel):
     """Compact member projection — what the detail endpoint inlines."""
 
     id: int
@@ -157,7 +162,7 @@ class EndUserGroupMember(BaseModel):
     is_active: bool = True
 
 
-class EndUserGroupResourceGroupRef(BaseModel):
+class EndUserGroupResourceGroupRef(BrutorModel):
     """Compact RG projection for the detail endpoint."""
 
     id: str
@@ -165,7 +170,7 @@ class EndUserGroupResourceGroupRef(BaseModel):
     display_name: Optional[str] = None
 
 
-class EndUserGroupSummary(BaseModel):
+class EndUserGroupSummary(BrutorModel):
     """List-endpoint payload — no members, no resource groups. Keeps
     payload size bounded on tenants with thousands of groups."""
 
@@ -199,9 +204,11 @@ class EndUserGroupDetail(EndUserGroupSummary):
 # ---------------------------------------------------------------------------
 
 
-class ResourceGroupBindEndUserGroupRequest(BaseModel):
+class ResourceGroupBindEndUserGroupRequest(BrutorModel):
     """RG-side: bind a list of EndUserGroups to a Resource Group.
     Used by `POST /admin/resource-groups/{rg_id}/end-user-groups`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     end_user_group_ids: List[str] = Field(
         ...,
@@ -210,7 +217,7 @@ class ResourceGroupBindEndUserGroupRequest(BaseModel):
     )
 
 
-class ResourceGroupUnbindEndUserGroupRequest(BaseModel):
+class ResourceGroupUnbindEndUserGroupRequest(BrutorModel):
     """RG-side: detach a list of EndUserGroups from a Resource Group."""
 
     end_user_group_ids: List[str] = Field(
@@ -220,9 +227,11 @@ class ResourceGroupUnbindEndUserGroupRequest(BaseModel):
     )
 
 
-class EndUserGroupBindResourceGroupsRequest(BaseModel):
+class EndUserGroupBindResourceGroupsRequest(BrutorModel):
     """UG-side: bind THIS EndUserGroup to a list of Resource Groups.
     Used by `POST /admin/end-user-groups/{ug_id}/resource-groups`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     resource_group_ids: List[str] = Field(
         ...,
@@ -231,7 +240,7 @@ class EndUserGroupBindResourceGroupsRequest(BaseModel):
     )
 
 
-class EndUserGroupUnbindResourceGroupsRequest(BaseModel):
+class EndUserGroupUnbindResourceGroupsRequest(BrutorModel):
     """UG-side: detach THIS EndUserGroup from a list of Resource Groups."""
 
     resource_group_ids: List[str] = Field(

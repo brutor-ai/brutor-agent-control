@@ -173,7 +173,7 @@ async fn writer_seals_records_and_heads_that_verify_offline(pool: PgPool) {
     assert_eq!(rows[0].2, "executed");
     assert_eq!(rows[1].2, "blocked");
     let log_id = rows[0].5.clone();
-    let vk = signing().verifying_key();
+    let vk = brutor_cose::PublicKey::Ed25519(signing().verifying_key());
     for (record_id, _seq, _verdict, record, statement, _) in &rows {
         let v = brutor_evidence::verify(record, None);
         assert!(v.ok, "{:?}", v.findings);

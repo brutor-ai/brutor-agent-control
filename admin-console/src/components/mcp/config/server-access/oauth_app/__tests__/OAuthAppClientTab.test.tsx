@@ -269,7 +269,7 @@ describe('OAuthAppClientTab', () => {
             gateway.deleteOAuthAppClient.mockRejectedValue(
                 await thrownByClient(409, {
                     detail: {
-                        message: 'OAuth app client Client a is in use: server configurations: Jira access.',
+                        code: 'in_use', message: 'OAuth app client Client a is in use: server configurations: Jira access.',
                         used_by: { server_configs: [{ id: 'sc-1', name: 'Jira access' }] },
                     },
                 }),

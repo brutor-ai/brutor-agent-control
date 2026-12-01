@@ -4,12 +4,14 @@
  */
 
 /*
- * Resource Group view of assigned Argument Policies — READ-ONLY.
+ * Resource Group view of the Argument Policies that apply — READ-ONLY.
  *
  * Policy bindings are owned by the Argument Policy itself (set on
  * the form's Access Control tab under Governance → Argument
- * Policies). This view shows what's currently bound and is styled
- * to match GroupGuardrailsTab exactly.
+ * Policies). A policy bound to a group applies to every group below
+ * it: the gateway walks the ancestor chain. So this view lists the
+ * policies bound to this group and those bound to a group above it,
+ * each saying where it comes from. Styled to match GroupGuardrailsTab.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -39,10 +41,17 @@ interface Props {
     group: ResourceGroup;
 }
 
+/** A policy that applies to the group, and where it is bound. */
+interface Applying {
+    policy: ArgumentPolicy;
+    /** Null: bound to this group. Otherwise the nearest ancestor it is bound to. */
+    inheritedFrom: string | null;
+}
+
 const GroupArgumentPoliciesTab: React.FC<Props> = ({ group }) => {
     const { listArgumentPolicies } = useGateway();
 
-    const [assigned, setAssigned] = useState<ArgumentPolicy[]>([]);
+    const [assigned, setAssigned] = useState<Applying[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [searchTerm, setSearchTerm] = useState('');
@@ -52,21 +61,32 @@ const GroupArgumentPoliciesTab: React.FC<Props> = ({ group }) => {
             setLoading(true);
             setError('');
             const result = await listArgumentPolicies();
-            setAssigned(result.policies.filter(p => p.group_ids.includes(group.id)));
+            // Nearest ancestor first, so a policy bound at several levels
+            // names the one closest to this group.
+            const above = [...(group.ancestors ?? [])].sort((a, b) => b.hierarchy_level - a.hierarchy_level);
+            setAssigned(result.policies.flatMap((policy): Applying[] => {
+                if (policy.group_ids.includes(group.id)) return [{ policy, inheritedFrom: null }];
+                const from = above.find(a => policy.group_ids.includes(a.id));
+                return from ? [{ policy, inheritedFrom: from.name }] : [];
+            }));
         } catch (err) {
             console.error('Failed to load argument policies:', errorKind(err));
             setError(errorMessage(err) ?? 'Failed to load argument policies');
         } finally {
             setLoading(false);
         }
-    }, [listArgumentPolicies, group.id]);
+    }, [listArgumentPolicies, group.id, group.ancestors]);
+
+    // A group with a parent whose ancestors were not read: what is bound
+    // above it cannot be listed, and the tab says so.
+    const ancestorsUnread = !!group.parent_group_id && group.ancestors === undefined;
 
     useEffect(() => {
         runBackground(loadPolicies(), 'policies');
     }, [loadPolicies]);
 
     // ── Filtering ───────────────────────────────────────────────────────────
-    const filtered = assigned.filter(p => {
+    const filtered = assigned.filter(({ policy: p }) => {
         if (!searchTerm) return true;
         const term = searchTerm.toLowerCase();
         return (
@@ -133,6 +153,19 @@ const GroupArgumentPoliciesTab: React.FC<Props> = ({ group }) => {
                     Access Control tab.
                 </p>
             </InfoBanner>
+
+            {ancestorsUnread && (
+                <div
+                    className="flex items-start space-x-2 text-sm text-amber-700 bg-surface-alt rounded-lg p-3"
+                    data-testid="argument-policies-ancestors-unread"
+                >
+                    <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    <span>
+                        The groups above this one were not read: a policy bound to one of them also applies
+                        here and is not listed.
+                    </span>
+                </div>
+            )}
 
             {/* Filter row */}
             {totalCount > 3 && (
@@ -201,7 +234,7 @@ const GroupArgumentPoliciesTab: React.FC<Props> = ({ group }) => {
                             </tr>
                         </thead>
                         <tbody className="bg-surface divide-y divide-default">
-                            {filtered.map(policy => (
+                            {filtered.map(({ policy, inheritedFrom }) => (
                                 <tr key={policy.id} className="hover:bg-surface-alt transition-colors">
                                     {/* Policy */}
                                     <td className="px-6 py-4">
@@ -218,6 +251,12 @@ const GroupArgumentPoliciesTab: React.FC<Props> = ({ group }) => {
                                                         {policy.description}
                                                     </p>
                                                 )}
+                                                <p
+                                                    className="text-[11px] text-muted mt-0.5"
+                                                    data-testid={`argument-policy-source-${policy.id}`}
+                                                >
+                                                    {inheritedFrom ? `Inherited from ${inheritedFrom}` : 'Bound to this group'}
+                                                </p>
                                             </div>
                                         </div>
                                     </td>

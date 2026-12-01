@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from ulid import ULID
 
@@ -41,6 +41,7 @@ from app.database.models.ai_system_liveness import (
     AISystemLivenessExpectation,
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
+from app.services import admin_audit
 from app.services.ai_system_liveness_state import (
     DEFAULT_LIVENESS_WINDOW_HOURS,
     liveness_state,
@@ -180,6 +181,7 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
         summary="Set the liveness expectation",
     )
     def put_liveness(
+        request: Request,
         ai_system_id: str,
         payload: LivenessExpectationUpdate,
         tenant_id: Optional[str] = Query(None),
@@ -205,6 +207,7 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
             )
             .first()
         )
+        before = admin_audit.snapshot(row)
         if row is None:
             row = AISystemLivenessExpectation(
                 id=f"live-{ULID()}",
@@ -230,7 +233,8 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
         # proposal, and the UI should stop claiming it is.
         row.accepted_from_learned = False
 
-        db.flush()
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_liveness_update",
+                           resource_type="ai_system_liveness", before=before, after=row)
         db.commit()
         db.refresh(row)
 
@@ -281,6 +285,7 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
         summary="Accept the learned cadence",
     )
     def accept_learned(
+        request: Request,
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         lookback_days: int = Query(30, ge=1, le=365),
@@ -316,6 +321,7 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
             )
             .first()
         )
+        before = admin_audit.snapshot(row)
         if row is None:
             row = AISystemLivenessExpectation(
                 id=f"live-{ULID()}",
@@ -336,7 +342,8 @@ def create_ai_system_liveness_router(logger: BrutorLogger) -> APIRouter:
         row.learned_at = datetime.now(timezone.utc)
         row.accepted_from_learned = True
 
-        db.flush()
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_liveness_accept_learned",
+                           resource_type="ai_system_liveness", before=before, after=row)
         db.commit()
         db.refresh(row)
 

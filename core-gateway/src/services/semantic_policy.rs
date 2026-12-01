@@ -33,14 +33,13 @@
 //! The `Judge` trait isolates the model call so the evaluator is unit-testable
 //! without a live model.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use dashmap::DashMap;
 use sqlx::PgPool;
-use tokio::sync::RwLock;
+
+use crate::services::cache::{Generation, insert_fresh};
 
 /// What a policy does to a violating request in `enforce` mode.
 pub const ACTION_BLOCK: &str = "block";
@@ -213,12 +212,11 @@ pub fn parse_judge_reply(reply: &str) -> Option<JudgeVerdict> {
         return Some(v);
     }
     // Extract the first {...} span (judges sometimes wrap JSON in prose/fences).
-    if let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) {
-        if end > start {
-            if let Some(v) = parse_slice(&reply[start..=end]) {
-                return Some(v);
-            }
-        }
+    if let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}'))
+        && end > start
+        && let Some(v) = parse_slice(&reply[start..=end])
+    {
+        return Some(v);
     }
     None
 }
@@ -309,24 +307,113 @@ impl Judge for SelfCallJudge {
 }
 
 // ---------------------------------------------------------------------------
-// Policy cache (TTL, mirrors GuardrailsCache)
+// Policy and verdict caches
 // ---------------------------------------------------------------------------
 
-struct CacheEntry {
-    policies: Vec<SemanticPolicy>,
-    loaded_at: Instant,
+/// How many (tenant, group) policy lists are held.
+const POLICY_LISTS_MAX_ENTRIES: u64 = 10_000;
+
+/// How long a judge's verdict answers for the same question.
+pub const VERDICT_TTL: Duration = Duration::from_secs(60);
+
+/// The verdict cache's budget, in bytes of key and verdict (see
+/// [`verdict_weight`]): a bound on memory, not on a count of entries, so
+/// a judge that writes long reasons cannot grow it past the budget.
+pub const VERDICT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The size of the verdict cache: how long a verdict lives and how many
+/// bytes the cache holds at most.
+#[derive(Debug, Clone, Copy)]
+pub struct VerdictLimits {
+    pub ttl: Duration,
+    pub max_bytes: u64,
 }
 
+impl Default for VerdictLimits {
+    fn default() -> Self {
+        Self {
+            ttl: VERDICT_TTL,
+            max_bytes: VERDICT_MAX_BYTES,
+        }
+    }
+}
+
+/// What a verdict is cached under: the tenant (so a tenant's policy change
+/// drops its verdicts and nobody else's) and a SHA-256 digest of everything
+/// the judge is given: the policy id, the judge model and the exact prompt
+/// ([`build_judge_prompt`]: the constraint, every field of the request
+/// context and the content). A verdict therefore answers only the question
+/// it was the answer to: an edited constraint, another subject or another
+/// action is a different key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerdictKey {
+    tenant_id: String,
+    digest: [u8; 32],
+}
+
+impl VerdictKey {
+    pub fn new(
+        tenant_id: &str,
+        policy: &SemanticPolicy,
+        model: &str,
+        ctx: &PolicyContext,
+        content: &str,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let prompt = build_judge_prompt(&policy.constraint_text, content, ctx);
+        let mut h = Sha256::new();
+        // Length-prefixed, so no two different triples frame alike.
+        for part in [policy.id.as_str(), model, prompt.as_str()] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        Self {
+            tenant_id: tenant_id.to_string(),
+            digest: h.finalize().into(),
+        }
+    }
+}
+
+/// The bytes one cached verdict is counted as: its key, its reason, and a
+/// fixed allowance for the entry's own bookkeeping.
+fn verdict_weight(key: &VerdictKey, verdict: &JudgeVerdict) -> u32 {
+    const ENTRY_OVERHEAD: usize = 96;
+    let bytes = key.tenant_id.len() + key.digest.len() + verdict.reason.len() + ENTRY_OVERHEAD;
+    u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
+/// The policies that apply to a (tenant, group), and the judge's recent
+/// verdicts. Both are bounded moka caches; both are dropped for a tenant
+/// when the control plane publishes a `semantic_policy` invalidation (every
+/// replica subscribes to the channel), and whole when the listener
+/// re-subscribes.
 pub struct SemanticPolicyCache {
-    cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
-    ttl_secs: u64,
+    /// `{tenant_id}:g:{group_id}` or `{tenant_id}:__default__`.
+    policies: moka::future::Cache<String, Arc<Vec<SemanticPolicy>>>,
+    verdicts: moka::future::Cache<VerdictKey, JudgeVerdict>,
+    generation: Generation,
 }
 
 impl SemanticPolicyCache {
+    /// Policy lists live `ttl_secs`; verdicts [`VerdictLimits::default`].
     pub fn new(ttl_secs: u64) -> Self {
+        Self::with_limits(ttl_secs, VerdictLimits::default())
+    }
+
+    pub fn with_limits(ttl_secs: u64, verdicts: VerdictLimits) -> Self {
         Self {
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            ttl_secs,
+            policies: moka::future::Cache::builder()
+                .max_capacity(POLICY_LISTS_MAX_ENTRIES)
+                .time_to_live(Duration::from_secs(ttl_secs))
+                .support_invalidation_closures()
+                .build(),
+            verdicts: moka::future::Cache::builder()
+                .max_capacity(verdicts.max_bytes)
+                .weigher(verdict_weight)
+                .time_to_live(verdicts.ttl)
+                .support_invalidation_closures()
+                .build(),
+            generation: Generation::default(),
         }
     }
 
@@ -342,14 +429,10 @@ impl SemanticPolicyCache {
             Some(g) => format!("{tenant_id}:g:{g}"),
             None => format!("{tenant_id}:__default__"),
         };
-        {
-            let cache = self.cache.read().await;
-            if let Some(entry) = cache.get(&cache_key) {
-                if entry.loaded_at.elapsed().as_secs() < self.ttl_secs {
-                    return Ok(entry.policies.clone());
-                }
-            }
+        if let Some(policies) = self.policies.get(&cache_key).await {
+            return Ok(policies.as_ref().clone());
         }
+        let started = self.generation.current();
 
         // A policy applies if it has no group binding (tenant default) OR is
         // bound to the caller's resolved group.
@@ -400,63 +483,78 @@ impl SemanticPolicyCache {
             )
             .collect();
 
-        {
-            let mut cache = self.cache.write().await;
-            cache.insert(
-                cache_key,
-                CacheEntry {
-                    policies: policies.clone(),
-                    loaded_at: Instant::now(),
-                },
-            );
-        }
+        // A load that began before an invalidation does not re-insert what
+        // it read.
+        insert_fresh(
+            &self.policies,
+            cache_key,
+            Arc::new(policies.clone()),
+            &self.generation,
+            started,
+        )
+        .await;
         Ok(policies)
     }
 
-    /// Drop all cached policies (called on config-change invalidation).
+    /// The judge's verdict for `key`, while it is fresh.
+    pub async fn cached_verdict(&self, key: &VerdictKey) -> Option<JudgeVerdict> {
+        self.verdicts.get(key).await
+    }
+
+    /// Remember a verdict the judge rendered; `started` is
+    /// [`Self::verdict_generation`] read before the judge was asked, so a
+    /// verdict asked for before a policy change is not kept after it.
+    pub async fn remember_verdict(&self, key: VerdictKey, verdict: JudgeVerdict, started: u64) {
+        if self.generation.current() != started {
+            return;
+        }
+        self.verdicts.insert(key.clone(), verdict).await;
+        if self.generation.current() != started {
+            self.verdicts.invalidate(&key).await;
+        }
+    }
+
+    /// Read before asking the judge; see [`Self::remember_verdict`].
+    pub fn verdict_generation(&self) -> u64 {
+        self.generation.current()
+    }
+
+    /// How many verdicts are held and the bytes they are counted as, with
+    /// moka's pending work applied first.
+    pub async fn verdict_usage(&self) -> (u64, u64) {
+        self.verdicts.run_pending_tasks().await;
+        (self.verdicts.entry_count(), self.verdicts.weighted_size())
+    }
+
+    /// Drop all cached policies and verdicts (the listener re-subscribed).
     pub async fn invalidate_all(&self) {
-        self.cache.write().await.clear();
+        self.generation.bump();
+        self.policies.invalidate_all();
+        self.verdicts.invalidate_all();
+        self.policies.run_pending_tasks().await;
+        self.verdicts.run_pending_tasks().await;
     }
 
-    /// Drop one tenant's cached policies.
+    /// Drop one tenant's cached policies and verdicts.
     ///
-    /// The control plane publishes a `semantic_policy`
-    /// invalidation when a policy is created, edited or deleted; the proxy had
-    /// no arm for it, so an operator who tightened a policy kept serving the
-    /// old one until the TTL lapsed. Keyed by the same `tenant:` /
-    /// `tenant:g:group` prefixes `get_policies` writes, so one tenant's edit
-    /// does not drop every tenant's cache.
+    /// The control plane publishes a `semantic_policy` invalidation when a
+    /// policy is created, edited or deleted, on the channel every replica
+    /// listens on. Only that tenant's entries go.
     pub async fn invalidate_tenant(&self, tenant_id: &str) {
+        self.generation.bump();
         let prefix = format!("{tenant_id}:");
-        self.cache
-            .write()
-            .await
-            .retain(|k, _| !k.starts_with(&prefix));
+        let tenant = tenant_id.to_string();
+        // `support_invalidation_closures` is set on both builders, so these
+        // cannot fail.
+        let _ = self
+            .policies
+            .invalidate_entries_if(move |k, _| k.starts_with(&prefix));
+        let _ = self
+            .verdicts
+            .invalidate_entries_if(move |k, _| k.tenant_id == tenant);
+        self.policies.run_pending_tasks().await;
+        self.verdicts.run_pending_tasks().await;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Verdict memo (short-TTL, process-global) — bounds judge cost
-// ---------------------------------------------------------------------------
-
-const VERDICT_TTL: Duration = Duration::from_secs(60);
-
-#[allow(clippy::type_complexity)]
-static VERDICT_MEMO: OnceLock<DashMap<u64, (Instant, JudgeVerdict)>> = OnceLock::new();
-fn verdict_memo() -> &'static DashMap<u64, (Instant, JudgeVerdict)> {
-    VERDICT_MEMO.get_or_init(DashMap::new)
-}
-
-fn verdict_key(policy_id: &str, model: &str, ctx: &PolicyContext, content: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    policy_id.hash(&mut h);
-    model.hash(&mut h);
-    ctx.surface.hash(&mut h);
-    ctx.actor_agent_id.hash(&mut h);
-    ctx.target.hash(&mut h);
-    content.hash(&mut h);
-    h.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -504,8 +602,8 @@ async fn resolve_judge_model(
     fallback_model: Option<&str>,
 ) -> Option<String> {
     // 1. Per-policy pinned judge.
-    if let Some(id) = judge_model_id {
-        if let Ok(Some(name)) = sqlx::query_scalar::<_, String>(concat!(
+    if let Some(id) = judge_model_id
+        && let Ok(Some(name)) = sqlx::query_scalar::<_, String>(concat!(
             "SELECT id FROM llm_model WHERE id = $1 AND tenant_id = $2 AND ",
             crate::model_available_sql!("")
         ))
@@ -513,9 +611,8 @@ async fn resolve_judge_model(
         .bind(tenant_id)
         .fetch_optional(db)
         .await
-        {
-            return Some(name);
-        }
+    {
+        return Some(name);
     }
 
     // 2. Tenant-wide default judge model.
@@ -588,6 +685,7 @@ pub async fn load_and_evaluate(
         _ => return SemanticOutcome::allow(),
     };
     evaluate(
+        cache,
         db,
         tenant_id,
         &policies,
@@ -605,6 +703,7 @@ pub async fn load_and_evaluate(
 /// in `shadow_hits`. Fail-open on judge/model errors.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate(
+    cache: &SemanticPolicyCache,
     db: &PgPool,
     tenant_id: &str,
     policies: &[SemanticPolicy],
@@ -650,14 +749,13 @@ pub async fn evaluate(
             continue;
         };
 
-        // Verdict memo (short TTL) to bound cost.
-        let key = verdict_key(&policy.id, &model, ctx, content);
-        let verdict = if let Some(entry) = verdict_memo().get(&key) {
-            if entry.0.elapsed() < VERDICT_TTL {
-                entry.1.clone()
-            } else {
-                drop(entry);
-                run_and_memo(
+        // A fresh verdict for exactly this question bounds the judge's cost.
+        let key = VerdictKey::new(tenant_id, policy, &model, ctx, content);
+        let verdict = match cache.cached_verdict(&key).await {
+            Some(verdict) => verdict,
+            None => {
+                run_and_remember(
+                    cache,
                     db,
                     tenant_id,
                     judge,
@@ -670,19 +768,6 @@ pub async fn evaluate(
                 )
                 .await
             }
-        } else {
-            run_and_memo(
-                db,
-                tenant_id,
-                judge,
-                &model,
-                policy,
-                content,
-                ctx,
-                auth_headers,
-                key,
-            )
-            .await
         };
 
         if !verdict.violated {
@@ -721,7 +806,8 @@ pub async fn evaluate(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_and_memo(
+async fn run_and_remember(
+    cache: &SemanticPolicyCache,
     db: &PgPool,
     tenant_id: &str,
     judge: &dyn Judge,
@@ -730,14 +816,15 @@ async fn run_and_memo(
     content: &str,
     ctx: &PolicyContext,
     auth_headers: &[(String, String)],
-    key: u64,
+    key: VerdictKey,
 ) -> JudgeVerdict {
+    let started = cache.verdict_generation();
     match judge
         .evaluate(model, &policy.constraint_text, content, ctx, auth_headers)
         .await
     {
         Ok(v) => {
-            verdict_memo().insert(key, (Instant::now(), v.clone()));
+            cache.remember_verdict(key, v.clone(), started).await;
             v
         }
         Err(e) => {
@@ -948,5 +1035,173 @@ mod tests {
             !pol("p", MODE_SHADOW, ACTION_BLOCK, Some(vec!["chat_input"]))
                 .applies_to("a2a_outbound")
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The verdict cache
+    // -----------------------------------------------------------------
+
+    fn verdict(reason: &str) -> JudgeVerdict {
+        JudgeVerdict {
+            violated: true,
+            reason: reason.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_verdict_key_covers_everything_the_judge_is_given() {
+        let p = pol("p", MODE_ENFORCE, ACTION_BLOCK, None);
+        let base = VerdictKey::new("t1", &p, "judge", &ctx(), "content");
+        assert_eq!(base, VerdictKey::new("t1", &p, "judge", &ctx(), "content"));
+        let mut edited = p.clone();
+        edited.constraint_text = "something else".into();
+        let mut other_id = p.clone();
+        other_id.id = "q".into();
+        let variants = [
+            VerdictKey::new("t2", &p, "judge", &ctx(), "content"),
+            VerdictKey::new("t1", &edited, "judge", &ctx(), "content"),
+            VerdictKey::new("t1", &other_id, "judge", &ctx(), "content"),
+            VerdictKey::new("t1", &p, "judge-2", &ctx(), "content"),
+            VerdictKey::new("t1", &p, "judge", &ctx(), "content!"),
+            VerdictKey::new(
+                "t1",
+                &p,
+                "judge",
+                &PolicyContext {
+                    surface: "chat_input".into(),
+                    ..ctx()
+                },
+                "content",
+            ),
+            VerdictKey::new(
+                "t1",
+                &p,
+                "judge",
+                &PolicyContext {
+                    actor_agent_id: None,
+                    ..ctx()
+                },
+                "content",
+            ),
+            VerdictKey::new(
+                "t1",
+                &p,
+                "judge",
+                &PolicyContext {
+                    action_type: Some("llm_call".into()),
+                    ..ctx()
+                },
+                "content",
+            ),
+            VerdictKey::new(
+                "t1",
+                &p,
+                "judge",
+                &PolicyContext {
+                    target: Some("other".into()),
+                    ..ctx()
+                },
+                "content",
+            ),
+            VerdictKey::new(
+                "t1",
+                &p,
+                "judge",
+                &PolicyContext {
+                    subject: Some("user:43".into()),
+                    ..ctx()
+                },
+                "content",
+            ),
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(&base, v, "variant {i} shares a key with the base question");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_verdict_cache_stays_within_its_byte_budget() {
+        let budget = 16 * 1024;
+        let cache = SemanticPolicyCache::with_limits(
+            60,
+            VerdictLimits {
+                ttl: Duration::from_secs(60),
+                max_bytes: budget,
+            },
+        );
+        let p = pol("p", MODE_ENFORCE, ACTION_BLOCK, None);
+        let reason = "r".repeat(400);
+        for i in 0..1_000 {
+            let key = VerdictKey::new("t1", &p, "judge", &ctx(), &format!("content {i}"));
+            cache
+                .remember_verdict(key, verdict(&reason), cache.verdict_generation())
+                .await;
+        }
+        let (entries, bytes) = cache.verdict_usage().await;
+        assert!(
+            bytes <= budget,
+            "{bytes} bytes held over a {budget}-byte budget"
+        );
+        assert!(
+            entries > 0 && entries < 1_000,
+            "{entries} entries: nothing was evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verdict_expires() {
+        let cache = SemanticPolicyCache::with_limits(
+            60,
+            VerdictLimits {
+                ttl: Duration::from_millis(50),
+                max_bytes: VERDICT_MAX_BYTES,
+            },
+        );
+        let p = pol("p", MODE_ENFORCE, ACTION_BLOCK, None);
+        let key = VerdictKey::new("t1", &p, "judge", &ctx(), "c");
+        cache
+            .remember_verdict(key.clone(), verdict("v"), cache.verdict_generation())
+            .await;
+        assert!(cache.cached_verdict(&key).await.is_some());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            cache.cached_verdict(&key).await.is_none(),
+            "a verdict outlived its TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tenants_invalidation_drops_its_verdicts_and_nobody_elses() {
+        let cache = SemanticPolicyCache::new(60);
+        let p = pol("p", MODE_ENFORCE, ACTION_BLOCK, None);
+        let mine = VerdictKey::new("t1", &p, "judge", &ctx(), "c");
+        let theirs = VerdictKey::new("t2", &p, "judge", &ctx(), "c");
+        // A tenant whose id starts with the first one's is another tenant.
+        let prefixed = VerdictKey::new("t1x", &p, "judge", &ctx(), "c");
+        for k in [&mine, &theirs, &prefixed] {
+            cache
+                .remember_verdict(k.clone(), verdict("v"), cache.verdict_generation())
+                .await;
+        }
+        cache.invalidate_tenant("t1").await;
+        assert!(cache.cached_verdict(&mine).await.is_none());
+        assert!(cache.cached_verdict(&theirs).await.is_some());
+        assert!(cache.cached_verdict(&prefixed).await.is_some());
+        cache.invalidate_all().await;
+        assert!(cache.cached_verdict(&theirs).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_verdict_asked_for_before_a_policy_change_is_not_kept() {
+        let cache = SemanticPolicyCache::new(60);
+        let p = pol("p", MODE_ENFORCE, ACTION_BLOCK, None);
+        let key = VerdictKey::new("t1", &p, "judge", &ctx(), "c");
+        let started = cache.verdict_generation();
+        // The judge is being asked; meanwhile the tenant's policies change.
+        cache.invalidate_tenant("t1").await;
+        cache
+            .remember_verdict(key.clone(), verdict("v"), started)
+            .await;
+        assert!(cache.cached_verdict(&key).await.is_none());
     }
 }

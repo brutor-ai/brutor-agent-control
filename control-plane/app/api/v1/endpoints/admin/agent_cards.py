@@ -11,19 +11,23 @@ Endpoints under `/v1/admin/agent-cards/*`:
   GET    /{id}             — detail view (verbatim JSON + signature)
   PATCH  /{id}             — update metadata or body (invalidates signature)
   DELETE /{id}             — hard-delete (capabilities cascade)
-  POST   /{id}/sign        — sign with tenant key
+  POST   /{id}/sign        — sign with the tenant's card keys
+  POST   /{id}/verify-partner — re-read a partner card's keys and verify it again
   POST   /{id}/revoke      — terminal revocation
-  POST   /import           — fetch an external .well-known card
-
-And one tenant-scoped endpoint at `/v1/admin/tenants/{id}/a2a-public-key`
-for external verifiers. That one lives on the tenant_admin router.
+  POST   /import           — fetch an external .well-known card (verifying its signatures)
+  GET    /tenant-keys      — the tenant's card keys and JWK Set
+  POST   /tenant-keys/rotate          — stage the next key (overlap, re-signing)
+  POST   /tenant-keys/{kid}/retire    — end a key now
+  GET    /settings, PUT /settings     — the tenant's card trust settings
 
 All endpoints are gated by both:
-  * RBAC permission (A2A_CARD_* / A2A_TENANT_KEY_READ), and
+  * RBAC permission (A2A_CARD_* / A2A_TENANT_KEY_* / A2A_SETTINGS_UPDATE), and
   * Tenant feature flag (`features.a2a`) — returns 404 if disabled,
     so the surface is invisible to tenants that haven't opted in.
 """
 
+import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -54,10 +58,19 @@ from app.api.v1.models.admin.agent_card import (
     AgentCardGroupsRequest,
     AgentCardUpdateRequest,
     BulkImportResult,
+    CardKeyRetireResponse,
+    CardKeyRotateRequest,
+    CardKeyRotateResponse,
+    CardSignatureCheck,
+    CardSigningKeyResponse,
     CatalogAgent,
     CatalogAgentSkill,
     CatalogResponse,
     DiscoveredCapability,
+    DiscoverySkip,
+    TenantA2ASettingsResponse,
+    TenantA2ASettingsUpdateRequest,
+    TenantCardKeysResponse,
 )
 from app.core.admin_user.dependencies import (
     get_audit_logger,
@@ -82,36 +95,42 @@ from app.database.models.agent_card import (
     TRUST_TIER_UNSIGNED,
 )
 from app.database.models.tenant import Tenant
+from app.database.models.a2a_card_signing_key import TenantA2ASettings
+from app.services.a2a import card_keys
+from app.services.a2a import card_signing
 from app.services.a2a.card_signing import (
     A2ASigningError,
     InvalidCardError,
+    SignatureRefused,
+    card_skills,
     revoke_card as service_revoke_card,
     sign_card as service_sign_card,
     sync_capabilities,
     validate_card_json,
+    validate_extended_card_json,
     verify_card_signature,
 )
+from app.services.a2a import skill_settings as skill_settings_service
+from app.services import currency_rates
+from app.core.refusal import Refusal
 from app.services.cache_invalidation import invalidate_proxy_cache
-from app.services.config_manager import ConfigManager
-from app.services.oauth.encryption_service import EncryptionService
+from app.services import admin_audit, fact_source_trust
+from app.services.keyring import staged_keys
 
 
 A2A_FEATURE_FLAG = "a2a"
 
 
-def _encryption_service(logger: BrutorLogger) -> EncryptionService:
-    """Construct a per-request EncryptionService.
+def _invalid_card(e: InvalidCardError, prefix: str = "") -> HTTPException:
+    """The refusal of a card body the gateway cannot publish: a 400 that
+    says where, never what the card holds."""
+    return HTTPException(400, prefix + str(e))
 
-    ConfigManager reads ENCRYPTION_KEY from env on each call — cheap,
-    no IO. We build it per-request rather than caching on the router
-    so tests can swap the env cleanly. The constructor validates the
-    key is non-default; production deployments fail fast if that's
-    wrong.
-    """
-    return EncryptionService(
-        config_manager=ConfigManager(logger=logger, validate=False),
-        logger=logger,
-    )
+
+def _skill_ids(card_json: Dict[str, Any]) -> List[str]:
+    return [s["id"] for s in card_skills(card_json) if isinstance(s.get("id"), str)]
+#: The largest partner JWK Set the gateway reads.
+_PARTNER_JWKS_MAX_BYTES = 64 * 1024
 
 
 # One tenant-scoping rule for every admin route — see
@@ -197,11 +216,13 @@ def _candidate_urls(source_url: str) -> List[str]:
 async def _fetch_well_known_card(
     source_url: str,
     timeout_secs: float,
-) -> tuple[dict, str]:
+) -> tuple[dict, str, bytes]:
     """Fetch the first reachable A2A card for a URL.
 
-    Returns `(card_json, resolved_url)` where `resolved_url` is the URL
-    that actually worked (so we can record it on `agent_cards.source_url`).
+    Returns `(card_json, resolved_url, body)` where `resolved_url` is the URL
+    that actually worked (so we can record it on `agent_cards.source_url`)
+    and `body` the response body's bytes, unchanged: a signed partner card
+    is published exactly as received (`card_signing.received_card`).
     Raises `HTTPException` directly on failure — the caller is always an
     endpoint, so propagating the right status keeps the call sites tight.
 
@@ -241,7 +262,7 @@ async def _fetch_well_known_card(
                         f"Remote returned HTTP {resp.status_code} when fetching {url}",
                     )
                 try:
-                    return resp.json(), url
+                    return resp.json(), url, resp.content
                 except ValueError as e:
                     raise HTTPException(
                         502,
@@ -267,9 +288,12 @@ def _persist_imported_card(
     admin: AdminPrincipal,
     card_json: dict,
     resolved_url: str,
+    received: Optional[bytes],
     name_override: Optional[str],
     description_override: Optional[str] = None,
     enabled: bool = True,
+    signature_check: Optional["_PartnerCheck"] = None,
+    require_signed_cards: Optional[bool] = None,
 ) -> AgentCard:
     """Validate + persist a fetched card. Mirrors `create_card` but for
     imports; pulled out so single-import and bulk-import share one path.
@@ -277,12 +301,10 @@ def _persist_imported_card(
     Captures `iconUrl` from the card body onto the denormalised
     `icon_url` column so the list view can render avatars without
     parsing the full body.
-    """
-    try:
-        validate_card_json(card_json)
-    except InvalidCardError as e:
-        raise HTTPException(400, str(e))
 
+    `received` is what `_admitted` answered for the card: the bytes a signed
+    partner card is published as, or None.
+    """
     name = (name_override or card_json.get("name") or "").strip()
     if not name:
         raise HTTPException(
@@ -324,17 +346,92 @@ def _persist_imported_card(
         source_url=resolved_url,
         icon_url=icon_url,
         card_json=card_json,
+        received_card=received,
         trust_tier=TRUST_TIER_UNSIGNED,
         enabled=enabled,
+        require_signed_cards=require_signed_cards,
         created_by=getattr(admin, "username", None) or getattr(admin, "id", None),
     )
+    check = signature_check or _PartnerCheck(CardSignatureCheck(status="unsigned"), None, None, None)
+    card_signing.apply_partner_result(card, check.verified, check.jwks_url, check.pinned_jwks_url)
     db.add(card)
     db.flush()
     sync_capabilities(db, card)
     return card
 
 
-def _extract_discovered_capabilities(card_json: dict) -> List[DiscoveredCapability]:
+def _admitted(card_json: dict, body: bytes) -> Optional[bytes]:
+    """A fetched card the gateway can publish: a signed one exactly as it
+    was received (its bytes are returned), any other in its A2A v1.0 form
+    (None). Raises the 400 of a card that is neither, before its signatures
+    are read."""
+    if not isinstance(card_json, dict):
+        raise HTTPException(400, "The remote's agent card is not a JSON object")
+    try:
+        return card_signing.received_card(card_json, body)
+    except InvalidCardError as e:
+        raise _invalid_card(e)
+
+
+@dataclass
+class _PartnerCheck:
+    """A fetched card's signatures, as verified: the report and what is recorded."""
+
+    report: CardSignatureCheck
+    verified: Optional[card_signing.Verified]
+    jwks_url: Optional[str]
+    pinned_jwks_url: Optional[str]
+
+
+async def _fetch_partner_jwks(url: str, timeout_secs: float) -> dict:
+    """A partner's JWK Set, read through the outbound policy (no redirects,
+    at most `_PARTNER_JWKS_MAX_BYTES`). Raises `SignatureRefused`."""
+    try:
+        async with outbound_async_client(timeout=timeout_secs, follow_redirects=False) as client:
+            async with client.stream("GET", url, headers={"Accept": "application/jwk-set+json, application/json"}) as resp:
+                if resp.status_code != 200:
+                    raise SignatureRefused(f"the partner's key set {url} answered HTTP {resp.status_code}")
+                body = b""
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) > _PARTNER_JWKS_MAX_BYTES:
+                        raise SignatureRefused(f"the partner's key set {url} is larger than "
+                                               f"{_PARTNER_JWKS_MAX_BYTES} bytes")
+    except OutboundRefused as refused:
+        raise SignatureRefused(refusal_message(url, "Partner key set URL", refused.reason))
+    except httpx.TimeoutException:
+        raise SignatureRefused(f"timed out reading the partner's key set {url}")
+    except httpx.RequestError as e:
+        raise SignatureRefused(f"the partner's key set {url} could not be read: {type(e).__name__}")
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise SignatureRefused(f"the partner's key set {url} is not JSON")
+
+
+async def _check_partner_signatures(card_json: dict, resolved_url: str, pinned_jwks_url: Optional[str],
+                                    timeout_secs: float) -> _PartnerCheck:
+    """Verify a fetched card's signatures with a key source the tenant trusts
+    (`card_signing.partner_key_source`). Never raises: a card whose
+    signatures do not verify is reported and recorded `unsigned`."""
+    if not card_json.get("signatures"):
+        return _PartnerCheck(CardSignatureCheck(status="unsigned"), None, None, pinned_jwks_url)
+    jwks_url = None
+    try:
+        jwks_url = card_signing.partner_key_source(card_json, resolved_url, pinned_jwks_url)
+        jwks = await _fetch_partner_jwks(jwks_url, timeout_secs)
+        verified = card_signing.verify_partner_signatures(card_json, jwks, jwks_url, pinned=bool(pinned_jwks_url))
+    except SignatureRefused as e:
+        return _PartnerCheck(
+            CardSignatureCheck(status="unverified", jwks_url=jwks_url, reason=str(e)), None, None, pinned_jwks_url,
+        )
+    return _PartnerCheck(
+        CardSignatureCheck(status="verified", kid=verified.kid, algorithm=verified.alg, jwks_url=jwks_url),
+        verified, jwks_url, pinned_jwks_url,
+    )
+
+
+def _extract_discovered_capabilities(card_json: dict) -> Tuple[List[DiscoveredCapability], List[DiscoverySkip]]:
     """Parse skills/capabilities out of a fetched card body.
 
     Uses the shared dialect-aware extractor: A2A v0.3+ cards put
@@ -342,19 +439,31 @@ def _extract_discovered_capabilities(card_json: dict) -> List[DiscoveredCapabili
     `capabilities[]`. v1.0 cards keep `capabilities` but as the
     feature-flag *object* — never the dispatchable list.
 
-    Bad/missing entries are skipped silently — discovery is best-effort
-    preview, not validation. The caller's `validate_card_json` already
-    enforces the structural minimum.
+    An entry the preview cannot show is not dropped silently: it is
+    returned among the skips, with its position and the reason, so the
+    operator sees what the card holds that the gateway will not use.
     """
-    from app.services.a2a.card_signing import get_dispatchable_list
+    raw = card_json.get("skills")
+    if not isinstance(raw, list):
+        legacy = card_json.get("capabilities")
+        raw = legacy if isinstance(legacy, list) else []
 
     out: List[DiscoveredCapability] = []
-    for entry in get_dispatchable_list(card_json):
+    skipped: List[DiscoverySkip] = []
+    seen: set = set()
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            skipped.append(DiscoverySkip(index=index, reason=f"the entry is a {type(entry).__name__}, not an object"))
+            continue
         name = entry.get("name")
         if not isinstance(name, str) or not name.strip():
-            # Skill objects without a name aren't dispatchable; the UI
-            # has nothing useful to render either.
+            skipped.append(DiscoverySkip(index=index, reason="the entry has no name, so it cannot be called"))
             continue
+        if name.strip() in seen:
+            skipped.append(DiscoverySkip(
+                index=index, reason=f"a second entry named {name.strip()!r}; the first one is kept"))
+            continue
+        seen.add(name.strip())
         tags_raw = entry.get("tags")
         tags: List[str] = []
         if isinstance(tags_raw, list):
@@ -365,7 +474,7 @@ def _extract_discovered_capabilities(card_json: dict) -> List[DiscoveredCapabili
             description=entry.get("description") if isinstance(entry.get("description"), str) else None,
             tags=tags,
         ))
-    return out
+    return out, skipped
 
 
 # =============================================================================
@@ -480,7 +589,7 @@ async def _fetch_registry_catalog(
             return list(cached_payload), True  # type: ignore[arg-type]
 
     try:
-        async with httpx.AsyncClient(timeout=timeout_secs, follow_redirects=True) as client:
+        async with outbound_async_client(timeout=timeout_secs, follow_redirects=True) as client:
             resp = await client.get(_REGISTRY_URL)
     except httpx.TimeoutException:
         raise HTTPException(504, f"Timed out fetching A2A registry at {_REGISTRY_URL}")
@@ -654,34 +763,35 @@ def _card_to_detail(
     """Assemble the detail response including signature validity check.
 
     `signature_valid` semantics:
-      * None  — the card is not currently claiming trust (unsigned or
-                revoked). The UI should render "not verified" not
-                "INVALID". Treating body-edited-after-sign cards as
-                `null` rather than `False` matters because the stored
-                signature string is kept for audit ("X signed version
-                Y at time Z") but is no longer the trust claim.
-      * True  — signature verifies against the tenant's public key.
-      * False — signed card whose signature does not verify. This is
-                the "tampered / key-rotated / algorithm-mismatch"
-                red-flag state.
+      * None  — not a tenant-signed card (unsigned, partner-signed: its
+                signature was verified when it was imported or last
+                verified, or revoked).
+      * True  — the published document verifies with a key of the
+                tenant's JWK Set now.
+      * False — a tenant-signed card whose published document does not
+                verify: the red-flag state.
     """
     signature_valid: Optional[bool]
-    if (card.trust_tier == TRUST_TIER_TENANT_SIGNED
-            and card.signature and card.signature_algorithm):
+    if card.trust_tier == TRUST_TIER_TENANT_SIGNED:
         signature_valid = verify_card_signature(db, card)
     else:
         signature_valid = None
 
+    skill_of = {}
+    for skill in card_skills(card.card_json):
+        skill_of.setdefault(skill.get("name"), skill.get("id"))
     caps = [
         AgentCardCapabilityResponse(
             id=c.id,
             capability_name=c.capability_name,
+            skill_id=skill_of.get(c.capability_name),
             description=c.description,
             timeout_secs=c.timeout_secs,
             rate_limit_per_hour=c.rate_limit_per_hour,
             data_classification=c.data_classification,
             handler_type=c.handler_type,
             handler_ref=c.handler_ref,
+            risk_classes=c.risk_classes,
             enabled=c.enabled,
         )
         for c in card.capabilities
@@ -701,6 +811,32 @@ def _request_tenant(
     route's body is validated."""
     admin, admin_type = admin_and_type
     return _resolve_tenant_id(admin, admin_type, tenant_id)
+
+
+def _check_serving_agent(db: Session, tenant_id: str, agent_id: Optional[str]) -> Optional[str]:
+    """The agent identity a card names as its serving agent, refused 422
+    `serving_agent_invalid` (with the `reason`) unless it is an identity of
+    this tenant that is neither deleted nor revoked."""
+    from app.core.refusal import Refusal
+    from app.database.models.agent_identity import AGENT_STATUS_DELETED, AgentIdentity
+
+    if agent_id is None:
+        return None
+    agent = (
+        db.query(AgentIdentity)
+        .filter(AgentIdentity.id == agent_id, AgentIdentity.tenant_id == tenant_id)
+        .first()
+    )
+    if agent is None:
+        reason, message = "not_found", f"No agent identity {agent_id!r} in this tenant"
+    elif agent.status == AGENT_STATUS_DELETED or agent.deleted_at is not None:
+        reason, message = "deleted", f"The agent identity {agent_id!r} is deleted"
+    elif agent.revoked_at is not None:
+        reason, message = "revoked", f"The agent identity {agent_id!r} is revoked"
+    else:
+        return agent_id
+    raise Refusal(422, "serving_agent_invalid", f"{message}: a card's serving agent must be a live identity",
+                  reason=reason, serving_agent_id=agent_id)
 
 
 def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
@@ -742,35 +878,242 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
     # Declared BEFORE the /{card_id} GET so FastAPI's first-match
     # routing doesn't try to resolve 'tenant-key' as a card_id.
     # ────────────────────────────────────────────────────────────────────
+    def _keys_response(db: Session, tenant: str) -> TenantCardKeysResponse:
+        return TenantCardKeysResponse(
+            tenant_id=tenant,
+            jwks_path=f"/.well-known/a2a-jwks/{tenant}",
+            jwks=card_keys.jwk_set(db, tenant),
+            keys=[CardSigningKeyResponse(**k) for k in card_keys.describe(db, tenant)],
+            default_overlap_secs=card_keys.DEFAULT_OVERLAP_SECS,
+            max_overlap_secs=card_keys.MAX_OVERLAP_SECS,
+            activation_delay_min_secs=staged_keys.ACTIVATION_DELAY_MIN_SECS,
+            activation_delay_max_secs=staged_keys.ACTIVATION_DELAY_MAX_SECS,
+        )
+
+    def _ensure_tenant_key(db: Session, tenant: str) -> None:
+        if card_keys.ensure_key(db, tenant, actor="first key use") is not None:
+            db.commit()
+
+    def _tell_core(request: Request, tenant: str, resigned: Dict[str, List[str]]) -> None:
+        # The core caches cards and serves their signed documents; it reads
+        # no catalog entry.
+        for card_id in resigned.get("agent_cards", []):
+            block_on(invalidate_proxy_cache(request, "agent_card", tenant, card_id, "update"))
+
+    # ────────────────────────────────────────────────────────────────────
+    # Tenant card keys — rotation with an overlap.
+    # Declared BEFORE the /{card_id} GET so FastAPI's first-match
+    # routing doesn't try to resolve 'tenant-keys' as a card_id.
+    # ────────────────────────────────────────────────────────────────────
     @router.get(
-        "/tenant-key",
-        summary="Get the tenant's A2A Ed25519 public signing key",
+        "/tenant-keys",
+        response_model=TenantCardKeysResponse,
+        summary="The tenant's Agent Card signing keys and the JWK Set partners verify with",
     )
-    def get_tenant_public_key(
+    def get_tenant_keys(
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.A2A_TENANT_KEY_READ)),
-    ):
-        from app.api.v1.models.admin.agent_card import TenantA2APublicKeyResponse
-        from app.database.models.tenant_a2a_key import TenantA2AKey
-        from app.services.a2a.card_signing import get_or_create_tenant_key
-
+    ) -> TenantCardKeysResponse:
         admin, admin_type = admin_and_type
         resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
         _enforce_a2a_enabled(db, resolved_tenant)
+        # A tenant whose provisioning could not make its key gets it here.
+        _ensure_tenant_key(db, resolved_tenant)
+        return _keys_response(db, resolved_tenant)
 
-        # Lazy create — every read on this endpoint guarantees a
-        # keypair exists afterwards. Matters for tenants that existed
-        # before the A2A migration ran.
-        encryption_service = _encryption_service(logger)
-        get_or_create_tenant_key(db, resolved_tenant, encryption_service)
+    @router.post(
+        "/tenant-keys/rotate",
+        response_model=CardKeyRotateResponse,
+        summary="Stage the tenant's next card signing key, with an overlap for the current one",
+    )
+    def rotate_tenant_key(
+        body: CardKeyRotateRequest,
+        request: Request,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.A2A_TENANT_KEY_ROTATE)),
+    ) -> CardKeyRotateResponse:
+        admin, admin_type = admin_and_type
+        resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _enforce_a2a_enabled(db, resolved_tenant)
+        _ensure_tenant_key(db, resolved_tenant)
+        actor = getattr(admin, "username", None) or getattr(admin, "id", "unknown")
+        try:
+            staged = card_keys.stage(db, resolved_tenant, actor, body.activation_delay_secs, body.overlap_secs)
+            # The new key's signature joins every signed card now: a
+            # partner holds the key before it signs first.
+            resigned = card_keys.resign(db, resolved_tenant)
+        except staged_keys.Refused as e:
+            db.rollback()
+            raise HTTPException(409, str(e))
+        except card_keys.SigningUnavailable as e:
+            db.rollback()
+            raise HTTPException(503, str(e))
+        # The staged key is a new key: no state before, its own after.
+        admin_audit.record(
+            request, db, admin, admin_type,
+            action="a2a.card_key.rotate",
+            resource_type="a2a_card_signing_key",
+            resource_id=staged.kid,
+            tenant_id=resolved_tenant,
+            before=None,
+            after={
+                "id": staged.kid,
+                "tenant_id": resolved_tenant,
+                "kid": staged.kid,
+                "status": "staged",
+                "activate_at": staged.activate_at.isoformat(),
+            },
+            details={
+                "staged_kid": staged.kid,
+                "activate_at": staged.activate_at.isoformat(),
+                "previous_kid": staged.previous_kid,
+                "previous_retire_after": staged_keys.isoformat(staged.previous_retire_after),
+                "resigned_cards": len(resigned["agent_cards"]),
+                "resigned_catalog_entries": len(resigned["catalog_entries"]),
+            },
+        )
         db.commit()
+        card_keys.committed(
+            resolved_tenant, actor, staged=[(staged.kid, staged.activate_at)],
+            activated=[staged.activated] if staged.activated else [],
+        )
+        _tell_core(request, resolved_tenant, resigned)
+        return CardKeyRotateResponse(
+            staged_kid=staged.kid,
+            activate_at=staged.activate_at.isoformat(),
+            previous_kid=staged.previous_kid,
+            previous_retire_after=staged_keys.isoformat(staged.previous_retire_after),
+            resigned_cards=len(resigned["agent_cards"]),
+            resigned_catalog_entries=len(resigned["catalog_entries"]),
+        )
 
-        row = db.query(TenantA2AKey).filter(
-            TenantA2AKey.tenant_id == resolved_tenant
-        ).first()
-        return TenantA2APublicKeyResponse(**row.to_public_dict())
+    @router.post(
+        "/tenant-keys/{kid}/retire",
+        response_model=CardKeyRetireResponse,
+        summary="End one of the tenant's card signing keys now (it leaves the JWK Set)",
+    )
+    def retire_tenant_key(
+        kid: str,
+        request: Request,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.A2A_TENANT_KEY_ROTATE)),
+    ) -> CardKeyRetireResponse:
+        admin, admin_type = admin_and_type
+        resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _enforce_a2a_enabled(db, resolved_tenant)
+        actor = getattr(admin, "username", None) or getattr(admin, "id", "unknown")
+        try:
+            key = card_keys.retire(db, resolved_tenant, kid)
+            was = key.status
+            resigned = card_keys.resign(db, resolved_tenant)
+        except staged_keys.UnknownKey as e:
+            db.rollback()
+            raise HTTPException(404, str(e))
+        except staged_keys.Refused as e:
+            db.rollback()
+            raise HTTPException(409, str(e))
+        except card_keys.SigningUnavailable as e:
+            db.rollback()
+            raise HTTPException(503, str(e))
+        admin_audit.record(
+            request, db, admin, admin_type,
+            action="a2a.card_key.retire",
+            resource_type="a2a_card_signing_key",
+            resource_id=kid,
+            tenant_id=resolved_tenant,
+            before={"id": kid, "tenant_id": resolved_tenant, "kid": kid, "status": was},
+            after={"id": kid, "tenant_id": resolved_tenant, "kid": kid, "status": staged_keys.STATUS_RETIRED},
+            details={
+                "kid": kid,
+                "resigned_cards": len(resigned["agent_cards"]),
+                "resigned_catalog_entries": len(resigned["catalog_entries"]),
+            },
+        )
+        db.commit()
+        card_keys.committed(resolved_tenant, actor, retired=[(kid, was)])
+        _tell_core(request, resolved_tenant, resigned)
+        return CardKeyRetireResponse(
+            kid=kid, status=staged_keys.STATUS_RETIRED,
+            resigned_cards=len(resigned["agent_cards"]),
+            resigned_catalog_entries=len(resigned["catalog_entries"]),
+        )
+
+    # ────────────────────────────────────────────────────────────────────
+    # Tenant card trust settings
+    # ────────────────────────────────────────────────────────────────────
+    def _settings_response(tenant: str, row: Optional[TenantA2ASettings]) -> TenantA2ASettingsResponse:
+        return TenantA2ASettingsResponse(
+            tenant_id=tenant,
+            require_signed_cards=bool(row.require_signed_cards) if row else False,
+            updated_at=staged_keys.isoformat(row.updated_at) if row else None,
+            updated_by=row.updated_by if row else None,
+        )
+
+    @router.get(
+        "/settings",
+        response_model=TenantA2ASettingsResponse,
+        summary="The tenant's Agent Card trust settings",
+    )
+    def get_a2a_settings(
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.A2A_CARD_READ)),
+    ) -> TenantA2ASettingsResponse:
+        admin, admin_type = admin_and_type
+        resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _enforce_a2a_enabled(db, resolved_tenant)
+        return _settings_response(resolved_tenant, db.get(TenantA2ASettings, resolved_tenant))
+
+    @router.put(
+        "/settings",
+        response_model=TenantA2ASettingsResponse,
+        summary="Change the tenant's Agent Card trust settings",
+    )
+    def put_a2a_settings(
+        body: TenantA2ASettingsUpdateRequest,
+        request: Request,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.A2A_SETTINGS_UPDATE)),
+    ) -> TenantA2ASettingsResponse:
+        admin, admin_type = admin_and_type
+        resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _enforce_a2a_enabled(db, resolved_tenant)
+        row = db.get(TenantA2ASettings, resolved_tenant)
+        before = bool(row.require_signed_cards) if row else False
+        if row is None:
+            row = TenantA2ASettings(tenant_id=resolved_tenant)
+            db.add(row)
+        row.require_signed_cards = body.require_signed_cards
+        row.updated_by = getattr(admin, "username", None) or getattr(admin, "id", None)
+        row.updated_at = datetime.now(timezone.utc)
+        admin_audit.record(
+            request, db, admin, admin_type,
+            action="a2a.settings.update",
+            resource_type="tenant_a2a_settings",
+            resource_id=resolved_tenant,
+            tenant_id=resolved_tenant,
+            before={"id": resolved_tenant, "tenant_id": resolved_tenant, "require_signed_cards": before},
+            after={
+                "id": resolved_tenant, "tenant_id": resolved_tenant,
+                "require_signed_cards": bool(row.require_signed_cards),
+            },
+        )
+        db.commit()
+        db.refresh(row)
+        # Every card of the tenant follows the rule (unless its own says
+        # otherwise): each one's cached entry in the gateway is dropped.
+        card_ids = [r[0] for r in db.query(AgentCard.id).filter(AgentCard.tenant_id == resolved_tenant).all()]
+        _tell_core(request, resolved_tenant, {"agent_cards": card_ids})
+        return _settings_response(resolved_tenant, row)
 
     # ────────────────────────────────────────────────────────────────────
     # Catalog (a2aregistry.org)
@@ -837,6 +1180,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
     )
     def create_card(
         body: AgentCardCreateRequest,
+        request: Request,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -849,20 +1193,24 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
 
         # Tenant quota — Max Agent Cards.
         TenantService.check_quota(db, resolved_tenant, TenantResourceTypes.AGENT_CARDS)
+        if body.trusted_fact_source:
+            fact_source_trust.require_trust_permission(admin, Permission.A2A_CARD_UPDATE)
 
         try:
             validate_card_json(body.card_json)
         except InvalidCardError as e:
-            raise HTTPException(400, str(e))
+            raise _invalid_card(e)
 
-        # The extended card (if supplied) is itself a full AgentCard the proxy
-        # round-trips through its typed model — validate it up front so we never
-        # persist a body that GetExtendedAgentCard would reject at read time.
+        # The extended card (if supplied) is served as stored, through the
+        # proxy's typed model: it is itself exactly an A2A v1.0 AgentCard.
         if body.extended_card_json is not None:
             try:
-                validate_card_json(body.extended_card_json)
+                validate_extended_card_json(body.extended_card_json)
             except InvalidCardError as e:
-                raise HTTPException(400, f"extended_card_json: {e}")
+                raise _invalid_card(e, "extended_card_json: ")
+
+        # The gateway's settings of the card's skills, keyed by skill id.
+        new_settings = skill_settings_service.checked(db, resolved_tenant, _skill_ids(body.card_json), body.skill_settings)
 
         # Uniqueness — name must be unique per tenant. Rely on the
         # UNIQUE constraint to be the source of truth, but pre-check
@@ -896,15 +1244,35 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             icon_url=body_icon,
             card_json=body.card_json,
             extended_card_json=body.extended_card_json,
+            skill_settings=new_settings,
+            region=body.region,
             trust_tier=TRUST_TIER_UNSIGNED,
             enabled=body.enabled,
+            trusted_fact_source=bool(body.trusted_fact_source),
+            # The operator's price per task (normalised by the request
+            # model); never part of the card the agent publishes or signs.
+            task_pricing=currency_rates.normalise_table(
+                db, resolved_tenant, currency_rates.KIND_AGENT_CARD, body.task_pricing,
+            ),
+            # The keys the agent signs its outcome basis with (validated by
+            # the request model); never part of the card it publishes.
+            outcome_signing_jwks=body.outcome_signing_jwks,
+            serving_agent_id=_check_serving_agent(db, resolved_tenant, body.serving_agent_id),
+            require_signed_cards=body.require_signed_cards,
             created_by=getattr(admin, "username", None) or getattr(admin, "id", None),
         )
         db.add(card)
         db.flush()
         sync_capabilities(db, card)
+        if card.trusted_fact_source:
+            fact_source_trust.record_change(
+                request, db, admin, admin_type, source_kind=fact_source_trust.SOURCE_A2A, source_id=card.id,
+                before=False, after=True, tenant_id=resolved_tenant,
+            )
         db.commit()
         db.refresh(card)
+        if card.trusted_fact_source:
+            block_on(fact_source_trust.publish(request, resolved_tenant))
 
         logger.info(
             "A2A agent card created",
@@ -915,15 +1283,24 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
                 "capability_count": len(card.capabilities),
             },
         )
-        audit.log(
+        admin_audit.record(
+            request, db, admin, admin_type,
             action="a2a.card.create",
-            db=db,
-            admin=admin,
             resource_type="agent_card",
             resource_id=card.id,
             tenant_id=resolved_tenant,
-            details={"name": card.name, "trust_tier": card.trust_tier},
+            after=card,
+            details={
+                "name": card.name, "trust_tier": card.trust_tier, "task_pricing": card.task_pricing,
+                "outcome_signing_jwks": card.outcome_signing_jwks,
+                "serving_agent_id": card.serving_agent_id,
+                "skill_settings": card.skill_settings, "region": card.region,
+            },
         )
+        # The gateway reads a card, its serving identity included, from its
+        # card cache and its groups' view: a replica that looked the card up
+        # before it existed reads it again.
+        block_on(invalidate_proxy_cache(request, "agent_card", resolved_tenant, card.id, "create"))
         return _card_to_detail(db, card)
 
     # ────────────────────────────────────────────────────────────────────
@@ -952,7 +1329,29 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         if card.trust_tier == TRUST_TIER_REVOKED:
             raise HTTPException(409, "Cannot update a revoked card — create a new one")
 
+        before_state = admin_audit.snapshot(card)
         changed_body = False
+        changes: Dict[str, Any] = {}
+        # The price per task: explicit null removes it. It is the
+        # operator's term, not part of the card body, so it never touches
+        # the signature.
+        if "task_pricing" in body.model_fields_set:
+            # Converted to US dollars at the tenant's rate in effect (or
+            # refused with 422) before it is compared.
+            new_pricing = currency_rates.normalise_table(
+                db, resolved_tenant, currency_rates.KIND_AGENT_CARD, body.task_pricing,
+            )
+            if new_pricing != card.task_pricing:
+                changes["task_pricing"] = {"old": card.task_pricing, "new": new_pricing}
+                card.task_pricing = new_pricing
+        # The outcome-signing keys: explicit null removes them. Public keys,
+        # recorded in the audit entry whole.
+        if (
+            "outcome_signing_jwks" in body.model_fields_set
+            and body.outcome_signing_jwks != card.outcome_signing_jwks
+        ):
+            changes["outcome_signing_jwks"] = {"old": card.outcome_signing_jwks, "new": body.outcome_signing_jwks}
+            card.outcome_signing_jwks = body.outcome_signing_jwks
         if body.name is not None:
             card.name = body.name
         if body.version is not None:
@@ -963,6 +1362,22 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             card.icon_url = body.icon_url.strip()[:2048] or None
         if body.enabled is not None:
             card.enabled = body.enabled
+        trust_change = None
+        if body.trusted_fact_source is not None and bool(body.trusted_fact_source) != bool(card.trusted_fact_source):
+            fact_source_trust.require_trust_permission(admin, Permission.A2A_CARD_UPDATE)
+            trust_change = (bool(card.trusted_fact_source), bool(body.trusted_fact_source))
+            card.trusted_fact_source = trust_change[1]
+            fact_source_trust.record_change(
+                request, db, admin, admin_type, source_kind=fact_source_trust.SOURCE_A2A, source_id=card.id,
+                before=trust_change[0], after=trust_change[1], tenant_id=resolved_tenant,
+            )
+        serving_before = card.serving_agent_id
+        if "serving_agent_id" in body.model_fields_set:
+            card.serving_agent_id = _check_serving_agent(db, resolved_tenant, body.serving_agent_id)
+        if body.clear_require_signed_cards:
+            card.require_signed_cards = None
+        elif body.require_signed_cards is not None:
+            card.require_signed_cards = body.require_signed_cards
         # The gateway refuses every call of a card whose policy document
         # it cannot read: such a document is not saved.
         if body.tenant_limits is not None:
@@ -981,17 +1396,19 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             card.tenant_governance = body.tenant_governance
         if body.extended_card_json is not None:
             try:
-                validate_card_json(body.extended_card_json)
+                validate_extended_card_json(body.extended_card_json)
             except InvalidCardError as e:
-                raise HTTPException(400, f"extended_card_json: {e}")
+                raise _invalid_card(e, "extended_card_json: ")
             card.extended_card_json = body.extended_card_json
         if body.card_json is not None:
             try:
                 validate_card_json(body.card_json)
             except InvalidCardError as e:
-                raise HTTPException(400, str(e))
+                raise _invalid_card(e)
+            # A save that sends the body unchanged (the console sends it on
+            # every save) is no edit of it: a signature stands.
+            changed_body = body.card_json != card.card_json
             card.card_json = body.card_json
-            changed_body = True
             # Re-derive icon from the new body unless the same PATCH
             # also pinned an explicit override.
             if body.icon_url is None:
@@ -1000,6 +1417,12 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
                     card.icon_url = raw_icon.strip()[:2048]
                 else:
                     card.icon_url = None
+
+        # The card's region: the gateway's setting, not the card's body, so
+        # a signature stands.
+        if "region" in body.model_fields_set and body.region != card.region:
+            changes["region"] = {"old": card.region, "new": body.region}
+            card.region = body.region
 
         # `card_json` is the source of truth and the columns are
         # denormalised from it, so a version set through the Audit Info
@@ -1015,33 +1438,53 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             card.card_json = synced
             changed_body = True
 
-        # Any body change invalidates an existing signature. We keep
-        # the historical signature + signed_by / signed_at on the row
-        # for audit so we can see "X signed version Y at time Z, then
-        # A edited the body" — trust_tier flipping back to unsigned is
-        # what tells the policy engine to stop honouring the old sig.
-        if changed_body and card.signature is not None:
-            card.trust_tier = TRUST_TIER_UNSIGNED
+        # Any body change removes the signature: the signed document no
+        # longer is the card. `signed_by` / `signed_at` stay for audit ("X
+        # signed at Z, then A edited it"); the card is published unsigned
+        # until it is signed again. The capability rows follow the body.
+        if changed_body:
+            card_signing.unsign(card)
+
+        # The gateway's settings of the card's skills: not the card's body,
+        # so a signature stands. Replaced whole when sent (null removes
+        # them), judged against the body as it is now; the settings of a
+        # skill the body no longer has go with the skill.
+        skill_ids = _skill_ids(card.card_json)
+        if "skill_settings" in body.model_fields_set:
+            new_settings = skill_settings_service.checked(db, resolved_tenant, skill_ids, body.skill_settings)
+        else:
+            new_settings = skill_settings_service.kept_for(card.skill_settings, skill_ids)
+        changed_settings = new_settings != card.skill_settings
+        if changed_settings:
+            changes["skill_settings"] = {"old": card.skill_settings, "new": new_settings}
+            card.skill_settings = new_settings
+        if changed_body or changed_settings:
             sync_capabilities(db, card)
 
         db.commit()
         db.refresh(card)
 
-        audit.log(
+        admin_audit.record(
+            request, db, admin, admin_type,
             action="a2a.card.update",
-            db=db,
-            admin=admin,
             resource_type="agent_card",
             resource_id=card.id,
             tenant_id=resolved_tenant,
+            before=before_state,
+            after=card,
             details={
                 "body_changed": changed_body,
                 "trust_tier_after": card.trust_tier,
+                **({"changes": changes} if changes else {}),
+                **({"serving_agent_id": {"before": serving_before, "after": card.serving_agent_id}}
+                   if card.serving_agent_id != serving_before else {}),
             },
         )
         # Evict the gateway's AgentCardCache so limits/trust changes
         # take effect now, not at TTL expiry.
         block_on(invalidate_proxy_cache(request, "agent_card", resolved_tenant, card.id, "update"))
+        if trust_change is not None:
+            block_on(fact_source_trust.publish(request, resolved_tenant))
         return _card_to_detail(db, card)
 
     # ────────────────────────────────────────────────────────────────────
@@ -1087,7 +1530,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
     @router.post(
         "/{card_id}/sign",
         response_model=AgentCardDetailResponse,
-        summary="Sign an A2A agent card with the tenant's Ed25519 key",
+        summary="Sign an A2A agent card with the tenant's card signing keys",
     )
     def sign_card_endpoint(
         card_id: str,
@@ -1104,14 +1547,14 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         _enforce_a2a_enabled(db, resolved_tenant)
         card = _get_card_or_404(db, card_id, resolved_tenant)
 
-        encryption_service = _encryption_service(logger)
         signer_id = getattr(admin, "username", None) or getattr(admin, "id", "unknown")
+        _ensure_tenant_key(db, resolved_tenant)
         try:
-            service_sign_card(
-                db, card,
-                signed_by=signer_id,
-                encryption_service=encryption_service,
-            )
+            service_sign_card(db, card, signed_by=signer_id)
+        except InvalidCardError as e:
+            raise _invalid_card(e)
+        except card_keys.SigningUnavailable as e:
+            raise HTTPException(503, str(e))
         except A2ASigningError as e:
             raise HTTPException(409, str(e))
 
@@ -1125,8 +1568,57 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             resource_type="agent_card",
             resource_id=card.id,
             tenant_id=resolved_tenant,
-            details={"signed_by": signer_id, "trust_tier": card.trust_tier},
+            details={"signed_by": signer_id, "trust_tier": card.trust_tier, "kid": card.signature_kid},
         )
+        block_on(invalidate_proxy_cache(request, "agent_card", resolved_tenant, card.id, "update"))
+        return _card_to_detail(db, card)
+
+    # ────────────────────────────────────────────────────────────────────
+    # Verify a partner card again: a partner rotates its keys too.
+    # ────────────────────────────────────────────────────────────────────
+    @router.post(
+        "/{card_id}/verify-partner",
+        response_model=AgentCardDetailResponse,
+        summary="Read a partner card's key set again and verify its signatures",
+    )
+    def verify_partner_card(
+        card_id: str,
+        request: Request,
+        timeout: float = Query(10.0, ge=1.0, le=60.0, allow_inf_nan=False),
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.A2A_CARD_UPDATE)),
+    ) -> AgentCardDetailResponse:
+        admin, admin_type = admin_and_type
+        resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
+        _enforce_a2a_enabled(db, resolved_tenant)
+        card = _get_card_or_404(db, card_id, resolved_tenant)
+        if card.trust_tier in (TRUST_TIER_REVOKED, TRUST_TIER_TENANT_SIGNED):
+            raise HTTPException(409, "Only a partner card is verified with the partner's keys")
+        # The signatures are verified over the card the gateway serves as
+        # received, and only there: a card served in its A2A v1.0 form (an
+        # edited one, even saved back to its first body; one created by
+        # hand; one imported unsigned) is not what a partner signed.
+        received = card_signing.received_document(card)
+        if received is None:
+            raise HTTPException(409, card_signing.NOTHING_TO_VERIFY)
+        before = card.trust_tier
+        check = block_on(_check_partner_signatures(
+            received, card.source_url or "", card.partner_jwks_url, timeout))
+        card_signing.apply_partner_result(card, check.verified, check.jwks_url, check.pinned_jwks_url)
+        admin_audit.record(
+            request, db, admin, admin_type,
+            action="a2a.card.verify_partner",
+            resource_type="agent_card",
+            resource_id=card.id,
+            tenant_id=resolved_tenant,
+            before={"id": card.id, "tenant_id": resolved_tenant, "trust_tier": before},
+            after={"id": card.id, "tenant_id": resolved_tenant, "trust_tier": card.trust_tier},
+            details=check.report.model_dump(),
+        )
+        db.commit()
+        db.refresh(card)
         block_on(invalidate_proxy_cache(request, "agent_card", resolved_tenant, card.id, "update"))
         return _card_to_detail(db, card)
 
@@ -1195,6 +1687,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         timeout: float = Query(
             5.0, ge=1.0, le=30.0,
             description="Per-card probe timeout in seconds",
+            allow_inf_nan=False,
         ),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -1234,6 +1727,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         timeout: float = Query(
             5.0, ge=1.0, le=30.0,
             description="Per-card probe timeout in seconds",
+            allow_inf_nan=False,
         ),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -1333,16 +1827,13 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
         _enforce_a2a_enabled(db, resolved_tenant)
 
-        card_json, resolved_url = block_on(_fetch_well_known_card(
+        card_json, resolved_url, raw = block_on(_fetch_well_known_card(
             body.source_url, body.timeout_secs
         ))
         # validate so the operator gets the same 400 they'd get on
         # final create — preview lying about validity would be worse
         # than failing fast.
-        try:
-            validate_card_json(card_json)
-        except InvalidCardError as e:
-            raise HTTPException(400, str(e))
+        _admitted(card_json, raw)
 
         # Provider name lives at card_json.provider.organization in
         # v0.3 / v1.0; tolerate either shape and a few alternates we've
@@ -1356,7 +1847,9 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
                 or None
             )
 
-        capabilities = _extract_discovered_capabilities(card_json)
+        capabilities, skipped = _extract_discovered_capabilities(card_json)
+        check = block_on(_check_partner_signatures(card_json, resolved_url, body.partner_jwks_url,
+                                                   body.timeout_secs))
 
         # Surface name conflict so the UI can pre-populate a
         # name_override field — saves a round-trip 409 on Create.
@@ -1386,6 +1879,8 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
             provider_name=provider_name,
             capabilities=capabilities,
             capability_count=len(capabilities),
+            skipped=skipped,
+            signature=check.report,
             card_json=card_json,
             name_conflict=name_conflict,
         )
@@ -1411,18 +1906,24 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
         resolved_tenant = _resolve_tenant_id(admin, admin_type, tenant_id)
         _enforce_a2a_enabled(db, resolved_tenant)
 
-        card_json, resolved_url = block_on(_fetch_well_known_card(
+        card_json, resolved_url, raw = block_on(_fetch_well_known_card(
             body.source_url, body.timeout_secs
         ))
+        received = _admitted(card_json, raw)
+        check = block_on(_check_partner_signatures(card_json, resolved_url, body.partner_jwks_url,
+                                                   body.timeout_secs))
         card = _persist_imported_card(
             db,
             tenant_id=resolved_tenant,
             admin=admin,
             card_json=card_json,
             resolved_url=resolved_url,
+            received=received,
             name_override=body.name_override,
             description_override=body.description_override,
             enabled=body.enabled,
+            signature_check=check,
+            require_signed_cards=body.require_signed_cards,
         )
         db.commit()
         db.refresh(card)
@@ -1438,6 +1939,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
                 "source_url": body.source_url,
                 "resolved_url": resolved_url,
                 "name": card.name,
+                "signature": check.report.model_dump(),
             },
         )
         return _card_to_detail(db, card)
@@ -1474,18 +1976,23 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
 
         for item in body.imports:
             try:
-                card_json, resolved_url = block_on(_fetch_well_known_card(
+                card_json, resolved_url, raw = block_on(_fetch_well_known_card(
                     item.source_url, body.timeout_secs
                 ))
+                received = _admitted(card_json, raw)
+                check = block_on(_check_partner_signatures(card_json, resolved_url, item.partner_jwks_url,
+                                                           body.timeout_secs))
                 card = _persist_imported_card(
                     db,
                     tenant_id=resolved_tenant,
                     admin=admin,
                     card_json=card_json,
                     resolved_url=resolved_url,
+                    received=received,
                     name_override=item.name_override,
                     description_override=None,
                     enabled=item.enabled,
+                    signature_check=check,
                 )
                 db.commit()
                 db.refresh(card)
@@ -1501,6 +2008,7 @@ def create_agent_cards_router(logger: BrutorLogger) -> APIRouter:
                         "resolved_url": resolved_url,
                         "name": card.name,
                         "bulk": True,
+                        "signature": check.report.model_dump(),
                     },
                 )
                 results.append(BulkImportResult(

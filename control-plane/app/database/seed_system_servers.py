@@ -30,6 +30,7 @@ from app.database.models.server_config import ServerConfig
 from app.constants.system_server import (
     AgentSkillServer,
     SearchServer,
+    system_server_id,
     system_server_wire_identity,
 )
 from app.database.seed_icons import ICON_AGENT_SKILLS, ICON_SEARCH
@@ -87,7 +88,7 @@ def _seed_agent_skill_server(
     # 1. MCPServer
     # ------------------------------------------------------------------
     # Tenant-scoped stable IDs to avoid cross-tenant collisions
-    server_id = f"{AgentSkillServer.SERVER_ID}-{tenant_id}"
+    server_id = system_server_id(AgentSkillServer, tenant_id)
     config_id = f"{AgentSkillServer.CONFIG_ID}-{tenant_id}"
 
     existing_server = db.query(MCPServer).filter(
@@ -244,7 +245,7 @@ def _seed_search_server(
     The tools are defined statically in the Rust search_server module.
     """
     # Tenant-scoped stable IDs to avoid cross-tenant collisions
-    server_id = f"{SearchServer.SERVER_ID}-{tenant_id}"
+    server_id = system_server_id(SearchServer, tenant_id)
     config_id = f"{SearchServer.CONFIG_ID}-{tenant_id}"
 
     # 1. MCPServer
@@ -281,16 +282,7 @@ def _seed_search_server(
             # portal until step 2.
             enabled=False,
             capabilities={
-                "tools": [
-                    {"name": SearchServer.TOOL_WEB, "description": "Search the web",
-                     "annotations": SearchServer.ANNOTATIONS},
-                    {"name": SearchServer.TOOL_NEWS, "description": "Search news articles",
-                     "annotations": SearchServer.ANNOTATIONS},
-                    {"name": SearchServer.TOOL_EXTRACT, "description": "Extract content from URL",
-                     "annotations": SearchServer.ANNOTATIONS},
-                    {"name": SearchServer.TOOL_IMAGES, "description": "Search for images",
-                     "annotations": SearchServer.ANNOTATIONS},
-                ],
+                "tools": list(SearchServer.TOOLS),
                 "resources": [],
                 "resource_templates": [],
                 "prompts": [],

@@ -52,6 +52,7 @@ from app.database import get_db
 from app.database.models.ai_system_dependency import AISystemDependency
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.resource_mixins import actor_name
+from app.services import admin_audit
 from app.services.ai_system_composition import (
     DEFAULT_COMPOSITION_WINDOW_HOURS,
     CompositionIndex,
@@ -122,8 +123,13 @@ def _validated(db: Session, tenant_id: str, ai_system_id: str, fields: Dict[str,
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def _commit_or_409(db: Session) -> None:
+def _commit_or_409(db: Session, audit=None) -> None:
+    """Commit; 409 for an equivalent dependency. `audit` (the change's
+    audit record) runs inside, so that the flush it makes is answered the
+    same way."""
     try:
+        if audit is not None:
+            audit()
         db.commit()
     except IntegrityError as exc:
         # The unique constraints are the backstop for a concurrent declare
@@ -258,7 +264,9 @@ def create_ai_system_composition_router(logger: BrutorLogger) -> APIRouter:
             **{k: fields[k] for k in _EDGE_FIELDS},
         )
         db.add(edge)
-        _commit_or_409(db)
+        _commit_or_409(db, lambda: admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_dependency_create",
+            resource_type="ai_system_dependency", after=edge))
         db.refresh(edge)
         # The core derives the tenant's card → service map from declared
         # edges (accepted-caller enforcement): tell the proxies.
@@ -298,6 +306,7 @@ def create_ai_system_composition_router(logger: BrutorLogger) -> APIRouter:
         _system_or_http(db, resolved, ai_system_id)
         edge = _edge_or_404(db, resolved, ai_system_id, edge_id)
 
+        before = admin_audit.snapshot(edge)
         merged = {k: getattr(edge, k) for k in _EDGE_FIELDS}
         merged.update(payload.model_dump(exclude_unset=True))
         fields = _validated(db, resolved, ai_system_id, merged, edge_id=edge.id)
@@ -319,7 +328,9 @@ def create_ai_system_composition_router(logger: BrutorLogger) -> APIRouter:
             # matches the edge.
             edge.separability_record_id = None
             edge.separability_sealed_at = None
-        _commit_or_409(db)
+        _commit_or_409(db, (lambda: admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_dependency_update",
+            resource_type="ai_system_dependency", before=before, after=edge)) if changed else None)
         db.refresh(edge)
         if changed:
             # The core derives the tenant's card → service map from declared
@@ -351,6 +362,8 @@ def create_ai_system_composition_router(logger: BrutorLogger) -> APIRouter:
         _system_or_http(db, resolved, ai_system_id)
         edge = _edge_or_404(db, resolved, ai_system_id, edge_id)
         db.delete(edge)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_dependency_delete",
+                           resource_type="ai_system_dependency", before=admin_audit.snapshot(edge))
         db.commit()
         # The core derives the tenant's card → service map from declared
         # edges (accepted-caller enforcement): tell the proxies.

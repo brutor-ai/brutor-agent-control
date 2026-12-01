@@ -45,7 +45,10 @@ const autoStub = (overrides: Record<string, unknown>): Record<string, unknown> =
         has: () => true,
     });
 
-const stubClient = autoStub({});
+// The fleet answers as the route does (an empty one unless a test says
+// otherwise): it is read page by page, and a null is no fleet.
+const fetchAISystems = vi.fn();
+const stubClient = autoStub({ fetchAISystems });
 
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () =>
@@ -69,6 +72,7 @@ vi.mock('../../common/ConfirmationDialog', () => ({
 }));
 
 import MissionControl from '../MissionControl';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -102,6 +106,7 @@ describe('MissionControl loadAllData', () => {
         fetchPerformanceMetrics.mockResolvedValue(performance());
         fetchDashboardMetrics.mockResolvedValue(dashboard());
         fetchAllUsageAlerts.mockResolvedValue({ alerts: [] });
+        fetchAISystems.mockImplementation(pagedFleet(0));
     });
 
     afterEach(() => {
@@ -109,10 +114,62 @@ describe('MissionControl loadAllData', () => {
         vi.restoreAllMocks();
     });
 
+    it('keeps a scope to an AI System past the first page of the fleet', async () => {
+        // The scope is dropped when the fleet does not know the system; the
+        // fleet is every system, not the first page.
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        localStorage.setItem('mission-control-group-filter', 'sys-649');
+        render(<MissionControl />);
+        await waitFor(() =>
+            expect(fetchAISystems).toHaveBeenCalledWith(expect.objectContaining({ include_health: true, offset: 500 })),
+        );
+        await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+        expect(localStorage.getItem('mission-control-group-filter')).toBe('sys-649');
+    });
+
     it('maps a healthy fan-out onto the dashboard', async () => {
         render(<MissionControl />);
         expect(await screen.findByText('srv-alpha')).toBeInTheDocument();
         expect(screen.queryByText('No MCP server activity')).not.toBeInTheDocument();
+    });
+
+    // The server's shape (proxy_metrics_service.get_performance_metrics): each
+    // ranking holds at most its top 8 rows, and `<ranking>_total` counts every
+    // row it ranked. The caption reads the total, never the length of the list.
+    const rows = (n: number, key: string, name: string) =>
+        Array.from({ length: n }, (_, i) => ({ [key]: `${key}${i}`, [name]: `${name}${i}`, request_count: 100 - i }));
+
+    it('says it is a top 8 with the total the server counted', async () => {
+        fetchPerformanceMetrics.mockResolvedValue({
+            performance_metrics: {
+                top_mcp_servers: rows(8, 'server_id', 'server_name'),
+                top_mcp_servers_total: 12,
+                top_llm_models: rows(8, 'model_id', 'model_name').map((m) => ({ ...m, name: 'n' })),
+                top_llm_models_total: 10,
+                top_a2a_agents: rows(8, 'card_id', 'card_name'),
+                top_a2a_agents_total: 9,
+            },
+        });
+        render(<MissionControl />);
+        expect(await screen.findByText('Top 8 of 12 servers')).toBeInTheDocument();
+        expect(screen.getByText('Top 8 of 10 models')).toBeInTheDocument();
+        expect(screen.getByText('Top 8 of 9 agent cards')).toBeInTheDocument();
+    });
+
+    it('shows no caption when the server ranked eight rows or fewer', async () => {
+        fetchPerformanceMetrics.mockResolvedValue({
+            performance_metrics: {
+                top_mcp_servers: rows(8, 'server_id', 'server_name'),
+                top_mcp_servers_total: 8,
+                top_llm_models: rows(3, 'model_id', 'model_name').map((m) => ({ ...m, name: 'n' })),
+                top_llm_models_total: 3,
+                top_a2a_agents: rows(1, 'card_id', 'card_name'),
+                top_a2a_agents_total: 1,
+            },
+        });
+        render(<MissionControl />);
+        expect(await screen.findByText('server_name0')).toBeInTheDocument();
+        expect(screen.queryByText(/^Top 8 of/)).not.toBeInTheDocument();
     });
 
     it('keeps the members that succeeded when others in the batch reject', async () => {

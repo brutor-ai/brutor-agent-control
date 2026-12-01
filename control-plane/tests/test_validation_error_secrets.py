@@ -9,7 +9,8 @@ too-short password came back with the password; a sign-in with the user name
 missing came back with the whole body, a VALID password included; a body sent
 as text came back as one string. `app/core/validation_errors.py` is the one
 mechanism that answers a validation failure now, for every route of both
-editions.
+editions; it withholds every submitted value, a secret or not
+(`tests/test_validation_error_values.py`).
 
 The guard: every operation of the OpenAPI document of the edition under test
 (the Community document in a Community run, the Enterprise document, a strict
@@ -30,19 +31,20 @@ import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from app.core import validation_errors
-from app.core.validation_errors import REDACTED, is_secret_name, sanitize_errors
+from app.core.validation_errors import REDACTED, sanitize_errors
 from tests.admin_endpoint_harness import build_admin_harness
 from tests.app_factory import COMMUNITY, edition_under_test
 
-# The test's own idea of a secret-bearing name: deliberately not the
-# product's (`is_secret_name`), so that a word dropped from the product's
-# list is noticed here.
+# Which fields this walk fills with a marker. The product withholds every
+# submitted value (`tests/test_validation_error_values.py` walks them all);
+# this walk holds the sharper rule for secrets: never in the answer, never in
+# a log.
 SECRET_NAME = re.compile(r"pass|secret|token|key(?!word)|credential|(^|_)codes?($|_)|authorization|cookie", re.I)
 
 SHORT = "Zq~7x"            # shorter than any minimum length of a secret
@@ -137,7 +139,16 @@ def _operations() -> List[Tuple[str, str, List[Tuple], List[dict]]]:
 
 
 OPERATIONS = _operations()
-WITH_BODY = [(m, p, paths) for m, p, paths, _ in OPERATIONS if paths]
+#: Protocol endpoints that read their body themselves and refuse it in their
+#: protocol's own body (RFC 7591's 400 `invalid_client_metadata`), never with
+#: FastAPI's 422: what that refusal may say is held in
+#: `tests/test_dcr_endpoint.py` (it never carries a submitted value of a
+#: field but a redirect URI).
+#: The partner findings routes read their body themselves too, after
+#: authenticating the partner, and refuse a member with its own coded 422
+#: that never repeats a submitted value (`tests/test_integration_findings_ingest.py`).
+PROTOCOL_BODIES = ("/v1/auth/dcr/", "/v1/integrations/", "/v1/internal/integrations/")
+WITH_BODY = [(m, p, paths) for m, p, paths, _ in OPERATIONS if paths and not p.startswith(PROTOCOL_BODIES)]
 WITH_PARAMS = [(m, p, params) for m, p, _, params in OPERATIONS if params]
 
 
@@ -368,8 +379,7 @@ def test_a_valid_password_is_not_echoed_when_another_field_is_missing(h):
     assert r.status_code == 422
     assert VALID_PASSWORD not in r.text
     assert r.json()["detail"] == [{
-        "type": "missing", "loc": ["body", "username"], "msg": "Field required",
-        "input": {"password": REDACTED, "tenant_id": "t1"},
+        "type": "missing", "loc": ["body", "username"], "msg": "Field required", "input": REDACTED,
     }]
 
 
@@ -387,56 +397,24 @@ def test_a_body_that_is_a_list_is_not_echoed(h):
     r = h.client.post(LOGIN, json=[{"username": "admin", "password": VALID_PASSWORD}])
     assert r.status_code == 422
     assert VALID_PASSWORD not in r.text
-    assert r.json()["detail"][0]["input"] == [{"username": "admin", "password": REDACTED}]
+    assert r.json()["detail"][0]["input"] == REDACTED
 
 
-def test_what_is_not_secret_is_answered_as_before(h):
-    """The answer is the framework's, field for field, where no secret is."""
+def test_what_is_not_secret_is_not_echoed_either(h):
+    """Where no secret is, the value is withheld all the same: the answer
+    keeps where and what (`loc`, `type`, `msg`, `ctx`), never the input."""
     r = h.client.post(LOGIN, json={"username": "ab", "password": VALID_PASSWORD, "tenant_id": "t1"})
     assert r.status_code == 422
     assert r.json() == {"detail": [{
         "type": "string_too_short", "loc": ["body", "username"],
-        "msg": "String should have at least 3 characters", "input": "ab", "ctx": {"min_length": 3},
+        "msg": "String should have at least 3 characters", "input": REDACTED, "ctx": {"min_length": 3},
     }]}
+    assert '"ab"' not in r.text and "t1" not in r.text
 
 
 # ---------------------------------------------------------------------------
 # The mechanism
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("name", [
-    "password", "new_password", "current_password", "newPassword", "passwd", "client_secret", "clientSecret",
-    "secret", "api_key", "apiKey", "x-api-key", "X-API-Key", "key", "private_key", "access_token", "temp_token",
-    "token", "refresh_token", "Authorization", "authorization", "cookie", "credentials", "aws_secret_access_key",
-    "code", "backup_codes", "totp_code", "signing_key", "bearer", "encryption_key", "webhook_secret",
-    "mysecretvalue", "PASSWORD",
-])
-def test_names_that_carry_a_secret(name):
-    assert is_secret_name(name)
-
-
-@pytest.mark.parametrize("name", [
-    "username", "email", "tenant_id", "name", "description", "keyboard", "monkey", "tokenizer_free", "codec",
-    "encoding", "passenger", "author", "id", "", None, 5,
-])
-def test_names_that_do_not(name):
-    # `tokenizer_free` holds the fragment "token": over-matching is allowed
-    # (it costs an echo), so only the plain cases are held here.
-    if name == "tokenizer_free":
-        assert is_secret_name(name)
-    else:
-        assert not is_secret_name(name)
-
-
-def test_every_name_the_guard_calls_secret_is_secret_to_the_product():
-    """The two lists agree on everything the document actually has."""
-    missed = sorted({
-        path[-1] for _, _, paths, _ in OPERATIONS for path in paths if not is_secret_name(path[-1])
-    } | {
-        p["name"] for _, _, _, params in OPERATIONS for p in params if not is_secret_name(p["name"])
-    })
-    assert not missed, f"secret-bearing by the guard's reading, not by the product's: {missed}"
 
 
 def test_nested_and_listed_secrets_are_redacted():
@@ -445,9 +423,9 @@ def test_nested_and_listed_secrets_are_redacted():
         "input": {"providers": [{"provider": "x", "api_key": "sk-1"}, {"auth": {"client_secret": "cs-2"}}],
                   "note": "kept"},
     }]
-    assert sanitize_errors(errors)[0]["input"] == {
-        "providers": [{"provider": "x", "api_key": REDACTED}, {"auth": REDACTED}], "note": "kept",
-    }
+    (out,) = sanitize_errors(errors)
+    assert out["input"] == REDACTED
+    assert "sk-1" not in json.dumps(out) and "cs-2" not in json.dumps(out)
 
 
 def test_an_error_below_a_secret_field_is_redacted_whole():
@@ -526,8 +504,8 @@ def test_a_secret_by_type_is_redacted_whatever_its_name():
     assert r.status_code == 422, r.text
     assert "by-type-1" not in r.text and "by-type-2" not in r.text
     inputs = {tuple(e["loc"]): e["input"] for e in r.json()["detail"]}
-    assert inputs[("body", "label")] == {"blob": REDACTED, "inner": {"opaque": REDACTED, "plain": "x"}}
-    assert inputs[("body", "inner", "plain")] == "x"
+    assert inputs[("body", "label")] == REDACTED
+    assert inputs[("body", "inner", "plain")] == REDACTED
 
 
 def test_a_secret_by_type_of_the_wrong_type_is_redacted():
@@ -541,3 +519,106 @@ def test_a_validator_that_quotes_the_secret_is_cut():
     assert r.status_code == 422, r.text
     assert "hunter2" not in r.text
     assert REDACTED in r.json()["detail"][0]["msg"]
+
+
+def test_the_value_of_an_unknown_member_is_redacted_and_cut_from_the_rest():
+    """A secret sent under a name the model does not know (`passwrod`) is
+    refused for its name, never repeated."""
+    errors = [
+        {"type": "extra_forbidden", "loc": ["body", "passwrod"], "msg": "Extra inputs are not permitted",
+         "input": "hunter2-hunter2"},
+        {"type": "value_error", "loc": ["body", "note"], "msg": "Value error, hunter2-hunter2 is odd",
+         "input": "x"},
+    ]
+    out = sanitize_errors(errors)
+    assert out[0]["input"] == REDACTED
+    assert "hunter2-hunter2" not in out[1]["msg"]
+
+
+# ---------------------------------------------------------------------------
+# The URL: path and query parameters
+# ---------------------------------------------------------------------------
+
+
+def _path_operations() -> List[Tuple[str, str, List[dict]]]:
+    """(METHOD, path, secret path parameters) of every operation whose path
+    has a secret-bearing parameter (the walk above sends `nope` there)."""
+    found = []
+    for path, item in sorted(DOCUMENT["paths"].items()):
+        for method, op in sorted(item.items()):
+            if not isinstance(op, dict):
+                continue
+            params = [
+                p for p in op.get("parameters", [])
+                if p["in"] == "path" and _is_secret_schema(p["name"], p.get("schema") or {})
+            ]
+            if params:
+                found.append((method.upper(), path, params))
+    return found
+
+
+WITH_PATH_PARAMS = _path_operations()
+
+
+@pytest.mark.parametrize("method,path,params", WITH_PATH_PARAMS, ids=[f"{m} {p}" for m, p, _ in WITH_PATH_PARAMS])
+def test_no_secret_comes_back_from_an_invalid_path_parameter(h, logs, method, path, params):
+    """A secret-bearing path parameter holding a value that cannot validate:
+    the marker never comes back."""
+    for i, param in enumerate(params):
+        mark = LONG.format(n=i)
+        value = _bad_parameter_value(param, mark)
+        if value is None:
+            continue  # any string validates: there is no error to echo it
+        url = re.sub(r"\{" + re.escape(param["name"]) + r"(:\w+)?\}", value, path)
+        for r in _send(h, method, url):
+            if r.status_code == 422:
+                assert mark not in r.text, f"{method} {path} {param['name']}: {r.text[:300]}"
+                assert mark not in logs.getvalue(), f"{method} {path} {param['name']}: logged"
+
+
+def test_the_walk_found_the_path_parameters():
+    assert len(WITH_PATH_PARAMS) >= 5, WITH_PATH_PARAMS
+
+
+def _url_app() -> TestClient:
+    app = FastAPI()
+
+    @app.get("/by-name/{token}")
+    def by_name(token: int, api_key: Optional[int] = None):
+        return {}
+
+    @app.get("/by-type")
+    def by_type(opaque: SecretStr = Query(..., min_length=40)):
+        return {}
+
+    @app.get("/plain/{item_id}")
+    def plain(item_id: int, limit: Optional[int] = None):
+        return {}
+
+    validation_errors.install(app)
+    return TestClient(app)
+
+
+def test_a_secret_path_or_query_parameter_is_redacted():
+    """By name in the path and in the query string, by type in the query
+    string: the input is `[redacted]`, the location stays."""
+    c = _url_app()
+    r = c.get("/by-name/hunter2-path-secret", params={"api_key": "hunter2-query-secret"})
+    assert r.status_code == 422, r.text
+    assert "hunter2" not in r.text, r.text
+    inputs = {tuple(e["loc"]): e["input"] for e in r.json()["detail"]}
+    assert inputs == {("path", "token"): REDACTED, ("query", "api_key"): REDACTED}
+    r = c.get("/by-type", params={"opaque": "hunter2-typed-secret"})
+    assert r.status_code == 422, r.text
+    assert "hunter2" not in r.text, r.text
+    assert r.json()["detail"][0]["loc"] == ["query", "opaque"]
+
+
+def test_a_plain_path_or_query_parameter_is_not_echoed_either():
+    """What is not secret-bearing is withheld all the same: the location
+    stays, the input is `[redacted]`."""
+    r = _url_app().get("/plain/abc", params={"limit": "x"})
+    assert r.status_code == 422, r.text
+    inputs = {tuple(e["loc"]): e["input"] for e in r.json()["detail"]}
+    assert inputs == {("path", "item_id"): REDACTED, ("query", "limit"): REDACTED}
+    assert "abc" not in r.text

@@ -1,49 +1,81 @@
 {
-  "format_version": 1,
-  "comment": "Cross-language interop fixture for Fernet between gateway-control (Python) and gateway-core (Rust). Tokens here were produced at commit 0.7.95 using pyca/cryptography (Python side) and the hand-rolled implementation in src/services/encryption.rs (Rust side). Any future implementation in EITHER language MUST decrypt every token in BOTH 'tokens_from_python' and 'tokens_from_rust'. To regenerate: see examples/gen_interop_fixture.rs in gateway-core and the inline script in tests/test_crypto_interop_python_rust.py.",
+  "format_version": 3,
+  "comment": "Cross-language interop fixture between the control plane (Python) and the core gateway (Rust). tokens_from_python and tokens_from_rust are keyring envelopes (bk1) each side sealed under the bootstrap version of master_key, each bound to its case's row (rows: table, column, primary key, tenant; null for a row without one); each side opens both, and neither opens under another row. The byte layout itself is pinned by the keyring's published vectors (crates/brutor-keyring/vectors/keyring-v2.json). ed25519 pins RFC 8032 determinism across the two signers.",
   "master_key": "brutor-interop-fixture-master-key-do-not-use-in-production",
+  "rows": {
+    "ascii_short": {
+      "table": "mcp_servers",
+      "column": "auth_token",
+      "key": "ms-1",
+      "tenant": "default"
+    },
+    "oauth_token": {
+      "table": "oauth_tokens",
+      "column": "encrypted_access_token",
+      "key": "42",
+      "tenant": "default"
+    },
+    "unicode": {
+      "table": "tenant_admins",
+      "column": "totp_secret",
+      "key": "ta-1",
+      "tenant": "t-ü"
+    },
+    "json_blob": {
+      "table": "llm_model",
+      "column": "provider_config",
+      "key": "llm-1",
+      "tenant": "default"
+    },
+    "newlines": {
+      "table": "system_admins",
+      "column": "totp_secret",
+      "key": "sa-1",
+      "tenant": null
+    }
+  },
   "tokens_from_python": {
     "ascii_short": {
       "plaintext": "sk_brutor_api_test_xyz",
-      "ciphertext": "gAAAAABqBBinq2Bg42oj2wb9cDcHK-xstRiOYy8dkPTW8mAmQTr7MuuXVhcRYVmLFQzAMJnqJYu-RG9pI1rvToa-Y8FqQDScc-1NFh29zcRU2Cv_gLrVGs8="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADyEDxQMK2Nv1qLzITgjupjEOKgt-M024-eQfaxLGdCaaQHH_fqz7MXra0aOVatWn0rUwQ-mAIPqAI_SredZhSCY3AGKN7OXMcboAvUwGpGYBCkMPHcFd2zaGQiJtm96VwTpNhyAamGEEX2lxB9w_Q"
     },
     "oauth_token": {
       "plaintext": "ya29.a0AfH6SMB-example-access-token",
-      "ciphertext": "gAAAAABqBBinSO_2ZgXLPOU5BXR0H8UCX6hmCJ0K-mXhSGaohdutGBiogiA535jp5g7uyu1P63OmoCpoNCP0SHHymqFxpbsq9fFwwzkBSjx4c0ArS95MdavQc173l4z44CXljoiCmg9E"
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADxhWOVgqJCdcAYsP53Bu0G3A2yQqY_UhoHf_fpG2rbhAIsTiY5EDUGmay6iy17Ukr2Uy2-uXFbcgsD-SqGcQCcUz796tnd_g8t-uiwnGM2HhCn-vkb_zLhx4ZsZJAgIrZvVuskFPlyAxjnOURWsVguTLs_ZnIWWK-ognDc"
     },
     "unicode": {
       "plaintext": "汉字テスト中文",
-      "ciphertext": "gAAAAABqBBinoZ_T7CiLxek1MQkRY7MggxW2kkxdNgJzQc2JMNDfFx7uU5cU6hx3QJ0OQgiToHPhROPPrHkFOt9KZvu6V07MxFONfzuR05vqO9w20AEzC20="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADztjGXUpAQV-6YiJvqoyGIhuRkEdI-R-IPnjx0Utk_RG_y3QKSUT74IchHZpHqeGPaSr0Gb_h-LeiRpn3EFIB8cLPSUBGpwikSWRC3YpQImr2ZPQivW8k-M9n9RQUOPJI2w3f0CnVtM6Ox9BVGY"
     },
     "json_blob": {
       "plaintext": "{\"endpoint\":\"https://api.example.com\",\"model\":\"gpt-4o-mini\"}",
-      "ciphertext": "gAAAAABqBBindGO11NS8DfNL7cw0VtShXiGw0FiYqnJfc1sjZ5e1AmUvHEE0VpcNz4rl6jjAAvaJloSS5Ld-rU9ZntUDqEjf1bbUqDCM_uLOa_I_u-y5q-bf73-hG2KPSUWjnwkXPGIZoMMIqUJmSY6cYkSzWlZIhA=="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADzTzL1PmMeyC2cDsw2RPL7z2sDK6bdyQlhqRkEoLv_R3WDO8rb0YMVGQqslxJ8pGI3tX8HxcyiDqTWXNcQXKE2qPmcDWQYqzejmYcCSElakCtGiDPwNUD40MqMI9rQGiVkKnyzR7R6Rfuztg91uJ0Ii81bvGu6C8NCf1kbx77O8aYLdZIIRY53sTaoJtb56eg63ssFz"
     },
     "newlines": {
       "plaintext": "line1\nline2\tindented\r",
-      "ciphertext": "gAAAAABqBBin9nbQFF0mFTgWr47qPdAp_xnGu8FljhujfXhcYS7ECRbgu8N4714QgAkN3Pn5dcKEugoI9J0gqG6U73dB1ea3VNQGxKqw4tgwnSBAqRxvyvA="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADylxRZKLMiTcOKSHdHC3TD7r_vGtATgsi8hmMtcJAhHDxBh1ecPJ3OFCI2XXEVVg0NX_8Va46SB0gSbUVdq99RZFF6u5_-9q1b2qYlGDUxMKl1wGeWu6lgBwq69ApFSR1rOydXMpDcx5c_MrUxK"
     }
   },
   "tokens_from_rust": {
     "ascii_short": {
-      "plaintext": "sk_brutor_api_test_xyz",
-      "ciphertext": "gAAAAABqBBlNLMz5rGyYDaLUjzyIV519kEYc6YFwwEtyDZztUozYqw66QlYIQNxVq82-NzVdgtz6F5ZRzUMOJApN0TH_gu60xRx0xePNEotsXh6r7jT8hYk="
-    },
-    "oauth_token": {
-      "plaintext": "ya29.a0AfH6SMB-example-access-token",
-      "ciphertext": "gAAAAABqBBlNxJ8BHIfZTjEodekzh67xiqICzETI63yiE3lg4QXW6fhJTmymtETxhJ11CQlpHZN3ErEFxrEz1J-gInLFCDR9lu_DfHZm35FFc8s_AdkkV5tJuKyLknEevaJ0c-ms9iji"
-    },
-    "unicode": {
-      "plaintext": "汉字テスト中文",
-      "ciphertext": "gAAAAABqBBlNW3pKO0WR8zITyKEexOV7v_b_gy6H4iArq-8lqgi0nDLJ46YY2265P_4w4j2pPCi0jAso9XuxPZw09SnjocFu12PmIvIQYzz9MBzQVBBffno="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADz8oHekcd52AnHbt22GRU090Ynj3Q2PbmS3GkRw22a1xn_aJLaCdf-S0uQne0gSNA80xLyycoE1ikcs5RxyMeQMjfX0PsjIzErFKSD5Gzo9dX-6NTpe3XmpA_5NyVliWdObsfO6e38vWbJylFNDHA",
+      "plaintext": "sk_brutor_api_test_xyz"
     },
     "json_blob": {
-      "plaintext": "{\"endpoint\":\"https://api.example.com\",\"model\":\"gpt-4o-mini\"}",
-      "ciphertext": "gAAAAABqBBlNpsk-hIDZK2BfPOfd6Y8y1sn6E1kOknwEzBjvnx_bOfCcgYi_pkwQLT-ggDOtUKYTrfaptzqHZQQ7X0q44ZQ2431QDVgY7XfHQGGYltEWQ_qbt3F1QDI6BEDtQ2bILEU78Wbz18YDjzdTX2fbfr7LWg=="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADwbO8kPBtn_5ZVOrAwWurWLRPG6SDmKSqlE0EA2ilkpYw0htBflZAd7ouP4NV6pLdzg5v3bKKui4cZiozir634r9NaawTzpJR5JQpeUoYn_g4gwpK3cdNUSpvTJ2u89viNL57zYfnmMT_t7h7BY4Iti1hEP-_aUW1sWSJUcnZdiz6cgqUlbG3OvtZHpNaNUbJXFKlV4",
+      "plaintext": "{\"endpoint\":\"https://api.example.com\",\"model\":\"gpt-4o-mini\"}"
     },
     "newlines": {
-      "plaintext": "line1\nline2\tindented\r",
-      "ciphertext": "gAAAAABqBBlNErAMKkX3_8rwY25eV0meiEHyRgbsjxcLzjKVjb6BXJxXnS_giApmCFycFSe7qFSd1ifxzoad0al5fvYRyzyP3ylxhXaWNwH6e7IdqIgzucI="
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADyIjy5S-vC1NHbK78p0i_j--6D_f9r8g3I4DMPPyeoxVQm0V4tks8LwkVZBOusRLumiyabZXuGFB79Eaup0-2h7v1_Y0E7cL0yZia6FhgF_EUaK3N66csejZrkHv7bFyprIJiwqiWfWFib95OJl",
+      "plaintext": "line1\nline2\tindented\r"
+    },
+    "oauth_token": {
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADy5JMzZomPO5CPVP2ycQ0c9hnbLnQcsUWvEG-J6UC0ZSGEfCq0dGnlcRdum8M0nb1Z127ETqQ7oo17LPvI1dpwSayKJ-YZnJbUG3F690SmR_rcz68B6c7k-eJYpH9bFYB8liwfiqIMFyQ-a6cuu67ykjenYjgyDZDAfML0",
+      "plaintext": "ya29.a0AfH6SMB-example-access-token"
+    },
+    "unicode": {
+      "ciphertext": "bk1.ARBib290LWIzZjVmN2Q3YWI5ADxR2nlNAiQVMQHQMNLF74HiOZ12AfnlQH7pG-VpfzSu5uTeaDhGZh9oP9nzfYVzebd7w4b06fMBRE8qkbE9oHI_N1ySkhIH7u7pRJOWxeOhb51CMkxyJrs46p5KpGiAKkAQYSqmkjW5Q70INZMo",
+      "plaintext": "汉字テスト中文"
     }
   },
   "ed25519": {
@@ -52,6 +84,6 @@
     "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
     "message_utf8": "{\"name\":\"test-card\",\"version\":\"1.0.0\"}",
     "signature_hex_from_python": "dbe0b0d4549a6ecd89d2e13063765c084a2dbc1bb26a3077ec049e810e4abeb40b451e6e1ce6b6067643ce4c969307f9943d2743ffd3e8113b73a32cafd8b300",
-    "signature_hex_from_rust":   "dbe0b0d4549a6ecd89d2e13063765c084a2dbc1bb26a3077ec049e810e4abeb40b451e6e1ce6b6067643ce4c969307f9943d2743ffd3e8113b73a32cafd8b300"
+    "signature_hex_from_rust": "dbe0b0d4549a6ecd89d2e13063765c084a2dbc1bb26a3077ec049e810e4abeb40b451e6e1ce6b6067643ce4c969307f9943d2743ffd3e8113b73a32cafd8b300"
   }
 }

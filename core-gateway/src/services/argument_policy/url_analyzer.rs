@@ -65,10 +65,11 @@ pub(crate) fn classify_host(host: Option<&str>) -> String {
         return classify_ip(ip).into();
     }
     // Strip surrounding brackets (IPv6 literal in URL)
-    if h.starts_with('[') && h.ends_with(']') {
-        if let Ok(ip) = h[1..h.len() - 1].parse::<IpAddr>() {
-            return classify_ip(ip).into();
-        }
+    if h.starts_with('[')
+        && h.ends_with(']')
+        && let Ok(ip) = h[1..h.len() - 1].parse::<IpAddr>()
+    {
+        return classify_ip(ip).into();
     }
 
     "public".into()

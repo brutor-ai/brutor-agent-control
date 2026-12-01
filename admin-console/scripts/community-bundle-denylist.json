@@ -1,5 +1,5 @@
 {
-  "comment": "What a Community build of the Admin Console must not contain. routePrefixes are the Control Plane route prefixes only the Enterprise Edition serves, and navIds are the ids of the Enterprise navigation entries. sharedPrefixRoutes are Enterprise routes under a prefix both editions have routes under (/v1/admin/users, whose system-administrator routes, /v1/admin/users/system and everything under it, belong to the multi-tenant feature); src/__tests__/communityBundle.test.ts holds that the Community control plane serves none of them. Read by scripts/scan-community-bundle.mjs.",
+  "comment": "What a Community build of the Admin Console must not contain. routePrefixes are the Control Plane route prefixes only the Enterprise Edition serves, and navIds are the ids of the Enterprise navigation entries. sharedPrefixRoutes are Enterprise routes under a prefix both editions have routes under (/v1/admin/users, whose system-administrator routes, /v1/admin/users/system and everything under it, belong to the multi-tenant feature); src/__tests__/communityBundle.test.ts holds that the Community control plane serves none of them. enterpriseValues are values only an Enterprise feature writes (the agent runtime hooks feature's grant action type, argument-policy and guardrail surfaces, proxy subtype and run-history provenance, which the one schema holds) and the feature's own names: a Community build names none, in code or in a comment of its source. Read by scripts/scan-community-bundle.mjs.",
   "routePrefixes": [
     "/v1/admin/deployments",
     "/v1/admin/llm-runner",
@@ -7,7 +7,7 @@
     "/v1/admin/semantic-cache",
     "/v1/admin/prompt-cache",
     "/v1/admin/mcp-registries",
-    "/v1/internal",
+    "/v1/internal/governance",
     "/v1/admin/knowledge-base",
     "/v1/admin/kb-connectors",
     "/v1/admin/kb-connector-identities",
@@ -18,7 +18,9 @@
     "/v1/admin/licence",
     "/v1/public",
     "/v1/admin/user-notifications",
+    "/v1/admin/portal",
     "/v1/admin/discovery",
+    "/v1/admin/runtime-hooks",
     "/v1/discovery"
   ],
   "sharedPrefixRoutes": [
@@ -31,6 +33,7 @@
     "cache",
     "semantic-cache",
     "prompt-cache",
+    "platform-prompt-cache",
     "mcp-registry-instance",
     "knowledge-base",
     "kb-collections",
@@ -59,5 +62,16 @@
       "label": "Messages",
       "why": "The \"messages\" field of a chat request, in the API examples the Community console shows."
     }
-  }
+  },
+  "enterpriseValues": [
+    "runtime-hooks",
+    "runtime_hooks",
+    "host_tool",
+    "host_tool_input",
+    "host_input",
+    "host_output",
+    "host_tool_output",
+    "host_model",
+    "host_reported"
+  ]
 }

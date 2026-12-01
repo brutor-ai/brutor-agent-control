@@ -377,7 +377,7 @@ class TestGateFloorSemantics:
     def test_tenant_policy_cannot_remove_the_floor(self, h):
         keys = gate.required_keys(
             self._system(tier="high"),
-            "approved",
+            "approved", frameworks={},
             tenant_policy={"proposed->approved": ["owner_set"]},
         )
         assert gate.REQ_IMPACT_ASSESSMENT in keys
@@ -386,7 +386,7 @@ class TestGateFloorSemantics:
     def test_tenant_policy_can_opt_lower_tiers_in(self, h):
         keys = gate.required_keys(
             self._system(tier="limited"),
-            "approved",
+            "approved", frameworks={},
             tenant_policy={
                 "proposed->approved": [
                     "owner_set",
@@ -437,18 +437,18 @@ class TestNotCovered:
         return row
 
     def test_no_evidence_at_all_is_named(self, h):
-        gaps = _not_covered(self.RUNS, None, _Conf(), self._sys(), [])
+        gaps = _not_covered(self.RUNS, None, _Conf(), self._sys(), [], frameworks={})
         assert any("No external evidence" in g for g in gaps)
 
     def test_self_produced_only_is_named(self, h):
         gaps = _not_covered(
-            self.RUNS, None, _Conf(), self._sys(), [self._ev(independent=False)]
+            self.RUNS, None, _Conf(), self._sys(), [self._ev(independent=False)], frameworks={}
         )
         assert any("independently produced" in g for g in gaps)
 
     def test_independent_evidence_clears_both_lines(self, h):
         gaps = _not_covered(
-            self.RUNS, None, _Conf(), self._sys(), [self._ev(independent=True)]
+            self.RUNS, None, _Conf(), self._sys(), [self._ev(independent=True)], frameworks={}
         )
         assert not any("No external evidence" in g for g in gaps)
         assert not any("independently produced" in g for g in gaps)
@@ -460,6 +460,7 @@ class TestNotCovered:
             _Conf(),
             self._sys(tier="high"),
             [self._ev(independent=True, expired=True)],
+            frameworks={},
         )
         assert any("no unexpired impact assessment" in g for g in gaps)
 
@@ -470,5 +471,6 @@ class TestNotCovered:
             _Conf(),
             self._sys(tier="high"),
             [self._ev(independent=True)],
+            frameworks={},
         )
         assert not any("impact assessment" in g for g in gaps)

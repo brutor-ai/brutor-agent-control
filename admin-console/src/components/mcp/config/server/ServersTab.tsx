@@ -10,14 +10,12 @@ import {
     Search,
     RefreshCw,
     Activity,
-    ShieldAlert,
-    X,
 } from 'lucide-react';
 import MCPIcon from '../../../common/MCPIcon';
 
 import { env } from '../../../../env.ts';
 
-import { MCPServerConfig } from '../../../../lib/types.ts';
+import { MCPServerConfig, PoisonedToolFinding } from '../../../../lib/types.ts';
 import { ErrorDisplay } from '../../../common/ErrorDisplay.tsx';
 import { useGateway } from '../../../../hooks/useGateway.ts';
 import { useToast } from '../../../common/Toast.tsx';
@@ -32,6 +30,12 @@ import { errorKind, errorMessage, errorStatus } from '../../../../lib/narrow';
 import { inUseRefusalOf, type InUseRefusal } from '../../../../lib/inUseRefusal';
 import { asyncHandler, runBackground } from '../../../../lib/asyncSafe';
 import ReadFailureNotice from '../../../common/ReadFailureNotice';
+import ToolMetadataReviewDialog from '../../common/ToolMetadataReviewDialog';
+import {
+    toolMetadataRefusal,
+    TOOL_METADATA_REVIEW_STALE,
+    type MetadataReview,
+} from '../../../../lib/toolMetadataReview';
 import { serverHealthReading, type ServerHealthReading } from '../../../../lib/serverHealth';
 
 type HealthFilter = 'all' | ServerHealthReading['state'];
@@ -60,28 +64,20 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
 
     const [editingServer, setEditingServer] = useState<MCPServerConfig | null>(null);
     const [showAddServer, setShowAddServer] = useState(false);
-    // Populated when the create endpoint returns
-    // `poisoned_tools` (registration-time prompt-injection scan hit
-    // one or more tool descriptions). Showing a modal at click
-    // time gives the operator immediate visibility instead of
-    // requiring them to discover the async Mission Control alert.
-    const [poisonedToolsAlert, setPoisonedToolsAlert] = useState<{
+    // Tool metadata that breaks the injection baseline: a refused save
+    // (with the retry that sends the administrator's review) or a saved
+    // catalog an administrator reviewed.
+    const [metadataReview, setMetadataReview] = useState<{
+        mode: 'refused' | 'accepted';
         serverName: string;
-        findings: Array<{
-            tool_name: string;
-            // Which metadata field tripped: "description" |
-            // "name" | "title".
-            field_kind: string;
-            description_excerpt: string;
-            description_truncated: boolean;
-            confidence: number;
-            patterns_matched: number;
-            suspicious_indicator_count: number;
-        }>;
+        findings: PoisonedToolFinding[];
+        metadataHash?: string;
+        stale?: boolean;
+        retry?: (review: MetadataReview) => Promise<void>;
     } | null>(null);
     const [searchTerm, setSearchTerm] = useState('');
     const [filterStatus, setFilterStatus] = useState<'all' | 'enabled' | 'disabled'>('all');
-    const [filterAuth, setFilterAuth] = useState<'all' | 'none' | 'bearer' | 'oauth'>('all');
+    const [filterAuth, setFilterAuth] = useState<'all' | MCPServerConfig['auth_type']>('all');
     const [filterCapabilities, setFilterCapabilities] = useState<'all' | 'discovered' | 'none'>('all');
     const [filterHealth, setFilterHealth] = useState<HealthFilter>('all');
     const [selectedServers, setSelectedServers] = useState<Set<string>>(new Set());
@@ -127,7 +123,8 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
         deleteServer,
         errors,
         dismissError,
-        triggerServerHealthCheck
+        triggerServerHealthCheck,
+        gatewayClient,
     } = useGateway();
 
     const {
@@ -257,42 +254,63 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
         }
     };
 
+    const showAccepted = (serverName: string, result: unknown) => {
+        const findings = (result as { poisoned_tools?: PoisonedToolFinding[] } | undefined)?.poisoned_tools;
+        setMetadataReview(
+            Array.isArray(findings) && findings.length > 0
+                ? { mode: 'accepted', serverName, findings }
+                : null
+        );
+    };
+
+    /** A save the baseline refused: the dialog, with the retry that sends the review. */
+    const reviewRefusal = (err: unknown, serverName: string, retry: (review: MetadataReview) => Promise<void>): boolean => {
+        const refusal = toolMetadataRefusal(err);
+        if (!refusal) return false;
+        setMetadataReview({
+            mode: 'refused',
+            serverName,
+            findings: refusal.findings,
+            metadataHash: refusal.metadataHash,
+            stale: refusal.code === TOOL_METADATA_REVIEW_STALE,
+            retry: async (review) => {
+                try {
+                    await retry(review);
+                } catch (again) {
+                    if (!reviewRefusal(again, serverName, retry)) throw again;
+                }
+            },
+        });
+        return true;
+    };
+
     const handleSaveServer = async (formData: MCPServerConfig) => {
-        try {
-            let result;
-
-            if (editingServer) {
-                result = await updateServer(formData.id, formData);
-            } else {
-                result = await createServer(formData);
-            }
-
+        const serverName = formData.name || 'New MCP server';
+        const finish = async (result: unknown) => {
             // Reload servers to get the latest data
             await loadServers();
-
             // Close the form only after successful save and reload
             if (editingServer) {
                 setEditingServer(null);
             } else {
                 setShowAddServer(false);
             }
-
-            // The create endpoint returns any tool-
-            // description-poisoning findings from the registration-
-            // time scan. When present, pop a warning modal at
-            // click-time so the operator sees the problem
-            // immediately instead of having to find the async
-            // Mission Control alert.
-            const findings = (result)?.poisoned_tools;
-            if (Array.isArray(findings) && findings.length > 0) {
-                setPoisonedToolsAlert({
-                    serverName: formData.name || 'New MCP server',
-                    findings,
-                });
-            }
-
+            showAccepted(serverName, result);
             return result;
+        };
+        try {
+            const result = editingServer
+                ? await updateServer(formData.id, formData)
+                : await createServer(formData);
+            return await finish(result);
         } catch (err) {
+            // Registration refused: nothing was saved. The administrator
+            // may review the findings and save again with the review.
+            if (!editingServer && reviewRefusal(err, serverName, async (review) => {
+                await finish(await createServer(formData, review));
+            })) {
+                return undefined;
+            }
             console.error('Failed to save server:', errorKind(err));
             throw err;
         }
@@ -459,11 +477,14 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
         }
     };
 
-    const handleRefreshCapabilities = async (serverId: string) => {
+    const handleRefreshCapabilities = async (serverId: string, review?: MetadataReview) => {
         const server = servers.find(s => s.id === serverId);
         const label = server?.name || serverId;
         try {
-            const result = await refreshServerCapabilities(serverId);
+            const result = review
+                ? await refreshServerCapabilities(serverId, review)
+                : await refreshServerCapabilities(serverId);
+            if (review) setMetadataReview(null);
             await loadServers();
 
             if (!result.discovered) {
@@ -477,15 +498,33 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                 : 'Capabilities Refreshed';
             toast.success(title, `${label}: ${result.message || `${result.tools_count} tools`}.`);
 
-            // Poison findings are surfaced as Mission Control alerts
-            // asynchronously; nudge the operator inline if any tripped.
+            // A refreshed catalog an administrator reviewed: its findings.
             if (result.poisoned_tools && result.poisoned_tools.length > 0) {
                 toast.warning(
-                    'Tool description flagged',
-                    `${result.poisoned_tools.length} tool description(s) tripped the prompt-injection scanner. Review in Mission Control.`
+                    'Reviewed tool metadata',
+                    `${result.poisoned_tools.length} reviewed tool metadata field(s) break the tool-metadata injection baseline. Review in Mission Control.`
+                );
+            }
+
+            // The prices name items the refreshed capabilities no longer have.
+            const unpricedNames = [
+                ...(result.tool_pricing_unknown_tools ?? []),
+                ...(result.tool_pricing_unknown_prompts ?? []),
+                ...(result.tool_pricing_unmatched_patterns ?? []),
+            ];
+            if (unpricedNames.length > 0) {
+                toast.warning(
+                    'Prices name items not discovered',
+                    `${label}: the declared prices name ${unpricedNames.join(', ')}, which the server no longer lists. Review them on the server's Pricing tab.`
                 );
             }
         } catch (error) {
+            // The new catalog was refused; the stored one is unchanged.
+            if (reviewRefusal(error, label, async (r) => {
+                await handleRefreshCapabilities(serverId, r);
+            })) {
+                return;
+            }
             console.error(`Capability refresh failed for server ${serverId}:`, errorKind(error));
             toast.error('Capability Refresh Failed', errorMessage(error, `Failed to refresh capabilities for ${label}.`));
         }
@@ -642,6 +681,7 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                             <option value="none">No Auth</option>
                             <option value="bearer">Bearer Token</option>
                             <option value="oauth">OAuth</option>
+                            <option value="oauth_client_credentials">OAuth Client Credentials</option>
                         </select>
 
                         <select
@@ -765,6 +805,7 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                                     onHealthCheck={(healthCheckEnabled || lastCheckTime) ? handleServerHealthCheck : undefined}
                                     onRefreshCapabilities={handleRefreshCapabilities}
                                     onShowOAuthInfo={handleShowOAuthInfo}
+                                    onResolveToolPrice={(serverId, query) => gatewayClient.resolveToolPrice(serverId, query)}
                                 />
                             ))}
                             </tbody>
@@ -867,104 +908,16 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
 
             {/* Health Check Config Modal */}
 
-            {/* Registration-time poison warning modal.
-                Shown immediately after Create when one or more
-                tool descriptions tripped the prompt-injection
-                detector. Operators see the findings synchronously
-                instead of having to discover the async Mission
-                Control alert. */}
-            {poisonedToolsAlert && (
-                <div
-                    className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4"
-                    onMouseDown={(e) => {
-                        if (e.target === e.currentTarget) setPoisonedToolsAlert(null);
-                    }}
-                >
-                    <div
-                        className="bg-surface rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col"
-                        onMouseDown={(e) => e.stopPropagation()}
-                    >
-                        <div className="flex items-center justify-between px-5 py-3 border-b border-default flex-shrink-0 bg-red-50">
-                            <div className="flex items-center gap-3">
-                                <ShieldAlert className="w-6 h-6 text-red-600" />
-                                <div>
-                                    <h2 className="text-base font-semibold text-red-800">
-                                        Tool description poisoning detected
-                                    </h2>
-                                    <p className="text-xs text-red-700 mt-0.5">
-                                        {poisonedToolsAlert.serverName} — {poisonedToolsAlert.findings.length} tool{poisonedToolsAlert.findings.length === 1 ? '' : 's'} tripped the prompt-injection detector at registration
-                                    </p>
-                                </div>
-                            </div>
-                            <button
-                                onClick={() => setPoisonedToolsAlert(null)}
-                                className="p-2 text-muted hover:text-default hover:bg-surface-alt rounded-md transition-colors"
-                                aria-label="Dismiss"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
-
-                        <div className="scroll-region p-5 space-y-3">
-                            <p className="text-sm text-secondary">
-                                The server was registered, but the tools below carry descriptions that match the prompt-injection detector. A poisoned description reaches the client model verbatim during planning — exactly the surface a tool-description-injection attack targets. Review each finding and decide whether to disable the server, remove the offending tool binding from the resource group, or accept the risk.
-                            </p>
-                            {poisonedToolsAlert.findings.map((f, i) => {
-                                const fieldKind = f.field_kind;
-                                // Field-kind chip colour: name = red
-                                // (highest signal — the name itself
-                                // is operator-controlled label seen
-                                // in the catalog), title = orange
-                                // (display-only metadata), description
-                                // = amber (free-form prose where
-                                // false positives are slightly more
-                                // common). All still hit the same
-                                // detector with the same threshold.
-                                const chipClass =
-                                    fieldKind === 'name'
-                                        ? 'bg-red-100 text-red-800 border-red-200'
-                                        : fieldKind === 'title'
-                                            ? 'bg-orange-100 text-orange-800 border-orange-200'
-                                            : 'bg-amber-100 text-amber-800 border-amber-200';
-                                return (
-                                <div
-                                    key={`${f.tool_name}-${fieldKind}-${i}`}
-                                    className="border border-red-200 rounded-lg p-3 bg-red-50/40"
-                                >
-                                    <div className="flex items-center justify-between mb-2 gap-2 flex-wrap">
-                                        <div className="flex items-center gap-2">
-                                            <span className="font-mono text-sm font-semibold text-red-800">
-                                                {f.tool_name}
-                                            </span>
-                                            <span className={`text-[10px] font-medium uppercase px-1.5 py-0.5 rounded border ${chipClass}`}>
-                                                {fieldKind}
-                                            </span>
-                                        </div>
-                                        <div className="text-xs text-muted">
-                                            confidence {(f.confidence).toFixed(2)} · {f.patterns_matched} pattern{f.patterns_matched === 1 ? '' : 's'} matched · {f.suspicious_indicator_count} indicator{f.suspicious_indicator_count === 1 ? '' : 's'}
-                                        </div>
-                                    </div>
-                                    <pre className="text-xs font-mono whitespace-pre-wrap break-words bg-surface border border-default rounded p-2 max-h-32 overflow-y-auto">
-                                        {f.description_excerpt}{f.description_truncated ? '\n…' : ''}
-                                    </pre>
-                                </div>
-                                );
-                            })}
-                            <p className="text-xs text-muted">
-                                These findings are also written as <strong>system_alert</strong> rows in Mission Control (category: <code>infrastructure_threshold</code>, error_code: <code>mcp_tool_description_poisoned</code>) — one row per (server, tool), deduplicated across re-discoveries.
-                            </p>
-                        </div>
-
-                        <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-default flex-shrink-0 bg-surface-alt">
-                            <button
-                                onClick={() => setPoisonedToolsAlert(null)}
-                                className="text-xs font-medium px-4 py-1.5 rounded-md bg-primary-600 text-white hover:bg-primary-700 transition-colors"
-                            >
-                                Acknowledge
-                            </button>
-                        </div>
-                    </div>
-                </div>
+            {metadataReview && (
+                <ToolMetadataReviewDialog
+                    mode={metadataReview.mode}
+                    serverName={metadataReview.serverName}
+                    findings={metadataReview.findings}
+                    metadataHash={metadataReview.metadataHash}
+                    stale={metadataReview.stale}
+                    onAccept={metadataReview.retry}
+                    onClose={() => setMetadataReview(null)}
+                />
             )}
         </div>
     );

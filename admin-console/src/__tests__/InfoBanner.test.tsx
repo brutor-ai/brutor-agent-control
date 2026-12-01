@@ -6,7 +6,7 @@
 /**
  * InfoBanner — locks down the canonical shape and the
  * per-variant Tailwind token sets. The colour tokens are remapped
- * for dark mode by the shared theme tokens (`src/ui-style/css/tokens.css`),
+ * for dark mode by the shared theme tokens (`ui-style/src/css/tokens.css`),
  * so as long as the tokens land on the rendered DOM the dark-mode
  * appearance is guaranteed by the global CSS layer.
  */

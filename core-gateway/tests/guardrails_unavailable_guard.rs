@@ -38,12 +38,7 @@ const RECORDERS: [&str; 7] = [
 ];
 
 /// `(file, function, where the refusal is recorded instead)`.
-const EXEMPT: [(&str, &str, &str); 5] = [
-    (
-        "src/services/guardrails/mod.rs",
-        "configs_unavailable",
-        "the response builder itself; every caller records",
-    ),
+const EXEMPT: [(&str, &str, &str); 4] = [
     (
         "src/services/a2a_v1/guardrail.rs",
         "run",

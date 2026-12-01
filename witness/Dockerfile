@@ -55,12 +55,15 @@
 # image is one build, the Community one; the Enterprise package runs it too.
 # =============================================================================
 
-ARG PYTHON_IMAGE=python:3.12.13-slim-bookworm
+# The base: Python 3.12, the newest line capsule-anchor's own CI tests
+# (3.11 and 3.12), since the witness is its unmodified build; 3.12 has
+# security support until 2028-10. Named in each FROM line, never by a build
+# argument, which Dependabot cannot read (it left this pin on 3.12.13).
 
 # ---------------------------------------------------------------------------
 # Stage 1 — fetch the pinned upstream source and build a venv.
 # ---------------------------------------------------------------------------
-FROM ${PYTHON_IMAGE} AS build
+FROM python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS build
 
 ARG CAPSULE_ANCHOR_REPO=https://github.com/action-state-group/capsule-anchor.git
 ARG CAPSULE_ANCHOR_COMMIT=0e040e819e770c598eb20f6cfe8cbacfea244006
@@ -84,10 +87,22 @@ RUN git init -q capsule-anchor \
  && test "$(git rev-parse HEAD)" = "${CAPSULE_ANCHOR_COMMIT}" \
  && test -f LICENSE && test -f NOTICE
 
-COPY constraints.txt /src/constraints.txt
+# Every package from the lock, each file checked against its sha256
+# (constraints.hashes.txt, written from constraints.txt by
+# scripts/hash_pins.py). The build tools (build-constraints.hashes.txt) go in
+# first, so that psycopg-c's sdist and capsule-anchor (the pinned commit
+# above) build in this environment with no isolated build environment that
+# would fetch unhashed tools; they are removed again, and the environment that
+# ships is exactly constraints.txt and capsule-anchor.
+COPY constraints.txt constraints.hashes.txt build-constraints.hashes.txt /src/
 RUN python -m venv /opt/witness \
- && /opt/witness/bin/pip install -c /src/constraints.txt --upgrade pip \
- && /opt/witness/bin/pip install -c /src/constraints.txt --no-binary psycopg-c "/src/capsule-anchor" "psycopg[c]"
+ && /opt/witness/bin/pip install --no-deps --require-hashes -r /src/build-constraints.hashes.txt \
+ && grep -E '^pip==' /src/constraints.hashes.txt > /tmp/pip.hashes.txt \
+ && /opt/witness/bin/pip install --no-deps --require-hashes -r /tmp/pip.hashes.txt \
+ && /opt/witness/bin/pip install --no-deps --require-hashes --no-build-isolation --no-binary psycopg-c -r /src/constraints.hashes.txt \
+ && /opt/witness/bin/pip install --no-deps --no-build-isolation /src/capsule-anchor \
+ && /opt/witness/bin/pip uninstall -y setuptools wheel \
+ && rm /tmp/pip.hashes.txt
 
 # The driver's C extension links the system's libpq (no bundled copy beside
 # it), psycopg uses it, and no binary driver is installed.
@@ -111,9 +126,8 @@ RUN python -m venv /opt/pip-licenses \
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime.
 # ---------------------------------------------------------------------------
-FROM ${PYTHON_IMAGE}
+FROM python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 
-ARG PYTHON_IMAGE
 ARG CAPSULE_ANCHOR_COMMIT=0e040e819e770c598eb20f6cfe8cbacfea244006
 
 # What the image says about itself. The version label
@@ -124,7 +138,7 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/brutor-ai/brutor-agent-control"
 LABEL org.opencontainers.image.vendor="Brutor AI Ltd"
 LABEL ai.brutor.edition="community"
-LABEL org.opencontainers.image.base.name="docker.io/library/${PYTHON_IMAGE}"
+LABEL org.opencontainers.image.base.name="docker.io/library/python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df"
 LABEL ai.brutor.upstream.source="https://github.com/action-state-group/capsule-anchor"
 LABEL ai.brutor.upstream.revision="${CAPSULE_ANCHOR_COMMIT}"
 LABEL ai.brutor.upstream.licenses="Apache-2.0"

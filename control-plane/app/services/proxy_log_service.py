@@ -9,13 +9,14 @@ Query and analyze proxy logs written by the Rust proxy.
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timezone, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, desc, asc, func, cast, case, Text, true, select
+from sqlalchemy import or_, desc, asc, func, cast, case, Text, true, select, text
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 
 from app.constants.oauth import GrantType
-from app.constants.proxy import ProxyType
+from app.constants.proxy import NOT_A_CALL_PROXY_TYPES, ProxyType
 from app.core.logging_system import BrutorLogger
 from app.database.models.proxy_log import ProxyLog
+from app.services.governed_calls import is_call
 
 
 # The gateway writes a virtual server's rows as `virtual-mcp`
@@ -907,11 +908,13 @@ class UnifiedProxyLogService:
             # Return as dict with additional metadata
             log_dicts = [log.to_dict(include_sensitive=include_bodies) for log in logs]
 
+            # Every row is listed; the opening of a run is not a request.
+            calls = [log for log in log_dicts if log.get('proxy_type') not in NOT_A_CALL_PROXY_TYPES]
             return {
                 'logs': log_dicts,
-                'total_requests': len(log_dicts),
-                'successful_requests': sum(1 for log in log_dicts if log.get('success', False)),
-                'failed_requests': sum(1 for log in log_dicts if not log.get('success', False))
+                'total_requests': len(calls),
+                'successful_requests': sum(1 for log in calls if log.get('success', False)),
+                'failed_requests': sum(1 for log in calls if not log.get('success', False))
             }
 
         except Exception as e:
@@ -941,10 +944,12 @@ class UnifiedProxyLogService:
         """
 
         try:
+            # Statistics are over calls: the opening of a run is not one.
             query = db.query(ProxyLog).filter(
                 ProxyLog.tenant_id == tenant_id,
                 ProxyLog.timestamp >= start_time,
-                ProxyLog.timestamp <= end_time
+                ProxyLog.timestamp <= end_time,
+                is_call(ProxyLog.proxy_type),
             )
 
             if proxy_types:
@@ -960,21 +965,24 @@ class UnifiedProxyLogService:
                 ProxyLog.tenant_id == tenant_id,
                 ProxyLog.timestamp >= start_time,
                 ProxyLog.timestamp <= end_time,
-                ProxyLog.duration_ms.isnot(None)
+                ProxyLog.duration_ms.isnot(None),
+                is_call(ProxyLog.proxy_type),
             ).scalar() or 0.0
 
             avg_request_size = db.query(func.avg(ProxyLog.request_size_bytes)).filter(
                 ProxyLog.tenant_id == tenant_id,
                 ProxyLog.timestamp >= start_time,
                 ProxyLog.timestamp <= end_time,
-                ProxyLog.request_size_bytes.isnot(None)
+                ProxyLog.request_size_bytes.isnot(None),
+                is_call(ProxyLog.proxy_type),
             ).scalar() or 0.0
 
             avg_response_size = db.query(func.avg(ProxyLog.response_size_bytes)).filter(
                 ProxyLog.tenant_id == tenant_id,
                 ProxyLog.timestamp >= start_time,
                 ProxyLog.timestamp <= end_time,
-                ProxyLog.response_size_bytes.isnot(None)
+                ProxyLog.response_size_bytes.isnot(None),
+                is_call(ProxyLog.proxy_type),
             ).scalar() or 0.0
 
             # Get stats by proxy type
@@ -1065,66 +1073,8 @@ class UnifiedProxyLogService:
                         for provider, requests, tokens, cost in provider_rows
                     }
 
-            # MCP-specific stats
-            mcp_stats = None
-            if not proxy_types or 'mcp' in proxy_types or VIRTUAL_MCP in proxy_types:
-                mcp_query = query.filter(
-                    or_(
-                        ProxyLog.proxy_type == 'mcp',
-                        ProxyLog.proxy_type == VIRTUAL_MCP
-                    )
-                )
-                mcp_total = mcp_query.count()
-
-                if mcp_total > 0:
-                    # Top methods
-                    top_methods = db.query(
-                        ProxyLog.mcp_method,
-                        func.count(ProxyLog.id).label('count')
-                    ).filter(
-                        ProxyLog.tenant_id == tenant_id,
-                        or_(
-                            ProxyLog.proxy_type == 'mcp',
-                            ProxyLog.proxy_type == VIRTUAL_MCP
-                        ),
-                        ProxyLog.timestamp >= start_time,
-                        ProxyLog.timestamp <= end_time,
-                        ProxyLog.mcp_method.isnot(None)
-                    ).group_by(ProxyLog.mcp_method).order_by(desc('count')).limit(10).all()
-
-                    # Top tools
-                    top_tools = db.query(
-                        ProxyLog.mcp_capability_name,
-                        func.count(ProxyLog.id).label('count')
-                    ).filter(
-                        ProxyLog.tenant_id == tenant_id,
-                        or_(
-                            ProxyLog.proxy_type == 'mcp',
-                            ProxyLog.proxy_type == VIRTUAL_MCP
-                        ),
-                        ProxyLog.timestamp >= start_time,
-                        ProxyLog.timestamp <= end_time,
-                        ProxyLog.mcp_capability_name.isnot(None)
-                    ).group_by(ProxyLog.mcp_capability_name).order_by(desc('count')).limit(10).all()
-
-                    mcp_stats = {
-                        'total_requests': mcp_total,
-                        'successful_requests': mcp_query.filter(ProxyLog.success == True).count(),
-                        'failed_requests': mcp_query.filter(ProxyLog.success == False).count(),
-                        'success_rate': (mcp_query.filter(ProxyLog.success == True).count() / mcp_total) if mcp_total > 0 else 0,
-                        'avg_duration_ms': float(db.query(func.avg(ProxyLog.duration_ms)).filter(
-                            ProxyLog.tenant_id == tenant_id,
-                            or_(
-                                ProxyLog.proxy_type == 'mcp',
-                                ProxyLog.proxy_type == VIRTUAL_MCP
-                            ),
-                            ProxyLog.timestamp >= start_time,
-                            ProxyLog.timestamp <= end_time,
-                            ProxyLog.duration_ms.isnot(None)
-                        ).scalar() or 0.0),
-                        'top_methods': [{'method': method, 'count': count} for method, count in top_methods],
-                        'top_tools': [{'tool_name': tool, 'count': count} for tool, count in top_tools]
-                    }
+            # The MCP block of `stats_by_type` is the per-type counts above
+            # (stats_by_type['mcp']): no ranked block is computed for it.
 
             # OAuth-specific stats
             oauth_stats = None
@@ -1229,13 +1179,25 @@ class UnifiedProxyLogService:
             from app.database.models.audit_chain_prune import REASON_MANUAL
             from app.services.data_retention.sweeper import declare_prune
 
+            from app.services.data_retention.sweeper import remove_cases_of_deleted_steps
+
             doomed_by_tenant: Dict[Optional[str], list] = {}
+            roots_by_tenant: Dict[Optional[str], set] = {}
             for row in query.with_entities(
-                ProxyLog.tenant_id, ProxyLog.chain_id, ProxyLog.chain_seq, ProxyLog.row_hash
+                ProxyLog.tenant_id, ProxyLog.chain_id, ProxyLog.chain_seq, ProxyLog.row_hash,
+                ProxyLog.root_task_id,
             ).all():
                 doomed_by_tenant.setdefault(row[0], []).append((row[1], row[2], row[3]))
+                if row[4]:
+                    roots_by_tenant.setdefault(row[0], set()).add(row[4])
             for owner, doomed in doomed_by_tenant.items():
                 declare_prune(db, tenant_id=owner, doomed=doomed, reason=REASON_MANUAL, actor=actor)
+            # A replay case replays its run's recorded steps: with some of them
+            # deleted it would replay a run that never happened, so it goes too
+            # (and its suite turns stale), as the retention sweep does.
+            for owner, roots in roots_by_tenant.items():
+                if owner is not None:
+                    remove_cases_of_deleted_steps(db, owner, roots)
 
             deleted_count = query.delete(synchronize_session=False)
             db.flush()
@@ -1260,74 +1222,23 @@ class UnifiedProxyLogService:
     # HEALTH CHECK - ENHANCED
     # =========================================================================
 
-    async def get_system_health(self, db: Session) -> Dict[str, Any]:
-        """Get logging system health status with comprehensive metrics"""
+    async def get_system_health(self, db: Session) -> Dict[str, str]:
+        """Whether the logging system answers: the status, nothing else.
 
+        The answer is public (liveness), and the one table holds the rows
+        of every tenant, so it never carries a count, a row's timestamp, an
+        error rate or any other figure of what was logged.
+        """
         try:
-            # Test database connectivity
-            db.execute("SELECT 1")
-
-            # Get total logs count
-            total_logs = db.query(func.count(ProxyLog.id)).scalar()
-
-            # Get oldest and newest logs
-            oldest_log = db.query(func.min(ProxyLog.timestamp)).scalar()
-            newest_log = db.query(func.max(ProxyLog.timestamp)).scalar()
-
-            # Get logs from last 24 hours
-            twenty_four_hours_ago = datetime.now(timezone.utc) - timedelta(hours=24)
-            logs_last_24h = db.query(func.count(ProxyLog.id)).filter(
-                ProxyLog.timestamp >= twenty_four_hours_ago
-            ).scalar()
-
-            # Get errors from last 24 hours
-            errors_last_24h = db.query(func.count(ProxyLog.id)).filter(
-                ProxyLog.timestamp >= twenty_four_hours_ago,
-                ProxyLog.success == False
-            ).scalar()
-
-            # Determine health status
+            db.execute(text("SELECT 1"))
+            db.query(ProxyLog.id).limit(1).all()
             status = "healthy"
-            issues = []
-
-            if logs_last_24h == 0:
-                status = "degraded"
-                issues.append("No logs created in last 24 hours")
-
-            if errors_last_24h > (logs_last_24h * 0.5) and logs_last_24h > 0:
-                status = "degraded"
-                issues.append(f"High error rate: {errors_last_24h}/{logs_last_24h} requests failed")
-
-            return {
-                "status": status,
-                "database_connection": True,
-                "total_logs": total_logs,
-                "oldest_log_timestamp": oldest_log.isoformat() if oldest_log else None,
-                "newest_log_timestamp": newest_log.isoformat() if newest_log else None,
-                "logs_last_24h": logs_last_24h,
-                "errors_last_24h": errors_last_24h,
-                "avg_write_latency_ms": None,  # Implement if needed
-                "storage_usage_mb": None,  # Implement if needed
-                "issues": issues,
-                "timestamp": datetime.now(timezone.utc).isoformat()
-            }
-
         except Exception as e:
+            # The text stays in the log: a database error can name the
+            # host, the user, the SQL.
             self.logger.error("Health check failed", context={
                 "error": str(e)
             }, exc_info=True)
-
-            return {
-                "status": "unhealthy",
-                "database_connection": False,
-                "total_logs": 0,
-                "oldest_log_timestamp": None,
-                "newest_log_timestamp": None,
-                "logs_last_24h": 0,
-                "errors_last_24h": 0,
-                "avg_write_latency_ms": None,
-                "storage_usage_mb": None,
-                "issues": [str(e)],
-                "timestamp": datetime.now(timezone.utc).isoformat()
-            }
+            status = "unhealthy"
+        return {"status": status, "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
 

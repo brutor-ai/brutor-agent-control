@@ -19,6 +19,7 @@ import type {
     ToolApprovalResolveResponse,
 } from '../toolApprovalTypes';
 import { GatewayApiBase } from './base';
+import type { ApiRequestBody } from '../api/controlPlaneTypes';
 
 export class ToolApprovalsApi extends GatewayApiBase {
     /**
@@ -72,7 +73,7 @@ export class ToolApprovalsApi extends GatewayApiBase {
     async approveToolApproval(approvalId: string, note?: string): Promise<ToolApprovalResolveResponse> {
         return await this.request<ToolApprovalResolveResponse>(
             `/v1/admin/approvals/${encodeURIComponent(approvalId)}/approve`,
-            { method: 'POST', body: JSON.stringify({ note: note || null }) },
+            { method: 'POST', body: JSON.stringify({ note: note || null } satisfies ApiRequestBody<'/v1/admin/approvals/{approval_id}/approve', 'post'>) },
         );
     }
 
@@ -83,7 +84,7 @@ export class ToolApprovalsApi extends GatewayApiBase {
     async rejectToolApproval(approvalId: string, note?: string): Promise<ToolApprovalResolveResponse> {
         return await this.request<ToolApprovalResolveResponse>(
             `/v1/admin/approvals/${encodeURIComponent(approvalId)}/reject`,
-            { method: 'POST', body: JSON.stringify({ note: note || null }) },
+            { method: 'POST', body: JSON.stringify({ note: note || null } satisfies ApiRequestBody<'/v1/admin/approvals/{approval_id}/reject', 'post'>) },
         );
     }
 }

@@ -15,11 +15,16 @@ mod test_helpers;
 use test_helpers::spawn_app;
 
 // ===========================================================================
-// Gateway routes — /health, /healthz, /v1/version
+// Gateway routes — /health, /healthz, /v1/version, /v1/auth/info
 // ===========================================================================
 
+// What answers without a credential answers the status only; the detail
+// and the version answer a credential
+// (`tests/integration/unauthenticated_answers.rs`, which also asks them with
+// the platform service key and a tenant's key).
+
 #[tokio::test]
-async fn health_returns_200_with_status_json() {
+async fn health_returns_200_with_the_status_only() {
     let app = spawn_app().await;
     let resp = app.get("/health").await;
 
@@ -29,7 +34,7 @@ async fn health_returns_200_with_status_json() {
         json["status"].as_str().is_some(),
         "health response must contain a 'status' field"
     );
-    assert_eq!(json["service"], "brutor-gateway-core");
+    assert_eq!(json.as_object().unwrap().len(), 1, "{json}");
 }
 
 #[tokio::test]
@@ -39,54 +44,28 @@ async fn healthz_returns_same_as_health() {
 
     assert_eq!(resp.status(), 200);
     let json: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(json["service"], "brutor-gateway-core");
+    assert_eq!(json.as_object().unwrap().len(), 1, "{json}");
+    assert!(json["status"].is_string(), "{json}");
 }
 
 #[tokio::test]
-async fn health_reports_database_up() {
-    let app = spawn_app().await;
-    let resp = app.get("/health").await;
-
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(json["components"]["database"], "up");
-}
-
-#[tokio::test]
-async fn health_reports_redis_not_configured() {
-    // Tests run without Redis
-    let app = spawn_app().await;
-    let resp = app.get("/health").await;
-
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(json["components"]["redis"], "not_configured");
-}
-
-#[tokio::test]
-async fn health_includes_stats_section() {
-    let app = spawn_app().await;
-    let resp = app.get("/health").await;
-
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert!(
-        json["stats"].is_object(),
-        "health response must include a 'stats' object"
-    );
-    assert!(
-        json["stats"]["background_writes"].is_object(),
-        "stats must include background_writes"
-    );
-}
-
-#[tokio::test]
-async fn version_returns_200_via_full_app() {
+async fn version_without_a_credential_is_refused_via_full_app() {
     let app = spawn_app().await;
     let resp = app.get("/v1/version").await;
 
+    assert_eq!(resp.status(), 401);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains(env!("CARGO_PKG_VERSION")), "{body}");
+}
+
+#[tokio::test]
+async fn auth_info_names_the_edition_via_full_app() {
+    let app = spawn_app().await;
+    let resp = app.get("/v1/auth/info").await;
+
     assert_eq!(resp.status(), 200);
     let json: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(json["service"], "brutor-gateway-core");
-    assert_eq!(json["runtime"], "rust/tokio");
-    assert_eq!(json["edition"], "community");
+    assert_eq!(json, serde_json::json!({"edition": "community"}));
 }
 
 // ===========================================================================

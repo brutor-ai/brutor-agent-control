@@ -51,6 +51,9 @@ from tests.edition_compositions import (
 )
 from tests.source_trees import python_sources
 
+# Every prune is sealed by the Core Gateway before rows go; here a fake gateway seals.
+pytestmark = pytest.mark.usefixtures("fake_prune_sealer")
+
 REPO = Path(__file__).resolve().parents[1]
 ALL_TABLES = [table for table, _ in enterprise_only_tables()]
 ALL_ON = {key: True for key in TENANT_FEATURE_KEYS}
@@ -100,6 +103,61 @@ def _community_rows(conn, tenant_id: str) -> None:
     insert_row(conn, "idp_servers", id=f"idp-oidc-{tenant_id}", tenant_id=tenant_id, protocol="oidc")
 
 
+# (seq, provenance, action) of one run's events, per tenant.
+RUN_EVENTS = (
+    (1, "gateway_observed", "llm:gpt-4o"),
+    (2, "host_reported", "host:shell"),
+    (3, "delegate_reported", "a2a:brutor-demo-fraud-screener"),
+)
+
+
+def _value_rows(conn, tenant_id: str) -> None:
+    """Rows that hold a value only an Enterprise feature writes, beside
+    Community rows of the same tables."""
+    insert_row(conn, "resource_groups", id=f"rg-hooks-{tenant_id}", tenant_id=tenant_id)
+    insert_row(conn, "agent_grants", id=f"grant-host-{tenant_id}", tenant_id=tenant_id, action_type="host_tool", effect="allow")
+    insert_row(conn, "agent_grants", id=f"grant-llm-{tenant_id}", tenant_id=tenant_id, action_type="llm_call", effect="allow")
+    for policy, surface in ((f"ap-host-{tenant_id}", "host_tool_input"), (f"ap-mcp-{tenant_id}", "mcp_input")):
+        # An MCP target names its server (ck_argument_policies_mcp_target).
+        insert_row(conn, "argument_policies", id=policy, tenant_id=tenant_id, surface=surface, analyzer="json",
+                   target="srv-1/*")
+        if tenant_id == "default":
+            # The kept tenant's links (a removed tenant's go with its groups,
+            # by the schema's cascade).
+            insert_row(
+                conn, "resource_group_argument_policies",
+                resource_group_id=f"rg-hooks-{tenant_id}", argument_policy_id=policy,
+            )
+    insert_row(
+        conn, "guardrail_configs", id=f"gc-host-{tenant_id}", tenant_id=tenant_id,
+        pii_surfaces=["chat_input", "host_input"],
+        pii_per_surface={"host_output": {"action": "block"}, "chat_output": {"action": "redact"}},
+        secrets_surfaces=["host_tool_output"],
+    )
+    insert_row(
+        conn, "guardrail_configs", id=f"gc-plain-{tenant_id}", tenant_id=tenant_id,
+        pii_surfaces=["chat_input"], pii_per_surface={"chat_output": {"action": "redact"}},
+    )
+    # Evidence of the feature's traffic: sealed, and kept.
+    insert_row(conn, "proxy_logs", id=f"log-hooks-{tenant_id}", tenant_id=tenant_id, source="hooks", proxy_type="host")
+    # A host tool's fact extractor (Enterprise: a Community gateway cannot
+    # read it) goes; an MCP tool's stays.
+    for extractor, action in ((f"rfx-host-{tenant_id}", "host:verify_identity"),
+                              (f"rfx-mcp-{tenant_id}", "mcp:bureau/verify")):
+        insert_row(
+            conn, "run_fact_extractors", id=extractor, tenant_id=tenant_id, group_id=f"rg-hooks-{tenant_id}",
+            action=action, phase="response", facts=[{"name": "verified", "path": "/verified", "type": "boolean"}],
+        )
+    # One run's events: what the Enterprise host reported goes; what the
+    # gateway observed and what a delegate reported (Community facts) stay.
+    for seq, provenance, action in RUN_EVENTS:
+        insert_row(
+            conn, "run_event_facts", tenant_id=tenant_id, root_task_id=f"run-{tenant_id}", seq=seq,
+            proxy_log_id=f"log-run-{tenant_id}-{seq}", provenance=provenance, action=action,
+            decision="allowed", phase="request", durability="sync", facts_state="none",
+        )
+
+
 # One writer chain, the two tenants' rows interleaved as a busy gateway
 # writes them: default at 1, 4, 6; acme at 2, 3, 5.
 CHAIN = [(1, "default"), (2, "acme"), (3, "acme"), (4, "default"), (5, "acme"), (6, "default")]
@@ -111,12 +169,14 @@ def _used_by_enterprise(engine, second_tenant: bool = True) -> None:
     with engine.begin() as conn:
         insert_tenant(conn, "default", features=dict(ALL_ON))
         _community_rows(conn, "default")
+        _value_rows(conn, "default")
         for table in ALL_TABLES:
             insert_row(conn, table)
         insert_row(conn, "policy_bundles")
         if second_tenant:
             insert_tenant(conn, "acme", features=dict(ALL_ON))
             _community_rows(conn, "acme")
+            _value_rows(conn, "acme")
             insert_row(conn, "idp_servers", id="idp-saml-acme", tenant_id="acme", protocol="saml")
             insert_row(conn, "policy_bundles", tenant_id="acme")
             insert_row(
@@ -220,7 +280,7 @@ class TestTheDryRun:
         assert plan.keep_tenant == "default"
         assert plan.remove_tenants == ["acme"]
         acme = plan.removed_tenant_rows["acme"]
-        assert acme["proxy_logs"] == 3
+        assert acme["proxy_logs"] == 4
         assert acme["tenant_admins"] == 1
         assert acme["llm_model"] == 1
         assert "policy_bundles" not in acme  # counted once, with the Enterprise tables
@@ -377,6 +437,15 @@ class TestTheReset:
             if name == "audit_chain_prunes":
                 lost += 1  # the declaration
             expected = plan.removed_tenant_rows["acme"].get(name, 0)
+            # The kept tenant's rows that held an Enterprise-only value.
+            expected += {
+                "agent_grants": plan.values["agent_grants.action_type"],
+                "argument_policies": plan.values["argument_policies.surface"],
+                "run_event_facts": plan.values["run_event_facts.provenance"],
+                "run_fact_extractors": plan.prefixes["run_fact_extractors.action"],
+            }.get(name, 0)
+            if name == "resource_group_argument_policies":
+                expected = 1  # the link of the kept tenant's policy that held one
             assert lost == expected, name
 
     def test_the_other_tenant_is_gone_with_everything_it_owned(self, used):
@@ -426,7 +495,69 @@ class TestTheReset:
         assert "saml_identity_providers" not in details and "saml_administrators" not in details
         assert details["feature_flags_switched_off"] == sorted(ENTERPRISE_TENANT_FEATURE_FLAGS)
         assert details["marker"]["enterprise_first_version"] == "1.0.0"
-        assert details["removed_tenant_rows"]["acme"]["proxy_logs"] == 3
+        assert details["removed_tenant_rows"]["acme"]["proxy_logs"] == 4
+        assert details["enterprise_values"] == {
+            "agent_grants.action_type": 1,
+            "argument_policies.surface": 1,
+            "guardrail_configs.surfaces": 1,
+            "run_event_facts.provenance": 1,
+        }
+        assert details["enterprise_action_prefixes"] == {"run_fact_extractors.action": 1}
+
+    def test_the_enterprise_values_are_cleared_and_the_rest_is_kept(self, used):
+        from app.database import Base
+
+        reset_enterprise_data(used, confirm=True, keep_tenant="default")
+        tables = Base.metadata.tables
+        with used.connect() as conn:
+            grants = [r.id for r in conn.execute(tables["agent_grants"].select())]
+            policies = [r.id for r in conn.execute(tables["argument_policies"].select())]
+            links = [r.argument_policy_id for r in conn.execute(tables["resource_group_argument_policies"].select())]
+            configs = {r.id: r for r in conn.execute(tables["guardrail_configs"].select())}
+            evidence = count(conn, "proxy_logs", "source = 'hooks'")
+            facts = sorted(
+                (r.tenant_id, r.seq, r.provenance) for r in conn.execute(tables["run_event_facts"].select())
+            )
+            extractors = sorted(r.id for r in conn.execute(tables["run_fact_extractors"].select()))
+        assert grants == ["grant-llm-default"]
+        assert policies == ["ap-mcp-default"]
+        assert links == ["ap-mcp-default"]
+        assert set(configs) == {"gc-host-default", "gc-plain-default"}
+        stripped = configs["gc-host-default"]
+        assert stripped.pii_surfaces == ["chat_input"]
+        assert stripped.pii_per_surface == {"chat_output": {"action": "redact"}}
+        assert stripped.secrets_surfaces == []  # a check that ran only there runs nowhere
+        assert stripped.jailbreak_surfaces is None  # untouched: the gateway's default set
+        plain = configs["gc-plain-default"]
+        assert (plain.pii_surfaces, plain.pii_per_surface) == (["chat_input"], {"chat_output": {"action": "redact"}})
+        assert evidence == 1
+        # The host's report is gone; the Community facts of the run are kept.
+        assert facts == [("default", 1, "gateway_observed"), ("default", 3, "delegate_reported")]
+        # The host tool's extractor is gone; the MCP tool's is kept.
+        assert extractors == ["rfx-mcp-default"]
+
+    def test_the_plan_names_the_values_by_check(self, used):
+        from sqlalchemy.orm import Session
+
+        with Session(bind=used) as db:
+            plan = reset.plan_reset(db, keep_tenant="default")
+        assert plan.values == {
+            "agent_grants.action_type": 1,
+            "argument_policies.surface": 1,
+            "guardrail_configs.surfaces": 1,
+            "run_event_facts.provenance": 1,
+        }
+        text_ = reset.format_plan(plan)
+        assert "  - rows that hold a value only an Enterprise feature writes:" in text_
+        assert "agent_grants.action_type   (runtime_hooks): 1 row, deleted" in text_
+        assert (
+            "guardrail_configs.surfaces (runtime_hooks): 1 row, its Enterprise-only surfaces removed, "
+            "the configuration kept"
+        ) in text_
+        assert "run_event_facts.provenance (runtime_hooks): 1 row, deleted" in text_
+        assert plan.prefixes == {"run_fact_extractors.action": 1}
+        assert "  - rows whose action is of a family only an Enterprise feature writes, deleted:" in text_
+        assert "run_fact_extractors.action (runtime_hooks, host:): 1 row" in text_
 
     def test_the_earlier_audit_log_of_the_kept_tenant_is_kept(self, used):
         before = _snapshot(used)["tenant_admin_audit_logs/default"]

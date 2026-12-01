@@ -38,10 +38,6 @@ const CHECKS: Record<RefusedDocument, (doc: Doc) => string | null> = {
             if (!isObject(block)) continue;
             const keys = Object.keys(block).filter((key) => set(block[key])).sort();
             if (mode === 'embedding' && keys.length > 0) return notAvailable(`Media limit embedding.${keys[0]}`);
-            for (const key of keys) {
-                if (key.startsWith('monthly_') && key !== 'monthly_warning_percent') return notAvailable(`Media limit ${mode}.${key}`);
-                if (key === 'daily_warning_percent' || key === 'monthly_warning_percent') return notAvailable(`Media limit ${mode}.${key}`);
-            }
             if (block.hard_stop === false) return notAvailable(`Media limit ${mode}.hard_stop: false`);
         }
         return null;
@@ -67,9 +63,6 @@ const CHECKS: Record<RefusedDocument, (doc: Doc) => string | null> = {
     a2a_limits: (doc) => {
         const inv = doc.invocations;
         if (!isObject(inv)) return null;
-        for (const key of ['daily_warning_percent', 'monthly_warning_percent']) {
-            if (set(inv[key])) return notAvailable(`A2A limit invocations.${key}`);
-        }
         return inv.hard_stop === false ? notAvailable('A2A limit invocations.hard_stop: false') : null;
     },
 };

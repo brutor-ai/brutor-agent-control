@@ -101,7 +101,7 @@ describe('MCPCatalogTab', () => {
     describe('listing', () => {
         it('shows entries, badges and the category overflow', async () => {
             await renderList([brief('a'), brief('b', { runtime: 'containerized', auth_pattern: 'api_key', source: 'system', icon_url: 'https://i.test/b.png', enabled: false })], 9);
-            expect(client.fetchMCPCatalogEntries).toHaveBeenCalledWith({});
+            expect(client.fetchMCPCatalogEntries).toHaveBeenCalledWith({ limit: 100, offset: 0 });
             expect(screen.getByText(/\(2 of 9\)/)).toBeTruthy();
             expect(screen.getByText('Entry a')).toBeTruthy();
             expect(screen.getByText('about b')).toBeTruthy();
@@ -129,6 +129,23 @@ describe('MCPCatalogTab', () => {
             expect(await screen.findByText('No catalog entries')).toBeTruthy();
         });
 
+        it('pages through a catalog larger than one page, and a filter starts again at the first', async () => {
+            const all = Array.from({ length: 250 }, (_, i) => brief(`e${i}`));
+            client.fetchMCPCatalogEntries.mockImplementation(({ limit = 100, offset = 0 }: { limit?: number; offset?: number }) =>
+                Promise.resolve({ entries: all.slice(offset, offset + limit), total: all.length }),
+            );
+            render(<MCPCatalogTab />);
+            expect(await screen.findByText('Entry e0')).toBeTruthy();
+            expect(screen.queryByText('Entry e100')).toBeNull();
+            expect(screen.getByTestId('catalog-pager-page').textContent).toBe('Page 1 of 3');
+            fireEvent.click(screen.getByTestId('catalog-pager-next'));
+            fireEvent.click(await screen.findByTestId('catalog-pager-next'));
+            expect(await screen.findByText('Entry e249')).toBeTruthy();
+            expect(client.fetchMCPCatalogEntries).toHaveBeenLastCalledWith({ limit: 100, offset: 200 });
+            fireEvent.change(screen.getByPlaceholderText(/Search catalog/), { target: { value: 'e2' } });
+            await waitFor(() => expect(client.fetchMCPCatalogEntries).toHaveBeenLastCalledWith({ search: 'e2', limit: 100, offset: 0 }));
+        });
+
         it('Refresh refetches', async () => {
             await renderList();
             fireEvent.click(screen.getByText('Refresh'));
@@ -140,7 +157,7 @@ describe('MCPCatalogTab', () => {
         it('each filter maps to its query parameter, and they combine', async () => {
             await renderList();
             fireEvent.change(screen.getByPlaceholderText(/Search catalog/), { target: { value: 'gh' } });
-            await waitFor(() => expect(client.fetchMCPCatalogEntries).toHaveBeenLastCalledWith({ search: 'gh' }));
+            await waitFor(() => expect(client.fetchMCPCatalogEntries).toHaveBeenLastCalledWith({ search: 'gh', limit: 100, offset: 0 }));
             const [runtime, source, auth] = screen.getAllByRole('combobox');
             fireEvent.change(runtime, { target: { value: 'remote' } });
             fireEvent.change(source, { target: { value: 'system' } });
@@ -150,6 +167,8 @@ describe('MCPCatalogTab', () => {
                 runtime: 'remote',
                 source: 'system',
                 auth_pattern: 'oauth',
+                limit: 100,
+                offset: 0,
             }));
         });
 

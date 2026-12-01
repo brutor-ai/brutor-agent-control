@@ -7,6 +7,7 @@ import type { components, paths } from './generated/control-plane-api';
 
 
 import type { ServerHealthStatus } from './serverHealth';
+import type { ToolPricingTable } from './declaredPrices';
 
 // The health of an MCP server, as the Control Plane's contract types it. What
 // each status reads as is in `serverHealth.ts`.
@@ -15,6 +16,8 @@ export type { ServerHealthStatus } from './serverHealth';
 // MCP Server configuration interface
 export interface MCPServerConfig {
     id: string;
+    /** Run policies may rely on facts read from this server's results (`mcp:server:update` and `run_policy:manage` to change). */
+    trusted_fact_source?: boolean;
     name: string;
     description: string;
 
@@ -31,7 +34,7 @@ export interface MCPServerConfig {
     mcp_endpoint_path: string;             // e.g., "/api/mcp" or "" if MCP is at root
 
     // Authentication
-    auth_type: 'none' | 'bearer' | 'oauth';
+    auth_type: 'none' | 'bearer' | 'oauth' | 'oauth_client_credentials';
     /**
      * The static token of a bearer server. Write-only: never returned. In
      * an update, left out keeps the stored token, an empty string or null
@@ -42,6 +45,13 @@ export interface MCPServerConfig {
     has_auth_token?: boolean;
     idp_id?: string;
     idp_name?: string;                     // IdP display name (fetched from backend)
+    /**
+     * For auth_type `oauth_client_credentials`, and required for it: the OAuth
+     * App Client the gateway obtains the server's service token with. Null
+     * (or absent) for any other auth type; a save with another auth type
+     * sends null, which clears it.
+     */
+    service_oauth_client_id?: string | null;
     /**
      * For an OAuth-protected server, what the Control Plane states of it as
      * stored: whether an identity provider is paired with it (the gateway
@@ -115,9 +125,20 @@ export interface MCPServerConfig {
      */
     region?: string | null;
 
-    // Health check configuration
-    enable_health_check?: boolean;         // Enable health check for this server
-    health_check_path?: string;            // Custom health check path (default: "/health")
+    /**
+     * Declared prices of the server's tool calls, resource reads and prompt
+     * gets (the stored, normalised table: every number in US dollars, with
+     * what it was declared as in `declared` when that was another
+     * currency). Null when nothing on the server is priced; null in an
+     * update removes the table.
+     */
+    tool_pricing?: ToolPricingTable | null;
+    /** Tools the price table names that discovery has not found. Read-only. */
+    tool_pricing_unknown_tools?: string[];
+    /** Prompts the price table names that discovery has not found. Read-only. */
+    tool_pricing_unknown_prompts?: string[];
+    /** Resource URI patterns of the price table that match no discovered resource or template. Read-only. */
+    tool_pricing_unmatched_patterns?: string[];
 
     // Capabilities and discovery
     capabilities?: {
@@ -150,14 +171,19 @@ export interface MCPServerConfig {
 // Inline tool-poisoning finding returned alongside MCP server create /
 // update / refresh-capabilities. Mirrors `PoisonedToolFinding`
 // (app/api/v1/models/admin/mcp_server.py) on the wire.
+export interface PoisonedMetadataRule {
+    rule: string;                   // e.g. 'instruction_override', 'invisible_characters'
+    description: string;
+    excerpt: string;                // the match in context; invisible characters as U+XXXX
+}
+
 export interface PoisonedToolFinding {
     tool_name: string;
-    field_kind: string;             // 'description' | 'name' | 'title'
+    capability?: string;            // 'tool' | 'resource' | 'prompt'
+    field_kind: string;             // 'description' | 'name' | 'title' | 'argument:<name>'
     description_excerpt: string;    // first 500 chars of the matched field
     description_truncated: boolean;
-    confidence: number;             // 0.0–1.0
-    patterns_matched: number;
-    suspicious_indicator_count: number;
+    rules: PoisonedMetadataRule[];  // every baseline rule the field breaks
 }
 
 // Response from POST /v1/admin/mcp-servers/{id}/discover-capabilities.
@@ -174,6 +200,10 @@ export interface RefreshCapabilitiesResponse {
     drift_detected: boolean;
     poisoned_tools: PoisonedToolFinding[];
     message?: string;
+    /** What the server's price table names that the refreshed capabilities do not have. */
+    tool_pricing_unknown_tools?: string[];
+    tool_pricing_unknown_prompts?: string[];
+    tool_pricing_unmatched_patterns?: string[];
 }
 
 // Virtual Server configuration interface
@@ -208,7 +238,6 @@ export interface GatewayStats {
     active_connections: number;
     total_requests: number;
     error_rate: number;
-    uptime: number;
 }
 
 /**
@@ -264,6 +293,16 @@ export interface AuditExportDestination {
      * does not exist, or none.
      */
     field_allowlist?: string[] | null;
+    /**
+     * `abuse_detection`: metadata only, for a partner's abuse detection (the
+     * sealed columns, the chain, metering and the network columns; never an
+     * address, a user agent, an e-mail or user name, headers, bodies, free
+     * text, labels, caller-asserted ids or request shape). null: the
+     * allow-list applies. Refused together with a `field_allowlist`.
+     */
+    preset?: AuditExportPreset | null;
+    /** The destination hashes client addresses with its own key (never returned): rows add `client_ip_hmac`. */
+    has_address_hmac_key?: boolean;
     interval_seconds: number;
     last_exported_at?: string | null;
     last_run_at?: string | null;
@@ -274,6 +313,9 @@ export interface AuditExportDestination {
     updated_at?: string;
     created_by?: string | null;
 }
+
+/** The export presets a destination may use. */
+export type AuditExportPreset = 'abuse_detection';
 
 export interface AuditExportDestinationListResponse {
     destinations: AuditExportDestination[];
@@ -300,6 +342,8 @@ export interface OAuthAppClient {
     client_type: 'confidential' | 'public' | 'public_with_secret';
     supports_pkce: boolean;
     allowed_grant_types: string[];
+    /** The `resource` the gateway sends with the client credentials grant. */
+    token_audience?: string | null;
     description?: string;
     registered_at: string;
     registered_by?: string;
@@ -384,7 +428,7 @@ export interface UnifiedProxyLogEntry {
     timestamp: string; // ISO 8601
 
     // Proxy type classification
-    proxy_type: 'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal';
+    proxy_type: 'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal' | 'run';
     proxy_subtype?: string;
 
     // Request correlation & tracing
@@ -576,7 +620,7 @@ export interface ProxyLogsQueryParams {
     hours_ago?: number;
 
     // Proxy type filtering
-    proxy_types?: readonly ('mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal')[];
+    proxy_types?: readonly ('mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal' | 'run')[];
     proxy_subtypes?: string[];
 
     // Server filtering. A filter that takes several values is sent as a
@@ -673,7 +717,7 @@ export interface ProxyStatsQueryParams {
     hours_ago?: number;
 
     // Filters
-    proxy_types?: Array<'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal'>;
+    proxy_types?: Array<'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal' | 'run'>;
     server_id?: string;
     user_type?: string;
     username?: string;
@@ -818,17 +862,9 @@ export interface ProxyLogsCleanupResponse {
     timestamp: string;
 }
 
+// GET /v1/admin/proxy-logs/health is public: the status only, never a count.
 export interface ProxySystemHealthResponse {
-    status: 'healthy' | 'degraded' | 'unhealthy';
-    database_connection: boolean;
-    total_logs: number;
-    oldest_log_timestamp?: string;
-    newest_log_timestamp?: string;
-    logs_last_24h: number;
-    errors_last_24h: number;
-    avg_write_latency_ms?: number;
-    storage_usage_mb?: number;
-    issues: string[];
+    status: 'healthy' | 'unhealthy';
     timestamp: string;
 }
 
@@ -1033,12 +1069,15 @@ export function formatBytes(bytes?: number): string {
 /**
  * Result of verifying one audit hash chain.
  *
- * Five verdicts rather than a boolean, because "not verified" covers four
+ * Seven verdicts rather than a boolean, because "not verified" covers six
  * situations an operator acts on differently:
  *   - `verified`   hashes link AND a trusted checkpoint covers them — the only
  *                  verdict that asserts integrity
  *   - `unattested` hashes link, nothing signed them (no signing key configured)
- *   - `gap`        sequence numbers missing: rows were deleted
+ *   - `pruned`     sequence numbers missing, and every missing one was declared
+ *                  by retention or an erasure; the rows left still link
+ *   - `gap`        sequence numbers missing, at least one not declared: rows
+ *                  were deleted
  *   - `broken`     a hash does not match — tampering or corruption
  *   - `forged`     a signature verifies against a key we never trusted. Ranked
  *                  worst: a hash break can be corruption, an unauthorised
@@ -1047,13 +1086,23 @@ export function formatBytes(bytes?: number): string {
  */
 export interface AuditChainReport {
     chain_id: string;
-    verdict: 'verified' | 'unattested' | 'gap' | 'broken' | 'forged' | 'unchained';
+    verdict: 'verified' | 'unattested' | 'pruned' | 'gap' | 'broken' | 'forged' | 'unchained';
     rows_checked: number;
     seq_start: number | null;
     seq_end: number | null;
     first_bad_seq: number | null;
     /** `[after, before]` pairs bracketing each missing run of sequences. */
     gaps: Array<[number, number]>;
+    /** Missing sequences a retention or erasure declaration accounts for. */
+    pruned_rows?: number;
+    /** Gaps nobody declared: rows deleted outside any policy. */
+    undeclared_gaps?: Array<[number, number]>;
+    /** Gaps the gateway's audit writer declared it could not write. */
+    unwritten_gaps?: Array<[number, number]>;
+    unwritten_rows?: number;
+    /** Rows recording calls that were in flight when a gateway process
+     *  stopped: the call happened, its outcome was not recorded. */
+    interrupted_rows?: number;
     checkpoints_checked: number;
     checkpoints_valid: number;
     checkpoints_untrusted: number;

@@ -196,17 +196,46 @@ async fn every_member_at_its_rate_is_a_429_until_the_minute_ends(pool: PgPool, r
         .execute(&pool)
         .await
         .expect("a rate per member");
+    // The windows' clock is pinned inside one minute: counted and checked
+    // in the same minute however long the request takes (with the system
+    // clock, a minute that ends between the two reset the count, and the
+    // member was rightly admitted).
+    let minute = 1_795_867_200; // 2026-11-28T12:00:00Z
+    w.state
+        .router_state
+        .pin_rate_window_clock(Some(minute + 30));
     for member in MEMBERS {
         w.state.router_state.increment_rpm(member);
     }
     let (status, retry_after, body) = send(&w.app, request(route, GROUP_MODEL, &w.key)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}: {body}");
     let retry_after = retry_after.unwrap_or_else(|| panic!("{path}: no Retry-After ({body})"));
-    assert!(
-        (1..=60).contains(&retry_after),
-        "{path}: Retry-After {retry_after} is not within the minute"
+    assert_eq!(
+        retry_after, 30,
+        "{path}: Retry-After is the rest of the minute the rate is counted in"
     );
     assert_eq!(provider_calls(&w).await, 0, "{path}");
+
+    // The last second of the minute: still at its rate, one second left.
+    w.state
+        .router_state
+        .pin_rate_window_clock(Some(minute + 59));
+    let (status, retry_after, body) = send(&w.app, request(route, GROUP_MODEL, &w.key)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path} at :59: {body}"
+    );
+    assert_eq!(retry_after, Some(1), "{path} at :59");
+    assert_eq!(provider_calls(&w).await, 0, "{path}");
+
+    // The minute ended: each member counts anew, and the group serves.
+    w.state
+        .router_state
+        .pin_rate_window_clock(Some(minute + 60));
+    let (status, _, body) = send(&w.app, request(route, GROUP_MODEL, &w.key)).await;
+    assert_eq!(status, StatusCode::OK, "{path}, the next minute: {body}");
+    assert_eq!(provider_calls(&w).await, 1, "{path}");
 }
 
 /// What is not "none available now" answers as before: a model that does

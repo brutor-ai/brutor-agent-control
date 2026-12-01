@@ -15,12 +15,24 @@
  * versions, require-release, release timeline) and its resource-group
  * memberships. `a2a-identities:<id>:implementation` opens that dialog on the
  * Implementation section — where the inbox's agent findings link.
+ *
+ * The identity names the workload issuer its tokens come from, and may pin
+ * claims those tokens must carry. The issuer's kind shapes both: what a
+ * subject looks like (said beside the field) and what must be pinned
+ * (GitHub Actions: repository and environment; Entra: the tenant).
+ *
+ * Its credential binding says which forms authenticate it (any, tokens only,
+ * mutual TLS only, proof of possession only), chosen beside the compact
+ * trade-off; and the certificates denied for it are listed, added and
+ * removed in the same dialog.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { TABLE_TH_TYPE } from '../ui/tableStyles';
-import { Bot, Plus, ShieldOff, RefreshCw, X, Pencil, Loader2, ArrowRight } from 'lucide-react';
+import { Bot, Plus, ShieldOff, RefreshCw, X, Pencil, Loader2, ArrowRight, Trash2 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useAuth } from '../../hooks/useAuth';
+import DeleteAgentIdentityDialog from './DeleteAgentIdentityDialog';
 import { useToast } from '../common/Toast';
 import InfoBanner from '../common/InfoBanner';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
@@ -28,14 +40,50 @@ import { GroupHierarchyTree } from '../../lib/groupTypes';
 import { AgentIdentity, AgentImplementationDeclaration, AgentMembership, AgentSource } from '../../lib/agentIdentityTypes';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { declarationOf, implementationNameError, normaliseApprovedVersions } from '../../lib/agentRelease';
-import { errorMessage } from '../../lib/narrow';
+import { errorMessage, getNumber, getString } from '../../lib/narrow';
+import { serverRefusal } from '../../lib/serverRefusal';
+import {
+    claimRowsOf,
+    claimsFromRows,
+    identityRefusalSentence,
+    prefilledClaimRows,
+    subjectProblem,
+    WORKLOAD_PRESETS,
+    workloadKindOf,
+    type ClaimRow,
+} from '../../lib/workloadPresets';
+import RequiredClaimsEditor from './RequiredClaimsEditor';
+import { useRequiredClaimsCheck } from './useRequiredClaimsCheck';
 import { agentIdentityStanding, expiryFieldValue, expiryFromField } from '../../lib/agentIdentityStanding';
 import AgentImplementationSection from './AgentImplementationSection';
 import { useReadFailures } from '../../hooks/useRead';
 import type { ReadFailure } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { bindingOf, bindingRefusalSentence, mtlsUnavailable, type CredentialBinding } from '../../lib/credentialBinding';
+import CredentialBindingField from './CredentialBindingField';
+import CertificateDenialsSection from './CertificateDenialsSection';
 
 const SOURCES: AgentSource[] = ['manual', 'idp', 'discovered'];
+
+/** The permission the Control Plane asks of whoever deletes an agent identity; `agent_identity:write` does not give it. */
+export const AGENT_IDENTITY_DELETE = 'agent_identity:delete';
+
+/** An identity provider as the dialog reads it: the list's rows are free dictionaries. */
+interface IssuerOption {
+    id: string;
+    name: string;
+    issuer: string;
+    record: Record<string, unknown>;
+}
+
+function issuersOf(idps: unknown): IssuerOption[] {
+    if (typeof idps !== 'object' || idps === null) return [];
+    return Object.values(idps as Record<string, unknown>).flatMap((row): IssuerOption[] => {
+        const id = getString(row, 'id');
+        if (!id || typeof row !== 'object' || row === null) return [];
+        return [{ id, name: getString(row, 'name') ?? id, issuer: getString(row, 'issuer') ?? '', record: row as Record<string, unknown> }];
+    });
+}
 
 export interface AgentIdentitiesResourceTabProps {
     /** Deep link: open this identity's dialog once the list has loaded. */
@@ -45,13 +93,19 @@ export interface AgentIdentitiesResourceTabProps {
 }
 
 const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({ initialAgentId, initialSection }) => {
-    const { gatewayClient, fetchGroupHierarchyTree } = useGateway();
+    const { gatewayClient, fetchGroupHierarchyTree, fetchIdPConfigs } = useGateway();
+    const { hasPermission } = useAuth();
+    const canDelete = hasPermission(AGENT_IDENTITY_DELETE);
     const toast = useToast();
+    // Deleted identities (tombstones) are listed only when asked.
+    const [showDeleted, setShowDeleted] = useState(false);
+    const [deleting, setDeleting] = useState<AgentIdentity | null>(null);
 
     const [agents, setAgents] = useState<AgentIdentity[]>([]);
     const [loading, setLoading] = useState(true);
     const [groupTree, setGroupTree] = useState<GroupHierarchyTree[]>([]);
-    const [readFailure, reads] = useReadFailures<'groups'>();
+    const [readFailure, reads] = useReadFailures<'groups' | 'idps'>();
+    const [issuers, setIssuers] = useState<IssuerOption[]>([]);
     // The single dialog. `null` = closed; { agent: null } = create; else edit.
     const [dialog, setDialog] = useState<{ agent: AgentIdentity | null; focusImplementation?: boolean } | null>(null);
     // Deep link (the inbox's agent findings): the linked identity's dialog is
@@ -67,12 +121,12 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
         if (!gatewayClient) return;
         setLoading(true);
         try {
-            const r = await gatewayClient.listAgentIdentities();
+            const r = await gatewayClient.listAgentIdentities({ include_deleted: showDeleted });
             setAgents(r.agents || []);
             setReadAt(Date.now());
         } catch (err) { toast.error('Failed to load agent identities', errorMessage(err, '') || undefined); }
         finally { setLoading(false); }
-    }, [gatewayClient, toast]);
+    }, [gatewayClient, toast, showDeleted]);
 
     const loadGroupTree = useCallback(async () => {
         try {
@@ -84,7 +138,17 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
         }
     }, [fetchGroupHierarchyTree, reads]);
 
-    useEffect(() => { runBackground(load(), 'async work'); runBackground(loadGroupTree(), 'group tree'); }, [load, loadGroupTree]);
+    const loadIssuers = useCallback(async () => {
+        try {
+            const r = await fetchIdPConfigs();
+            setIssuers(issuersOf(r.idps));
+            reads.loaded('idps');
+        } catch (err) {
+            reads.failed('idps', 'Failed to load the identity providers', err);
+        }
+    }, [fetchIdPConfigs, reads]);
+
+    useEffect(() => { runBackground(load(), 'async work'); runBackground(loadGroupTree(), 'group tree'); runBackground(loadIssuers(), 'identity providers'); }, [load, loadGroupTree, loadIssuers]);
 
     const linked = !linkDismissed && initialAgentId ? agents.find((a) => a.id === initialAgentId) : undefined;
     const openDialog = dialog ?? (linked ? { agent: linked, focusImplementation: initialSection === 'implementation' } : null);
@@ -118,6 +182,10 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                     </p>
                 </div>
                 <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-xs text-secondary">
+                        <input type="checkbox" checked={showDeleted} onChange={(e) => setShowDeleted(e.target.checked)} aria-label="Show deleted identities" />
+                        Show deleted
+                    </label>
                     <button onClick={asyncHandler(load, 'click')} className="flex items-center gap-1.5 px-3 py-2 text-sm text-secondary bg-surface border border-default rounded-lg hover:bg-surface-alt">
                         <RefreshCw className="w-4 h-4" /> Refresh
                     </button>
@@ -157,11 +225,18 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                         </div>
                         {agents.map(a => {
                             const standing = agentIdentityStanding(a, readAt);
+                            const tombstone = standing.state === 'deleted';
                             return (
                             <div key={a.id} className="flex items-center px-4 py-3 border-b border-default last:border-0 hover:bg-surface-alt">
-                                <button className="flex-1 text-left min-h-0 min-w-0" onClick={() => openFor({ agent: a })}>
+                                <button className="flex-1 text-left min-h-0 min-w-0" disabled={tombstone} onClick={() => openFor({ agent: a })}>
                                     <div className="font-medium text-default">{a.name}</div>
                                     <div className="text-xs text-muted">{a.description || a.id}</div>
+                                    {(getNumber(a, 'certificate_denial_count') ?? 0) > 0 && (
+                                        // Counted by the Control Plane on the record: no call per agent.
+                                        <div className="text-xs text-red-700 dark:text-red-300" data-testid={`agent-denials-${a.id}`}>
+                                            {getNumber(a, 'certificate_denial_count')} certificate{getNumber(a, 'certificate_denial_count') === 1 ? '' : 's'} denied
+                                        </div>
+                                    )}
                                     {declarationOf(a).implementation_name && (
                                         <div className="text-xs text-muted" data-testid={`agent-impl-name-${a.id}`}>
                                             implementation <code className="font-mono">{declarationOf(a).implementation_name}</code>
@@ -176,6 +251,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                 </div>
                                 <div className="w-24">
                                     <button
+                                        disabled={tombstone}
                                         onClick={asyncHandler(() => toggleEnforcement(a), 'click')}
                                         title="Click to toggle enforce/dry-run"
                                         className={`text-xs px-2 py-0.5 rounded font-semibold ${a.enforcement_mode === 'dry_run' ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700'}`}
@@ -192,20 +268,40 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                                 ? 'bg-green-100 text-green-700'
                                                 : standing.state === 'expired'
                                                   ? 'bg-amber-100 text-amber-800'
-                                                  : 'bg-red-100 text-red-700'
+                                                  : tombstone
+                                                    ? 'bg-surface-raised text-muted'
+                                                    : 'bg-red-100 text-red-700'
                                         }`}
                                     >
                                         {standing.label}
                                     </span>
                                 </div>
                                 <div className="w-40 flex items-center justify-end gap-2">
-                                    <button onClick={() => openFor({ agent: a })} className="flex items-center gap-1 px-2 py-1 text-xs border border-strong rounded text-secondary hover:bg-surface-alt">
-                                        <Pencil className="w-3.5 h-3.5" /> Edit
-                                    </button>
-                                    {a.enabled && a.status === 'active' && (
-                                        <button onClick={asyncHandler(() => revoke(a), 'click')} title="Revoke" className="px-2 py-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50 flex items-center gap-1">
-                                            <ShieldOff className="w-3 h-3" /> Revoke
-                                        </button>
+                                    {tombstone ? (
+                                        <span className="text-xs text-muted" title={standing.detail ?? undefined}>
+                                            {a.deleted_at ? `deleted ${a.deleted_at}${a.deleted_by ? ` by ${a.deleted_by}` : ''}` : 'deleted'}
+                                        </span>
+                                    ) : (
+                                        <>
+                                            <button onClick={() => openFor({ agent: a })} className="flex items-center gap-1 px-2 py-1 text-xs border border-strong rounded text-secondary hover:bg-surface-alt">
+                                                <Pencil className="w-3.5 h-3.5" /> Edit
+                                            </button>
+                                            {a.enabled && a.status === 'active' && (
+                                                <button onClick={asyncHandler(() => revoke(a), 'click')} title="Revoke" className="px-2 py-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50 flex items-center gap-1">
+                                                    <ShieldOff className="w-3 h-3" /> Revoke
+                                                </button>
+                                            )}
+                                            {canDelete && (
+                                                <button
+                                                    onClick={() => setDeleting(a)}
+                                                    aria-label={`Delete ${a.name}`}
+                                                    title="Delete"
+                                                    className="p-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50"
+                                                >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                            )}
+                                        </>
                                     )}
                                 </div>
                             </div>
@@ -215,6 +311,18 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                 )}
             </div>
 
+            {deleting && (
+                <DeleteAgentIdentityDialog
+                    agent={deleting}
+                    onClose={() => setDeleting(null)}
+                    onDeleted={(summary) => {
+                        toast.success(`Agent identity ${deleting.name} deleted`, summary);
+                        setDeleting(null);
+                        runBackground(load(), 'reload agent identities');
+                    }}
+                />
+            )}
+
             {openDialog && (
                 <AgentEditDialog
                     key={openDialog.agent?.id ?? 'new'}
@@ -223,6 +331,9 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                     groupTree={groupTree}
                     groupsFailure={readFailure('groups')}
                     onRetryGroups={() => runBackground(loadGroupTree(), 'group tree')}
+                    issuers={issuers}
+                    issuersFailure={readFailure('idps')}
+                    onRetryIssuers={() => runBackground(loadIssuers(), 'identity providers')}
                     onClose={() => openFor(null)}
                     onSaved={asyncHandler(async () => { openFor(null); await load(); }, 'saved')}
                 />
@@ -238,9 +349,12 @@ const AgentEditDialog: React.FC<{
     groupTree: GroupHierarchyTree[];
     groupsFailure: ReadFailure | null;
     onRetryGroups: () => void;
+    issuers: IssuerOption[];
+    issuersFailure: ReadFailure | null;
+    onRetryIssuers: () => void;
     onClose: () => void;
     onSaved: () => void;
-}> = ({ agent, focusImplementation, groupTree, groupsFailure, onRetryGroups, onClose, onSaved }) => {
+}> = ({ agent, focusImplementation, groupTree, groupsFailure, onRetryGroups, issuers, issuersFailure, onRetryIssuers, onClose, onSaved }) => {
     const [readFailure, reads] = useReadFailures<'memberships'>();
     const [membershipsAsked, setMembershipsAsked] = useState(0);
     const { gatewayClient } = useGateway();
@@ -252,6 +366,32 @@ const AgentEditDialog: React.FC<{
     const [ownerLabel, setOwnerLabel] = useState(agent?.owner_label ?? '');
     const [source, setSource] = useState<AgentSource>(agent?.source ?? 'manual');
     const [idpSubject, setIdpSubject] = useState(agent?.idp_subject ?? '');
+    const [idpServerId, setIdpServerId] = useState(agent?.idp_server_id ?? '');
+    const [claimRows, setClaimRows] = useState<ClaimRow[]>(() => claimRowsOf(agent?.required_claims));
+    // The workload issuers to choose from, and the stored one even when it is not (or no longer) one.
+    const issuerChoices = issuers.filter((i) => workloadKindOf(i.record) !== null || i.id === idpServerId);
+    const chosenIssuer = issuers.find((i) => i.id === idpServerId) ?? null;
+    const issuerKind = workloadKindOf(chosenIssuer?.record);
+    const subjectIssue = subjectProblem(chosenIssuer?.record ?? null, idpSubject ?? '');
+    const { claims, problems: unsendable } = claimsFromRows(claimRows);
+    // The Control Plane judges the claims (and what the issuer's preset needs pinned).
+    const claimsVerdict = useRequiredClaimsCheck(claims, idpServerId || null, unsendable.length > 0);
+    const claimProblems = [...unsendable, ...claimsVerdict.problems];
+    const claimsRefused = claimProblems.length > 0 || claimsVerdict.refused;
+
+    /** Choosing an issuer starts the claims at what its kind must pin, where none is entered yet. */
+    const chooseIssuer = (id: string) => {
+        setIdpServerId(id);
+        const next = issuers.find((i) => i.id === id);
+        if (next && claimsFromRows(claimRows).claims === null) {
+            const rows = prefilledClaimRows(workloadKindOf(next.record), next.issuer);
+            if (rows.length > 0) setClaimRows(rows);
+        }
+    };
+    // Which credential forms authenticate the agent; sent only when changed.
+    const [savedBinding] = useState<CredentialBinding>(() => bindingOf(agent));
+    const [binding, setBinding] = useState<CredentialBinding>(savedBinding);
+    const whyNoMtls = mtlsUnavailable(chosenIssuer?.record ?? null, claims !== null);
     const [defaultDeny, setDefaultDeny] = useState(agent?.default_deny ?? true);
     const [enforcementMode, setEnforcementMode] = useState<'enforce' | 'dry_run'>(agent?.enforcement_mode ?? 'enforce');
     // The expiry, as a date and time in the reader's own zone; '' for none.
@@ -317,7 +457,7 @@ const AgentEditDialog: React.FC<{
     });
 
     const save = async () => {
-        if (!gatewayClient || !name.trim() || !implValid) return;
+        if (!gatewayClient || !name.trim() || !implValid || claimsRefused) return;
         setSaving(true);
         try {
             if (!isEdit) {
@@ -327,10 +467,13 @@ const AgentEditDialog: React.FC<{
                     owner_label: ownerLabel || undefined,
                     source,
                     idp_subject: idpSubject || undefined,
+                    idp_server_id: idpServerId || undefined,
+                    ...(claims ? { required_claims: claims } : {}),
                     default_deny: defaultDeny,
                     enforcement_mode: enforcementMode,
                     // Left out, the identity does not expire.
                     ...(expiryFromField(expiry) ? { expires_at: expiryFromField(expiry) } : {}),
+                    credential_binding: binding,
                     ...implementationBody(),
                 });
                 if (created?.id && selectedGroupIds.length) {
@@ -344,10 +487,13 @@ const AgentEditDialog: React.FC<{
                     description: description || null,
                     owner_label: ownerLabel || null,
                     idp_subject: idpSubject || null,
+                    idp_server_id: idpServerId || null,
+                    required_claims: claims,
                     default_deny: defaultDeny,
                     enforcement_mode: enforcementMode,
                     // A later time renews the identity; null clears the expiry.
                     ...(expiry !== savedExpiry ? { expires_at: expiryFromField(expiry) } : {}),
+                    ...(binding !== savedBinding ? { credential_binding: binding } : {}),
                     ...implementationBody(),
                 });
                 await reconcileMemberships(agent.id);
@@ -355,8 +501,10 @@ const AgentEditDialog: React.FC<{
             }
             onSaved();
         } catch (e: unknown) {
-            // A 422 carries the server's reason (an invalid version pattern).
-            toast.error(errorMessage(e, isEdit ? 'Update failed' : 'Create failed (name may already exist)'));
+            // A 422 carries the server's reason (an invalid version pattern,
+            // a subject or pinned claims that do not fit the issuer's kind).
+            const coded = serverRefusal(e);
+            toast.error(coded ? (bindingRefusalSentence(coded) ?? identityRefusalSentence(coded)) : errorMessage(e, isEdit ? 'Update failed' : 'Create failed (name may already exist)'));
         }
         finally { setSaving(false); }
     };
@@ -419,9 +567,37 @@ const AgentEditDialog: React.FC<{
                             </label>
                         </div>
                         <label className="block text-sm">
-                            <span className="text-secondary">IdP subject (optional)</span>
-                            <input value={idpSubject ?? ''} onChange={e => setIdpSubject(e.target.value)} className={`${inputCls} font-mono`} placeholder="spiffe://brutor/ns/agents/billing" />
+                            <span className="text-secondary">Workload issuer</span>
+                            <select value={idpServerId} onChange={e => chooseIssuer(e.target.value)} className={inputCls}>
+                                <option value="">None</option>
+                                {issuerChoices.map((i) => {
+                                    const k = workloadKindOf(i.record);
+                                    return <option key={i.id} value={i.id}>{`${i.name} (${k ? WORKLOAD_PRESETS[k].label : 'not a workload issuer'})`}</option>;
+                                })}
+                                {idpServerId && !issuerChoices.some((i) => i.id === idpServerId) && <option value={idpServerId}>{idpServerId}</option>}
+                            </select>
                         </label>
+                        {issuersFailure && <ReadFailureNotice compact failure={issuersFailure} onRetry={onRetryIssuers} />}
+                        <label className="block text-sm">
+                            <span className="text-secondary">IdP subject (optional)</span>
+                            <input
+                                value={idpSubject ?? ''}
+                                onChange={e => setIdpSubject(e.target.value)}
+                                className={`${inputCls} font-mono`}
+                                placeholder={issuerKind ? WORKLOAD_PRESETS[issuerKind].subjectExample : 'spiffe://brutor/ns/agents/billing'}
+                            />
+                        </label>
+                        {subjectIssue && (
+                            <p className="text-xs text-amber-700" data-testid="agent-subject-problem">
+                                {subjectIssue} The Control Plane refuses a subject that does not fit the issuer.
+                            </p>
+                        )}
+                        <RequiredClaimsEditor rows={claimRows} onChange={setClaimRows} hint={claimsVerdict.hint} serverProblems={claimsVerdict.problems} />
+                        {claimsVerdict.unavailable && (
+                            <p className="text-xs text-muted" data-testid="claims-check-unavailable">
+                                The Control Plane could not be asked about these claims now ({claimsVerdict.unavailable}); it judges them when they are saved.
+                            </p>
+                        )}
                         <div className="text-sm">
                             <label htmlFor="agent-expires-at" className="text-secondary">Expires</label>
                             <div className="flex items-center gap-2">
@@ -447,11 +623,19 @@ const AgentEditDialog: React.FC<{
                                 </p>
                             )}
                         </div>
+                        <CredentialBindingField value={binding} onChange={setBinding} mtlsUnavailable={whyNoMtls} className={inputCls} />
                         <label className="flex items-center gap-2 text-sm text-secondary pt-1">
                             <input type="checkbox" checked={defaultDeny} onChange={e => setDefaultDeny(e.target.checked)} />
                             Default-deny (block any action without a matching grant — recommended)
                         </label>
                     </div>
+
+                    {/* Certificate denials: of a stored identity */}
+                    {agent && (
+                        <div className="pt-4 border-t border-default">
+                            <CertificateDenialsSection agent={agent} />
+                        </div>
+                    )}
 
                     {/* Implementation */}
                     <div className="pt-4 border-t border-default">
@@ -498,7 +682,7 @@ const AgentEditDialog: React.FC<{
                 {/* Footer */}
                 <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-default flex-shrink-0">
                     <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm border border-strong rounded-lg text-secondary disabled:opacity-50">Cancel</button>
-                    <button onClick={asyncHandler(save, 'click')} disabled={saving || !name.trim() || !implValid} className="flex items-center gap-2 px-4 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50">
+                    <button onClick={asyncHandler(save, 'click')} disabled={saving || !name.trim() || !implValid || claimsRefused} className="flex items-center gap-2 px-4 py-2 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded-lg disabled:opacity-50">
                         {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                         {saving ? 'Saving…' : isEdit ? 'Save Changes' : 'Create'}
                     </button>

@@ -9,16 +9,23 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 const mockStatus = vi.fn();
 const mockBuild = vi.fn();
 const mockRun = vi.fn();
+const mockCases = vi.fn();
+const mockUpdateCase = vi.fn();
+const mockAccept = vi.fn();
 
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => ({
         fetchReplayStatus: mockStatus,
         buildReplaySuite: mockBuild,
         requestReplayRun: mockRun,
+        listReplayCases: mockCases,
+        updateReplayCase: mockUpdateCase,
+        acceptRemovedReplayCases: mockAccept,
     }),
 }));
 
 import ReplayPanel from '../ReplayPanel';
+import { REPLAY_VERDICTS, verdictHint } from '../../../lib/replayVerdicts';
 
 function noSuite() {
     return {
@@ -56,8 +63,7 @@ function finishedRun(overrides: Record<string, unknown> = {}) {
         started_at: '2026-07-29T12:00:00Z',
         finished_at: '2026-07-29T12:01:00Z',
         total_cases: 30,
-        matched: 27,
-        shape_changed: 1,
+        matched: 28,
         policy_changed: 1,
         outcome_changed: 1,
         failed: 0,
@@ -73,6 +79,41 @@ describe('ReplayPanel', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mockStatus.mockResolvedValue(noSuite());
+        mockCases.mockResolvedValue({ suite_id: 'suite-1', cases: [], critical_cases: 0 });
+    });
+
+    function aCase(id: string, criticality: 'normal' | 'critical', stratum = 'terminal:completed') {
+        return {
+            id,
+            source_run_id: `run-${id}`,
+            stratum,
+            recorded_terminal_state: 'completed',
+            recorded_action_count: 4,
+            criticality,
+            side_effect_policy: 'mock',
+            enabled: true,
+        };
+    }
+
+    it('lists the suite\u2019s cases with which are critical, and marks one critical', async () => {
+        mockStatus.mockResolvedValue(withSuite());
+        mockCases.mockResolvedValue({
+            suite_id: 'suite-1',
+            cases: [aCase('c1', 'critical'), aCase('c2', 'normal')],
+            critical_cases: 1,
+        });
+        mockUpdateCase.mockResolvedValue(aCase('c2', 'critical'));
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await waitFor(() => expect(screen.getByTestId('replay-cases')).toBeInTheDocument());
+        expect(mockCases).toHaveBeenCalledWith('sys-1', 'suite-1');
+        expect(screen.getByTestId('critical-count')).toHaveTextContent('1 of 2 cases critical');
+        const c1 = screen.getByTestId('case-critical-c1');
+        const c2 = screen.getByTestId('case-critical-c2');
+        expect(c1).toBeChecked();
+        expect(c2).not.toBeChecked();
+        fireEvent.click(c2);
+        await waitFor(() => expect(mockUpdateCase).toHaveBeenCalledWith('sys-1', 'suite-1', 'c2', 'critical'));
+        await waitFor(() => expect(mockCases).toHaveBeenCalledTimes(2));
     });
 
     it('explains what replay is when nothing is bound, rather than showing an empty box', async () => {
@@ -144,9 +185,48 @@ describe('ReplayPanel', () => {
         // separately — a single changed authorization outcome matters more
         // than a 90% pass rate.
         expect(screen.getByText('Outcome changed')).toBeInTheDocument();
-        expect(screen.getByText('Shape changed')).toBeInTheDocument();
+        expect(screen.getByText('Policy changed')).toBeInTheDocument();
+        expect(screen.queryByText('Shape changed')).toBeNull();
         expect(screen.getByText('Skipped')).toBeInTheDocument();
         expect(screen.getByText('90.0%')).toBeInTheDocument();
+    });
+
+    it('explains each verdict in the core\u2019s words', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({ gate_state: 'passing', last_run: finishedRun() })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await waitFor(() => expect(screen.getByTestId('last-run')).toBeInTheDocument());
+        for (const d of REPLAY_VERDICTS) {
+            const tile = screen.getByTestId(`verdict-${d.verdict}`);
+            expect(tile).toHaveAttribute('title', verdictHint(d));
+            expect(tile).toHaveTextContent(d.label);
+        }
+    });
+
+    it('names the contract a run evaluated and the one the gate counts', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'never_run',
+                gate_contract_id: 'ctr-2',
+                gate_contract_version: 2,
+                last_run: finishedRun({ contract_id: 'ctr-1' }),
+                last_run_contract_version: 1,
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await waitFor(() => expect(screen.getByTestId('last-run')).toBeInTheDocument());
+        expect(screen.getByTestId('last-run-contract')).toHaveTextContent('contract v1');
+        expect(screen.getByTestId('gate-contract')).toHaveTextContent('contract v2');
+        expect(screen.getByTestId('gate-contract')).toHaveTextContent('Only a run of it counts');
+    });
+
+    it('says a system with no contract has nothing to replay', async () => {
+        mockStatus.mockResolvedValue(withSuite({ gate_state: 'no_contract' }));
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await waitFor(() =>
+            expect(screen.getByTestId('replay-gate-state')).toHaveTextContent('No contract to replay')
+        );
     });
 
     it('shows a run still in flight as in progress, not as a failed replay', async () => {
@@ -158,7 +238,6 @@ describe('ReplayPanel', () => {
                     finished_at: null,
                     is_finished: false,
                     matched: 0,
-                    shape_changed: 0,
                     policy_changed: 0,
                     outcome_changed: 0,
                     pass_rate: null,
@@ -184,6 +263,108 @@ describe('ReplayPanel', () => {
         expect(screen.getByText(/outweighs a good pass rate/)).toBeInTheDocument();
         // A count, not a flag: `0 && …` would render a literal 0 on the page.
         expect(screen.getByText('2')).toBeInTheDocument();
+    });
+
+    it('names each failed case, its reason and its unreadable steps', async () => {
+        const reason = "2 recorded step(s) not judged: the step's row does not record whether its action was protected";
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'failing',
+                last_run: finishedRun({
+                    failed: 1,
+                    case_results: [
+                        { case_id: 'c1', verdict: 'matched', is_critical: false, reasons: [], unreadable_steps: [] },
+                        { case_id: 'c2', verdict: 'failed', is_critical: true, reasons: [reason], unreadable_steps: [3, 7] },
+                    ],
+                }),
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        const row = await screen.findByTestId('failed-case-c2');
+        expect(row).toHaveTextContent(reason);
+        expect(row).toHaveTextContent('2 steps not judged');
+        // The steps are named by their seq in the recorded run, not just counted.
+        expect(screen.getByTestId('unreadable-seqs-c2')).toHaveTextContent('steps 3, 7');
+        expect(row).toHaveTextContent(/critical/i);
+        expect(screen.queryByTestId('failed-case-c1')).toBeNull();
+        expect(screen.getByTestId('unreadable-total')).toHaveTextContent('2 steps could not be judged');
+    });
+
+    it('names a single unreadable step by its seq', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'failing',
+                last_run: finishedRun({
+                    failed: 1,
+                    case_results: [{ case_id: 'c9', verdict: 'failed', is_critical: false, reasons: ['x'], unreadable_steps: [12] }],
+                }),
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        const row = await screen.findByTestId('failed-case-c9');
+        expect(row).toHaveTextContent('1 step not judged');
+        expect(screen.getByTestId('unreadable-seqs-c9')).toHaveTextContent(/^step 12$/);
+        expect(screen.getByTestId('unreadable-total')).toHaveTextContent('1 step could not be judged');
+    });
+
+    it('totals unreadable steps across cases by list length and bounds a long list', async () => {
+        const many = Array.from({ length: 25 }, (_, i) => i + 1);
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'failing',
+                last_run: finishedRun({
+                    failed: 2,
+                    case_results: [
+                        { case_id: 'a', verdict: 'failed', is_critical: false, reasons: [], unreadable_steps: many },
+                        { case_id: 'b', verdict: 'failed', is_critical: false, reasons: [], unreadable_steps: [4] },
+                    ],
+                }),
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await screen.findByTestId('failed-case-a');
+        expect(screen.getByTestId('unreadable-total')).toHaveTextContent('26 steps could not be judged');
+        const seqs = screen.getByTestId('unreadable-seqs-a');
+        expect(seqs).toHaveTextContent('steps 1, 2, 3');
+        expect(seqs).toHaveTextContent('20 and 5 more');
+        expect(seqs).not.toHaveTextContent('21');
+        expect(screen.getByTestId('failed-case-a')).toHaveTextContent('25 steps not judged');
+    });
+
+    it('reads no unreadable steps from a missing or malformed list', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'failing',
+                last_run: finishedRun({
+                    failed: 1,
+                    case_results: [
+                        { case_id: 'm', verdict: 'failed', is_critical: false, reasons: ['r'] },
+                        // A count where the list belongs is not a list of steps.
+                        { case_id: 'n', verdict: 'matched', is_critical: false, reasons: [], unreadable_steps: 3 as unknown as number[] },
+                    ],
+                }),
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await screen.findByTestId('failed-case-m');
+        expect(screen.queryByTestId('unreadable-total')).toBeNull();
+        expect(screen.queryByTestId('unreadable-seqs-m')).toBeNull();
+        expect(screen.queryByTestId('failed-case-n')).toBeNull();
+    });
+
+    it('shows no unreadable line when every step was read', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'passing',
+                last_run: finishedRun({
+                    case_results: [{ case_id: 'c1', verdict: 'matched', is_critical: false, reasons: [], unreadable_steps: [] }],
+                }),
+            })
+        );
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        await screen.findByTestId('last-run');
+        expect(screen.queryByTestId('unreadable-total')).toBeNull();
+        expect(screen.queryByTestId('failed-cases')).toBeNull();
     });
 
     it('surfaces why a suite is not replayable instead of just disabling the button', async () => {
@@ -277,5 +458,29 @@ describe('ReplayPanel', () => {
 
         fireEvent.click(screen.getByTestId('run-replay'));
         await waitFor(() => expect(mockRun).toHaveBeenCalledWith('sys-1', 'suite-new'));
+    });
+
+    it('a stale suite says why it does not gate, and can be accepted without the removed cases', async () => {
+        mockStatus.mockResolvedValue(
+            withSuite({
+                gate_state: 'stale',
+                cases_removed: 2,
+                stale_since: '2026-11-22T10:00:00Z',
+                stale_reason: '2 case(s) removed since the suite was built (erasure)',
+            })
+        );
+        mockAccept.mockResolvedValue(withSuite({ gate_state: 'never_run', cases_removed: 2 }));
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        const stale = await screen.findByTestId('stale-suite');
+        expect(stale.textContent).toContain('2 case(s) removed');
+        fireEvent.click(screen.getByTestId('accept-removed-cases'));
+        await waitFor(() => expect(mockAccept).toHaveBeenCalledWith('sys-1', 'suite-1'));
+        await waitFor(() => expect(screen.queryByTestId('stale-suite')).toBeNull());
+    });
+
+    it('says when the configuration changed after the contract the gate binds to', async () => {
+        mockStatus.mockResolvedValue(withSuite({ gate_state: 'config_drifted', gate_contract_version: 3 }));
+        render(<ReplayPanel aiSystemId="sys-1" />);
+        expect((await screen.findByTestId('config-drifted')).textContent).toContain('replay of v3 is not');
     });
 });

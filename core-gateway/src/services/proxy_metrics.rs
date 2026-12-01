@@ -268,6 +268,12 @@ pub fn record_db_pool_acquire_wait(wait_secs: f64) {
     histogram!("proxy_db_pool_acquire_wait_seconds").record(wait_secs);
 }
 
+/// Count a checkout of the main DB pool that waited longer than
+/// `diagnostics::SLOW_ACQUIRE`.
+pub fn record_db_pool_slow_acquire() {
+    counter!("proxy_db_pool_slow_acquires_total").increment(1);
+}
+
 /// Record a request that exceeded the per-route slow-request
 /// threshold. Labels:
 /// - `route`: the matched axum route pattern (e.g. "/v1/proxy/llm/admin/{id}/reset-resilience")

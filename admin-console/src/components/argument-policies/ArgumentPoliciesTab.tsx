@@ -33,10 +33,10 @@ import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationM
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import InfoBanner from '../common/InfoBanner';
 import ArgumentPolicyForm from './ArgumentPolicyForm';
-import type { Analyzer, ArgumentPolicy, SeveritiesBySurface, Surface } from '../../lib/argumentPolicyTypes';
+import type { Analyzer, ArgumentPolicy, SeveritiesBySurface } from '../../lib/argumentPolicyTypes';
 import {
     ANALYZER_LABEL,
-    SURFACE_LABEL,
+    surfaceLabel,
 } from '../../lib/argumentPolicyTypes';
 import { errorMessage } from '../../lib/narrow';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
@@ -60,11 +60,12 @@ const ArgumentPoliciesTab: React.FC = () => {
     const [isDeleting, setIsDeleting] = useState(false);
     const [deleteError, setDeleteError] = useState<string | null>(null);
 
-    const [surfaceFilter, setSurfaceFilter] = useState<Surface | ''>('');
+    const [surfaceFilter, setSurfaceFilter] = useState<string>('');
     const [analyzerFilter, setAnalyzerFilter] = useState<Analyzer | ''>('');
     const [searchTerm, setSearchTerm] = useState('');
     // The severities each surface takes, as the list answers them: what the form offers.
     const [severitiesBySurface, setSeveritiesBySurface] = useState<SeveritiesBySurface>({});
+    const [createSurfaces, setCreateSurfaces] = useState<string[]>([]);
 
     const loadPolicies = useCallback(async () => {
         setLoading(true);
@@ -76,6 +77,7 @@ const ArgumentPoliciesTab: React.FC = () => {
             });
             setPolicies(result.policies);
             setSeveritiesBySurface(result.severities_by_surface ?? {});
+            setCreateSurfaces(result.create_surfaces ?? []);
         } catch (err) {
             setError(errorMessage(err, 'Failed to load argument policies'));
             toast.error('Failed to Load', errorMessage(err, 'Unable to load argument policies'));
@@ -315,12 +317,14 @@ const ArgumentPoliciesTab: React.FC = () => {
                 </div>
                 <select
                     value={surfaceFilter}
-                    onChange={(e) => setSurfaceFilter(e.target.value as Surface | '')}
+                    onChange={(e) => setSurfaceFilter(e.target.value)}
+                    data-testid="argument-policies-surface-filter"
                     className="px-3 py-2.5 text-sm border border-strong rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent bg-surface"
                 >
                     <option value="">All surfaces</option>
-                    {(Object.keys(SURFACE_LABEL) as Surface[]).map(s => (
-                        <option key={s} value={s}>{SURFACE_LABEL[s]}</option>
+                    {/* The surfaces the Control Plane answers with the list. */}
+                    {Object.keys(severitiesBySurface).map(s => (
+                        <option key={s} value={s}>{surfaceLabel(s)}</option>
                     ))}
                 </select>
                 <select
@@ -443,7 +447,7 @@ const ArgumentPoliciesTab: React.FC = () => {
                                     {/* ── Surface ──── */}
                                     <td className="px-6 py-4 whitespace-nowrap">
                                         <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded-full bg-surface-raised text-secondary">
-                                            {SURFACE_LABEL[policy.surface]}
+                                            {surfaceLabel(policy.surface)}
                                         </span>
                                     </td>
 
@@ -514,6 +518,7 @@ const ArgumentPoliciesTab: React.FC = () => {
                 <ArgumentPolicyForm
                     policy={editing}
                     severitiesBySurface={severitiesBySurface}
+                    createSurfaces={createSurfaces}
                     onClose={(saved) => {
                         if (saved) {
                             runBackground(handleFormSaved(), 'form saved');

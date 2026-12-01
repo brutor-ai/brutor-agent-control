@@ -6,10 +6,10 @@
 //! The partition itself is pure and property-tested in
 //! `services::run_segments`. What only a database can show is that the
 //! pieces meet: the per-group SQL, the entering-call SQL, the single write
-//! transaction, delete-and-rewrite on reopen, and that a replay run keeps
-//! none. Expectations are hand-computed.
+//! transaction, and delete-and-rewrite on reopen. Expectations are
+//! hand-computed.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -23,7 +23,7 @@ const FRAUD_SYS: &str = "sys-fraud";
 #[derive(Clone)]
 struct Step<'a> {
     id: &'a str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     proxy_type: &'a str,
     subtype: Option<&'a str>,
     group: Option<&'a str>,
@@ -53,12 +53,7 @@ struct Step<'a> {
     endpoint: Option<&'a str>,
 }
 
-fn step<'a>(
-    id: &'a str,
-    at: DateTime<Utc>,
-    proxy_type: &'a str,
-    group: Option<&'a str>,
-) -> Step<'a> {
+fn step<'a>(id: &'a str, at: UtcDateTime, proxy_type: &'a str, group: Option<&'a str>) -> Step<'a> {
     Step {
         id,
         at,
@@ -192,8 +187,8 @@ async fn setup(pool: &PgPool, tenant: &str) {
 /// The shape of the demo system: the screening agent's own steps, one A2A
 /// outbound to the fraud screener, and the screener's steps at depth 1 under
 /// the chain that call forked.
-async fn seed_delegation_run(pool: &PgPool, tenant: &str, root: &str, t: DateTime<Utc>) {
-    let s = |sec: i64| t + Duration::seconds(sec);
+async fn seed_delegation_run(pool: &PgPool, tenant: &str, root: &str, t: UtcDateTime) {
+    let s = |sec: i64| t + SignedDuration::from_secs(sec);
 
     let mut a = step("s-1", s(0), "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
@@ -258,8 +253,8 @@ struct SegRow {
     root_system_id: Option<String>,
     segment_system_id: String,
     min_depth: i16,
-    first_action_at: DateTime<Utc>,
-    last_action_at: DateTime<Utc>,
+    first_action_at: UtcDateTime,
+    last_action_at: UtcDateTime,
     active_ms: i32,
     action_count: i32,
     llm_call_count: i32,
@@ -357,7 +352,7 @@ async fn a_two_system_delegation_writes_exactly_one_segment(pool: PgPool) {
     let tenant = "t-seg-two";
     setup(&pool, tenant).await;
     seed_contract(&pool, tenant, "ctr-fraud-v3", FRAUD_SYS, 3).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-two", t).await;
 
     let run = finalize_run(
@@ -382,8 +377,8 @@ async fn a_two_system_delegation_writes_exactly_one_segment(pool: PgPool) {
     assert_eq!(s.root_system_id.as_deref(), Some(ROOT_SYS));
     assert_eq!(s.segment_system_id, FRAUD_SYS);
     assert_eq!(s.min_depth, 1);
-    assert_eq!(s.first_action_at, t + Duration::seconds(11));
-    assert_eq!(s.last_action_at, t + Duration::seconds(31));
+    assert_eq!(s.first_action_at, t + SignedDuration::from_secs(11));
+    assert_eq!(s.last_action_at, t + SignedDuration::from_secs(31));
     assert_eq!(s.active_ms, 20_000);
     assert_eq!(
         (s.action_count, s.llm_call_count, s.tool_call_count),
@@ -413,7 +408,7 @@ async fn a_two_system_delegation_writes_exactly_one_segment(pool: PgPool) {
 async fn a_segment_excludes_only_its_own_human_holds(pool: PgPool) {
     let tenant = "t-seg-hold";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-hold", t).await;
     // The screener parked a 6s decision on a person inside its span; the
     // ROOT's hold overlapping the same span is not the screener's wait.
@@ -423,18 +418,18 @@ async fn a_segment_excludes_only_its_own_human_holds(pool: PgPool) {
     ] {
         sqlx::query(
             "INSERT INTO tool_approval_requests (
-                id, tenant_id, server_name, capability_type, capability_name,
+                originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name,
                 requester_type, requester_group_id, status, timeout_seconds,
                 expires_at, resolved_at, originating_trace_root_id, created_at
-             ) VALUES ($1, $2, 'srv', 'tool', 'x', 'agent', $3, 'approved', 3600,
+             ) VALUES (0, $1, $2, 'srv', 'tool', 'x', 'agent', $3, 'approved', 3600,
                        $4, $5, 'root-hold', $6)",
         )
         .bind(id)
         .bind(tenant)
         .bind(group)
-        .bind(t + Duration::hours(1))
-        .bind(t + Duration::seconds(to))
-        .bind(t + Duration::seconds(from))
+        .bind(t + SignedDuration::from_hours(1))
+        .bind(t + SignedDuration::from_secs(to))
+        .bind(t + SignedDuration::from_secs(from))
         .execute(&pool)
         .await
         .unwrap();
@@ -480,7 +475,7 @@ async fn set_duration(pool: &PgPool, tenant: &str, id: &str, ms: &str) {
 async fn a_one_call_delegate_is_active_for_its_call(pool: PgPool) {
     let tenant = "t-seg-onecall";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let root = "root-onecall";
 
     let mut a = step("s-1", t, "llm", Some(ROOT_SYS));
@@ -491,7 +486,7 @@ async fn a_one_call_delegate_is_active_for_its_call(pool: PgPool) {
     // The caller's outbound row finishes just after the delegate's only call.
     let mut call = step(
         "s-2",
-        t + Duration::milliseconds(5_016),
+        t + SignedDuration::from_millis(5_016),
         "a2a",
         Some(ROOT_SYS),
     );
@@ -503,7 +498,12 @@ async fn a_one_call_delegate_is_active_for_its_call(pool: PgPool) {
     call.duration_ms = Some(1_304.0);
     insert(&pool, tenant, root, call).await;
 
-    let mut f = step("f-1", t + Duration::seconds(5), "llm", Some(FRAUD_SYS));
+    let mut f = step(
+        "f-1",
+        t + SignedDuration::from_secs(5),
+        "llm",
+        Some(FRAUD_SYS),
+    );
     f.depth = 1;
     f.current = Some("task-f1");
     f.parent = Some("task-call");
@@ -519,14 +519,14 @@ async fn a_one_call_delegate_is_active_for_its_call(pool: PgPool) {
     assert_eq!(segs.len(), 1, "{segs:?}");
     assert_eq!(segs[0].active_ms, 1_243, "the delegate worked for its call");
     // `first_action_at` keeps meaning "the first step's stamp".
-    assert_eq!(segs[0].first_action_at, t + Duration::seconds(5));
+    assert_eq!(segs[0].first_action_at, t + SignedDuration::from_secs(5));
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_segments_active_time_includes_its_first_call(pool: PgPool) {
     let tenant = "t-seg-firstcall";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-first", t).await;
     // f-1 (stamped at 11 s) ran for 2 s; f-3 (31 s) for 4 s, inside the span.
     set_duration(&pool, tenant, "f-1", "2000").await;
@@ -549,24 +549,24 @@ async fn a_segments_active_time_includes_its_first_call(pool: PgPool) {
 async fn a_hold_inside_the_first_call_is_excluded_once(pool: PgPool) {
     let tenant = "t-seg-earlyhold";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-early", t).await;
     set_duration(&pool, tenant, "f-1", "2000").await;
     // The screener's 1 s hold sits inside its first call (9 s..11 s), before
     // that call's stamp: clipped to the old span it was never subtracted.
     sqlx::query(
         "INSERT INTO tool_approval_requests (
-            id, tenant_id, server_name, capability_type, capability_name,
+            originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name,
             requester_type, requester_group_id, status, timeout_seconds,
             expires_at, resolved_at, originating_trace_root_id, created_at
-         ) VALUES ('hold-early', $1, 'srv', 'tool', 'x', 'agent', $2, 'approved', 3600,
+         ) VALUES (0, 'hold-early', $1, 'srv', 'tool', 'x', 'agent', $2, 'approved', 3600,
                    $3, $4, 'root-early', $5)",
     )
     .bind(tenant)
     .bind(FRAUD_SYS)
-    .bind(t + Duration::hours(1))
-    .bind(t + Duration::milliseconds(10_500))
-    .bind(t + Duration::milliseconds(9_500))
+    .bind(t + SignedDuration::from_hours(1))
+    .bind(t + SignedDuration::from_millis(10_500))
+    .bind(t + SignedDuration::from_millis(9_500))
     .execute(&pool)
     .await
     .unwrap();
@@ -588,7 +588,7 @@ async fn a_hold_inside_the_first_call_is_excluded_once(pool: PgPool) {
 async fn an_unusable_duration_never_moves_the_start(pool: PgPool) {
     let tenant = "t-seg-baddur";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-bad", t).await;
     // NaN sorts above every number in Postgres and Infinity would overflow
     // the timestamp; a negative duration is nonsense. Each counts as 0, i.e.
@@ -615,8 +615,8 @@ async fn an_unusable_duration_never_moves_the_start(pool: PgPool) {
 async fn a_failed_delegate_is_outcome_failed(pool: PgPool) {
     let tenant = "t-seg-fail";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
-    let s = |sec: i64| t + Duration::seconds(sec);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
+    let s = |sec: i64| t + SignedDuration::from_secs(sec);
 
     let mut a = step("s-1", s(0), "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
@@ -681,12 +681,17 @@ async fn a_delegate_that_never_answered_is_a_failed_segment_via_its_declared_edg
     .await
     .unwrap();
 
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut a = step("s-1", t, "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
     insert(&pool, tenant, "root-down", a).await;
     // The screener is down: connection refused, no step of its own.
-    let mut call = step("s-2", t + Duration::seconds(1), "a2a", Some(ROOT_SYS));
+    let mut call = step(
+        "s-2",
+        t + SignedDuration::from_secs(1),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     call.subtype = Some("outbound");
     call.current = Some("task-call");
     call.actor = Some("agent-screener");
@@ -729,7 +734,7 @@ async fn a_reopen_rewrites_the_segments(pool: PgPool) {
     setup(&pool, tenant).await;
     seed_system(&pool, tenant, "sys-kyc").await;
     seed_contract(&pool, tenant, "ctr-fraud-v1", FRAUD_SYS, 1).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     seed_delegation_run(&pool, tenant, "root-re", t).await;
 
     finalize_run(&pool, tenant, "root-re", finalized_by::IDLE, None, None)
@@ -743,19 +748,34 @@ async fn a_reopen_rewrites_the_segments(pool: PgPool) {
     retire_contracts(&pool, FRAUD_SYS).await;
     seed_contract(&pool, tenant, "ctr-fraud-v2", FRAUD_SYS, 2).await;
     seed_contract(&pool, tenant, "ctr-kyc-v1", "sys-kyc", 1).await;
-    let mut late = step("f-4", t + Duration::seconds(45), "llm", Some(FRAUD_SYS));
+    let mut late = step(
+        "f-4",
+        t + SignedDuration::from_secs(45),
+        "llm",
+        Some(FRAUD_SYS),
+    );
     late.depth = 1;
     late.parent = Some("task-call");
     late.current = Some("task-f4");
     late.tokens = 50;
     late.cost = Some(0.001);
     insert(&pool, tenant, "root-re", late).await;
-    let mut call = step("s-5", t + Duration::seconds(50), "a2a", Some(ROOT_SYS));
+    let mut call = step(
+        "s-5",
+        t + SignedDuration::from_secs(50),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     call.subtype = Some("outbound");
     call.current = Some("task-kyc-call");
     call.actor = Some("agent-screener");
     insert(&pool, tenant, "root-re", call).await;
-    let mut k = step("k-1", t + Duration::seconds(51), "llm", Some("sys-kyc"));
+    let mut k = step(
+        "k-1",
+        t + SignedDuration::from_secs(51),
+        "llm",
+        Some("sys-kyc"),
+    );
     k.depth = 1;
     k.parent = Some("task-kyc-call");
     k.current = Some("task-k1");
@@ -778,7 +798,7 @@ async fn a_reopen_rewrites_the_segments(pool: PgPool) {
         .unwrap();
     assert_eq!(fraud.action_count, 4);
     assert_eq!(fraud.total_tokens, 550);
-    assert_eq!(fraud.last_action_at, t + Duration::seconds(45));
+    assert_eq!(fraud.last_action_at, t + SignedDuration::from_secs(45));
     // First finalisation wins the stamp, as it does for the run itself.
     assert_eq!(fraud.contract_id.as_deref(), Some("ctr-fraud-v1"));
     let kyc = after
@@ -795,36 +815,6 @@ async fn a_reopen_rewrites_the_segments(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_replay_run_writes_no_segments(pool: PgPool) {
-    let tenant = "t-seg-replay";
-    setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
-    seed_delegation_run(&pool, tenant, "root-rp", t).await;
-    finalize_run(&pool, tenant, "root-rp", finalized_by::EXPLICIT, None, None)
-        .await
-        .unwrap();
-    assert_eq!(segments(&pool, tenant, "root-rp").await.len(), 1);
-
-    sqlx::query("UPDATE ai_system_runs SET is_replay = true WHERE root_task_id = 'root-rp'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    finalize_run(&pool, tenant, "root-rp", finalized_by::EXPLICIT, None, None)
-        .await
-        .unwrap();
-    let (n,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM ai_system_run_segments WHERE tenant_id = $1")
-            .bind(tenant)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        n, 0,
-        "a replay run never feeds a baseline, so it has no segments"
-    );
-}
-
-#[sqlx::test(migrations = "./tests/migrations")]
 async fn every_step_has_one_home_in_a_messy_run(pool: PgPool) {
     // Two delegates (one nested under the other), a step with no group, a
     // group under no AI System, and costs that do not round cleanly.
@@ -832,8 +822,8 @@ async fn every_step_has_one_home_in_a_messy_run(pool: PgPool) {
     setup(&pool, tenant).await;
     seed_system(&pool, tenant, "sys-kyc").await;
     common::seed_resource_group(&pool, "rg-orphan", tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
-    let s = |sec: i64| t + Duration::seconds(sec);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
+    let s = |sec: i64| t + SignedDuration::from_secs(sec);
     let costs = [
         0.1234567891,
         0.000000004,
@@ -901,8 +891,8 @@ async fn every_step_has_one_home_in_a_messy_run(pool: PgPool) {
 async fn the_segment_reads_the_stored_task_state_not_the_body(pool: PgPool) {
     let tenant = "t-seg-state";
     setup(&pool, tenant).await;
-    let t = crate::common::db_now() - Duration::minutes(10);
-    let s = |sec: i64| t + Duration::seconds(sec);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
+    let s = |sec: i64| t + SignedDuration::from_secs(sec);
 
     let mut a = step("s-1", s(0), "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
@@ -967,11 +957,16 @@ async fn an_unaccepted_caller_refusal_is_a_blocked_segment(pool: PgPool) {
     .await
     .unwrap();
 
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut a = step("s-1", t, "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
     insert(&pool, tenant, "root-unacc", a).await;
-    let mut refused = step("s-2", t + Duration::seconds(1), "a2a", Some(ROOT_SYS));
+    let mut refused = step(
+        "s-2",
+        t + SignedDuration::from_secs(1),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     refused.subtype = Some("unaccepted_caller");
     refused.current = Some("task-call");
     refused.actor = Some("agent-screener");
@@ -1081,11 +1076,16 @@ async fn a_held_delegation_is_the_services_segment_and_names_its_hold(pool: PgPo
     setup(&pool, tenant).await;
     seed_fraud_edge(&pool, tenant).await;
 
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut a = step("s-1", t, "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
     insert(&pool, tenant, "root-held", a).await;
-    let mut held = step("s-2", t + Duration::seconds(1), "a2a", Some(ROOT_SYS));
+    let mut held = step(
+        "s-2",
+        t + SignedDuration::from_secs(1),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     held.subtype = Some("approval_required");
     held.current = Some("task-call");
     held.actor = Some("agent-screener");
@@ -1129,13 +1129,18 @@ async fn a_hold_on_the_services_inbound_side_is_a_hold_not_a_failure(pool: PgPoo
     setup(&pool, tenant).await;
     seed_fraud_edge(&pool, tenant).await;
 
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut a = step("s-1", t, "llm", Some(ROOT_SYS));
     a.current = Some("task-1");
     insert(&pool, tenant, "root-in-held", a).await;
     // The service side: the inbound call, held, a step of the caller's run.
     // As the A2A v1 route writes it: an `a2a` row on the inbound endpoint.
-    let mut inbound = step("s-2", t + Duration::seconds(1), "a2a", Some(FRAUD_SYS));
+    let mut inbound = step(
+        "s-2",
+        t + SignedDuration::from_secs(1),
+        "a2a",
+        Some(FRAUD_SYS),
+    );
     inbound.endpoint = Some("/a2a/v1");
     inbound.subtype = Some("approval_required");
     inbound.parent = Some("task-call");
@@ -1146,7 +1151,12 @@ async fn a_hold_on_the_services_inbound_side_is_a_hold_not_a_failure(pool: PgPoo
     inbound.approval = Some("apr-inbound");
     insert(&pool, tenant, "root-in-held", inbound).await;
     // What the caller received: the refusal the service's gateway returned.
-    let mut call = step("s-3", t + Duration::seconds(2), "a2a", Some(ROOT_SYS));
+    let mut call = step(
+        "s-3",
+        t + SignedDuration::from_secs(2),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     call.subtype = Some("outbound");
     call.current = Some("task-call");
     call.actor = Some("agent-screener");
@@ -1190,7 +1200,7 @@ async fn an_approved_and_answered_delegation_records_no_hold(pool: PgPool) {
     setup(&pool, tenant).await;
     seed_fraud_edge(&pool, tenant).await;
 
-    let t = crate::common::db_now() - Duration::minutes(10);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut held = step("s-1", t, "a2a", Some(ROOT_SYS));
     held.subtype = Some("approval_required");
     held.current = Some("task-held");
@@ -1199,13 +1209,23 @@ async fn an_approved_and_answered_delegation_records_no_hold(pool: PgPool) {
     held.status = 202;
     held.approval = Some("apr-ok");
     insert(&pool, tenant, "root-held-ok", held).await;
-    let mut retry = step("s-2", t + Duration::seconds(5), "a2a", Some(ROOT_SYS));
+    let mut retry = step(
+        "s-2",
+        t + SignedDuration::from_secs(5),
+        "a2a",
+        Some(ROOT_SYS),
+    );
     retry.subtype = Some("outbound");
     retry.current = Some("task-retry");
     retry.card = Some("card-fraud");
     retry.task_state = Some("completed");
     insert(&pool, tenant, "root-held-ok", retry).await;
-    let mut answer = step("s-3", t + Duration::seconds(4), "llm", Some(FRAUD_SYS));
+    let mut answer = step(
+        "s-3",
+        t + SignedDuration::from_secs(4),
+        "llm",
+        Some(FRAUD_SYS),
+    );
     answer.parent = Some("task-retry");
     answer.depth = 1;
     insert(&pool, tenant, "root-held-ok", answer).await;
@@ -1237,8 +1257,8 @@ async fn a_segments_caller_is_the_immediate_calling_system(pool: PgPool) {
     let tenant = "t-seg-caller";
     setup(&pool, tenant).await;
     seed_system(&pool, tenant, "sys-kyc").await;
-    let t = crate::common::db_now() - Duration::minutes(10);
-    let s = |sec: i64| t + Duration::seconds(sec);
+    let t = crate::common::db_now() - SignedDuration::from_mins(10);
+    let s = |sec: i64| t + SignedDuration::from_secs(sec);
 
     let mut a = step("s-1", s(0), "llm", Some(ROOT_SYS));
     a.current = Some("task-1");

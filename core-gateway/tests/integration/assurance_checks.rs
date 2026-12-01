@@ -219,10 +219,10 @@ async fn backtest_uses_snapshot_writes_backtest_rows_raises_nothing(pool: PgPool
                 (id, tenant_id, root_task_id, started_at, ended_at, \
                  terminal_state, finalized_by, chain_integrity, action_count, \
                  llm_call_count, tool_call_count, skill_call_count, \
-                 a2a_call_count, turn_count, total_cost_usd, is_replay) \
+                 a2a_call_count, turn_count, total_cost_usd) \
              VALUES ($1, 't1', 'task-' || $1, NOW() - interval '1 hour', \
                      NOW() - interval '30 minutes', 'completed', 'explicit', \
-                     'intact', 3, 1, 1, 0, 0, 1, $2, false)",
+                     'intact', 3, 1, 1, 0, 0, 1, $2)",
         )
         .bind(id)
         .bind(cost)
@@ -245,4 +245,59 @@ async fn backtest_uses_snapshot_writes_backtest_rows_raises_nothing(pool: PgPool
     // Unknown version is a clean error, not a panic.
     let err = backtest(&pool, "t1", "chk-bt", 99, 7).await.unwrap_err();
     assert!(err.contains("not found"), "{err}");
+}
+
+/// Written straight into the database, past the control plane's compile:
+/// every form of nesting the source cap allows. Each is refused before the
+/// parser sees it; the check gives no result (and no inbox item), the
+/// check beside it still evaluates, and the backtest of its version is a
+/// clean error naming the limit.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_stored_expression_nested_past_the_limit_is_skipped_never_a_crash(pool: PgPool) {
+    let deep = [
+        format!(
+            "{}run.tool_call_count{} > 0",
+            "(".repeat(2000),
+            ")".repeat(2000)
+        ),
+        format!("{}run.reopened", "!".repeat(4000)),
+        format!("run.tools{}", "[0]".repeat(1300)),
+        format!("run.models{} == 1", ".b".repeat(2000)),
+        format!("run.turn_count{} > 0", " + 1".repeat(1000)),
+    ];
+    for (i, expression) in deep.iter().enumerate() {
+        assert!(expression.len() <= 4096);
+        insert_check(
+            &pool,
+            "t1",
+            &format!("chk-deep-{i}"),
+            expression,
+            serde_json::json!({}),
+            breach_threshold(),
+        )
+        .await;
+    }
+    insert_check(
+        &pool,
+        "t1",
+        "chk-shallow",
+        "run.guardrail_block_count > 0",
+        serde_json::json!({}),
+        breach_threshold(),
+    )
+    .await;
+    let mut blocked = sample_run_facts();
+    blocked["guardrail_block_count"] = serde_json::json!(1);
+    evaluate_on_finalize(&pool, "t1", Some("sys-1"), "run-deep", &blocked).await;
+    assert_eq!(result_rows(&pool, "chk-shallow").await.len(), 1);
+    for i in 0..deep.len() {
+        let id = format!("chk-deep-{i}");
+        assert!(result_rows(&pool, &id).await.is_empty(), "{id}");
+        let err = backtest(&pool, "t1", &id, 1, 7).await.unwrap_err();
+        assert!(
+            err.contains("no longer compiles") && err.contains("at most 48"),
+            "{id}: {err}"
+        );
+    }
+    assert_eq!(inbox_count(&pool, "t1", "check_breach").await, 1);
 }

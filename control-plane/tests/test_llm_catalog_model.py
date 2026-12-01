@@ -11,8 +11,6 @@ and the (provider_key, model_name) unique constraint.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -85,7 +83,8 @@ class TestToDict:
             "cost_per_audio_char", "cost_per_audio_minute",
             "supported_voices", "supported_audio_formats",
             "supported_input_formats", "supported_response_formats",
-            "max_audio_duration_seconds", "cost_per_video_second",
+            "max_audio_duration_seconds", "batch_cost_per_input_token",
+            "batch_cost_per_output_token", "cost_per_video_second",
             "supported_video_resolutions", "supported_video_durations",
             "max_video_duration_seconds", "thinking_enabled",
             "additional_drop_params", "parameters", "tags", "retire_date",

@@ -10,6 +10,17 @@
     PATCH  /v1/admin/skill-sources/{id}
     DELETE /v1/admin/skill-sources/{id}
     POST   /v1/admin/skill-sources/{id}/refresh     (manual sync trigger)
+    POST   /v1/admin/skill-sources/{id}/credential/test (test the stored credential again)
+
+# The credential
+
+A source reads its repository with the tenant's own GitHub token, saved on
+the source (`github_token`, write-only), or with none for a public
+repository. A token is tested against the repository before it is saved,
+stored encrypted by the installation's encryption service, and shown only by
+its state, reference and scope. A repository that is not public is refused
+without one. The platform token is never a tenant's: see
+`app/services/skill_source_sync/credentials.py`.
 
 # Scheduler-facing endpoints (called by gateway-core's skill_source_sync
 # scheduler — same trust boundary as the rest of the proxy → control
@@ -28,8 +39,9 @@ sources.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Sequence, Union
+from typing import Any, List, Optional, Sequence, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, select
@@ -39,7 +51,13 @@ from ulid import ULID
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
-from app.services import agent_skill_size
+from app.services import admin_audit
+from app.services import agent_skill_identity, agent_skill_paths, agent_skill_provenance, agent_skill_size
+from app.services.agent_skill_format import sidecar as skill_sidecar
+from app.services.agent_skill_format import skill_md as skill_md_format
+from app.services.agent_skill_format.diagnostics import BRUTOR, Diagnostic, FormatRefused
+from app.services.agent_skill_format.sidecar import SkillSettings
+from app.services.agent_skill_format.skill_md import SkillFields
 from app.core.admin_user.dependencies import (
     get_audit_logger,
     require_permission,
@@ -64,15 +82,108 @@ from app.api.v1.models.admin.skill_source import (
     SkillSourceUpdate,
 )
 from app.constants.agent_skill import SkillStatus
+from app.constants.agent_skill_admission import ScanTrigger, SkillOrigin
+from app.database.models.resource_mixins import acting_as
+from app.services.agent_skill_admission import service as admission_service
+
+#: The principal of a skill source's sync: the author of what it writes, and
+#: the publisher of its automatic publication (admission decides).
+SYNC_ACTOR = "skill_source_sync"
+from app.database.models.skill_source import CREDENTIAL_INVALID, CREDENTIAL_VALID
+from app.services.skill_source_sync import credentials
+from app.services.skill_source_sync.github_walker import GithubError, GithubRateLimitedError
+
+
+def _repository(repo_url: str) -> tuple:
+    try:
+        return credentials.parse_github_url(repo_url)
+    except GithubError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
+
+
+def _lookup(owner: str, repo: str, token: Optional[str]) -> "credentials.RepoAccess":
+    """GitHub's answer for the repository, or the HTTP refusal of a lookup
+    that did not get one."""
+    try:
+        return credentials.check_repo_access(owner, repo, token)
+    except GithubRateLimitedError:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub's rate limit refused the test of the repository. Nothing was saved; try again later.",
+        ) from None
+    except (credentials.CredentialRejected, credentials.RepositoryNotVisible):
+        raise
+    except GithubError as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub could not be asked about the repository ({e}). Nothing was saved.",
+        ) from None
+
+
+def _test_credential(repo_url: str, token: str) -> "credentials.RepoAccess":
+    """Test `token` against the repository: 422 when GitHub refuses it or
+    shows it no such repository."""
+    owner, repo = _repository(repo_url)
+    try:
+        return _lookup(owner, repo, token)
+    except credentials.CredentialRejected as e:
+        raise HTTPException(status_code=422, detail=f"{e}. Nothing was saved.") from None
+    except credentials.RepositoryNotVisible:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the credential cannot read {owner}/{repo}: GitHub shows it no such repository. "
+                "Give it read access to the repository's contents. Nothing was saved."
+            ),
+        ) from None
+
+
+def _require_public(repo_url: str) -> None:
+    """422 unless GitHub shows the repository to anyone: a source with no
+    credential reads public repositories only."""
+    owner, repo = _repository(repo_url)
+    try:
+        access = _lookup(owner, repo, None)
+    except (credentials.CredentialRejected, credentials.RepositoryNotVisible):
+        access = None
+    if access is None or access.private:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{owner}/{repo} is not visible without a credential: it does not exist, or it is "
+                "private and needs a credential (github_token) saved on the source. Nothing was saved."
+            ),
+        )
+
+
+def _require_encryption(encryption_service: Any) -> None:
+    if encryption_service is None:
+        raise HTTPException(status_code=503, detail=credentials.NO_ENCRYPTION)
+
+
+def _store_credential(
+    row: SkillSource, encryption_service: Any, token: str, access: "credentials.RepoAccess"
+) -> str:
+    """Seal `token` on the row under a new reference; returns the reference."""
+    row.credential_ciphertext = credentials.seal(encryption_service, row, token)
+    row.credential_ref = credentials.new_ref()
+    row.credential_status = CREDENTIAL_VALID
+    row.credential_scope = access.scope(credentials.repository_name(row.repo_url), token)
+    row.credential_checked_at = datetime.now(timezone.utc)
+    row.credential_error = None
+    return row.credential_ref
 
 
 def _skill_source_to_response(source: SkillSource) -> SkillSourceResponse:
     return SkillSourceResponse(**source.to_dict())
 
 
-def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
+def create_skill_sources_admin_router(
+    logger: BrutorLogger, encryption_service: Any = None
+) -> APIRouter:
     """Factory mirrors `create_agent_skills_admin_router` — see that
-    file's docstring for the convention.
+    file's docstring for the convention. `encryption_service` seals the
+    credentials saved on sources; without one, none can be saved.
     """
 
     router = APIRouter(prefix="/admin/skill-sources", tags=["Skill Sources Admin"])
@@ -186,6 +297,13 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
                 ),
             )
 
+        token = payload.github_token.get_secret_value() if payload.github_token else None
+        if token:
+            _require_encryption(encryption_service)
+            access = _test_credential(payload.repo_url, token)
+        else:
+            _require_public(payload.repo_url)
+
         row = SkillSource(
             id=f"sks-{ULID()}",
             tenant_id=tenant_id,
@@ -196,9 +314,10 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
             enabled=payload.enabled,
             sync_interval_seconds=payload.sync_interval_seconds,
             auto_publish=payload.auto_publish,
-            github_token_secret_ref=payload.github_token_secret_ref,
             created_by=admin_row.id,
         )
+        if token:
+            _store_credential(row, encryption_service, token, access)
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -214,6 +333,9 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
                 "name": row.name,
                 "repo_url": row.repo_url,
                 "git_ref": row.git_ref,
+                "credential": (
+                    {"action": "set", "ref": row.credential_ref, "previous_ref": None} if token else None
+                ),
             },
         )
         logger.info(
@@ -261,12 +383,30 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
             "enabled",
             "sync_interval_seconds",
             "auto_publish",
-            "github_token_secret_ref",
         ):
             new_val = getattr(payload, field, None)
             if new_val is not None and getattr(row, field) != new_val:
                 changed[field] = {"old": getattr(row, field), "new": new_val}
                 setattr(row, field, new_val)
+
+        # The credential: a new token is tested, then replaces the stored
+        # one under a new reference; a clear is refused where the repository
+        # is not public. The audit records references, never a value.
+        previous_ref = row.credential_ref
+        if payload.github_token is not None:
+            _require_encryption(encryption_service)
+            token = payload.github_token.get_secret_value()
+            access = _test_credential(row.repo_url, token)
+            new_ref = _store_credential(row, encryption_service, token, access)
+            changed["credential"] = {
+                "action": "rotated" if previous_ref else "set",
+                "ref": new_ref,
+                "previous_ref": previous_ref,
+            }
+        elif payload.clear_github_token and row.credential_ciphertext:
+            _require_public(row.repo_url)
+            row.clear_credential()
+            changed["credential"] = {"action": "cleared", "ref": None, "previous_ref": previous_ref}
 
         if changed:
             db.commit()
@@ -323,6 +463,8 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
             "repo_url": row.repo_url,
             "git_ref": row.git_ref,
             "discovered_skill_count": row.discovered_skill_count,
+            # The credential is deleted with the source.
+            "credential_ref": row.credential_ref,
         }
         db.delete(row)
         db.commit()
@@ -406,6 +548,72 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
         return _skill_source_to_response(row)
 
     # ------------------------------------------------------------------
+    # Test the stored credential again
+    # ------------------------------------------------------------------
+
+    @router.post(
+        "/{source_id}/credential/test",
+        response_model=SkillSourceResponse,
+        summary="Test the source's stored credential against its repository",
+    )
+    def test_credential(
+        request: Request,
+        source_id: str,
+        db: Session = Depends(get_db),
+        admin_and_tenant: tuple = Depends(
+            require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)
+        ),
+        admin: AdminPrincipal = Depends(
+            require_permission(Permission.AGENT_SKILL_UPDATE)
+        ),
+    ) -> SkillSourceResponse:
+        actor, tenant_id, actor_type = admin_and_tenant
+        row = (
+            db.query(SkillSource)
+            .filter(
+                and_(SkillSource.id == source_id, SkillSource.tenant_id == tenant_id)
+            )
+            .first()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="skill source not found")
+        if not row.credential_ciphertext:
+            raise HTTPException(status_code=409, detail="the source has no credential to test")
+
+        before = admin_audit.snapshot(row)
+        failure: Optional[str] = None
+        access = None
+        try:
+            token = credentials.open_credential(encryption_service, row)
+            owner, repo = _repository(row.repo_url)
+            access = _lookup(owner, repo, token)
+        except credentials.CredentialRefused as e:
+            failure = str(e)
+        except credentials.CredentialRejected as e:
+            failure = str(e)
+        except credentials.RepositoryNotVisible:
+            failure = (
+                f"the credential cannot read {credentials.repository_name(row.repo_url)}: "
+                "GitHub shows it no such repository"
+            )
+        row.credential_checked_at = datetime.now(timezone.utc)
+        if failure is None:
+            row.credential_status = CREDENTIAL_VALID
+            row.credential_scope = access.scope(credentials.repository_name(row.repo_url), token)
+            row.credential_error = None
+        else:
+            row.credential_status = CREDENTIAL_INVALID
+            row.credential_error = failure[:2000]
+        admin_audit.record(
+            request, db, actor, actor_type,
+            action="skill_source_credential_test", resource_type="skill_source",
+            before=before, after=row, details={"error": failure},
+        )
+        db.commit()
+        db.refresh(row)
+        return _skill_source_to_response(row)
+
+    # ------------------------------------------------------------------
     # Sync ingest (scheduler → control plane)
     # ------------------------------------------------------------------
 
@@ -475,6 +683,7 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
         summary="Scheduler reports a sync failure",
     )
     def sync_error(
+        request: Request,
         source_id: str,
         payload: SkillSourceSyncErrorRequest,
         db: Session = Depends(get_db),
@@ -485,7 +694,7 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
             require_permission(Permission.AGENT_SKILL_UPDATE)
         ),
     ) -> SkillSourceResponse:
-        _, tenant_id, _ = admin_and_tenant
+        actor, tenant_id, actor_type = admin_and_tenant
         row = (
             db.query(SkillSource)
             .filter(
@@ -495,7 +704,10 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
         )
         if not row:
             raise HTTPException(status_code=404, detail="skill source not found")
+        before = admin_audit.snapshot(row)
         row.record_error(payload.message)
+        admin_audit.record(request, db, actor, actor_type, action="skill_source_sync_error",
+                           resource_type="skill_source", before=before, after=row)
         db.commit()
         db.refresh(row)
         logger.warning(
@@ -517,9 +729,83 @@ def create_skill_sources_admin_router(logger: BrutorLogger) -> APIRouter:
 # ----------------------------------------------------------------------
 
 
-def refused_line(skill_path: str, error: str) -> str:
-    """How a skill refused as too large is reported on its source."""
-    return f"{skill_path}: refused: {agent_skill_size.REASON}: {error}"
+class SkillSourceConflict(Exception):
+    """A discovered skill whose name and version belong to a row this source
+    did not write (a console skill, another source's). Reported as
+    `<path>: conflict: ...`; the row is left as it is."""
+
+
+def refused_line(skill_path: str, error: str, reason: str = agent_skill_size.REASON) -> str:
+    """How a refused skill is reported on its source."""
+    return f"{skill_path}: refused: {reason}: {error}"
+
+
+@dataclass(frozen=True)
+class ParsedDiscovery:
+    """A discovered skill read by the format's one parser: its six fields,
+    its body and its settings (`brutor.skill.yaml`, or the defaults)."""
+
+    fields: SkillFields
+    body: str
+    settings: SkillSettings
+    has_settings: bool
+
+
+def _skill_directory(source: SkillSource, skill_path: str) -> str:
+    """The name of the directory a discovered SKILL.md is in: its folder,
+    or the repository's name for a SKILL.md at the repository's root."""
+    if "/" in skill_path:
+        return skill_path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
+    repo = (source.repo_url or "").rstrip("/").rsplit("/", 1)[-1]
+    return repo[:-4] if repo.endswith(".git") else repo
+
+
+def _parse_discovery(source: SkillSource, discovered: DiscoveredSkill) -> ParsedDiscovery:
+    """The skill as the format reads it, or `FormatRefused` with every
+    diagnostic: the same rules as a zip import (the name is the directory's,
+    six fields and no other, strict YAML, at most `SKILL_MAX_FILES` files of
+    at most `FILE_MAX_BYTES`, every path in its normal form)."""
+    from app.constants import agent_skill as limits
+
+    found = []
+    parsed, md_found = skill_md_format.check_skill_md(
+        discovered.skill_md, directory=_skill_directory(source, discovered.skill_path))
+    found += md_found
+    settings: Optional[SkillSettings] = SkillSettings()
+    if discovered.settings is not None:
+        settings, side_found = skill_sidecar.check_sidecar(discovered.settings)
+        found += side_found
+    stored = [f for f in discovered.files if f.kind in _STORED_KINDS]
+    if len(stored) + 1 > limits.SKILL_MAX_FILES:
+        found.append(Diagnostic("archive.too_many_files", (
+            f"The skill has {len(stored) + 1} files, its SKILL.md among them; a skill may have at most "
+            f"{limits.SKILL_MAX_FILES}."), BRUTOR))
+    for f in stored:
+        size = agent_skill_size.content_bytes(f.content, f.encoding)
+        if size > limits.FILE_MAX_BYTES:
+            found.append(Diagnostic("archive.file_too_large", (
+                f"The file {f.path!r} holds {size} bytes, more than the per-file limit ({limits.FILE_MAX_TEXT})."),
+                BRUTOR, None, f.path))
+    if not found and settings is not None and settings.bundle_digest is not None:
+        # An exported bundle committed to the repository: it is that bundle,
+        # or it is refused (the sidecar's digest is the export's claim).
+        skill_dir = discovered.skill_path.rsplit("/", 1)[0] if "/" in discovered.skill_path else ""
+        try:
+            actual = agent_skill_identity.bundle_digest_of_bytes(
+                [("SKILL.md", discovered.skill_md.encode("utf-8"))]
+                + [(agent_skill_paths.normalise(_relative_filename(f.path, skill_dir)),
+                    agent_skill_identity.file_bytes(f.content, f.encoding)) for f in stored])
+        except ValueError:
+            actual = None
+        if actual != settings.bundle_digest:
+            found.append(Diagnostic(
+                "sidecar.bundle_digest_mismatch",
+                f"The skill is not the bundle its brutor.skill.yaml states ({settings.bundle_digest}): a file "
+                "was changed, added or removed after it was exported.", BRUTOR, "bundle_digest"))
+    if found or parsed is None or settings is None:
+        raise FormatRefused(found)
+    return ParsedDiscovery(fields=parsed.fields, body=parsed.body, settings=settings,
+                           has_settings=discovered.settings is not None)
 
 
 def _ingest_discovered_skills(
@@ -568,20 +854,40 @@ def _ingest_discovered_skills(
         .all()
     }
 
-    initial_status = (
-        SkillStatus.PUBLISHED if source.auto_publish else SkillStatus.DRAFT
-    )
+    # A source with auto_publish publishes through admission, as its own
+    # principal (`SYNC_ACTOR`), after the content is written: see
+    # `_auto_publish`.
+    initial_status = SkillStatus.DRAFT
 
     # Collected for the audit trail — operators want a record of which
     # skills a source sync materialised, with names + ids.
     created_skills: list[dict] = []
     updated_skills: list[dict] = []
 
+    with acting_as(SYNC_ACTOR):
+        _ingest_each(db=db, source=source, payload=payload, logger=logger, summary=summary,
+                     existing_rows=existing_rows, initial_status=initial_status,
+                     created_skills=created_skills, updated_skills=updated_skills)
+
+    db.commit()
+
+    if source.auto_publish:
+        with acting_as(SYNC_ACTOR):
+            _auto_publish(db=db, source=source, summary=summary, logger=logger)
+        db.commit()
+
+    _audit_ingest(db=db, source=source, payload=payload, summary=summary,
+                  created_skills=created_skills, updated_skills=updated_skills, logger=logger)
+    return summary
+
+
+def _ingest_each(*, db, source, payload, logger, summary, existing_rows, initial_status,
+                 created_skills, updated_skills) -> None:
     for discovered in payload.discovered:
-        size = agent_skill_size.discovered_bytes(discovered.skill_md_body, discovered.files)
+        size = agent_skill_size.discovered_bytes(discovered.skill_md, discovered.files)
         if agent_skill_size.too_large(size):
             summary.errors.append(
-                refused_line(discovered.skill_path, agent_skill_size.message(discovered.name, size))
+                refused_line(discovered.skill_path, agent_skill_size.message(discovered.skill_path, size))
             )
             summary.skipped += 1
             logger.warning(
@@ -590,36 +896,58 @@ def _ingest_discovered_skills(
             )
             continue
         try:
-            row = existing_rows.get(discovered.skill_path)
-            if row is None:
-                new_skill = _create_skill_from_discovery(
+            parsed = _parse_discovery(source, discovered)
+        except FormatRefused as refusal:
+            summary.errors.append(refused_line(discovered.skill_path, refusal.summary()[:500], refusal.reason))
+            summary.skipped += 1
+            logger.warning(
+                "skill_source ingest refused one skill",
+                context={"source_id": source.id, "skill_path": discovered.skill_path, "reason": refusal.reason},
+            )
+            continue
+        try:
+            # One savepoint per skill: a skill that fails leaves the others
+            # of this sync as they were written.
+            with db.begin_nested():
+                row = existing_rows.get(discovered.skill_path)
+                if row is None:
+                    row = _create_skill_from_discovery(
+                        db=db,
+                        source=source,
+                        commit_sha=payload.commit_sha,
+                        discovered=discovered,
+                        parsed=parsed,
+                        initial_status=initial_status,
+                    )
+                    outcome = "created"
+                elif _update_skill_from_discovery(
                     db=db,
-                    source=source,
-                    commit_sha=payload.commit_sha,
-                    discovered=discovered,
-                    initial_status=initial_status,
-                )
-                summary.created += 1
-                created_skills.append({
-                    "id": new_skill.id,
-                    "name": new_skill.name,
-                    "path": discovered.skill_path,
-                })
-            else:
-                changed = _update_skill_from_discovery(
                     row=row,
                     commit_sha=payload.commit_sha,
                     discovered=discovered,
-                )
-                if changed:
-                    summary.updated += 1
-                    updated_skills.append({
-                        "id": row.id,
-                        "name": row.name,
-                        "path": discovered.skill_path,
-                    })
+                    parsed=parsed,
+                ):
+                    outcome = "updated"
                 else:
-                    summary.unchanged += 1
+                    outcome = "unchanged"
+            entry = {"id": row.id, "name": row.name, "path": discovered.skill_path}
+            if outcome == "created":
+                summary.created += 1
+                created_skills.append(entry)
+            elif outcome == "updated":
+                summary.updated += 1
+                updated_skills.append(entry)
+            else:
+                summary.unchanged += 1
+        except SkillSourceConflict as conflict:
+            # Raised before anything of the skill is written; the savepoint
+            # has nothing to undo. The row that holds the name is untouched.
+            summary.errors.append(f"{discovered.skill_path}: conflict: {conflict}")
+            summary.skipped += 1
+            logger.warning(
+                "skill_source ingest refused one skill: name conflict",
+                context={"source_id": source.id, "skill_path": discovered.skill_path},
+            )
         except HTTPException as refusal:
             # The quota check refused a new skill. It is asked
             # before anything of the skill is written, so there is nothing
@@ -638,7 +966,7 @@ def _ingest_discovered_skills(
                 },
             )
         except Exception as exc:  # noqa: BLE001 — we want to keep ingesting
-            db.rollback()
+            # The savepoint has rolled this skill back; the others stay.
             summary.errors.append(
                 f"{discovered.skill_path}: {type(exc).__name__}: {str(exc)[:200]}"
             )
@@ -652,15 +980,78 @@ def _ingest_discovered_skills(
                 },
             )
 
-    db.commit()
 
+#: The most versions one sync queues scans of for its automatic publication;
+#: the rest are queued by a later sync (each sync tries every validated
+#: version of the source again) or by a person.
+AUTO_PUBLISH_SCANS_PER_SYNC = 10
+
+
+def _auto_publish(*, db: Session, source: SkillSource, summary: SkillSourceIngestSummary, logger) -> None:
+    """Publish what admission admits, exactly as a person's publication
+    would be decided, with the sync's own principal as the publisher.
+
+    Each draft or validated version of the source is validated (its content
+    hash fixed), has its scans queued when the policy requires a scanner
+    whose result is missing or stale and the version could otherwise pass,
+    and is published only when admitted. A scan runs in the Core Gateway,
+    later: while it is queued or running the version is refused
+    (`scanner:<id>:queued`), and a later sync publishes it once the evidence
+    admits it. Under the default policy an imported version needs a
+    publisher who is not its author, and the sync is its author: it is
+    never published automatically (`separation_of_duties:publisher_is_author`).
+    """
+    rows = (
+        db.query(AgentSkill)
+        .filter(AgentSkill.tenant_id == source.tenant_id, AgentSkill.source_repo_id == source.id,
+                AgentSkill.status.in_([SkillStatus.DRAFT, SkillStatus.VALIDATED]))
+        .order_by(AgentSkill.source_path)
+        .all()
+    )
+    scans = 0
+    for row in rows:
+        label = row.source_path or row.name
+        if row.status == SkillStatus.DRAFT:
+            if row.validate_for_publishing():
+                summary.auto_publish_refused.append(f"{label}: not published: content_identity:invalid")
+                continue
+            row.status = SkillStatus.VALIDATED
+            row.validation_errors = None
+            row.last_validated_at = datetime.now(timezone.utc)
+            db.flush()
+            db.refresh(row, ["content_hash", "content_manifest"])
+        d = admission_service.decide(db, row, publisher=[SYNC_ACTOR], publisher_label=SYNC_ACTOR)
+        rescannable = {"not_scanned", "stale"}
+        missing = [r for r in d.refused() if r.requirement.startswith("scanner:") and r.state in rescannable]
+        others = [r for r in d.refused() if r not in missing]
+        if missing and not others and scans < AUTO_PUBLISH_SCANS_PER_SYNC:
+            scans += 1
+            admission_service.scan(db, row, scanner_ids=[r.requirement.split(":", 1)[1] for r in missing],
+                                   requested_by=SYNC_ACTOR, trigger=ScanTrigger.SYNC)
+        db.commit()
+        try:
+            with db.begin_nested():
+                admission_service.publish(db, row, publisher=[SYNC_ACTOR], published_by=SYNC_ACTOR)
+            summary.auto_published += 1
+        except admission_service.AdmissionRefused as refused:
+            summary.auto_publish_refused.append(
+                f"{label}: not published: "
+                + ", ".join(f"{r.requirement}:{r.state}" for r in refused.decision.refused()))
+        except ValueError as ve:
+            summary.auto_publish_refused.append(f"{label}: not published: {str(ve)[:200]}")
+        logger.info("skill_source auto_publish decided", context={
+            "source_id": source.id, "skill_id": row.id, "status": row.status.value
+            if hasattr(row.status, "value") else str(row.status)})
+
+
+def _audit_ingest(*, db, source, payload, summary, created_skills, updated_skills, logger) -> None:
     # Audit the ingest into the TENANT trail so it's visible in the
     # tenant's audit view alongside manual skill creates. Source sync
     # has no admin in the request path (the in-process scheduler is the
     # actor, or an operator-triggered refresh), so admin_id is NULL and
     # the synthetic actor + provenance live in `details`. Only emit when
     # something actually changed — a no-op poll shouldn't spam the trail.
-    if created_skills or updated_skills or summary.errors:
+    if created_skills or updated_skills or summary.errors or summary.auto_published or summary.auto_publish_refused:
         try:
             UnifiedAdminAuditLogger().log(
                 action="agent_skill_source_ingest",
@@ -684,6 +1075,8 @@ def _ingest_discovered_skills(
                     "created_skills": created_skills,
                     "updated_skills": updated_skills,
                     "errors": summary.errors[:20],
+                    "auto_published": summary.auto_published,
+                    "auto_publish_refused": summary.auto_publish_refused[:20],
                 },
             )
         except Exception as audit_exc:  # noqa: BLE001 — never fail ingest on audit
@@ -692,8 +1085,6 @@ def _ingest_discovered_skills(
                 context={"source_id": source.id, "error": str(audit_exc)[:300]},
             )
 
-    return summary
-
 
 def _create_skill_from_discovery(
     *,
@@ -701,38 +1092,38 @@ def _create_skill_from_discovery(
     source: SkillSource,
     commit_sha: str,
     discovered: DiscoveredSkill,
+    parsed: ParsedDiscovery,
     initial_status: SkillStatus,
 ) -> AgentSkill:
     import hashlib
 
-    body = discovered.skill_md_body
+    body = parsed.body
     skill_md_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    version = discovered.version or "1.0.0"
+    version = parsed.settings.version
+    name = parsed.fields.name
 
-    # Name-collision adoption policy. The reconciler matches existing
-    # rows by (source_repo_id, source_path) — but agent_skills has a
-    # second UNIQUE constraint on (tenant_id, name, version) that
-    # the path-keyed lookup can't see. Without this pre-check, a
-    # naked INSERT would IntegrityError out and the operator would
-    # have to manually delete the conflicting row.
-    #
-    # Three cases:
-    #   1. Row exists, source_repo_id IS NULL → manually-authored
-    #      skill that happens to share the name. ADOPT: claim it
-    #      as belonging to this source and update in place.
-    #   2. Row exists, source_repo_id == THIS source → the SKILL.md
-    #      moved to a different path within the repo (rename /
-    #      reorganise). Re-stamp source_path and update in place.
-    #   3. Row exists, source_repo_id == DIFFERENT source → genuine
-    #      conflict between two sources claiming the same name.
-    #      Raise so the operator sees a clear error in the Sources
-    #      tab; they need to rename one or retire the other source.
+    # Name collisions. The reconciler matches existing rows by
+    # (source_repo_id, source_path), but agent_skills has a second UNIQUE
+    # constraint on (tenant_id, name, version) that the path-keyed lookup
+    # cannot see. A row with the same name and version is this source's
+    # only when this source wrote it:
+    #   1. source_repo_id == THIS source: the SKILL.md moved to another
+    #      path in the repository. Re-stamp source_path and update in place.
+    #   2. source_repo_id IS NULL: a skill an administrator authored in
+    #      the console. A sync never takes it over: adopting it would
+    #      replace reviewed content with the repository's under the
+    #      author's row (and its group assignments). A conflict.
+    #   3. source_repo_id == ANOTHER source: two sources claim the same
+    #      name and version. A conflict.
+    # A conflict is reported on the source and the skill is skipped; the
+    # operator renames the SKILL.md, changes its version or removes the
+    # other row.
     collision: Optional[AgentSkill] = (
         db.query(AgentSkill)
         .filter(
             and_(
                 AgentSkill.tenant_id == source.tenant_id,
-                AgentSkill.name == discovered.name,
+                AgentSkill.name == name,
                 AgentSkill.version == version,
             )
         )
@@ -740,29 +1131,33 @@ def _create_skill_from_discovery(
     )
     if collision is not None:
         existing_src = collision.source_repo_id
-        if existing_src and existing_src != source.id:
-            # Case 3 — foreign-source conflict; refuse to clobber.
-            raise ValueError(
-                f"name '{discovered.name}' v{version} is already owned "
+        if existing_src is None:
+            raise SkillSourceConflict(
+                f"name '{name}' v{version} is a skill authored in the "
+                f"console, not by a source; rename the SKILL.md, change its "
+                f"version, or delete the console skill to resolve"
+            )
+        if existing_src != source.id:
+            raise SkillSourceConflict(
+                f"name '{name}' v{version} is already owned "
                 f"by source {existing_src!r}; rename the SKILL.md or "
                 f"retire the other source to resolve"
             )
-        # Cases 1 + 2 — adopt: stamp source columns and treat the
-        # rest as an update.
-        collision.source_repo_id = source.id
+        # Case 1: this source's own skill at a new path.
         collision.source_commit_sha = commit_sha
         collision.source_path = discovered.skill_path
-        # Published skills are immutable even on adoption — body /
-        # metadata stay frozen; we only re-stamp source columns so
-        # subsequent re-syncs find the row via the path lookup.
-        if collision.status != SkillStatus.PUBLISHED:
+        # A fixed (published, deprecated, archived) version keeps its
+        # content; only the source columns move, so subsequent re-syncs
+        # find the row via the path lookup.
+        if not collision.is_fixed:
+            # This source's own row (origin git: a sync made it; a new
+            # version never carries source_repo_id), so its origin stays.
             _update_skill_from_discovery(
+                db=db,
                 row=collision,
                 commit_sha=commit_sha,
                 discovered=discovered,
-            )
-            _replace_skill_files(
-                db=db, skill=collision, files=discovered.files
+                parsed=parsed,
             )
         return collision
 
@@ -771,43 +1166,58 @@ def _create_skill_from_discovery(
     # HTTPException; `_ingest_discovered_skills` reports the skill.
     TenantService.check_quota(db, source.tenant_id, TenantResourceTypes.AGENT_SKILLS)
 
+    fields = parsed.fields
+    settings = parsed.settings
     skill = AgentSkill(
         id=f"skill-{ULID()}",
         tenant_id=source.tenant_id,
-        name=discovered.name,
-        description=discovered.description,
+        name=name,
+        description=fields.description,
         version=version,
-        license=discovered.license,
-        compatibility=discovered.compatibility,
-        allowed_tools=discovered.allowed_tools,
+        license=fields.license,
+        compatibility=fields.compatibility,
+        allowed_tools=fields.allowed_tools,
+        skill_metadata=dict(fields.metadata) if fields.metadata else None,
+        disclosure_mode=settings.disclosure_mode,
+        risk_classes=settings.risk_classes,
+        egress_allowlist=list(settings.egress_allowlist),
+        gateway_config=dict(settings.gateway),
         skill_md_content=body,
         skill_md_hash=skill_md_hash,
-        skill_metadata=discovered.skill_metadata,
-        status=initial_status,
-        enabled=True,
+        status=SkillStatus.DRAFT,
+        # Imported content reaches no caller until an operator assigns it to
+        # groups and enables it (an automatic publication included).
+        enabled=False,
         source_repo_id=source.id,
         source_commit_sha=commit_sha,
         source_path=discovered.skill_path,
-        created_by="skill_source_sync",
+        **agent_skill_provenance.git_source(source.repo_url, commit_sha, discovered.skill_path).columns(),
+        origin_type=SkillOrigin.GIT.value,
+        content_authors=[SYNC_ACTOR],
+        created_by=SYNC_ACTOR,
     )
     db.add(skill)
     db.flush()
     _replace_skill_files(db=db, skill=skill, files=discovered.files)
+    db.flush()
     return skill
 
 
 def _update_skill_from_discovery(
     *,
+    db: Session,
     row: AgentSkill,
     commit_sha: str,
     discovered: DiscoveredSkill,
+    parsed: ParsedDiscovery,
 ) -> bool:
-    """Return True if anything actually changed. Published skills are
-    treated as immutable — updates fall through to a no-op so operators
-    don't silently mutate something in active use. The admin UI flags
-    these so the operator can promote a new version manually.
+    """Return True if anything actually changed. A draft or validated
+    version follows the repository (a validated one returns to draft when it
+    changes); a fixed one (published, deprecated, archived) keeps its
+    content, and the sync only records the commit it saw, so the operator
+    can ship the upstream change as a new version.
     """
-    if row.status == SkillStatus.PUBLISHED:
+    if row.is_fixed:
         # Snapshot only — record the commit we saw so the UI can show
         # "upstream has changes; publish a new version to pick them up".
         row.source_commit_sha = commit_sha
@@ -815,7 +1225,7 @@ def _update_skill_from_discovery(
 
     import hashlib
 
-    body = discovered.skill_md_body
+    body = parsed.body
     new_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     changed = False
@@ -823,19 +1233,22 @@ def _update_skill_from_discovery(
         row.skill_md_content = body
         row.skill_md_hash = new_hash
         changed = True
+    fields, settings = parsed.fields, parsed.settings
     for field, new_val in (
-        ("description", discovered.description),
-        ("license", discovered.license),
-        ("compatibility", discovered.compatibility),
-        ("allowed_tools", discovered.allowed_tools),
-        ("skill_metadata", discovered.skill_metadata),
+        ("description", fields.description),
+        ("license", fields.license),
+        ("compatibility", fields.compatibility),
+        ("allowed_tools", fields.allowed_tools),
+        ("skill_metadata", dict(fields.metadata) if fields.metadata else None),
+        ("disclosure_mode", settings.disclosure_mode),
+        ("risk_classes", settings.risk_classes),
+        ("egress_allowlist", list(settings.egress_allowlist)),
+        ("gateway_config", dict(settings.gateway)),
+        ("version", settings.version),
     ):
         if getattr(row, field) != new_val:
             setattr(row, field, new_val)
             changed = True
-    if discovered.version and row.version != discovered.version:
-        row.version = discovered.version
-        changed = True
     # Commit SHA always moves forward to track the most recent sync,
     # but a commit-SHA-only diff is NOT operator-meaningful — the upstream
     # repo was re-synced but the actual skill payload (body + metadata)
@@ -843,8 +1256,56 @@ def _update_skill_from_discovery(
     # accurately tells the operator how many skills actually evolved.
     if row.source_commit_sha != commit_sha:
         row.source_commit_sha = commit_sha
+    # A draft follows the repository: so does what it says it came from.
+    repo_url = row.source_repo.repo_url if row.source_repo is not None else None
+    provenance = agent_skill_provenance.git_source(repo_url, commit_sha, row.source_path or discovered.skill_path)
+    if (row.source_digest, row.source_locator) != (provenance.source_digest, provenance.source_locator):
+        row.source_digest, row.source_locator = provenance.source_digest, provenance.source_locator
+        row.verification_status = provenance.verification_status
+
+    # The draft's files follow the repository's.
+    if _file_set(row) != _discovered_file_set(row, discovered.files):
+        row.content_edited()
+        db.flush()
+        _replace_skill_files(db=db, skill=row, files=discovered.files)
+        changed = True
+    if changed:
+        row.content_edited()
 
     return changed
+
+
+#: The kinds of a discovered file that become a file of the skill (the
+#: SKILL.md itself is the skill row's content).
+_STORED_KINDS = frozenset({"script", "asset", "reference"})
+
+
+def _file_set(skill: AgentSkill) -> set:
+    """(path, sha256 of the stored text) of every file of a skill."""
+    import hashlib
+
+    rows = [(s.filename, s.script_content) for s in skill.scripts]
+    rows += [(r.filename, r.content) for r in skill.resources]
+    rows += [(a.filename, a.content) for a in skill.assets]
+    return {(path, hashlib.sha256(text.encode("utf-8")).hexdigest()) for path, text in rows}
+
+
+def _discovered_file_set(skill: AgentSkill, files: List) -> set:
+    """The same for the files a sync discovered, as `_replace_skill_files` would store them."""
+    import hashlib
+
+    skill_dir = skill.source_path.rsplit("/", 1)[0] if skill.source_path and "/" in skill.source_path else ""
+    out = set()
+    for f in files:
+        if f.kind not in _STORED_KINDS:
+            continue
+        try:
+            path = agent_skill_paths.normalise(_relative_filename(f.path, skill_dir))
+        except agent_skill_paths.PathRefused:
+            return {None}  # never equal: `_replace_skill_files` reports the path
+        content = f.content if isinstance(f.content, str) else f.content.decode("utf-8", "replace")
+        out.add((path, hashlib.sha256(content.encode("utf-8")).hexdigest()))
+    return out
 
 
 def _replace_skill_files(
@@ -897,16 +1358,27 @@ def _replace_skill_files(
     if skill.source_path and "/" in skill.source_path:
         skill_dir = skill.source_path.rsplit("/", 1)[0]
 
+    stored: list[str] = []
     for f in files:
         content = f.content
         h = hashlib.sha256(
             content.encode("utf-8") if isinstance(content, str) else content
         ).hexdigest()
 
+        if f.kind not in _STORED_KINDS:
+            continue
         # Filename preserves nesting relative to the on-disk subdir
         # (scripts/ / references/ / assets/ / templates/), detected from
-        # the path — independent of the possibly-demoted f.kind.
+        # the path — independent of the possibly-demoted f.kind — in its
+        # normal form. A path with none refuses the skill (a skill missing
+        # one of its files would not be what the repository holds).
         rel_filename = _relative_filename(f.path, skill_dir)
+        try:
+            rel_filename = agent_skill_paths.normalise(rel_filename)
+            agent_skill_paths.refuse_collision(rel_filename, stored)
+        except agent_skill_paths.PathRefused as refused:
+            raise ValueError(str(refused)) from None
+        stored.append(rel_filename)
 
         if f.kind == "script":
             lang = _infer_script_language(f.path) or ScriptLanguage.BASH
@@ -956,17 +1428,7 @@ def _replace_skill_files(
         # parent row, no separate row to insert.
 
 
-def _basename(path: str) -> str:
-    # Trim path to the final segment; cap at 255 so a hostile
-    # multi-MB-deep path can't blow the filename column. Retained
-    # for back-compat callers; new code should use
-    # _relative_filename() so nested __init__.py files don't
-    # collide on the (skill_id, filename) UNIQUE constraint.
-    base = path.rsplit("/", 1)[-1]
-    return base[:255]
-
-
-def _relative_filename(path: str, skill_dir: str, _kind_prefix: str = "") -> str:
+def _relative_filename(path: str, skill_dir: str) -> str:
     """Compute the bundled file's stored `filename` = its path relative
     to the SKILL ROOT, preserving the bucket directory and any nesting.
 
@@ -985,12 +1447,13 @@ def _relative_filename(path: str, skill_dir: str, _kind_prefix: str = "") -> str
     bucket-relative form collided `scripts/a/__init__.py` with
     `scripts/b/__init__.py`).
 
-    `_kind_prefix` is retained for signature back-compat but ignored.
     Falls back to the bare basename for a flat-layout repo with no
-    skill_dir. Cap at 255 to match the column length."""
+    skill_dir. The caller puts the result in its normal form
+    (`agent_skill_paths.normalise`), which refuses an over-long path
+    rather than cutting it."""
     if skill_dir and path.startswith(f"{skill_dir}/"):
-        return path[len(skill_dir) + 1:][:255]
-    return path.rsplit("/", 1)[-1][:255]
+        return path[len(skill_dir) + 1:]
+    return path.rsplit("/", 1)[-1]
 
 
 def _infer_script_language(path: str):

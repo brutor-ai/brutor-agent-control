@@ -8,7 +8,8 @@ A skill may hold at most `SKILL_MAX_BYTES` (30 MB) of files as they unpack:
 SKILL.md, every resource and script, every asset (a base64 asset counts its
 decoded bytes). The zip import, the resource / script / asset routes, a
 change of SKILL.md, the skill-source ingest and the GitHub sync all refuse
-a skill past it with the reason `too_large` and the words of `message`.
+a skill past it with the reason `too_large` and the words of `message`;
+a route answers it as the coded refusal `too_large` (`refusal`).
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ import binascii
 import base64
 from typing import Iterable, Optional, Tuple
 
-from fastapi import HTTPException
 from sqlalchemy.orm import Session
+
+from app.core.refusal import Refusal
 
 from app.constants import agent_skill as skill_constants
 
@@ -43,6 +45,17 @@ def message(label: str, size: int, verb: str = "would hold") -> str:
     return (
         f"The skill '{label}' {verb} {size} bytes, more than the per-skill limit "
         f"({skill_constants.SKILL_MAX_TEXT})"
+    )
+
+
+def refusal(label: str, size: int, verb: str = "would hold") -> Refusal:
+    """The 413 for a skill past the limit: code `too_large`, the words of `message`."""
+    return Refusal(
+        413,
+        REASON,
+        message(label, size, verb),
+        size_bytes=size,
+        limit_bytes=skill_constants.SKILL_MAX_BYTES,
     )
 
 
@@ -89,10 +102,7 @@ def refuse_if_too_large(
     left out."""
     total = stored_bytes(db, skill, without=replacing) + new_bytes
     if too_large(total):
-        raise HTTPException(
-            status_code=413,
-            detail={"reason": REASON, "error": message(skill.name, total)},
-        )
+        raise refusal(skill.name, total)
 
 
 def discovered_bytes(skill_md: str, files: Iterable) -> int:

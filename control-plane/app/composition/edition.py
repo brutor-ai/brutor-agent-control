@@ -27,6 +27,13 @@ check (`app/services/edition/guard.py`) and the reset command
 * `ENTERPRISE_TENANT_FEATURE_FLAGS`: the tenant feature flags that switch an
   Enterprise feature on, with the feature each belongs to. The same keys as
   `control_plane.tenant_feature_flags.enterprise` in the boundary file.
+* `ENTERPRISE_VALUES`: the values of the shared vocabulary that only an
+  Enterprise feature writes, by feature and column. The schema holds them
+  (its CHECK constraints are built from this map, `schema_values_check`),
+  every Community validator refuses them, and a Community start refuses a
+  row that holds one. The same rows as `shared_vocabulary` in the boundary
+  file, those marked `edition_guard: value`. This is the one Community
+  module that spells them.
 
 The core gateway makes the same check from the same written contract (the
 list of checks, their order, their SQL and the refusal text); a change here
@@ -46,8 +53,10 @@ from app.composition.features import (
     MCP_REGISTRY,
     MULTI_TENANT,
     POLICY_AS_CODE,
+    PORTAL,
     PROMPT_CACHE,
     RESPONSE_CACHE,
+    RUNTIME_HOOKS,
     TRAFFIC_IMPORT,
 )
 
@@ -66,7 +75,10 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
         "llm_runner_machines",
         "resource_group_deployment_machines",
     ),
-    TRAFFIC_IMPORT: ("usage_import_checkpoints", "usage_import_run_logs"),
+    TRAFFIC_IMPORT: (
+        "usage_import_connectors", "usage_import_checkpoints", "usage_import_run_logs",
+        "usage_import_supersessions",
+    ),
     RESPONSE_CACHE: (
         "semantic_cache_configs",
         "resource_group_cache_configs",
@@ -83,6 +95,12 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
         "resource_group_kb_collections",
         "resource_group_kb_connectors",
         "kb_connector_identity_mappings",
+        "kb_embedding_spaces",
+        "kb_reembed_items",
+        "kb_change_events",
+        "kb_acl_resync_requests",
+        "kb_oauth_states",
+        "kb_source_memberships",
     ),
     POLICY_AS_CODE: ("policy_bundles", "policy_bundle_events", "policy_templates"),
     BATCH_JOBS: ("batch_jobs", "batch_requests"),
@@ -93,6 +111,13 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
         "discovery_evidence",
         "discovery_events",
         "observed_agent_events",
+    ),
+    PORTAL: ("portal_signup_tokens", "portal_email_outbox", "end_user_mfa_resets"),
+    RUNTIME_HOOKS: (
+        "ai_system_runtime_hooks",
+        "hook_decisions",
+        "hook_run_coverage",
+        "acs_policy_attachments",
     ),
 }
 
@@ -105,6 +130,68 @@ ENTERPRISE_TENANT_FEATURE_FLAGS: Dict[str, str] = {
     "mcp_registry": MCP_REGISTRY,
     "knowledge_base": KNOWLEDGE_BASE,
 }
+
+
+# Values of the shared vocabulary that only an Enterprise feature writes:
+# feature -> subject -> values. A subject is `<table>.<column>`, except
+# `guardrail_configs.surfaces`, which stands for every surface column of a
+# guardrail configuration (each `*_surfaces` list and each `*_per_surface`
+# map, whose keys are surfaces). The one schema holds them in its CHECKs; no
+# Community module spells them, so a model builds such a CHECK with
+# `schema_values_check`.
+ENTERPRISE_VALUES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    RUNTIME_HOOKS: {
+        "agent_grants.action_type": ("host_tool",),
+        "argument_policies.surface": ("host_tool_input",),
+        "guardrail_configs.surfaces": ("host_input", "host_output", "host_tool_output"),
+        "run_event_facts.provenance": ("host_reported",),
+    },
+}
+
+
+# Action prefixes of the shared vocabulary that only an Enterprise feature
+# writes, in a column of actions: feature -> `<table>.<column>` -> prefixes. A
+# row whose action starts with one is that feature's data (a host tool's fact
+# extractor), which a Community gateway cannot read: the edition reset deletes
+# it.
+ENTERPRISE_ACTION_PREFIXES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    RUNTIME_HOOKS: {
+        "run_fact_extractors.action": ("host:",),
+    },
+}
+
+
+def enterprise_action_prefixes() -> Tuple[Tuple[str, str, Tuple[str, ...]], ...]:
+    """Every row of `ENTERPRISE_ACTION_PREFIXES` as `(subject, feature,
+    prefixes)`, in a fixed order."""
+    return tuple(
+        (subject, feature, prefixes)
+        for feature, subjects in ENTERPRISE_ACTION_PREFIXES.items()
+        for subject, prefixes in subjects.items()
+    )
+
+
+def enterprise_values() -> Tuple[Tuple[str, str, Tuple[str, ...]], ...]:
+    """Every row of `ENTERPRISE_VALUES` as `(subject, feature, values)`, in
+    a fixed order."""
+    return tuple(
+        (subject, feature, values)
+        for feature, subjects in ENTERPRISE_VALUES.items()
+        for subject, values in subjects.items()
+    )
+
+
+def enterprise_values_of(subject: str) -> Tuple[str, ...]:
+    """The Enterprise-only values of one subject (empty for a subject that
+    has none)."""
+    return tuple(v for name, _feature, values in enterprise_values() if name == subject for v in values)
+
+
+def schema_values_check(column: str, community: Iterable[str], subject: str) -> str:
+    """The CHECK of a column of the shared vocabulary: its Community values,
+    in the order given, then the Enterprise-only values of `subject`."""
+    values = tuple(community) + enterprise_values_of(subject)
+    return f"{column} IN ({','.join(repr(v) for v in values)})"
 
 
 def enterprise_only_tables() -> Tuple[Tuple[str, str], ...]:
@@ -132,6 +219,7 @@ def composed_enterprise_features(extra: Iterable = ()) -> FrozenSet[str]:
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
+    from app.composition.inbox import INBOX_CATEGORY_REGISTRY
     from app.composition.permissions import PERMISSIONS
     from app.composition.principals import PRINCIPALS
 
@@ -146,6 +234,7 @@ def composed_enterprise_features(extra: Iterable = ()) -> FrozenSet[str]:
         PRINCIPALS.specs(),
         HOOKS.specs(),
         IDENTITY_PROTOCOLS.specs(),
+        INBOX_CATEGORY_REGISTRY.specs(),
         extra,
     ):
         found |= _features_of(items)

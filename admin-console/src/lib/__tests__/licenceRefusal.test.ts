@@ -22,7 +22,7 @@ import { thrownByClient } from '../../test/serverAnswers';
 
 const NOT_LICENSED = {
     detail: {
-        error: 'feature_not_licensed',
+        code: 'feature_not_licensed',
         feature: 'policies',
         message:
             "The licence of this installation does not include the feature 'policies'. Contact Brutor AI to add it to your licence.",
@@ -30,7 +30,7 @@ const NOT_LICENSED = {
 };
 const NOT_ENABLED = {
     detail: {
-        error: 'feature_not_enabled_for_tenant',
+        code: 'feature_not_enabled_for_tenant',
         feature: 'knowledge_base',
         message:
             "The feature 'knowledge_base' is not enabled for tenant 'acme'. A system administrator can enable it in the tenant's features.",
@@ -38,7 +38,7 @@ const NOT_ENABLED = {
 };
 const LIMIT_REACHED = {
     detail: {
-        error: 'licence_limit_reached',
+        code: 'licence_limit_reached',
         limit: 'max_llm_models',
         maximum: 5,
         current: 9,
@@ -48,7 +48,7 @@ const LIMIT_REACHED = {
 };
 const EXPIRED_ON = '2026-10-01';
 const NOT_VALID = {
-    detail: { error: 'licence_not_valid', message: `License fully expired on ${EXPIRED_ON}. Contact Brutor AI to renew your license.` },
+    detail: { code: 'licence_not_valid', message: `License fully expired on ${EXPIRED_ON}. Contact Brutor AI to renew your license.` },
 };
 
 describe('a license refusal, as the API client throws it', () => {
@@ -90,8 +90,8 @@ describe('a license refusal, as the API client throws it', () => {
     });
 
     it.each([
-        ['feature_not_licensed', { detail: { error: 'feature_not_licensed', feature: 'mcp_registry' } }, /^MCP Registry is not in the license/],
-        ['licence_limit_reached', { detail: { error: 'licence_limit_reached', limit: 'max_mcp_servers', maximum: 2, current: 2 } }, /allows 2 enabled MCP servers per tenant/],
+        ['feature_not_licensed', { detail: { code: 'feature_not_licensed', feature: 'mcp_registry' } }, /^MCP Registry is not in the license/],
+        ['licence_limit_reached', { detail: { code: 'licence_limit_reached', limit: 'max_mcp_servers', maximum: 2, current: 2 } }, /allows 2 enabled MCP servers per tenant/],
     ])('is readable without the server\'s sentence: %s', async (_code, body, expected) => {
         // An object `detail` with no `message` must not be shown as "HTTP 403: ".
         const thrown = await thrownByClient(403, body);
@@ -125,7 +125,7 @@ describe('a license refusal, as the API client throws it', () => {
     it('leaves every other refusal as it was', async () => {
         const heard = vi.fn();
         const stop = onLicenceRefusal(heard);
-        const other = await thrownByClient(403, { detail: { error: 'feature_disabled', message: 'Switched off.' } });
+        const other = await thrownByClient(403, { detail: { code: 'feature_disabled', message: 'Switched off.' } });
         expect(errorMessage(other)).toBe('Switched off.');
         expect(licenceRefusal(other)).toBeNull();
         expect(errorMessage(await thrownByClient(403, { detail: 'Not allowed' }))).toBe('Not allowed');
@@ -137,7 +137,7 @@ describe('a license refusal, as the API client throws it', () => {
 describe('a tenant quota that is full (429)', () => {
     const QUOTA = {
         detail: {
-            error: 'tenant_quota_reached',
+            code: 'tenant_quota_reached',
             limit: 'max_llm_models',
             maximum: 5,
             current: 5,
@@ -154,15 +154,15 @@ describe('a tenant quota that is full (429)', () => {
 
     it('names what is counted by the limit, not by the words of the sentence', () => {
         expect(
-            quotaRefusalText({ detail: { error: 'tenant_quota_reached', limit: 'max_mcp_servers', maximum: 3, current: 3, message: 'Anything.' } }),
+            quotaRefusalText({ detail: { code: 'tenant_quota_reached', limit: 'max_mcp_servers', maximum: 3, current: 3, message: 'Anything.' } }),
         ).toMatch(/allows 3 enabled MCP servers, and there are 3/);
     });
 
     it('is readable when the limit has no name or no numbers', () => {
-        expect(quotaRefusalText({ detail: { error: 'tenant_quota_reached', limit: 'max_widgets', maximum: 2, current: 2 } })).toMatch(
+        expect(quotaRefusalText({ detail: { code: 'tenant_quota_reached', limit: 'max_widgets', maximum: 2, current: 2 } })).toMatch(
             /allows 2 widgets, and there are 2/,
         );
-        expect(quotaRefusalText({ detail: { error: 'tenant_quota_reached', limit: null, maximum: null, current: 7 } })).toBe(
+        expect(quotaRefusalText({ detail: { code: 'tenant_quota_reached', limit: null, maximum: null, current: 7 } })).toBe(
             "This tenant's quota is reached. Nothing was changed. Remove or disable one, or ask a system administrator to raise the tenant's quota.",
         );
     });

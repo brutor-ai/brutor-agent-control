@@ -105,7 +105,38 @@ impl LlmAdapter for GeminiAdapter {
         headers
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("temperature", &["/generationConfig/temperature"]),
+            ("top_p", &["/generationConfig/topP"]),
+            ("top_k", &["/generationConfig/topK"]),
+            ("max_tokens", &["/generationConfig/maxOutputTokens"]),
+            (
+                "max_completion_tokens",
+                &["/generationConfig/maxOutputTokens"],
+            ),
+            ("n", &["/generationConfig/candidateCount"]),
+            ("stop", &["/generationConfig/stopSequences"]),
+            ("seed", &["/generationConfig/seed"]),
+            ("presence_penalty", &["/generationConfig/presencePenalty"]),
+            ("frequency_penalty", &["/generationConfig/frequencyPenalty"]),
+            ("logprobs", &["/generationConfig/responseLogprobs"]),
+            ("top_logprobs", &["/generationConfig/logprobs"]),
+            ("response_format", &["/generationConfig/response_mime_type"]),
+            ("thinking_config", &["/generationConfig/thinkingConfig"]),
+            ("tools", &["/tools"]),
+            ("tool_choice", &["/toolConfig"]),
+            ("web_search_options", &["/tools"]),
+            ("audio", &["/generationConfig/speechConfig"]),
+            ("modalities", &["/generationConfig/responseModalities"]),
+        ]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // Order of operations matters here because each step assumes
         // the previous one has run.
         //
@@ -123,14 +154,33 @@ impl LlmAdapter for GeminiAdapter {
         //     — same authoritative-emitter rule as the Anthropic
         //     adapter (the prompt-cache layer owns cache markers).
 
+        // Parameters the native API has no field for: left out where their
+        // value has no effect, refused where the caller chose one.
+        use super::{drop_or_refuse, inert};
+        for (param, is_inert) in [
+            ("logit_bias", inert::is_empty as fn(&Value) -> bool),
+            ("parallel_tool_calls", inert::is_true),
+            ("suffix", inert::is_empty),
+            ("user", inert::never),
+            ("stream_options", inert::never),
+        ] {
+            drop_or_refuse(
+                obj,
+                param,
+                is_inert,
+                model,
+                "the Gemini API has no such field",
+            )?;
+        }
+
         transform_messages_to_contents(obj);
         transform_tools(obj);
         transform_tool_choice(obj);
-        transform_response_format(obj);
+        transform_response_format(obj, model)?;
         transform_generation_config(obj);
         transform_thinking(obj, model);
         transform_web_search(obj);
-        transform_audio_output(obj);
+        transform_audio_output(obj, model)?;
 
         // Strip caller-supplied `cache_control` from anywhere it could
         // have leaked in. The prompt-cache layer
@@ -139,17 +189,14 @@ impl LlmAdapter for GeminiAdapter {
         // cache markers for this provider.
         strip_caller_cache_control(obj);
 
-        // OpenAI-only / not-supported params.
+        // Moved into `generationConfig` above, or carried by the URL
+        // (`model`, `stream`).
         for param in [
-            "logit_bias",
-            "parallel_tool_calls",
-            "user",
-            "suffix",
-            "stream_options",
             "frequency_penalty",
             "presence_penalty",
             "logprobs",
             "top_logprobs",
+            "seed",
             "response_format",
             "model",
             "stream",
@@ -166,6 +213,7 @@ impl LlmAdapter for GeminiAdapter {
         ] {
             obj.remove(param);
         }
+        Ok(())
     }
 
     fn needs_stream_normalization(&self) -> bool {
@@ -176,8 +224,8 @@ impl LlmAdapter for GeminiAdapter {
         Box::new(GeminiStreamNormalizer::new())
     }
 
-    fn normalize_response(&self, body: &mut Value) {
-        normalize_native_response(body);
+    fn normalize_response(&self, body: &mut Value) -> Result<(), super::UnmappableResponse> {
+        normalize_native_response(body)
     }
 }
 
@@ -255,12 +303,18 @@ fn transform_messages_to_contents(obj: &mut Map<String, Value>) {
                         if !id.is_empty() {
                             tool_call_name_by_id.insert(id.to_string(), name.to_string());
                         }
-                        parts.push(json!({
+                        let mut part = json!({
                             "functionCall": {
                                 "name": name,
                                 "args": args,
                             }
-                        }));
+                        });
+                        // The signature Gemini gave the call goes back on its
+                        // part, unchanged.
+                        if let Some(signature) = tool_call_signature(call) {
+                            part["thoughtSignature"] = json!(signature);
+                        }
+                        parts.push(part);
                     }
                 }
                 if !parts.is_empty() {
@@ -454,11 +508,11 @@ fn sanitise_gemini_schema(schema: &mut Value) {
                 map.remove(key);
             }
             // Recurse into nested schema-holders.
-            if let Some(properties) = map.get_mut("properties") {
-                if let Some(props_obj) = properties.as_object_mut() {
-                    for (_, v) in props_obj.iter_mut() {
-                        sanitise_gemini_schema(v);
-                    }
+            if let Some(properties) = map.get_mut("properties")
+                && let Some(props_obj) = properties.as_object_mut()
+            {
+                for (_, v) in props_obj.iter_mut() {
+                    sanitise_gemini_schema(v);
                 }
             }
             if let Some(items) = map.get_mut("items") {
@@ -526,33 +580,33 @@ fn transform_tools(obj: &mut Map<String, Value>) {
             .get("type")
             .and_then(|t| t.as_str())
             .unwrap_or("function");
-        if ty == "function" {
-            if let Some(func) = tool.get("function") {
-                let mut decl = serde_json::Map::new();
-                if let Some(name) = func.get("name") {
-                    decl.insert("name".into(), name.clone());
-                }
-                if let Some(desc) = func.get("description") {
-                    decl.insert("description".into(), desc.clone());
-                }
-                if let Some(params) = func.get("parameters") {
-                    // Google's native REST validates `parameters`
-                    // against a SUBSET of OpenAPI 3.0 Schema and 400s
-                    // on unknown fields. The Brutor pipeline can
-                    // receive parameters generated by SDKs that emit
-                    // standard JSON Schema (Pydantic, etc.) which
-                    // include keys Gemini's subset doesn't recognise.
-                    // Strip them before sending — failing health
-                    // checks on every Gemini model (`Unknown name
-                    // 'additionalProperties'...`) is what surfaced
-                    // this gap.
-                    let mut sanitised = params.clone();
-                    sanitise_gemini_schema(&mut sanitised);
-                    decl.insert("parameters".into(), sanitised);
-                }
-                if !decl.is_empty() {
-                    function_decls.push(Value::Object(decl));
-                }
+        if ty == "function"
+            && let Some(func) = tool.get("function")
+        {
+            let mut decl = serde_json::Map::new();
+            if let Some(name) = func.get("name") {
+                decl.insert("name".into(), name.clone());
+            }
+            if let Some(desc) = func.get("description") {
+                decl.insert("description".into(), desc.clone());
+            }
+            if let Some(params) = func.get("parameters") {
+                // Google's native REST validates `parameters`
+                // against a SUBSET of OpenAPI 3.0 Schema and 400s
+                // on unknown fields. The Brutor pipeline can
+                // receive parameters generated by SDKs that emit
+                // standard JSON Schema (Pydantic, etc.) which
+                // include keys Gemini's subset doesn't recognise.
+                // Strip them before sending — failing health
+                // checks on every Gemini model (`Unknown name
+                // 'additionalProperties'...`) is what surfaced
+                // this gap.
+                let mut sanitised = params.clone();
+                sanitise_gemini_schema(&mut sanitised);
+                decl.insert("parameters".into(), sanitised);
+            }
+            if !decl.is_empty() {
+                function_decls.push(Value::Object(decl));
             }
         }
         // Unknown tool shape: drop quietly to avoid 400ing.
@@ -638,9 +692,12 @@ fn transform_tool_choice(obj: &mut Map<String, Value>) {
 /// `responseSchema` inside `generationConfig`. We stash these on a
 /// temporary key and `transform_generation_config` moves them into
 /// the final `generationConfig` object.
-fn transform_response_format(obj: &mut Map<String, Value>) {
-    let Some(rf) = obj.remove("response_format") else {
-        return;
+fn transform_response_format(
+    obj: &mut Map<String, Value>,
+    model: &LlmModel,
+) -> Result<(), super::UnsupportedParameter> {
+    let Some(rf) = obj.remove("response_format").filter(|v| !v.is_null()) else {
+        return Ok(());
     };
     let rf_type = rf.get("type").and_then(|t| t.as_str()).unwrap_or("");
     match rf_type {
@@ -661,8 +718,19 @@ fn transform_response_format(obj: &mut Map<String, Value>) {
                 json!({ "response_mime_type": "application/json" }),
             );
         }
-        _ => {}
+        // Plain text is what the model answers anyway.
+        "text" => {}
+        other => {
+            return Err(super::UnsupportedParameter::new(
+                "response_format",
+                model,
+                &format!(
+                    "type `{other}` has no Gemini equivalent (json_object, json_schema and text do)"
+                ),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Build the `generationConfig` block from OpenAI top-level sampling
@@ -691,6 +759,21 @@ fn transform_generation_config(obj: &mut Map<String, Value>) {
     }
     if let Some(n) = obj.get("n").cloned() {
         config.insert("candidateCount".into(), n);
+    }
+    if let Some(seed) = obj.get("seed").cloned() {
+        config.insert("seed".into(), seed);
+    }
+    if let Some(p) = obj.get("presence_penalty").cloned() {
+        config.insert("presencePenalty".into(), p);
+    }
+    if let Some(f) = obj.get("frequency_penalty").cloned() {
+        config.insert("frequencyPenalty".into(), f);
+    }
+    if let Some(l) = obj.get("logprobs").cloned() {
+        config.insert("responseLogprobs".into(), l);
+    }
+    if let Some(t) = obj.get("top_logprobs").cloned() {
+        config.insert("logprobs".into(), t);
     }
     if let Some(stop) = obj.get("stop").cloned() {
         // OpenAI accepts either string or array. Gemini accepts array.
@@ -768,35 +851,70 @@ fn transform_web_search(obj: &mut Map<String, Value>) {
     }
 }
 
-/// Translate `audio: {voice: "Kore"}` (OpenAI-style) into Gemini's
-/// native `speechConfig` + `responseModalities` shape.
-fn transform_audio_output(obj: &mut Map<String, Value>) {
-    let Some(audio) = obj.remove("audio") else {
-        return;
-    };
-    let Some(voice) = audio.get("voice").and_then(|v| v.as_str()) else {
-        return;
-    };
-    obj.insert(
-        "speechConfig".into(),
-        json!({
-            "voiceConfig": {
-                "prebuiltVoiceConfig": {
-                    "voiceName": voice
+/// Translate OpenAI's `modalities` and `audio: {voice}` into Gemini's
+/// `generationConfig.responseModalities` and `generationConfig.speechConfig`
+/// (both belong to the generation config; the API refuses them at the top
+/// level).
+fn transform_audio_output(
+    obj: &mut Map<String, Value>,
+    model: &LlmModel,
+) -> Result<(), super::UnsupportedParameter> {
+    let modalities = obj.remove("modalities").filter(|v| !v.is_null());
+    let audio = obj.remove("audio").filter(|v| !v.is_null());
+    if modalities.is_none() && audio.is_none() {
+        return Ok(());
+    }
+    let mut response_modalities: Vec<Value> = Vec::new();
+    if let Some(m) = &modalities {
+        let Some(list) = m.as_array() else {
+            return Err(super::UnsupportedParameter::new(
+                "modalities",
+                model,
+                "it is a list of `text` and `audio`",
+            ));
+        };
+        for item in list {
+            match item.as_str() {
+                Some("text") => response_modalities.push(json!("TEXT")),
+                Some("audio") => response_modalities.push(json!("AUDIO")),
+                _ => {
+                    return Err(super::UnsupportedParameter::new(
+                        "modalities",
+                        model,
+                        &format!("{item} has no Gemini equivalent (text and audio do)"),
+                    ));
                 }
             }
-        }),
-    );
-    if let Some(rm) = obj
-        .get_mut("responseModalities")
-        .and_then(|v| v.as_array_mut())
-    {
-        if !rm.iter().any(|v| v.as_str() == Some("AUDIO")) {
-            rm.push(Value::String("AUDIO".into()));
         }
-    } else {
-        obj.insert("responseModalities".into(), json!(["AUDIO", "TEXT"]));
     }
+    let mut config = obj
+        .remove("generationConfig")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(audio) = audio {
+        let Some(voice) = audio.get("voice").and_then(|v| v.as_str()) else {
+            return Err(super::UnsupportedParameter::new(
+                "audio",
+                model,
+                "Gemini needs `audio.voice` (a prebuilt voice name)",
+            ));
+        };
+        config.insert(
+            "speechConfig".into(),
+            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }),
+        );
+        if !response_modalities.iter().any(|m| m == "AUDIO") {
+            response_modalities.push(json!("AUDIO"));
+        }
+    }
+    if !response_modalities.is_empty() {
+        config.insert(
+            "responseModalities".into(),
+            Value::Array(response_modalities),
+        );
+    }
+    obj.insert("generationConfig".into(), Value::Object(config));
+    Ok(())
 }
 
 /// Strip caller-supplied `cache_control` keys from messages,
@@ -830,24 +948,310 @@ fn strip_caller_cache_control(obj: &mut Map<String, Value>) {
 }
 
 // ---------------------------------------------------------------------------
+// Response parts
+// ---------------------------------------------------------------------------
+
+/// What one `Part` of a Gemini response carries. A part holds exactly one
+/// data field (the `data` union of the API's `Part`) beside optional
+/// metadata. Every response path reads parts through this one classifier, so
+/// none can silently skip a kind the others handle.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PartKind<'a> {
+    /// Answer text.
+    Text(&'a str),
+    /// The model's thought summary (`thought: true`).
+    Thought(&'a str),
+    /// `functionCall {name, args, id?}`.
+    FunctionCall(&'a Value),
+    /// `functionResponse` (not expected in a model turn).
+    FunctionResponse(&'a Value),
+    /// `executableCode {language, code}`: code the model wrote and Google ran.
+    ExecutableCode(&'a Value),
+    /// `codeExecutionResult {outcome, output}`.
+    CodeExecutionResult(&'a Value),
+    /// `inlineData {mimeType, data}` (base64).
+    InlineData(&'a Value),
+    /// `fileData {mimeType, fileUri}`.
+    FileData(&'a Value),
+    /// Metadata only (a lone `thoughtSignature`, an empty part).
+    MetadataOnly,
+    /// A data field this gateway does not know, or more than one.
+    Unknown(String),
+}
+
+/// Fields a part may carry beside its data field.
+const PART_METADATA_FIELDS: [&str; 9] = [
+    "thought",
+    "thoughtSignature",
+    "thought_signature",
+    "partMetadata",
+    "part_metadata",
+    "videoMetadata",
+    "video_metadata",
+    "mediaResolution",
+    "media_resolution",
+];
+
+/// Classify one response part.
+pub(crate) fn part_kind(part: &Value) -> PartKind<'_> {
+    let Some(obj) = part.as_object() else {
+        return PartKind::Unknown("a part that is not an object".to_string());
+    };
+    let data: Vec<(&String, &Value)> = obj
+        .iter()
+        .filter(|(k, _)| !PART_METADATA_FIELDS.contains(&k.as_str()))
+        .collect();
+    let (key, value) = match data.as_slice() {
+        [] => return PartKind::MetadataOnly,
+        [one] => *one,
+        many => {
+            let keys: Vec<&str> = many.iter().map(|(k, _)| k.as_str()).collect();
+            return PartKind::Unknown(keys.join("+"));
+        }
+    };
+    let thought = obj.get("thought").and_then(Value::as_bool) == Some(true);
+    match key.as_str() {
+        "text" => match value.as_str() {
+            Some(t) if thought => PartKind::Thought(t),
+            Some(t) => PartKind::Text(t),
+            None => PartKind::Unknown("text".to_string()),
+        },
+        "functionCall" | "function_call" => PartKind::FunctionCall(value),
+        "functionResponse" | "function_response" => PartKind::FunctionResponse(value),
+        "executableCode" | "executable_code" => PartKind::ExecutableCode(value),
+        "codeExecutionResult" | "code_execution_result" => PartKind::CodeExecutionResult(value),
+        "inlineData" | "inline_data" => PartKind::InlineData(value),
+        "fileData" | "file_data" => PartKind::FileData(value),
+        other => PartKind::Unknown(other.to_string()),
+    }
+}
+
+/// A field of a part's value under its camelCase or snake_case name.
+pub(crate) fn part_field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    value.get(camel).or_else(|| value.get(snake))
+}
+
+/// The answer text an `executableCode` part becomes on the OpenAI surface: a
+/// fenced block in the code's language.
+pub(crate) fn executable_code_text(value: &Value) -> String {
+    let language = value
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let language = if language == "language_unspecified" {
+        ""
+    } else {
+        language.as_str()
+    };
+    let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+    format!("\n```{language}\n{code}\n```\n")
+}
+
+/// The answer text a `codeExecutionResult` part becomes: a fenced `output`
+/// block, with the outcome when it is not a success.
+pub(crate) fn code_execution_result_text(value: &Value) -> String {
+    let outcome = value.get("outcome").and_then(Value::as_str).unwrap_or("");
+    let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+    let output = output.strip_suffix('\n').unwrap_or(output);
+    if outcome.is_empty() || outcome == "OUTCOME_OK" {
+        format!("\n```output\n{output}\n```\n")
+    } else {
+        format!("\n```output ({outcome})\n{output}\n```\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Response translation: Gemini native → OpenAI
 // ---------------------------------------------------------------------------
+
+/// One candidate's parts, as the OpenAI message (or stream delta) carries
+/// them.
+#[derive(Debug, Default)]
+struct MappedParts {
+    /// Answer text, generated code and code output, in order.
+    content: String,
+    /// Thought summaries.
+    reasoning: String,
+    /// `functionCall` parts.
+    calls: Vec<MappedCall>,
+    /// `image_url` objects for images the model produced.
+    images: Vec<Value>,
+    /// Audio the model produced: `(mime type, base64 data)`.
+    audio: Vec<(String, String)>,
+}
+
+/// One `functionCall` part.
+#[derive(Debug)]
+struct MappedCall {
+    /// Gemini's own id, when it sent one.
+    id: Option<String>,
+    name: String,
+    args: Value,
+    /// The part's `thoughtSignature`: Gemini 3 refuses the next turn of a
+    /// tool loop without it.
+    signature: Option<String>,
+}
+
+impl MappedCall {
+    /// The OpenAI tool call, with the signature where Google's own
+    /// OpenAI-compatible API puts it (`extra_content.google.thought_signature`).
+    fn tool_call(&self, index: usize, fallback_id: String) -> Value {
+        let mut call = json!({
+            "index": index,
+            "id": self.id.clone().unwrap_or(fallback_id),
+            "type": "function",
+            "function": {"name": self.name, "arguments": self.args.to_string()},
+        });
+        if let Some(signature) = &self.signature {
+            call["extra_content"] = json!({"google": {"thought_signature": signature}});
+        }
+        call
+    }
+}
+
+/// The `thoughtSignature` of a part, under either spelling.
+fn part_signature(part: &Value) -> Option<String> {
+    part.get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The signature an OpenAI tool call carries back
+/// (`extra_content.google.thought_signature`).
+fn tool_call_signature(call: &Value) -> Option<&str> {
+    call.pointer("/extra_content/google/thought_signature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Map every part of a candidate onto the OpenAI shape, or say which part
+/// cannot be carried.
+fn map_parts(parts: &[Value]) -> Result<MappedParts, super::UnmappableResponse> {
+    let mut out = MappedParts::default();
+    for part in parts {
+        match part_kind(part) {
+            PartKind::Text(t) => out.content.push_str(t),
+            PartKind::Thought(t) => out.reasoning.push_str(t),
+            PartKind::FunctionCall(fc) => out.calls.push(MappedCall {
+                id: fc.get("id").and_then(Value::as_str).map(str::to_string),
+                name: fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                args: fc.get("args").cloned().unwrap_or(json!({})),
+                signature: part_signature(part),
+            }),
+            PartKind::ExecutableCode(v) => out.content.push_str(&executable_code_text(v)),
+            PartKind::CodeExecutionResult(v) => {
+                out.content.push_str(&code_execution_result_text(v))
+            }
+            PartKind::InlineData(v) => {
+                let mime = part_field(v, "mimeType", "mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let data = v.get("data").and_then(Value::as_str).unwrap_or("");
+                if mime.starts_with("image/") {
+                    out.images.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{mime};base64,{data}")},
+                    }));
+                } else if mime.starts_with("audio/") {
+                    out.audio.push((mime.to_string(), data.to_string()));
+                } else if mime.starts_with("text/") {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|_| {
+                            super::UnmappableResponse(format!("inline {mime} data is not base64"))
+                        })?;
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        super::UnmappableResponse(format!("inline {mime} data is not UTF-8"))
+                    })?;
+                    out.content.push_str(&text);
+                } else {
+                    return Err(super::UnmappableResponse(format!(
+                        "inline data of type {mime:?}"
+                    )));
+                }
+            }
+            PartKind::FileData(v) => {
+                let mime = part_field(v, "mimeType", "mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let uri = part_field(v, "fileUri", "file_uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if mime.starts_with("image/") && !uri.is_empty() {
+                    out.images
+                        .push(json!({"type": "image_url", "image_url": {"url": uri}}));
+                } else {
+                    return Err(super::UnmappableResponse(format!(
+                        "a file reference of type {mime:?}"
+                    )));
+                }
+            }
+            PartKind::MetadataOnly => {}
+            PartKind::FunctionResponse(_) => {
+                return Err(super::UnmappableResponse(
+                    "a functionResponse part in the model's answer".to_string(),
+                ));
+            }
+            PartKind::Unknown(key) => {
+                return Err(super::UnmappableResponse(format!("a part of kind {key}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The OpenAI `audio` object for the audio parts of one answer. Several
+/// parts of one type are one stream of samples, joined.
+fn audio_object(
+    audio: &[(String, String)],
+    id: &str,
+) -> Result<Option<Value>, super::UnmappableResponse> {
+    let Some((mime, _)) = audio.first() else {
+        return Ok(None);
+    };
+    if audio.iter().any(|(m, _)| m != mime) {
+        return Err(super::UnmappableResponse(
+            "audio parts of different types in one answer".to_string(),
+        ));
+    }
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut bytes = Vec::new();
+    for (_, data) in audio {
+        bytes.extend(
+            engine
+                .decode(data)
+                .map_err(|_| super::UnmappableResponse("audio data is not base64".to_string()))?,
+        );
+    }
+    Ok(Some(
+        json!({"id": id, "data": engine.encode(bytes), "mime_type": mime}),
+    ))
+}
 
 /// In-place transform a Gemini native response body to OpenAI
 /// chat-completion shape, preserving cache counters that
 /// `services::prompt_cache::extract_usage_from_response` reads back
 /// later in the request flow.
-fn normalize_native_response(body: &mut Value) {
+fn normalize_native_response(body: &mut Value) -> Result<(), super::UnmappableResponse> {
     // Only act on a Gemini-shaped body. Distinguishing fingerprint:
     // top-level `candidates` array. If we already have `choices`,
     // someone (a previous pass, a test, a passthrough) already
     // normalized.
     if body.get("choices").is_some() {
-        return;
+        return Ok(());
     }
     let candidates_value = match body.get("candidates") {
         Some(Value::Array(_)) => body.get("candidates").cloned(),
-        _ => return,
+        _ => return Ok(()),
     };
     let candidates = candidates_value
         .as_ref()
@@ -888,41 +1292,35 @@ fn normalize_native_response(body: &mut Value) {
             .and_then(|p| p.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut text_buf = String::new();
-        let mut tool_calls: Vec<Value> = Vec::new();
-        for (call_idx, part) in parts.iter().enumerate() {
-            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                text_buf.push_str(text);
-            } else if let Some(fc) = part.get("functionCall") {
-                let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = fc.get("args").cloned().unwrap_or(json!({}));
-                tool_calls.push(json!({
-                    "index": call_idx,
-                    // Synthesise a stable id; Gemini doesn't return one,
-                    // but downstream clients (and the matching tool
-                    // result on the next turn) need one.
-                    "id": format!("call_{idx}_{call_idx}"),
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": args.to_string(),
-                    }
-                }));
-            }
-            // Other part types (inline_data, executableCode, codeExecutionResult)
-            // are NOT yet surfaced through the OpenAI shape; future
-            // multimodal-response support lands here.
-        }
+        let mapped = map_parts(&parts)?;
+        let tool_calls: Vec<Value> = mapped
+            .calls
+            .iter()
+            .enumerate()
+            // Gemini's own id when it sends one; otherwise a stable id,
+            // which downstream clients (and the matching tool result on the
+            // next turn) need.
+            .map(|(call_idx, call)| call.tool_call(call_idx, format!("call_{idx}_{call_idx}")))
+            .collect();
 
         let mut message = serde_json::Map::new();
         message.insert("role".into(), Value::String("assistant".into()));
-        if !text_buf.is_empty() || tool_calls.is_empty() {
-            message.insert("content".into(), Value::String(text_buf));
+        if !mapped.content.is_empty() || tool_calls.is_empty() {
+            message.insert("content".into(), Value::String(mapped.content));
         } else {
             message.insert("content".into(), Value::Null);
         }
+        if !mapped.reasoning.is_empty() {
+            message.insert("reasoning_content".into(), Value::String(mapped.reasoning));
+        }
         if !tool_calls.is_empty() {
             message.insert("tool_calls".into(), Value::Array(tool_calls));
+        }
+        if !mapped.images.is_empty() {
+            message.insert("images".into(), Value::Array(mapped.images));
+        }
+        if let Some(audio) = audio_object(&mapped.audio, &format!("audio_{idx}"))? {
+            message.insert("audio".into(), audio);
         }
 
         choices.push(json!({
@@ -974,7 +1372,7 @@ fn normalize_native_response(body: &mut Value) {
     *body = json!({
         "id": format!("chatcmpl-{id}"),
         "object": "chat.completion",
-        "created": chrono::Utc::now().timestamp(),
+        "created": brutor_time::UtcDateTime::now().unix_seconds(),
         "model": model,
         "choices": choices,
         "usage": Value::Object(usage_out.clone()),
@@ -988,6 +1386,7 @@ fn normalize_native_response(body: &mut Value) {
             "cachedContentTokenCount": cached_content_tokens,
         },
     });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1403,9 @@ pub struct GeminiStreamNormalizer {
     /// Per-candidate tool-call indices so deltas can update the same
     /// tool_call across multiple chunks.
     tool_call_indices: HashMap<String, usize>,
+    /// A part the OpenAI shape cannot carry ended the stream: its error
+    /// chunk went out and nothing after it does.
+    refused: bool,
 }
 
 impl GeminiStreamNormalizer {
@@ -1011,9 +1413,10 @@ impl GeminiStreamNormalizer {
         Self {
             chat_id: format!(
                 "chatcmpl-gemini-{}",
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                brutor_time::UtcDateTime::now().unix_nanos().unwrap_or(0)
             ),
             tool_call_indices: HashMap::new(),
+            refused: false,
         }
     }
 
@@ -1036,6 +1439,9 @@ impl StreamNormalizer for GeminiStreamNormalizer {
     fn convert(&mut self, data: &str) -> Vec<String> {
         if data.trim() == "[DONE]" {
             return vec!["[DONE]".to_string()];
+        }
+        if self.refused {
+            return Vec::new();
         }
         let Ok(value): Result<Value, _> = serde_json::from_str(data) else {
             // Forward malformed payloads unchanged so debuggers can see
@@ -1066,26 +1472,44 @@ impl StreamNormalizer for GeminiStreamNormalizer {
                 .and_then(|p| p.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut text_delta = String::new();
-            let mut tool_call_deltas: Vec<Value> = Vec::new();
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    text_delta.push_str(text);
-                } else if let Some(fc) = part.get("functionCall") {
-                    let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    let args = fc.get("args").cloned().unwrap_or(json!({}));
-                    let call_idx = self.next_tool_index(idx);
-                    tool_call_deltas.push(json!({
-                        "index": call_idx,
-                        "id": format!("call_{idx}_{call_idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": args.to_string(),
-                        }
-                    }));
+            let mapped = match map_parts(&parts) {
+                Ok(m) => m,
+                Err(e) => {
+                    // The stream ends with an error rather than going on
+                    // without a part the caller was sent.
+                    self.refused = true;
+                    out.push(
+                        json!({"error": {
+                            "type": "upstream_error",
+                            "code": super::UNMAPPABLE_RESPONSE_CODE,
+                            "message": e.to_string(),
+                        }})
+                        .to_string(),
+                    );
+                    return out;
                 }
+            };
+            let text_delta = mapped.content;
+            let mut tool_call_deltas: Vec<Value> = Vec::new();
+            for call in mapped.calls {
+                let call_idx = self.next_tool_index(idx);
+                tool_call_deltas.push(call.tool_call(call_idx, format!("call_{idx}_{call_idx}")));
             }
+            let audio = match audio_object(&mapped.audio, &format!("audio_{idx}")) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.refused = true;
+                    out.push(
+                        json!({"error": {
+                            "type": "upstream_error",
+                            "code": super::UNMAPPABLE_RESPONSE_CODE,
+                            "message": e.to_string(),
+                        }})
+                        .to_string(),
+                    );
+                    return out;
+                }
+            };
 
             let finish_reason_str = cand.get("finishReason").and_then(|f| f.as_str());
             let finish_reason = finish_reason_str.map(|fr| match fr {
@@ -1100,8 +1524,17 @@ impl StreamNormalizer for GeminiStreamNormalizer {
             if !text_delta.is_empty() {
                 delta.insert("content".into(), Value::String(text_delta));
             }
+            if !mapped.reasoning.is_empty() {
+                delta.insert("reasoning_content".into(), Value::String(mapped.reasoning));
+            }
             if !tool_call_deltas.is_empty() {
                 delta.insert("tool_calls".into(), Value::Array(tool_call_deltas));
+            }
+            if !mapped.images.is_empty() {
+                delta.insert("images".into(), Value::Array(mapped.images));
+            }
+            if let Some(audio) = audio {
+                delta.insert("audio".into(), audio);
             }
             // The first chunk for a stream MUST carry role:"assistant" — the
             // SDK uses it to seed the message shape.
@@ -1117,7 +1550,7 @@ impl StreamNormalizer for GeminiStreamNormalizer {
             let chunk = json!({
                 "id": self.chat_id,
                 "object": "chat.completion.chunk",
-                "created": chrono::Utc::now().timestamp(),
+                "created": brutor_time::UtcDateTime::now().unix_seconds(),
                 "model": model,
                 "choices": [Value::Object(choice)],
             });
@@ -1163,7 +1596,7 @@ impl StreamNormalizer for GeminiStreamNormalizer {
             let usage_chunk = json!({
                 "id": self.chat_id,
                 "object": "chat.completion.chunk",
-                "created": chrono::Utc::now().timestamp(),
+                "created": brutor_time::UtcDateTime::now().unix_seconds(),
                 "model": model,
                 "choices": [],
                 "usage": Value::Object(usage_block),
@@ -1258,7 +1691,7 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(
             obj.get("systemInstruction"),
             Some(&json!({"parts": [{"text": "be helpful"}]})),
@@ -1286,7 +1719,7 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let si = obj.get("systemInstruction").unwrap();
         let text = si["parts"][0]["text"].as_str().unwrap();
         assert!(text.contains("[server] core policy"));
@@ -1308,7 +1741,7 @@ mod tests {
                 {"role": "user", "content": "q2"}
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let contents = obj.get("contents").unwrap().as_array().unwrap();
         assert_eq!(contents.len(), 3);
         assert_eq!(contents[0]["role"], "user");
@@ -1344,7 +1777,7 @@ mod tests {
                 }
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let contents = obj.get("contents").unwrap().as_array().unwrap();
         // user, model (functionCall), user (functionResponse)
         assert_eq!(contents.len(), 3);
@@ -1374,7 +1807,7 @@ mod tests {
                 {"type": "function", "function": {"name": "b", "parameters": {"type":"object"}}}
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let tools = obj.get("tools").unwrap().as_array().unwrap();
         assert_eq!(tools.len(), 1);
         let decls = tools[0]["functionDeclarations"].as_array().unwrap();
@@ -1423,7 +1856,7 @@ mod tests {
                 }
             }]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let params = &obj.get("tools").unwrap()[0]["functionDeclarations"][0]["parameters"];
         // Top-level `additionalProperties` must be gone.
@@ -1469,7 +1902,7 @@ mod tests {
                 }
             }]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let params = &obj.get("tools").unwrap()[0]["functionDeclarations"][0]["parameters"];
         for forbidden in ["$schema", "$id", "$defs", "definitions"] {
             assert!(
@@ -1493,7 +1926,7 @@ mod tests {
                 {"codeExecution": {}}
             ]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let tools = obj.get("tools").unwrap().as_array().unwrap();
         assert_eq!(tools.len(), 3);
         // First entry is the functionDeclarations group; the others
@@ -1519,7 +1952,7 @@ mod tests {
             "tools".into(),
             json!([{"type": "function", "function": {"name": "weather", "parameters": {"type":"object"}}}]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(
             obj.get("toolConfig").unwrap()["functionCallingConfig"]["mode"],
             "AUTO"
@@ -1541,7 +1974,7 @@ mod tests {
         obj.insert("messages".into(), json!([{"role": "user", "content": "x"}]));
         obj.insert("tools".into(), Value::Null);
         obj.insert("tool_choice".into(), Value::Null);
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(
             !obj.contains_key("toolConfig"),
             "null tool_choice must NOT produce toolConfig: body = {:?}",
@@ -1562,7 +1995,7 @@ mod tests {
         obj.insert("messages".into(), json!([{"role": "user", "content": "x"}]));
         obj.insert("tool_choice".into(), json!("auto"));
         // no tools field at all
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(!obj.contains_key("toolConfig"));
     }
 
@@ -1580,7 +2013,7 @@ mod tests {
             "tool_choice".into(),
             json!({"type": "function", "function": {"name": "weather"}}),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let cfg = &obj.get("toolConfig").unwrap()["functionCallingConfig"];
         assert_eq!(cfg["mode"], "ANY");
         assert_eq!(cfg["allowedFunctionNames"], json!(["weather"]));
@@ -1599,7 +2032,7 @@ mod tests {
         obj.insert("max_tokens".into(), json!(512));
         obj.insert("n".into(), json!(2));
         obj.insert("stop".into(), json!(["END"]));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         // Top-level params have moved out — Gemini rejects them at top level.
         assert!(!obj.contains_key("temperature"));
@@ -1629,7 +2062,7 @@ mod tests {
                 "json_schema": {"schema": {"type": "object"}}
             }),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let cfg = obj.get("generationConfig").unwrap();
         assert_eq!(cfg["response_mime_type"], "application/json");
         assert_eq!(cfg["response_schema"], json!({"type": "object"}));
@@ -1644,7 +2077,7 @@ mod tests {
         model.thinking_enabled = Some(true);
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([{"role": "user", "content": "x"}]));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let cfg = obj.get("generationConfig").unwrap();
         assert!(cfg["thinkingConfig"]["thinkingBudget"].as_i64().unwrap() > 0);
     }
@@ -1656,7 +2089,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([{"role": "user", "content": "x"}]));
         obj.insert("thinking_config".into(), json!({"thinking_budget": 5000}));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         let cfg = obj.get("generationConfig").unwrap();
         assert_eq!(cfg["thinkingConfig"]["thinkingBudget"], 5000);
     }
@@ -1673,7 +2106,7 @@ mod tests {
         obj.insert("presence_penalty".into(), json!(0.5));
         obj.insert("logit_bias".into(), json!({}));
         obj.insert("parallel_tool_calls".into(), json!(true));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert!(!obj.contains_key("frequency_penalty"));
         assert!(!obj.contains_key("presence_penalty"));
         assert!(!obj.contains_key("logit_bias"));
@@ -1706,7 +2139,7 @@ mod tests {
                 "cache_control": {"type": "ephemeral"}
             }]),
         );
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         // Neither tools nor systemInstruction should carry caller markers.
         let tools_str = serde_json::to_string(obj.get("tools").unwrap()).unwrap();
         assert!(!tools_str.contains("cache_control"));
@@ -1735,7 +2168,7 @@ mod tests {
             },
             "modelVersion": "gemini-2.5-flash"
         });
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         assert_eq!(body["object"], "chat.completion");
         assert_eq!(body["model"], "gemini-2.5-flash");
         assert_eq!(body["choices"][0]["message"]["role"], "assistant");
@@ -1765,7 +2198,7 @@ mod tests {
             },
             "modelVersion": "gemini-2.5-pro"
         });
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         assert_eq!(body["usageMetadata"]["cachedContentTokenCount"], 3500);
         // OpenAI-shape mirror also present so OpenAI-aware observers
         // see a familiar field.
@@ -1798,12 +2231,141 @@ mod tests {
             },
             "modelVersion": "gemini-2.5-flash"
         });
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         let tc = &body["choices"][0]["message"]["tool_calls"][0];
         assert_eq!(tc["type"], "function");
         assert_eq!(tc["function"]["name"], "get_weather");
         // OpenAI shape requires `arguments` as a JSON string.
         assert_eq!(tc["function"]["arguments"], "{\"city\":\"Stockholm\"}");
+    }
+
+    /// Gemini 3 signs each function call (`thoughtSignature` on the
+    /// `functionCall` part) and refuses the next turn without it. The OpenAI
+    /// surface carries it where Google's own OpenAI-compatible API does:
+    /// `extra_content.google.thought_signature` of the tool call.
+    #[test]
+    fn a_function_call_signature_is_carried_on_the_tool_call() {
+        let mut body = one_candidate(json!([
+            {"functionCall": {"name": "get_weather", "args": {"city": "Oslo"}}, "thoughtSignature": "sig-A"},
+            {"functionCall": {"name": "get_time", "args": {}}}
+        ]));
+        GeminiAdapter.normalize_response(&mut body).unwrap();
+        let calls = &body["choices"][0]["message"]["tool_calls"];
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            "sig-A"
+        );
+        assert!(calls[1].get("extra_content").is_none(), "{calls}");
+    }
+
+    #[test]
+    fn a_streamed_function_call_signature_is_carried_on_the_tool_call() {
+        let mut norm = GeminiStreamNormalizer::new();
+        let frame = json!({"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "get_weather", "args": {"city": "Oslo"}}, "thoughtSignature": "sig-B"}
+        ]}, "index": 0}]});
+        let out = norm.convert(&frame.to_string());
+        let chunk: Value = out
+            .iter()
+            .filter_map(|c| serde_json::from_str::<Value>(c).ok())
+            .find(|c| c["choices"][0]["delta"].get("tool_calls").is_some())
+            .expect("a tool-call chunk");
+        assert_eq!(
+            chunk["choices"][0]["delta"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig-B"
+        );
+    }
+
+    /// The signature a client sends back goes on the `functionCall` part it
+    /// came with.
+    #[test]
+    fn a_tool_call_signature_is_replayed_on_its_function_call_part() {
+        let model = make_test_model("gemini", "gemini-3-pro-preview");
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "messages".into(),
+            json!([
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"},
+                     "extra_content": {"google": {"thought_signature": "sig-A"}}},
+                    {"id": "c2", "type": "function",
+                     "function": {"name": "get_time", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "{\"t\": 3}"},
+                {"role": "tool", "tool_call_id": "c2", "content": "{\"h\": 9}"}
+            ]),
+        );
+        GeminiAdapter.transform_request(&mut obj, &model).unwrap();
+        let parts = &obj["contents"][1]["parts"];
+        assert_eq!(parts[0]["thoughtSignature"], "sig-A");
+        assert_eq!(parts[0]["functionCall"]["name"], "get_weather");
+        assert!(parts[1].get("thoughtSignature").is_none(), "{parts}");
+    }
+
+    fn one_candidate(parts: Value) -> Value {
+        json!({
+            "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP", "index": 0}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1},
+            "modelVersion": "gemini-2.5-flash"
+        })
+    }
+
+    #[test]
+    fn normalize_response_keeps_every_text_carrying_part() {
+        let mut body = one_candidate(json!([
+            {"text": "Let me compute."},
+            {"executableCode": {"language": "PYTHON", "code": "print(6*7)"}},
+            {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42\n"}},
+            {"text": "The answer is 42."}
+        ]));
+        GeminiAdapter.normalize_response(&mut body).unwrap();
+        let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(content.starts_with("Let me compute."), "{content}");
+        assert!(content.contains("```python\nprint(6*7)\n```"), "{content}");
+        assert!(content.contains("42"), "{content}");
+        assert!(content.ends_with("The answer is 42."), "{content}");
+    }
+
+    #[test]
+    fn normalize_response_separates_thoughts_from_the_answer() {
+        let mut body = one_candidate(json!([
+            {"text": "private reasoning", "thought": true},
+            {"text": "public answer"}
+        ]));
+        GeminiAdapter.normalize_response(&mut body).unwrap();
+        let message = &body["choices"][0]["message"];
+        assert_eq!(message["content"], "public answer");
+        assert_eq!(message["reasoning_content"], "private reasoning");
+    }
+
+    #[test]
+    fn normalize_response_surfaces_inline_images_and_audio() {
+        let mut body = one_candidate(json!([
+            {"text": "Here it is."},
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+            {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": "AAAA"}}
+        ]));
+        GeminiAdapter.normalize_response(&mut body).unwrap();
+        let message = &body["choices"][0]["message"];
+        assert_eq!(
+            message["images"][0]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(message["audio"]["data"], "AAAA");
+        assert_eq!(message["content"], "Here it is.");
+    }
+
+    #[test]
+    fn stream_normalizer_keeps_code_execution_parts() {
+        let mut norm = GeminiStreamNormalizer::new();
+        let frame = json!({"candidates": [{"content": {"role": "model", "parts": [
+            {"executableCode": {"language": "PYTHON", "code": "print(1)"}}
+        ]}, "index": 0}]});
+        let out = norm.convert(&frame.to_string());
+        let joined = out.join("\n");
+        assert!(joined.contains("print(1)"), "{joined}");
     }
 
     #[test]
@@ -1818,7 +2380,7 @@ mod tests {
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
         });
         let mut body = original.clone();
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         assert_eq!(body, original);
     }
 

@@ -52,6 +52,7 @@ import { apiContractUnderTest, enterpriseRoutePrefixes, isUnder, vendoredPaths, 
 import { apiClientFiles, enterpriseUnderTest, sourceRoots } from '../../test/sourceRoots';
 import { documentForTest } from '../../../scripts/control-plane-documents.mjs';
 import { clientCalls, describeCall, directCalls, directCallsIn, servedBy, sourcesOutside } from './helpers/routeContract';
+import { PENDING_REQUEST_OPERATIONS, PENDING_ROUTES } from '../api/pendingControlPlane';
 
 // The client is the facade plus every module in src/lib/gatewayApi; the request calls live in the modules and the base. The module of an
 // Enterprise feature is in that feature's directory under enterprise/,
@@ -64,7 +65,15 @@ const vendoredRoutes = readVendoredRoutes(CONTRACT);
 
 const { calls: routes, unresolved } = clientCalls(CLIENT_SOURCES);
 
-const isServed = servedBy(vendoredRoutes);
+const isServedNow = servedBy(vendoredRoutes);
+// A route the next Control Plane serves and the contract does not list yet
+// (`lib/api/pendingControlPlane.ts`) counts as served until the contract
+// holds it; the test below fails from then on.
+const isPending = servedBy(PENDING_ROUTES);
+const isServed = (method: string, path: string): boolean => isServedNow(method, path) || isPending(method, path);
+
+/** A route row with its parameters unnamed: `POST /v1/x/{}/y`. */
+const unnamed = (row: string): string => row.replace(/\{[^}]*\}/g, '{}');
 
 /**
  * Calls that do NOT resolve to a Control Plane route today.
@@ -88,11 +97,12 @@ describe('GatewayApiClient route contract', () => {
   });
 
   it('reads every module of the client, wherever its file is', () => {
-    // The facade, the base, the registry, and one file per module: 30
-    // Community modules, 41 with the Enterprise ones.
+    // The facade, the base, the registry, and one file per module: 34
+    // Community modules (partner integrations, exchange rates and run
+    // policies among them), 47 with the Enterprise ones.
     const names = CLIENT_SOURCES.map((file) => file.split('/').pop());
     expect(new Set(names).size).toBe(names.length);
-    expect(names.length - 3).toBe(enterpriseUnderTest() ? 41 : 30);
+    expect(names.length - 3).toBe(enterpriseUnderTest() ? 47 : 34);
   });
 
   it('calls only endpoints the Control Plane exposes', () => {
@@ -117,6 +127,25 @@ describe('GatewayApiClient route contract', () => {
     const fixed = [...KNOWN_MISSING].filter((entry) => !stillBroken.has(entry));
 
     expect(fixed).toEqual([]);
+  });
+
+  it('holds no pending route the Control Plane already serves, and none the client does not call', () => {
+    const listed = new Set(vendoredRoutes.map(unnamed));
+    const held = PENDING_ROUTES.filter((row) => listed.has(unnamed(row)));
+    expect(held, 'The contract holds these now: delete them from lib/api/pendingControlPlane.ts').toEqual([]);
+    const called = new Set(routes.map((r) => unnamed(`${r.method} ${r.path}`)));
+    expect(PENDING_ROUTES.filter((row) => !called.has(unnamed(row))), 'No module of the client calls these: delete them from lib/api/pendingControlPlane.ts').toEqual([]);
+  });
+
+  it('sends every pending request field it holds', () => {
+    const text = CLIENT_SOURCES.map((file) => readFileSync(file, 'utf8').replace(/\s+/g, ' ')).join('\n');
+    const unsent = PENDING_REQUEST_OPERATIONS.filter((operation) => {
+      const [route, method] = operation.split(' ');
+      // Written in place with `satisfies PendingRequestBody<…>`, or taken
+      // beside the contract's body as `PendingRequestFields['<route> <method>']`.
+      return !text.includes(`satisfies PendingRequestBody<'${route}', '${method}'>`) && !text.includes(`PendingRequestFields['${operation}']`);
+    });
+    expect(unsent, 'No module of the client sends these: delete them from lib/api/pendingControlPlane.ts').toEqual([]);
   });
 
   it('reports how much of the client it can statically resolve', () => {
@@ -236,8 +265,8 @@ describe('the route list of the edition under test', () => {
     expect(used).toEqual(enterpriseUnderTest() ? prefixes : []);
   });
 
-  // Skipped where the Control Plane is not beside this repository (as
-  // ../brutor-gateway-control or ../control-plane) and no directory of
+  // Skipped where the Control Plane is not beside the console (at
+  // ../control-plane) and no directory of
   // documents is named (this repository's own CI, and a copy of the Community
   // tree alone): the document is not there to read.
   // `node scripts/sync-control-plane-routes.mjs` refuses in the same place, by name.

@@ -84,24 +84,20 @@ async fn two_top_level_groups(pool: &PgPool, primary: Option<&str>) {
 }
 
 /// Every surface's answer for this caller, in one place.
-async fn chosen(pool: &PgPool, auth: &AuthContext) -> [Option<String>; 3] {
+async fn chosen(pool: &PgPool, auth: &AuthContext) -> [Option<String>; 2] {
     let billed = usage::resolve_target_group(pool, auth, T)
         .await
-        .map(|g| g.id);
-    let mcp = usage::resolve_mcp_server_access(pool, auth, T, "srv-skills")
-        .await
-        .unwrap()
         .map(|g| g.id);
     let mcp_all_first = usage::resolve_all_mcp_server_groups(pool, auth, T, "srv-skills")
         .await
         .unwrap()
         .first()
         .map(|g| g.id.clone());
-    [billed, mcp, mcp_all_first]
+    [billed, mcp_all_first]
 }
 
-fn all(id: &str) -> [Option<String>; 3] {
-    [Some(id.into()), Some(id.into()), Some(id.into())]
+fn all(id: &str) -> [Option<String>; 2] {
+    [Some(id.into()), Some(id.into())]
 }
 
 /// Was: billed to rg-default, the group the database happened to return

@@ -9,7 +9,8 @@ a key missing here is silently dropped from the API response).
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
+from app.core.model_base import BrutorModel
 
 # Declare the vocabularies the database already enforces.
 #
@@ -27,7 +28,7 @@ PolicyAction = Literal["block", "warn"]
 PolicyMode = Literal["shadow", "enforce"]
 
 
-class SemanticPolicyResponse(BaseModel):
+class SemanticPolicyResponse(BrutorModel):
     id: str
     tenant_id: str
     name: str
@@ -52,12 +53,14 @@ class SemanticPolicyResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
-class SemanticPolicyListResponse(BaseModel):
+class SemanticPolicyListResponse(BrutorModel):
     policies: List[SemanticPolicyResponse]
     total: int
 
 
-class SemanticPolicyCreateRequest(BaseModel):
+class SemanticPolicyCreateRequest(BrutorModel):
+
+    model_config = ConfigDict(extra="forbid")
     name: str
     description: Optional[str] = None
     constraint_text: str
@@ -68,7 +71,7 @@ class SemanticPolicyCreateRequest(BaseModel):
     resource_group_ids: Optional[List[str]] = None
 
 
-class SemanticPolicyUpdateRequest(BaseModel):
+class SemanticPolicyUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = None

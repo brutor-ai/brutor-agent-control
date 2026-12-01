@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeZone, Utc};
+use brutor_time::UtcDateTime;
 use serde_json::json;
 
 use super::*;
@@ -341,7 +341,7 @@ fn message_preserves_extensions_and_refs() {
 
 #[test]
 fn task_status_round_trip_with_timestamp() {
-    let ts = Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap();
+    let ts = UtcDateTime::from_ymd_hms(2026, 3, 15, 10, 0, 0).unwrap();
     let status = TaskStatus {
         state: TaskState::TaskStateWorking,
         message: None,
@@ -363,7 +363,7 @@ fn task_round_trip_with_artifacts_and_history() {
         status: TaskStatus {
             state: TaskState::TaskStateCompleted,
             message: None,
-            timestamp: Some(Utc.with_ymd_and_hms(2026, 4, 1, 9, 0, 0).unwrap()),
+            timestamp: Some(UtcDateTime::from_ymd_hms(2026, 4, 1, 9, 0, 0).unwrap()),
         },
         artifacts: vec![Artifact {
             artifact_id: "art-1".into(),
@@ -844,13 +844,13 @@ fn stream_response_rejects_unknown_variant_key() {
 #[test]
 fn timestamp_iso8601_utc() {
     // Build a timestamp and check it round-trips via ISO-8601.
-    let ts: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap();
+    let ts: UtcDateTime = UtcDateTime::from_ymd_hms(2026, 3, 15, 10, 0, 0).unwrap();
     let s = serde_json::to_string(&ts).unwrap();
-    // chrono's Serialize emits RFC 3339 with a trailing Z, compatible
+    // UtcDateTime serializes RFC 3339 with a trailing Z, compatible
     // with ISO 8601. Format includes ms precision or higher.
     assert!(s.starts_with("\"2026-03-15T10:00:00"));
     assert!(s.ends_with("Z\""), "must end with Z (UTC): {s}");
-    let round: DateTime<Utc> = serde_json::from_str(&s).unwrap();
+    let round: UtcDateTime = serde_json::from_str(&s).unwrap();
     assert_eq!(round, ts);
 }
 

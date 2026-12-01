@@ -186,10 +186,28 @@ pub fn hit_to_detection(content: &str, category: impl Into<String>, hit: Hit) ->
 ///
 /// Returns an owned `String`; safe to throw away if the caller has
 /// many signal banks since the cost is already paid here.
+///
+/// One pass, one allocation. ASCII (nearly all of a prompt) takes a
+/// byte path with no Unicode table lookup; any other character takes
+/// the full Unicode path (`char::is_whitespace`, `char::to_lowercase`).
 pub fn canonicalise(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut prev_was_ws = false;
     for c in content.chars() {
+        if c.is_ascii() {
+            // `char::is_whitespace` on ASCII: U+0009..=U+000D and space
+            // (not `u8::is_ascii_whitespace`, which leaves out U+000B).
+            if matches!(c, '\t'..='\r' | ' ') {
+                if !prev_was_ws && !out.is_empty() {
+                    out.push(' ');
+                    prev_was_ws = true;
+                }
+            } else {
+                prev_was_ws = false;
+                out.push(c.to_ascii_lowercase());
+            }
+            continue;
+        }
         // Step 1: tag characters → treat as whitespace (NOT delete).
         // The smuggling vector is "your\u{E0041}system" which the
         // human reads as "your" and "system" but a naive regex
@@ -210,12 +228,33 @@ pub fn canonicalise(content: &str) -> String {
         }
         prev_was_ws = false;
         // Step 2: lowercase.
-        for lc in c.to_lowercase() {
-            out.push(lc);
+        out.extend(c.to_lowercase());
+    }
+    // The collapse step leaves at most one trailing space, and no
+    // lowercased character is white space: dropping that one space
+    // trims the output.
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Whether `s` holds a run of at least `min` consecutive bytes of the
+/// base64 alphabet (`[A-Za-z0-9+/=]`): the `[A-Za-z0-9+/=]{min,}` test,
+/// in one pass with no regex.
+pub fn has_base64_run(s: &str, min: usize) -> bool {
+    let mut run = 0usize;
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+            run += 1;
+            if run >= min {
+                return true;
+            }
+        } else {
+            run = 0;
         }
     }
-    // Trim trailing whitespace introduced by the collapse step.
-    out.trim_end().to_string()
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +392,38 @@ mod tests {
         let once = canonicalise(input);
         let twice = canonicalise(&once);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn canonicalise_treats_every_unicode_white_space_as_a_separator() {
+        // U+000B is white space to `char::is_whitespace` (and was before
+        // the ASCII path); U+001F is not. NBSP, ideographic space and the
+        // line separator take the Unicode path.
+        assert_eq!(canonicalise("a\u{000B}b"), "a b");
+        assert_eq!(canonicalise("a\u{001F}b"), "a\u{001F}b");
+        assert_eq!(canonicalise("A\u{00A0}\u{3000}\u{2028}B "), "a b");
+        // A character whose lowercase is longer than itself.
+        assert_eq!(canonicalise("\u{0130}X"), "i\u{0307}x");
+        // A character whose lowercase is ASCII.
+        assert_eq!(canonicalise("\u{212A}"), "k");
+    }
+
+    #[test]
+    fn a_base64_run_counts_consecutive_alphabet_bytes() {
+        assert!(!has_base64_run("", 1));
+        assert!(has_base64_run("a", 1));
+        assert!(has_base64_run(&"A+/=9".repeat(40), 200));
+        assert!(!has_base64_run(&"a".repeat(199), 200));
+        assert!(has_base64_run(&format!("x {} y", "a".repeat(200)), 200));
+        // A break restarts the count.
+        assert!(!has_base64_run(
+            &format!("{}-{}", "a".repeat(150), "a".repeat(150)),
+            200
+        ));
+        assert!(!has_base64_run(
+            &format!("{}é{}", "a".repeat(150), "a".repeat(150)),
+            200
+        ));
     }
 
     #[test]

@@ -752,13 +752,16 @@ def create_llm_router_admin_router(
             "results recorded by `POST /v1/admin/llm-router/test`. "
             "Optional `routing_group_id` filter narrows the list. "
             "Used by the Status tab to show recent test activity "
-            "per group. Bounded to 50 per tenant; not persisted "
-            "across control-plane restarts."
+            "per group. The history keeps a tenant's latest 50 "
+            "results and is not persisted across control-plane "
+            "restarts; `limit` and `offset` page through it."
         ),
     )
     async def get_router_test_history(
         routing_group_id: Optional[str] = None,
-        limit: int = 20,
+        # The history holds at most 50 entries per tenant: one page of 50 is all of it.
+        limit: int = Query(20, ge=1, le=50),
+        offset: int = Query(0, ge=0),
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.LLM_MODELS)
         ),
@@ -767,12 +770,13 @@ def create_llm_router_admin_router(
         ),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        items = router_service.get_test_history(
+        items, total = router_service.get_test_history(
             tenant_id=tenant_id,
             routing_group_id=routing_group_id,
             limit=limit,
+            offset=offset,
         )
-        return {"items": items, "total": len(items)}
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
 
     # =========================================================================
     # Deployment List Endpoints

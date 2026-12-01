@@ -103,6 +103,26 @@ describe('LLMSearchModal', () => {
         );
     });
 
+    it('pages through more matches than one page holds, with the filters of the search', async () => {
+        llmSearch.searchResults = { catalog: [entry()], total: 250 };
+        renderOpen();
+        const input = screen.getByPlaceholderText('Search by name or model ID...');
+        fireEvent.change(input, { target: { value: 'gpt' } });
+        clickSearch();
+        await waitFor(() => expect(llmSearch.search).toHaveBeenLastCalledWith({ offset: 0, limit: 100, q: 'gpt' }));
+        expect(await screen.findByTestId('llm-catalog-pager-page')).toHaveTextContent('Page 1 of 3');
+        // Paging keeps the search that was run, not what the box says since.
+        fireEvent.change(input, { target: { value: 'claude' } });
+        fireEvent.click(screen.getByTestId('llm-catalog-pager-next'));
+        await waitFor(() => expect(llmSearch.search).toHaveBeenLastCalledWith({ offset: 100, limit: 100, q: 'gpt' }));
+        fireEvent.click(await screen.findByTestId('llm-catalog-pager-next'));
+        await waitFor(() => expect(llmSearch.search).toHaveBeenLastCalledWith({ offset: 200, limit: 100, q: 'gpt' }));
+        expect(screen.getByTestId('llm-catalog-pager-page')).toHaveTextContent('Page 3 of 3');
+        // A new search starts at the first page.
+        clickSearch();
+        await waitFor(() => expect(llmSearch.search).toHaveBeenLastCalledWith({ offset: 0, limit: 100, q: 'claude' }));
+    });
+
     it('searches on Enter and not on other keys', async () => {
         renderOpen();
         const input = screen.getByPlaceholderText('Search by name or model ID...');

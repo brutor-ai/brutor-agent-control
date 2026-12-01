@@ -35,14 +35,11 @@ queries the GIN-indexed `compliance_tags` JSONB array with
 
 from __future__ import annotations
 
-import csv
-import io
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -60,8 +57,10 @@ from app.core.admin_user.dependencies import (
     require_system_admin,
 )
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
-from app.database import get_db
+from app.database import get_db, stored_json
 from app.services import iso42001_service
+from app.services.governed_calls import is_call_sql
+from app.services.streamed_export import export_rows, stream_csv, stream_json
 from app.services.tenant.tenant_service import TenantService
 from app.database.models.admin import TenantAdmin
 from app.database.models.tenant import Tenant
@@ -126,13 +125,14 @@ def _count_rows_by_tag(
             "SELECT COUNT(*) FROM proxy_logs "
             "WHERE tenant_id = :tenant_id "
             "AND timestamp >= :from_dt AND timestamp < :to_dt "
+            f"AND {is_call_sql()} "
             "AND compliance_tags @> CAST(:tag_json AS jsonb)"
         ),
         {
             "tenant_id": tenant_id,
             "from_dt": from_dt,
             "to_dt": to_dt,
-            "tag_json": f'["{tag}"]',
+            "tag_json": stored_json.dumps([tag]),
         },
     ).first()
     return int(row[0]) if row else 0
@@ -161,28 +161,6 @@ def _registry_statements(
     return statements(
         db, tenant_id, framework_id, from_dt, to_dt,
         obligation_keys=EXPORT_OBLIGATIONS.get(framework_id),
-    )
-
-
-def _stream_csv(headers: List[str], rows: List[Dict[str, Any]], filename: str) -> StreamingResponse:
-    """Stream a CSV with the given header list. Used by GDPR and
-    HIPAA exports — auditors typically want CSV they can sample
-    into a spreadsheet."""
-    def _gen():
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
-        writer.writeheader()
-        yield buf.getvalue()
-        for row in rows:
-            buf.seek(0)
-            buf.truncate(0)
-            writer.writerow(row)
-            yield buf.getvalue()
-
-    return StreamingResponse(
-        _gen(),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -377,7 +355,6 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
         from_: Optional[str] = Query(None, alias="from"),
         to: Optional[str] = Query(None),
         format: str = Query("json", pattern="^(json|csv)$"),
-        limit: int = Query(10000, ge=1, le=100000),
         include_statements: bool = Query(True, description="Add the registry statements block"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -390,31 +367,27 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
         execution), proxy_type. Auditors typically sample this
         export.
 
-        Both JSON and CSV are supported via `?format=`. CSV
-        streams without buffering the whole result set."""
+        Both JSON and CSV are supported via `?format=`. Either holds
+        every record of the window (newest first, then the id), streamed
+        from the database in batches: nothing is cut, and the whole set is
+        never held in memory."""
         admin_obj, admin_type = admin_and_type
         resolved_id = _resolve_tenant_id(admin_obj, admin_type, tenant_id)
         from_dt, to_dt = _parse_window(from_, to, default_days=30)
 
-        rows = db.execute(
-            text(
-                "SELECT id, timestamp, proxy_type, proxy_subtype, "
-                "gateway_user_id, idp_user_id, idp_user_email "
-                "FROM proxy_logs "
-                "WHERE tenant_id = :tenant_id "
-                "AND timestamp >= :from_dt AND timestamp < :to_dt "
-                "AND compliance_tags @> CAST('[\"gdpr_art_30\"]' AS jsonb) "
-                "ORDER BY timestamp DESC LIMIT :limit"
-            ),
-            {
-                "tenant_id": resolved_id,
-                "from_dt": from_dt,
-                "to_dt": to_dt,
-                "limit": limit,
-            },
-        ).fetchall()
+        rows = export_rows(
+            db,
+            "SELECT id, timestamp, proxy_type, proxy_subtype, "
+            "gateway_user_id, idp_user_id, idp_user_email "
+            "FROM proxy_logs "
+            "WHERE tenant_id = :tenant_id "
+            "AND timestamp >= :from_dt AND timestamp < :to_dt "
+            "AND compliance_tags @> CAST('[\"gdpr_art_30\"]' AS jsonb) "
+            "ORDER BY timestamp DESC, id",
+            {"tenant_id": resolved_id, "from_dt": from_dt, "to_dt": to_dt},
+        )
 
-        records = [
+        records = (
             {
                 "id": r[0],
                 "timestamp": r[1].isoformat() if r[1] else None,
@@ -425,10 +398,10 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                 "idp_user_email": r[6],
             }
             for r in rows
-        ]
+        )
 
         if format == "csv":
-            return _stream_csv(
+            return stream_csv(
                 headers=[
                     "id", "timestamp", "proxy_type", "proxy_subtype",
                     "gateway_user_id", "idp_user_id", "idp_user_email",
@@ -436,16 +409,17 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                 rows=records,
                 filename=f"gdpr-art30-{resolved_id}.csv",
             )
-        return {
-            "tenant_id": resolved_id,
-            "from": from_dt.isoformat(),
-            "to": to_dt.isoformat(),
-            "count": len(records),
-            "records": records,
-            "statements": _registry_statements(
-                db, resolved_id, "gdpr", from_dt, to_dt, include_statements
-            ),
-        }
+        return stream_json(
+            {
+                "tenant_id": resolved_id,
+                "from": from_dt.isoformat(),
+                "to": to_dt.isoformat(),
+                "statements": _registry_statements(
+                    db, resolved_id, "gdpr", from_dt, to_dt, include_statements
+                ),
+            },
+            records,
+        )
 
     # -----------------------------------------------------------------
     # EU AI Act risk classification
@@ -555,7 +529,7 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                         "tenant_id": resolved_id,
                         "from_dt": from_dt,
                         "to_dt": to_dt,
-                        "tag_json": f'["{cc}"]',
+                        "tag_json": stored_json.dumps([cc]),
                         "limit": sample_size,
                     },
                 ).fetchall()
@@ -586,7 +560,6 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
         from_: Optional[str] = Query(None, alias="from"),
         to: Optional[str] = Query(None),
         format: str = Query("json", pattern="^(json|csv)$"),
-        limit: int = Query(10000, ge=1, le=100000),
         include_statements: bool = Query(True, description="Add the registry statements block"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -596,35 +569,28 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
         Returns every call carrying `hipaa.phi` OR `hipaa.rg_marked`.
         The two sources are kept distinct in the export so the
         auditor sees both "we caught PHI on the wire" and
-        "operator pre-declared the RG"."""
+        "operator pre-declared the RG". Every record of the window, in
+        JSON or CSV, streamed from the database in batches."""
         admin_obj, admin_type = admin_and_type
         resolved_id = _resolve_tenant_id(admin_obj, admin_type, tenant_id)
         from_dt, to_dt = _parse_window(from_, to, default_days=30)
 
-        rows = db.execute(
-            text(
-                "SELECT id, timestamp, proxy_type, gateway_user_id, "
-                "idp_user_id, idp_user_email, resource_group_id, "
-                "compliance_tags "
-                "FROM proxy_logs "
-                "WHERE tenant_id = :tenant_id "
-                "AND timestamp >= :from_dt AND timestamp < :to_dt "
-                "AND (compliance_tags @> CAST('[\"hipaa.phi\"]' AS jsonb) "
-                "  OR compliance_tags @> CAST('[\"hipaa.rg_marked\"]' AS jsonb)) "
-                "ORDER BY timestamp DESC LIMIT :limit"
-            ),
-            {
-                "tenant_id": resolved_id,
-                "from_dt": from_dt,
-                "to_dt": to_dt,
-                "limit": limit,
-            },
-        ).fetchall()
+        rows = export_rows(
+            db,
+            "SELECT id, timestamp, proxy_type, gateway_user_id, "
+            "idp_user_id, idp_user_email, resource_group_id, "
+            "compliance_tags "
+            "FROM proxy_logs "
+            "WHERE tenant_id = :tenant_id "
+            "AND timestamp >= :from_dt AND timestamp < :to_dt "
+            "AND (compliance_tags @> CAST('[\"hipaa.phi\"]' AS jsonb) "
+            "  OR compliance_tags @> CAST('[\"hipaa.rg_marked\"]' AS jsonb)) "
+            "ORDER BY timestamp DESC, id",
+            {"tenant_id": resolved_id, "from_dt": from_dt, "to_dt": to_dt},
+        )
 
-        records = []
-        for r in rows:
-            tags = r[7] or []
-            records.append({
+        records = (
+            {
                 "id": r[0],
                 "timestamp": r[1].isoformat() if r[1] else None,
                 "proxy_type": r[2],
@@ -632,13 +598,13 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                 "idp_user_id": r[4],
                 "idp_user_email": r[5],
                 "resource_group_id": r[6],
-                "source": (
-                    "detected" if "hipaa.phi" in tags else "rg_marked"
-                ),
-            })
+                "source": "detected" if "hipaa.phi" in (r[7] or []) else "rg_marked",
+            }
+            for r in rows
+        )
 
         if format == "csv":
-            return _stream_csv(
+            return stream_csv(
                 headers=[
                     "id", "timestamp", "proxy_type",
                     "gateway_user_id", "idp_user_id", "idp_user_email",
@@ -647,16 +613,17 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                 rows=records,
                 filename=f"hipaa-phi-access-{resolved_id}.csv",
             )
-        return {
-            "tenant_id": resolved_id,
-            "from": from_dt.isoformat(),
-            "to": to_dt.isoformat(),
-            "count": len(records),
-            "records": records,
-            "statements": _registry_statements(
-                db, resolved_id, "hipaa", from_dt, to_dt, include_statements
-            ),
-        }
+        return stream_json(
+            {
+                "tenant_id": resolved_id,
+                "from": from_dt.isoformat(),
+                "to": to_dt.isoformat(),
+                "statements": _registry_statements(
+                    db, resolved_id, "hipaa", from_dt, to_dt, include_statements
+                ),
+            },
+            records,
+        )
 
     # -----------------------------------------------------------------
     # ISO 42001 — AI management system activity
@@ -691,6 +658,7 @@ def create_compliance_admin_router(logger: logging.Logger) -> APIRouter:
                 "SELECT proxy_type, COUNT(*) FROM proxy_logs "
                 "WHERE tenant_id = :tenant_id "
                 "AND timestamp >= :from_dt AND timestamp < :to_dt "
+                f"AND {is_call_sql()} "
                 "AND compliance_tags @> CAST('[\"iso_42001\"]' AS jsonb) "
                 "GROUP BY proxy_type"
             ),

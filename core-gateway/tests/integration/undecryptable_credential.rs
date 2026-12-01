@@ -109,15 +109,41 @@ async fn a_stored_key_that_does_not_decrypt_is_never_sent(pool: PgPool, stored: 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_key_encrypted_under_another_master_key_is_never_sent(pool: PgPool) {
     let stored = EncryptionService::new("another-installations-master-key")
-        .encrypt("sk-made-up-f1102")
+        .encrypt_row(common::model_key_row(MODEL, T), "sk-made-up-f1102")
         .expect("encrypt");
     a_stored_key_that_does_not_decrypt_is_never_sent(pool, stored).await;
+}
+
+/// A key of this installation sealed for another model's row (copied from
+/// it), or for this model under another tenant, is not this model's key.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_key_sealed_for_another_row_is_never_sent(pool: PgPool) {
+    let enc = EncryptionService::new("test-encryption-key-32-chars-ok!");
+    let copied = enc
+        .encrypt_row(
+            common::model_key_row("another-model", T),
+            "sk-made-up-f1102",
+        )
+        .expect("encrypt");
+    a_stored_key_that_does_not_decrypt_is_never_sent(pool, copied).await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_key_sealed_for_another_tenants_row_is_never_sent(pool: PgPool) {
+    let enc = EncryptionService::new("test-encryption-key-32-chars-ok!");
+    let copied = enc
+        .encrypt_row(
+            common::model_key_row(MODEL, "another-tenant"),
+            "sk-made-up-f1102",
+        )
+        .expect("encrypt");
+    a_stored_key_that_does_not_decrypt_is_never_sent(pool, copied).await;
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_key_in_an_envelope_the_gateway_cannot_unwrap_is_never_sent(pool: PgPool) {
     let inner = EncryptionService::new("a-data-key-the-gateway-never-sees")
-        .encrypt("sk-made-up-f1102")
+        .encrypt_row(common::model_key_row(MODEL, T), "sk-made-up-f1102")
         .expect("encrypt");
     a_stored_key_that_does_not_decrypt_is_never_sent(
         pool,
@@ -132,7 +158,7 @@ async fn a_key_in_an_envelope_the_gateway_cannot_unwrap_is_never_sent(pool: PgPo
 async fn a_key_encrypted_under_this_master_key_is_sent_in_clear(pool: PgPool) {
     let upstream = MockServer::start().await;
     let stored = EncryptionService::new("test-encryption-key-32-chars-ok!")
-        .encrypt("sk-made-up-f1102")
+        .encrypt_row(common::model_key_row(MODEL, T), "sk-made-up-f1102")
         .expect("encrypt");
     let key = seed(&pool, &upstream, &stored).await;
     let (status, body) = chat(&state(pool), &key).await;

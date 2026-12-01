@@ -59,6 +59,16 @@ export enum SystemKind {
     SERVICE = 'service'
 }
 
+/**
+ * An enum member as the string the Control Plane's request types name.
+ *
+ * `BodyExactly` holds a field to the contract's string literals, and an enum
+ * member does not intersect with one (the two are distinct unit types), so
+ * a body that carries `GroupType.TEAM` does not compile where `'team'` does.
+ * The value is the same string; only its type changes.
+ */
+export const wireValue = <E extends string>(member: E): `${E}` => member as `${E}`;
+
 // ============================================================================
 // BASIC TYPES
 // ============================================================================
@@ -532,6 +542,11 @@ export interface ResourceGroup {
     // Visual
     icon?: string;
     color?: string;
+
+    /** AI Systems: seconds a run may be idle before it is closed as abandoned; null = the 24 h default. */
+    run_idle_timeout_seconds?: number | null;
+    /** AI Systems: seconds a dispatched A2A step waits for its task's terminal state; null = the 1 h default. */
+    a2a_pending_timeout_seconds?: number | null;
 
     // Governance / ownership (AI-System attributes on the RG)
     owner?: string | null;
@@ -1111,19 +1126,27 @@ export interface UsageAlertInfo {
     created_at?: string;
 }
 
+/** A group's usage alerts; the counts are over every alert matching. */
 export interface GroupAlertResponse {
     group_id: string;
     group_name: string;
     alerts: UsageAlertInfo[];
-    total_count: number;
+    /** Every alert matching, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
     active_count: number;
     hard_stop_count: number;
 }
 
+/** The tenant's usage alerts; the counts are over every alert matching. */
 export interface TenantAlertsResponse {
     tenant_id: string;
     alerts: UsageAlertInfo[];
-    total_count: number;
+    /** Every alert matching, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
     active_count: number;
     hard_stop_count: number;
     groups_affected: number;
@@ -1137,12 +1160,12 @@ export interface AlertAcknowledgeResponse {
     message?: string;
 }
 
+/** The filters of a usage-alert list (the client reads every page of it). */
 export interface UsageAlertQueryParams {
     status?: AlertStatus;
     resource_type?: 'llm' | 'mcp';
     alert_type?: AlertType;
     group_id?: string;
-    limit?: number;
 }
 
 // ============================================================================
@@ -1207,8 +1230,13 @@ export interface SystemAlertsSummary {
     by_category: Partial<Record<SystemAlertCategory, number>>;
 }
 
+/** System alerts; the summary counts every alert matching. */
 export interface SystemAlertsListResponse {
     alerts: SystemAlert[];
+    /** Every alert matching, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
     summary: SystemAlertsSummary;
     timestamp: string;
     tenant_scope: 'self' | 'all';
@@ -1280,7 +1308,12 @@ export interface OAuthTokensSummary {
 
 export interface OAuthTokensListResponse {
     tokens: OAuthTokenInfo[];
+    /** Every token the server, IdP and user filters match, by status (not narrowed by the status filter). */
     summary: OAuthTokensSummary;
+    /** Every token every filter matches, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
     timestamp: string;
 }
 

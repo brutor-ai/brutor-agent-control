@@ -33,6 +33,16 @@ request body and is encrypted before it is stored. No response carries it
 or its ciphertext: `config.has_<name>` says whether one is stored. The
 export service reads the ciphertext from `dest.config` and decrypts it
 when it runs.
+
+# The abuse-detection preset
+
+`preset: "abuse_detection"` exports metadata only (`app/services/audit_export/abuse_preset.py`)
+and excludes a `field_allowlist` (422 `preset_with_field_allowlist`). With
+`address_hmac: true` the rows carry `client_ip_hmac`, keyed by 32 random
+bytes this route generates and seals for the destination's row; the key is
+never returned or logged (`has_address_hmac_key` says it exists), and
+`rotate_address_hmac_key: true` replaces it. Without the preset there is no
+key (422 `address_hmac_needs_preset`).
 """
 
 from __future__ import annotations
@@ -67,8 +77,10 @@ from app.database.models.audit_export_destination import (
     AuditExportDestination,
     HEADER_NAMES_KEY,
     SECRET_KEYS,
+    secret_row,
 )
-from app.services.audit_export import AuditExportService
+from app.core.refusal import Refusal
+from app.services.audit_export import AuditExportService, abuse_preset
 from app.services.oauth.encryption_service import EncryptionService
 from app.middleware.trusted_proxies import client_ip
 
@@ -77,10 +89,14 @@ def _config_to_store(
     destination_type: str,
     config: dict,
     encryption_service: EncryptionService,
+    destination_id: str,
+    tenant_id: str,
     stored: Optional[dict] = None,
 ) -> dict:
     """The `config` to store for a validated request: every secret the
-    request carries encrypted under its stored key, and none in clear.
+    request carries encrypted under its stored key, for the destination's
+    row and that key (its place), and none in clear. A kept secret stays
+    under its own key, where it was sealed.
 
     `stored` is the destination's current stored configuration (an
     update). A secret the request does not name is kept from it; one the
@@ -100,7 +116,7 @@ def _config_to_store(
                 # The object is one secret; its names are kept to be shown.
                 out[HEADER_NAMES_KEY] = sorted(value)
                 value = json.dumps(value, sort_keys=True)
-            out[stored_key] = encryption_service.encrypt(value)
+            out[stored_key] = encryption_service.seal_row(secret_row(destination_id, tenant_id, stored_key), value)
     return out
 
 
@@ -112,6 +128,20 @@ def _validated(destination_type: str, config: dict, stored: dict) -> dict:
         return validate_destination_config(destination_type, config, stored_secrets=stored_secrets)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+
+
+def _preset_refusals(preset, field_allowlist, address_hmac: bool) -> None:
+    """A preset has no allow-list of its own; only a preset hashes addresses."""
+    if preset is not None and field_allowlist is not None:
+        raise Refusal(
+            422, "preset_with_field_allowlist",
+            "A preset decides the columns: send either a preset or a field_allowlist, not both.",
+        )
+    if address_hmac and preset is None:
+        raise Refusal(
+            422, "address_hmac_needs_preset",
+            "Client addresses are hashed only by the abuse_detection preset.",
+        )
 
 
 def create_audit_export_router(
@@ -195,16 +225,26 @@ def create_audit_export_router(
                 "exists for this tenant",
             )
 
-        encrypted_config = _config_to_store(body.destination_type, body.config, encryption_service)
+        _preset_refusals(body.preset, body.field_allowlist, body.address_hmac)
+        destination_id = f"axd-{uuid4().hex[:16]}"
+        encrypted_config = _config_to_store(
+            body.destination_type, body.config, encryption_service, destination_id, tenant_id
+        )
 
         dest = AuditExportDestination(
-            id=f"axd-{uuid4().hex[:16]}",
+            id=destination_id,
             tenant_id=tenant_id,
             name=body.name,
             destination_type=body.destination_type,
             enabled=body.enabled,
             config=encrypted_config,
             field_allowlist=body.field_allowlist,
+            preset=body.preset,
+            # Generated here, sealed for this row; never returned, never logged.
+            address_hmac_key_encrypted=(
+                abuse_preset.seal_key(encryption_service, destination_id, tenant_id, abuse_preset.new_key())
+                if body.address_hmac else None
+            ),
             interval_seconds=body.interval_seconds,
             created_at=datetime.now(timezone.utc),
             created_by=str(admin_obj.id),
@@ -226,6 +266,8 @@ def create_audit_export_router(
                 "destination_type": dest.destination_type,
                 "interval_seconds": dest.interval_seconds,
                 "enabled": dest.enabled,
+                "preset": dest.preset,
+                "address_hmac": dest.address_hmac_key_encrypted is not None,
                 # NB: deliberately not logging the config — would
                 # write secrets to the admin audit log.
             },
@@ -292,6 +334,32 @@ def create_audit_export_router(
         # us on the `wants_listener` PATCH in v0.7.95.
         update_data = body.model_dump(exclude_unset=True)
 
+        # The preset and the address key. What the destination will be after
+        # this update decides what is refused: a preset with an allow-list, an
+        # address key without a preset.
+        address_hmac = update_data.pop("address_hmac", None)
+        rotate_key = bool(update_data.pop("rotate_address_hmac_key", None))
+        preset_after = update_data["preset"] if "preset" in update_data else dest.preset
+        allowlist_after = (
+            update_data["field_allowlist"] if "field_allowlist" in update_data else dest.field_allowlist
+        )
+        hashing_after = (
+            address_hmac if address_hmac is not None else dest.address_hmac_key_encrypted is not None
+        ) and preset_after is not None
+        if "preset" in update_data or "field_allowlist" in update_data:
+            _preset_refusals(preset_after, allowlist_after, False)
+        if (address_hmac or rotate_key) and preset_after is None:
+            _preset_refusals(None, None, True)
+        if not hashing_after and dest.address_hmac_key_encrypted is not None:
+            dest.address_hmac_key_encrypted = None
+            changes["address_hmac"] = {"old": True, "new": False}
+        elif hashing_after and (rotate_key or dest.address_hmac_key_encrypted is None):
+            had = dest.address_hmac_key_encrypted is not None
+            dest.address_hmac_key_encrypted = abuse_preset.seal_key(
+                encryption_service, dest.id, dest.tenant_id, abuse_preset.new_key()
+            )
+            changes["address_hmac_key"] = "rotated" if had else "created"
+
         for field, value in update_data.items():
             if field == "config":
                 # A secret the request does not name stays as stored.
@@ -300,6 +368,8 @@ def create_audit_export_router(
                     dest.destination_type,
                     _validated(dest.destination_type, value or {}, stored),
                     encryption_service,
+                    dest.id,
+                    dest.tenant_id,
                     stored,
                 )
 

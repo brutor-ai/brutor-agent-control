@@ -95,10 +95,13 @@ def test_at_least_one_gin_index_is_declared():
         # agent_cards / agent_card_capabilities — migration a012_a2a_v1_schema (JSONB).
         # `extensions` additionally carries the GIN index above.
         ("agent_cards", "extensions"),
-        ("agent_cards", "signatures"),
         ("agent_cards", "supported_interfaces"),
         ("agent_cards", "extended_card_json"),
         ("agent_card_capabilities", "extensions"),
+        # fxb_cards_signing (JSONB): the signed card replaces the `signatures`
+        # column, which it drops; a capability's declared risk classes.
+        ("agent_cards", "signed_card_json"),
+        ("agent_card_capabilities", "risk_classes"),
         # Columns whose migrations create JSONB but whose models once said
         # JSON. None were indexed, so none had broken yet — the
         # next GIN index or `@>` containment query on any of them would have

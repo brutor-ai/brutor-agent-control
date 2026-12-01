@@ -1,0 +1,226 @@
+{
+  "about": [
+    "The operator's private destinations for skills (BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS), one set of",
+    "cases read by both readers of the setting: the skill runner (src/egress.rs, OperatorNetworks and Policy)",
+    "and the Control Plane (app/services/agent_skill_egress.py). settings: what each parses a value to, in",
+    "order, or that it refuses it. rules: whether the Control Plane saves a skill's egress rule under the",
+    "setting (a rule it saves is in the stored form, which the runner's manifest parser must accept). connections:",
+    "whether the runner's proxy connects to an address, reached by a name (null: by an IP literal)."
+  ],
+  "settings": [
+    {"value": "", "destinations": []},
+    {"value": " , ,", "destinations": []},
+    {"value": " 10.20.0.0/16 , *.svc.cluster.local,git.corp.internal ", "destinations": ["10.20.0.0/16", "*.svc.cluster.local", "git.corp.internal"]},
+    {"value": "FD12:3456::/32,DB.Corp.Example", "destinations": ["fd12:3456::/32", "db.corp.example"]},
+    {"value": "2001:DB8:0::/48", "destinations": ["2001:db8::/48"]},
+    {"value": "169.254.169.254/32,fd00:ec2::254/128", "destinations": ["169.254.169.254/32", "fd00:ec2::254/128"]},
+    {"value": "100.64.0.0/10,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12", "destinations": ["100.64.0.0/10", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]},
+    {"value": "10.0.0.0/25,10.0.0.128/25", "destinations": ["10.0.0.0/25", "10.0.0.128/25"]},
+    {"value": "10.0.0.0/8,10.20.0.0/16", "destinations": ["10.0.0.0/8", "10.20.0.0/16"]},
+    {"value": "8.8.8.0/24", "destinations": ["8.8.8.0/24"]},
+    {"value": "169.254.0.0/16,fe80::/10", "destinations": ["169.254.0.0/16", "fe80::/10"]},
+    {"value": "2002::/16,2001::/32,64:ff9b::/96", "destinations": ["2002::/16", "2001::/32", "64:ff9b::/96"]},
+    {"value": "*.sslip.io,db.corp.example", "destinations": ["*.sslip.io", "db.corp.example"]},
+    {"value": "127.0.0.0/8", "refused": true},
+    {"value": "127.0.0.1/32", "refused": true},
+    {"value": "::1/128", "refused": true},
+    {"value": "::/128", "refused": true},
+    {"value": "0.0.0.0/0", "refused": true},
+    {"value": "0.0.0.0/8", "refused": true},
+    {"value": "224.0.0.0/4", "refused": true},
+    {"value": "ff00::/8", "refused": true},
+    {"value": "255.255.255.255/32", "refused": true},
+    {"value": "0.0.0.0/1", "refused": true},
+    {"value": "126.0.0.0/7", "refused": true},
+    {"value": "240.0.0.0/4", "refused": true},
+    {"value": "224.0.0.0/3", "refused": true},
+    {"value": "::/8", "refused": true},
+    {"value": "8000::/1", "refused": true},
+    {"value": "10.0.0.0/8,127.0.0.0/8", "refused": true},
+    {"value": "10.0.0.0/8,10.0.0.0/8", "refused": true},
+    {"value": "db.corp.example,DB.corp.example", "refused": true},
+    {"value": "10.0.0.1", "refused": true},
+    {"value": "::1", "refused": true},
+    {"value": "[::1]", "refused": true},
+    {"value": "fe80::1%eth0", "refused": true},
+    {"value": "fe80::%eth0/64", "refused": true},
+    {"value": "10.0.0.1/8", "refused": true},
+    {"value": "10.0.0.0/33", "refused": true},
+    {"value": "fd00::/129", "refused": true},
+    {"value": "x/8", "refused": true},
+    {"value": "/8", "refused": true},
+    {"value": "10.0.0.0/", "refused": true},
+    {"value": "10.0.0.0/08", "refused": true},
+    {"value": "10.0.0.0/+8", "refused": true},
+    {"value": "10.0.0.0/255.0.0.0", "refused": true},
+    {"value": "10.0.0.0/8/8", "refused": true},
+    {"value": "010.0.0.0/8", "refused": true},
+    {"value": "10.0.0/8", "refused": true},
+    {"value": "::ffff:10.0.0.0/104", "refused": true},
+    {"value": "localhost", "refused": true},
+    {"value": "foo.localhost", "refused": true},
+    {"value": "*.localhost", "refused": true},
+    {"value": "single", "refused": true},
+    {"value": "*.local", "refused": true},
+    {"value": "*", "refused": true},
+    {"value": "*.", "refused": true},
+    {"value": "*.*.example.com", "refused": true},
+    {"value": "a.*.example.com", "refused": true},
+    {"value": "-a.example.com", "refused": true},
+    {"value": "a-.example.com", "refused": true},
+    {"value": "a..example.com", "refused": true},
+    {"value": "example.com.", "refused": true},
+    {"value": "a_b.example.com", "refused": true},
+    {"value": "bücher.example", "refused": true},
+    {"value": "http://db.corp.example", "refused": true},
+    {"value": "db.corp.example:5432", "refused": true}
+  ],
+  "rules": [
+    {"setting": "10.20.0.0/16,fd12:3456::/32,169.254.170.0/24,169.254.169.254/32,*.svc.cluster.local,git.corp.internal,db.corp.example,*.sslip.io", "cases": [
+      [{"cidr": "10.20.0.0/16"}, true],
+      [{"cidr": "10.20.5.0/24"}, true],
+      [{"cidr": "10.20.5.7/32"}, true],
+      [{"cidr": "fd12:3456:1::/48"}, true],
+      [{"cidr": "169.254.170.0/24"}, true],
+      [{"cidr": "169.254.170.2/32"}, true],
+      [{"cidr": "169.254.169.254/32"}, true],
+      [{"cidr": "8.8.4.0/24"}, true],
+      [{"cidr": "2606:4700::/32"}, true],
+      [{"cidr": "10.0.0.0/8"}, false],
+      [{"cidr": "10.21.0.0/16"}, false],
+      [{"cidr": "10.20.0.0/15"}, false],
+      [{"cidr": "169.254.0.0/16"}, false],
+      [{"cidr": "169.254.169.0/24"}, false],
+      [{"cidr": "192.168.0.0/16"}, false],
+      [{"cidr": "127.0.0.1/32"}, false],
+      [{"cidr": "fd12:3457::/32"}, false],
+      [{"cidr": "100.100.100.200/32"}, false],
+      [{"cidr": "64:ff9b::a14:0/112"}, false],
+      [{"cidr": "::ffff:10.20.0.0/112"}, false],
+      [{"host": "*.svc.cluster.local"}, true],
+      [{"host": "*.ns.svc.cluster.local"}, true],
+      [{"host": "api.ns.svc.cluster.local"}, true],
+      [{"host": "git.corp.internal"}, true],
+      [{"host": "db.corp.example"}, true],
+      [{"host": "api.example.com"}, true],
+      [{"host": "10-20-0-5.sslip.io"}, true],
+      [{"host": "*.cluster.local"}, false],
+      [{"host": "svc.cluster.local"}, false],
+      [{"host": "x.corp.internal"}, false],
+      [{"host": "*.corp.internal"}, false],
+      [{"host": "foo.internal"}, false],
+      [{"host": "metadata.google.internal"}, false],
+      [{"host": "10-21-0-5.sslip.io"}, false],
+      [{"host": "10-20-0-5.nip.io"}, false],
+      [{"host": "localhost"}, false],
+      [{"host": "10.20.0.5"}, false]
+    ]},
+    {"setting": "10.0.0.0/25,10.0.0.128/25", "cases": [
+      [{"cidr": "10.0.0.0/24"}, true],
+      [{"cidr": "10.0.0.64/26"}, true],
+      [{"cidr": "10.0.0.0/23"}, false]
+    ]},
+    {"setting": "", "cases": [
+      [{"cidr": "8.8.4.0/24"}, true],
+      [{"host": "api.example.com"}, true],
+      [{"cidr": "10.20.0.0/16"}, false],
+      [{"cidr": "169.254.169.254/32"}, false],
+      [{"host": "db.svc.cluster.local"}, false],
+      [{"host": "*.svc.cluster.local"}, false]
+    ]},
+    {"setting": "10.0.0.0/8,10.20.0.0/16", "cases": [
+      [{"cidr": "10.20.0.0/16"}, true],
+      [{"cidr": "10.0.0.0/8"}, true],
+      [{"cidr": "10.0.0.0/7"}, true],
+      [{"cidr": "8.0.0.0/6"}, true],
+      [{"cidr": "8.0.0.0/5"}, true],
+      [{"cidr": "172.0.0.0/8"}, false]
+    ]},
+    {"setting": "fd00:ec2::254/128", "cases": [
+      [{"cidr": "fd00:ec2::254/128"}, true],
+      [{"cidr": "fd00:ec2::/32"}, false],
+      [{"cidr": "fd00:ec2::200/120"}, false],
+      [{"cidr": "fd00:ec2::253/128"}, false]
+    ]},
+    {"setting": "169.254.0.0/16", "cases": [
+      [{"cidr": "169.254.170.0/24"}, true],
+      [{"cidr": "169.254.169.254/32"}, false],
+      [{"cidr": "169.254.0.0/16"}, false]
+    ]},
+    {"setting": "100.64.0.0/10", "cases": [
+      [{"cidr": "100.64.0.0/16"}, true],
+      [{"cidr": "100.64.0.0/10"}, false],
+      [{"cidr": "100.100.100.200/32"}, false]
+    ]},
+    {"setting": "2002::/16", "cases": [
+      [{"cidr": "2002:a14::/32"}, true],
+      [{"cidr": "2002:a9fe::/32"}, false],
+      [{"cidr": "2002:7f00::/24"}, false],
+      [{"cidr": "2002:a9fe:a9fe::1/128"}, false]
+    ]},
+    {"setting": "2002:a9fe:a9fe::1/128", "cases": [
+      [{"cidr": "2002:a9fe:a9fe::1/128"}, true]
+    ]},
+    {"setting": "2001::/32", "cases": [
+      [{"cidr": "2001:0:4136:e378:8000:63bf:3fff:fdd2/128"}, true],
+      [{"cidr": "2001:0:4136:e378::/64"}, false],
+      [{"cidr": "2001:0:4136:e378:8000:63bf:5601:5600/120"}, false],
+      [{"cidr": "2001:0:a9fe:a9fe::1/128"}, false]
+    ]},
+    {"setting": "64:ff9b::/96", "cases": [
+      [{"cidr": "64:ff9b::a14:0/112"}, true],
+      [{"cidr": "64:ff9b::808:800/120"}, true],
+      [{"cidr": "64:ff9b::a83f:8100/120"}, false],
+      [{"cidr": "64:ff9b::7f00:0/104"}, false]
+    ]}
+  ],
+  "connections": [
+    {"setting": "10.20.0.0/16,fd12:3456::/32,169.254.170.0/24,169.254.169.254/32,*.svc.cluster.local,git.corp.internal,db.corp.example,*.sslip.io", "cases": [
+      ["db.svc.cluster.local", "10.20.1.5", true],
+      ["db.svc.cluster.local", "::ffff:10.20.1.5", true],
+      ["db.svc.cluster.local", "10.21.0.1", false],
+      ["db.svc.cluster.local", "127.0.0.1", false],
+      ["db.svc.cluster.local", "1.1.1.1", true],
+      ["db.svc.cluster.local", "169.254.169.254", true],
+      ["svc.cluster.local", "10.20.1.5", false],
+      ["api.example.com", "10.20.1.5", false],
+      ["api.example.com", "1.1.1.1", true],
+      ["db.corp.example", "10.20.0.9", true],
+      ["x.corp.example", "10.20.0.9", false],
+      ["git.corp.internal", "fd12:3456::9", true],
+      ["10-20-0-5.sslip.io", "10.20.0.5", true],
+      [null, "10.20.1.5", true],
+      [null, "::ffff:10.20.1.5", true],
+      [null, "10.21.0.1", false],
+      [null, "169.254.170.2", true],
+      [null, "169.254.169.254", true],
+      [null, "100.100.100.200", false],
+      [null, "127.0.0.1", false]
+    ]},
+    {"setting": "", "cases": [
+      ["db.svc.cluster.local", "10.20.1.5", false],
+      [null, "10.20.1.5", false],
+      [null, "1.1.1.1", true]
+    ]},
+    {"setting": "*.svc.cluster.local", "cases": [
+      ["db.svc.cluster.local", "10.20.1.5", false],
+      ["db.svc.cluster.local", "1.1.1.1", true]
+    ]},
+    {"setting": "10.20.0.0/16", "cases": [
+      ["db.svc.cluster.local", "10.20.1.5", false],
+      [null, "10.20.1.5", true]
+    ]},
+    {"setting": "169.254.0.0/16,*.svc.cluster.local", "cases": [
+      [null, "169.254.169.254", false],
+      ["md.svc.cluster.local", "169.254.169.254", false],
+      [null, "169.254.170.2", true]
+    ]},
+    {"setting": "2002::/16,64:ff9b::/96", "cases": [
+      [null, "2002:a14:1::1", true],
+      [null, "2002:a9fe:a9fe::1", false],
+      [null, "2002:7f00:1::1", false],
+      [null, "64:ff9b::a14:5", true],
+      [null, "64:ff9b::a9fe:a9fe", false]
+    ]}
+  ]
+}

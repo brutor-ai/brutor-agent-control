@@ -101,6 +101,50 @@ pub fn from_reply(body: &[u8]) -> Option<String> {
         .last()
 }
 
+/// The messages of a reply, in order: the one JSON document, or each SSE
+/// event's JSON `data`. Bytes that are neither yield none.
+pub fn messages_of(body: &[u8]) -> Vec<Value> {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        return vec![v];
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Vec::new();
+    };
+    sse_events(text)
+        .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
+        .collect()
+}
+
+/// Where a message carries its Task (the object with `status`), tried in
+/// order: v1 `task`, JSON-RPC `result.task`, JSON-RPC `result`, the bare
+/// Task.
+const TASK_PATHS: [&[&str]; 4] = [&["task"], &["result", "task"], &["result"], &[]];
+
+/// The Task a message carries (the document a fact path points into), when
+/// it carries one.
+pub fn task_of(v: &Value) -> Option<&Value> {
+    TASK_PATHS
+        .iter()
+        .filter_map(|p| at_path(v, p))
+        .find(|t| t.get("status").is_some_and(Value::is_object))
+}
+
+/// The task id a message names: its Task's `id`, or a status-update
+/// frame's `taskId`.
+pub fn task_id_of(v: &Value) -> Option<String> {
+    if let Some(id) = task_of(v).and_then(|t| t.get("id")).and_then(Value::as_str) {
+        return Some(id.to_owned());
+    }
+    [
+        &["statusUpdate", "taskId"][..],
+        &["result", "statusUpdate", "taskId"],
+        &["result", "taskId"],
+        &["taskId"],
+    ]
+    .iter()
+    .find_map(|p| at_path(v, p).and_then(Value::as_str).map(str::to_owned))
+}
+
 /// The `data` payload of each SSE event (multi-line `data:` fields joined by
 /// `\n`, per the SSE spec). Other fields (`event:`, `id:`, comments) are
 /// ignored.
@@ -154,21 +198,43 @@ fn at_path<'v>(v: &'v Value, path: &[&str]) -> Option<&'v Value> {
     path.iter().try_fold(v, |node, key| node.get(*key))
 }
 
-fn carried_outcome(v: &Value) -> Option<String> {
+/// The outcome a delegate reported in a reply's Task metadata, with the
+/// basis and the signature the SAME metadata object carries (never another
+/// frame's or another document's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetadataOutcome {
+    /// The stored form of `brutor.outcome.id` (verbatim, truncated).
+    pub id: String,
+    /// `brutor.outcome.basis` beside it; `None` when the key is absent.
+    pub basis: Option<Value>,
+    /// `brutor.outcome.basis_signature` beside it; `None` when absent.
+    pub signature: Option<Value>,
+}
+
+fn carried_outcome(v: &Value) -> Option<MetadataOutcome> {
+    use crate::services::run_outcome::{
+        METADATA_OUTCOME_BASIS, METADATA_OUTCOME_BASIS_SIGNATURE, METADATA_OUTCOME_ID,
+    };
     CARRIER_PATHS.iter().find_map(|p| {
-        at_path(v, p)?
-            .get("metadata")?
-            .get(crate::services::run_outcome::METADATA_OUTCOME_ID)?
+        let meta = at_path(v, p)?.get("metadata")?;
+        let id = meta
+            .get(METADATA_OUTCOME_ID)?
             .as_str()
-            .and_then(crate::services::run_outcome::stored)
+            .and_then(crate::services::run_outcome::stored)?;
+        Some(MetadataOutcome {
+            id,
+            basis: meta.get(METADATA_OUTCOME_BASIS).cloned(),
+            signature: meta.get(METADATA_OUTCOME_BASIS_SIGNATURE).cloned(),
+        })
     })
 }
 
 /// The outcome a delegate reported in its reply's final Task metadata
-/// (`metadata["brutor.outcome.id"]`): one JSON document, or the LAST frame
-/// of an SSE stream that carried one. Stored form (verbatim, truncated);
-/// validated by the caller against the delegate's contract.
-pub fn outcome_from_reply(body: &[u8]) -> Option<String> {
+/// (`metadata["brutor.outcome.id"]`), with its basis and signature from the
+/// same metadata object: one JSON document, or the LAST frame of an SSE
+/// stream that carried one. Validated by the caller against the delegate's
+/// contract.
+pub fn reported_outcome_from_reply(body: &[u8]) -> Option<MetadataOutcome> {
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         return carried_outcome(&v);
     }
@@ -179,12 +245,29 @@ pub fn outcome_from_reply(body: &[u8]) -> Option<String> {
         .last()
 }
 
+/// What the gateway hands the caller about the delegate's outcome, in
+/// headers and in the final Task metadata alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedOutcome<'a> {
+    /// The reported id as stored; `None` when nothing was reported.
+    pub outcome_id: Option<&'a str>,
+    /// The outcome conformance.
+    pub conformance: &'a str,
+    /// The gateway's basis text, when the basis may be relied on.
+    pub basis: Option<&'a str>,
+    /// The basis conformance, when judged.
+    pub basis_conformance: Option<&'a str>,
+}
+
 /// Write the gateway's checked outcome into one document's Task metadata.
 /// The target is the carrier that already holds an outcome, else the first
 /// object carrier that looks like a Task (`status` or `id`). `false` when
 /// the document has no carrier (nothing to annotate).
-fn annotate_document(v: &mut Value, outcome: Option<&str>, conformance: &str) -> bool {
-    use crate::services::run_outcome::{METADATA_OUTCOME_CONFORMANCE, METADATA_OUTCOME_ID};
+fn annotate_document(v: &mut Value, checked: &CheckedOutcome<'_>) -> bool {
+    use crate::services::run_outcome::{
+        METADATA_OUTCOME_BASIS, METADATA_OUTCOME_BASIS_CONFORMANCE,
+        METADATA_OUTCOME_BASIS_SIGNATURE, METADATA_OUTCOME_CONFORMANCE, METADATA_OUTCOME_ID,
+    };
     let path = CARRIER_PATHS
         .iter()
         .find(|p| {
@@ -220,67 +303,140 @@ fn annotate_document(v: &mut Value, outcome: Option<&str>, conformance: &str) ->
         *meta = Value::Object(Default::default());
     }
     if let Some(m) = meta.as_object_mut() {
-        match outcome {
-            Some(o) => m.insert(METADATA_OUTCOME_ID.into(), Value::String(o.into())),
-            None => m.remove(METADATA_OUTCOME_ID),
+        let mut put = |key: &str, value: Option<&str>| match value {
+            Some(v) => {
+                m.insert(key.into(), Value::String(v.into()));
+            }
+            None => {
+                m.remove(key);
+            }
         };
-        m.insert(
-            METADATA_OUTCOME_CONFORMANCE.into(),
-            Value::String(conformance.into()),
+        put(METADATA_OUTCOME_ID, checked.outcome_id);
+        put(METADATA_OUTCOME_CONFORMANCE, Some(checked.conformance));
+        // Whatever the delegate put here is replaced by the gateway's word,
+        // or removed when the gateway has none.
+        put(METADATA_OUTCOME_BASIS, checked.basis);
+        put(
+            METADATA_OUTCOME_BASIS_CONFORMANCE,
+            checked.basis_conformance,
         );
+        // The delegate's signature covers its own text, not the caller's.
+        put(METADATA_OUTCOME_BASIS_SIGNATURE, None);
     }
     true
 }
 
-/// The reply with the gateway's checked outcome pair written into its final
+/// The reply with the gateway's checked outcome written into its final
 /// Task metadata (`brutor.outcome.id` as reported, `brutor.outcome.conformance`
-/// as judged), so a caller reading either carrier — headers or metadata —
-/// reads the same checked value. For a stream, the last frame that carries a
-/// Task is rewritten. `None` when the reply has nowhere to carry it (a plain
-/// body, or no Task): the response headers still do.
-pub fn annotate_reply(body: &[u8], outcome: Option<&str>, conformance: &str) -> Option<Vec<u8>> {
+/// as judged, and the basis and its conformance), so a caller reading either
+/// carrier — headers or metadata — reads the same checked values. For a
+/// stream, the last frame that carries a Task is rewritten. `None` when the
+/// reply has nowhere to carry it (a plain body, or no Task): the response
+/// headers still do.
+pub fn annotate_reply(body: &[u8], checked: &CheckedOutcome<'_>) -> Option<Vec<u8>> {
     if let Ok(mut v) = serde_json::from_slice::<Value>(body) {
-        return annotate_document(&mut v, outcome, conformance)
+        return annotate_document(&mut v, checked)
             .then(|| serde_json::to_vec(&v).ok())
             .flatten();
     }
-    let text = std::str::from_utf8(body).ok()?;
-    let sep = if text.contains("\r\n\r\n") {
-        "\r\n\r\n"
-    } else {
-        "\n\n"
-    };
-    let nl = if sep == "\r\n\r\n" { "\r\n" } else { "\n" };
-    let mut blocks: Vec<String> = text.split(sep).map(str::to_string).collect();
-    for block in blocks.iter_mut().rev() {
-        let lines: Vec<&str> = block.split(nl).collect();
-        let data: Vec<&str> = lines
-            .iter()
-            .filter_map(|l| {
-                l.strip_prefix("data:")
-                    .map(|d| d.strip_prefix(' ').unwrap_or(d))
-            })
-            .collect();
-        if data.is_empty() {
-            continue;
-        }
-        let Ok(mut v) = serde_json::from_str::<Value>(&data.join("\n")) else {
+    let mut stream = SseReply::parse(body)?;
+    for (index, data) in stream.events().into_iter().rev() {
+        let Ok(mut v) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
-        if !annotate_document(&mut v, outcome, conformance) {
+        if !annotate_document(&mut v, checked) {
             continue;
         }
-        let json = serde_json::to_string(&v).ok()?;
-        let mut rebuilt: Vec<String> = lines
-            .iter()
-            .filter(|l| !l.starts_with("data:"))
-            .map(|l| l.to_string())
-            .collect();
-        rebuilt.push(format!("data: {json}"));
-        *block = rebuilt.join(nl);
-        return Some(blocks.join(sep).into_bytes());
+        stream.set(index, &v)?;
+        return Some(stream.into_bytes());
     }
     None
+}
+
+/// A buffered SSE reply, split into its events so that each can be read and
+/// rewritten in place: the bytes it gives back are the same events, with
+/// only the `data` of a rewritten event changed (its `event:`, `id:` and
+/// comment lines are kept).
+#[derive(Debug, Clone)]
+pub struct SseReply {
+    blocks: Vec<String>,
+    sep: &'static str,
+    nl: &'static str,
+}
+
+impl SseReply {
+    /// The reply as a stream; `None` when it is not UTF-8. The caller reads
+    /// a single JSON document as one first: one parses as a stream with
+    /// no event.
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(body).ok()?;
+        let (sep, nl) = if text.contains("\r\n\r\n") {
+            ("\r\n\r\n", "\r\n")
+        } else {
+            ("\n\n", "\n")
+        };
+        Some(Self {
+            blocks: text.split(sep).map(str::to_string).collect(),
+            sep,
+            nl,
+        })
+    }
+
+    /// The events that carry data, in order: the event's index (for
+    /// [`SseReply::set`]) and its data (multi-line `data:` fields joined by
+    /// `\n`).
+    pub fn events(&self) -> Vec<(usize, String)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| {
+                let data: Vec<&str> = block
+                    .split(self.nl)
+                    .filter_map(|l| {
+                        l.strip_prefix("data:")
+                            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                    })
+                    .collect();
+                (!data.is_empty()).then(|| (i, data.join("\n")))
+            })
+            .collect()
+    }
+
+    /// Replace the data of the event at `index` by `value`, as one `data:`
+    /// line. `None` when there is no such event or `value` cannot be
+    /// written.
+    pub fn set(&mut self, index: usize, value: &Value) -> Option<()> {
+        let json = serde_json::to_string(value).ok()?;
+        let block = self.blocks.get_mut(index)?;
+        let mut rebuilt: Vec<String> = block
+            .split(self.nl)
+            .filter(|l| !l.starts_with("data:"))
+            .map(str::to_string)
+            .collect();
+        rebuilt.push(format!("data: {json}"));
+        *block = rebuilt.join(self.nl);
+        Some(())
+    }
+
+    /// Replace the data of the event at `index` by the text `text`, one
+    /// `data:` line per line of it (a text event stays a text event).
+    /// `None` when there is no such event.
+    pub fn set_text(&mut self, index: usize, text: &str) -> Option<()> {
+        let block = self.blocks.get_mut(index)?;
+        let mut rebuilt: Vec<String> = block
+            .split(self.nl)
+            .filter(|l| !l.starts_with("data:"))
+            .map(str::to_string)
+            .collect();
+        rebuilt.extend(text.split('\n').map(|l| format!("data: {l}")));
+        *block = rebuilt.join(self.nl);
+        Some(())
+    }
+
+    /// The stream's bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.blocks.join(self.sep).into_bytes()
+    }
 }
 
 /// Whether a stored reply is a JSON-RPC error envelope. Not a task state —
@@ -400,13 +556,18 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"metadata":{"brutor.outcome.id":"screening_completed.hit"}}}}"#,
         ] {
             assert_eq!(
-                outcome_from_reply(body.as_bytes()).as_deref(),
+                reported_outcome_from_reply(body.as_bytes())
+                    .map(|o| o.id)
+                    .as_deref(),
                 Some("screening_completed.hit"),
                 "{body}"
             );
         }
-        assert_eq!(outcome_from_reply(br#"{"task":{"status":{}}}"#), None);
-        assert_eq!(outcome_from_reply(b"not json"), None);
+        assert_eq!(
+            reported_outcome_from_reply(br#"{"task":{"status":{}}}"#),
+            None
+        );
+        assert_eq!(reported_outcome_from_reply(b"not json"), None);
     }
 
     #[test]
@@ -414,7 +575,9 @@ mod tests {
         let sse = "data: {\"task\":{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}\n\n\
                    data: {\"statusUpdate\":{\"status\":{\"state\":\"TASK_STATE_COMPLETED\"},\"final\":true,\"metadata\":{\"brutor.outcome.id\":\"screening_completed.clear\"}}}\n\n";
         assert_eq!(
-            outcome_from_reply(sse.as_bytes()).as_deref(),
+            reported_outcome_from_reply(sse.as_bytes())
+                .map(|o| o.id)
+                .as_deref(),
             Some("screening_completed.clear")
         );
     }
@@ -422,7 +585,16 @@ mod tests {
     #[test]
     fn the_checked_pair_is_written_where_the_caller_reads_it() {
         let body = br#"{"task":{"id":"t","status":{"state":"TASK_STATE_COMPLETED"},"metadata":{"brutor.outcome.id":"screening_completed.maybe","x":1}}}"#;
-        let out = annotate_reply(body, Some("screening_completed.maybe"), "undeclared").unwrap();
+        let out = annotate_reply(
+            body,
+            &CheckedOutcome {
+                outcome_id: Some("screening_completed.maybe"),
+                conformance: "undeclared",
+                basis: None,
+                basis_conformance: None,
+            },
+        )
+        .unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             v["task"]["metadata"]["brutor.outcome.conformance"],
@@ -439,16 +611,42 @@ mod tests {
         // A Task with no metadata gains it; an unreported outcome carries no id.
         let out = annotate_reply(
             br#"{"id":"t","status":{"state":"completed"}}"#,
-            None,
-            "unreported",
+            &CheckedOutcome {
+                outcome_id: None,
+                conformance: "unreported",
+                basis: None,
+                basis_conformance: None,
+            },
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["metadata"]["brutor.outcome.conformance"], "unreported");
         assert!(v["metadata"].get("brutor.outcome.id").is_none());
         // Nothing to carry it: headers only.
-        assert_eq!(annotate_reply(br#"{"ok":true}"#, None, "unreported"), None);
-        assert_eq!(annotate_reply(b"plain text", None, "unreported"), None);
+        assert_eq!(
+            annotate_reply(
+                br#"{"ok":true}"#,
+                &CheckedOutcome {
+                    outcome_id: None,
+                    conformance: "unreported",
+                    basis: None,
+                    basis_conformance: None
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            annotate_reply(
+                b"plain text",
+                &CheckedOutcome {
+                    outcome_id: None,
+                    conformance: "unreported",
+                    basis: None,
+                    basis_conformance: None
+                }
+            ),
+            None
+        );
     }
 
     #[test]
@@ -457,8 +655,12 @@ mod tests {
                    data: {\"statusUpdate\":{\"status\":{\"state\":\"TASK_STATE_COMPLETED\"},\"metadata\":{\"brutor.outcome.id\":\"screening_completed.clear\"}}}\n\n";
         let out = annotate_reply(
             sse.as_bytes(),
-            Some("screening_completed.clear"),
-            "declared",
+            &CheckedOutcome {
+                outcome_id: Some("screening_completed.clear"),
+                conformance: "declared",
+                basis: None,
+                basis_conformance: None,
+            },
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -477,6 +679,84 @@ mod tests {
         assert!(text.starts_with("event: message\n"), "non-data fields kept");
         // The task state is still read the same way.
         assert_eq!(from_reply(text.as_bytes()).as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn a_text_event_is_rewritten_as_text_in_place() {
+        let sse = "event: status\ndata: {\"a\":1}\n\nevent: note\nid: 7\ndata: one\ndata: two\n\n";
+        let mut stream = SseReply::parse(sse.as_bytes()).unwrap();
+        let events = stream.events();
+        assert_eq!(events[1], (1, "one\ntwo".to_string()));
+        stream.set_text(1, "one\n[X]").unwrap();
+        assert_eq!(
+            String::from_utf8(stream.into_bytes()).unwrap(),
+            "event: status\ndata: {\"a\":1}\n\nevent: note\nid: 7\ndata: one\ndata: [X]\n\n",
+            "only the event's data is rewritten; its other fields and events are kept"
+        );
+        let mut stream = SseReply::parse(sse.as_bytes()).unwrap();
+        assert!(stream.set_text(9, "x").is_none(), "no such event");
+    }
+
+    #[test]
+    fn the_basis_and_signature_come_from_the_same_metadata_object() {
+        let body = br#"{"task":{"status":{"state":"completed"},"metadata":{"brutor.outcome.id":"screening_completed.clear","brutor.outcome.basis":"record=a:1@1","brutor.outcome.basis_signature":"e30..AA"}}}"#;
+        let got = reported_outcome_from_reply(body).unwrap();
+        assert_eq!(got.basis, Some(Value::String("record=a:1@1".into())));
+        assert_eq!(got.signature, Some(Value::String("e30..AA".into())));
+        // A basis in another frame than the id's is not the id's basis.
+        let sse = "data: {\"task\":{\"id\":\"t\",\"status\":{\"state\":\"working\"},\"metadata\":{\"brutor.outcome.basis\":\"record=a:1@1\"}}}\n\n\
+                   data: {\"statusUpdate\":{\"status\":{\"state\":\"completed\"},\"metadata\":{\"brutor.outcome.id\":\"screening_completed.clear\"}}}\n\n";
+        let got = reported_outcome_from_reply(sse.as_bytes()).unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.basis, got.signature),
+            ("screening_completed.clear", None, None)
+        );
+        // `null` is carried as null (not reported, judged by the parser).
+        let body =
+            br#"{"metadata":{"brutor.outcome.id":"o","brutor.outcome.basis":null},"id":"t"}"#;
+        assert_eq!(
+            reported_outcome_from_reply(body).unwrap().basis,
+            Some(Value::Null)
+        );
+    }
+
+    #[test]
+    fn the_gateway_basis_replaces_the_delegates_and_its_signature_is_removed() {
+        let body = br#"{"task":{"id":"t","status":{"state":"completed"},"metadata":{"brutor.outcome.id":"o","brutor.outcome.basis":"delegate text","brutor.outcome.basis_conformance":"ok","brutor.outcome.basis_signature":"e30..AA"}}}"#;
+        let checked = CheckedOutcome {
+            outcome_id: Some("o"),
+            conformance: "declared",
+            basis: Some("record=a:1@1; expires=2026-11-18T10:17:11.000000Z"),
+            basis_conformance: Some("capped"),
+        };
+        let v: Value = serde_json::from_slice(&annotate_reply(body, &checked).unwrap()).unwrap();
+        let m = &v["task"]["metadata"];
+        assert_eq!(
+            m["brutor.outcome.basis"],
+            "record=a:1@1; expires=2026-11-18T10:17:11.000000Z"
+        );
+        assert_eq!(m["brutor.outcome.basis_conformance"], "capped");
+        assert!(m.get("brutor.outcome.basis_signature").is_none());
+        // No gateway value: the delegate's is removed, never relayed.
+        let checked = CheckedOutcome {
+            basis: None,
+            basis_conformance: Some("invalid"),
+            ..checked
+        };
+        let v: Value = serde_json::from_slice(&annotate_reply(body, &checked).unwrap()).unwrap();
+        let m = &v["task"]["metadata"];
+        assert!(m.get("brutor.outcome.basis").is_none());
+        assert_eq!(m["brutor.outcome.basis_conformance"], "invalid");
+        let checked = CheckedOutcome {
+            basis_conformance: None,
+            ..checked
+        };
+        let v: Value = serde_json::from_slice(&annotate_reply(body, &checked).unwrap()).unwrap();
+        assert!(
+            v["task"]["metadata"]
+                .get("brutor.outcome.basis_conformance")
+                .is_none()
+        );
     }
 
     #[test]

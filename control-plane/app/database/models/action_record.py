@@ -175,7 +175,11 @@ class ActionRecord(Base):
         nullable=False,
         comment="COSE_Sign1 Signed Statement over the record (RFC 9943, hash envelope)",
     )
-    kid = Column(String(64), nullable=False, comment="Key id the statement was signed with")
+    kid = Column(
+        String(182),
+        nullable=False,
+        comment="Key id the statement was signed with",
+    )
 
     # Generated from the body; never written (see the note above).
     chain_parent_record_id = Column(
@@ -208,6 +212,9 @@ class ActionRecord(Base):
         Index("ix_action_records_system", "tenant_id", "ai_system_id", "timestamp"),
         Index("ix_action_records_run", "tenant_id", "root_task_id"),
         Index("ix_action_records_verdict", "tenant_id", "verdict"),
+        # One record per action: the core looks an action up under the
+        # tenant's log lock before it seals (a late seal adopts the record held).
+        Index("ix_action_records_action_id", "tenant_id", text("(record ->> 'action_id')")),
         # The parent lookup, without touching the heap's bodies, and the
         # human-disposed count.
         Index(

@@ -88,6 +88,19 @@ describe('deep links', () => {
         expect(landing.props.initialDrilldownId).toBeUndefined();
     });
 
+    it('ai-systems:<id>:contract:run-policies[:<policy>] opens the Run policies sub-tab', () => {
+        const el = render('ai-systems:g1:contract:run-policies:kyc');
+        expect(el.key).toBe('ai-systems:g1:contract');
+        expect(el.props).toMatchObject({ initialSection: 'contract', routeContractSub: 'run-policies', routePolicyId: 'kyc', routeRunId: null, routeOpenRunId: null });
+        expect(render('ai-systems:g1:contract:run-policies').props).toMatchObject({ routeContractSub: 'run-policies', routePolicyId: null });
+    });
+
+    it('ai-systems:<id>:runs:<run> opens one run, not the composition overlay', () => {
+        const el = render('ai-systems:g1:runs:run-3');
+        expect(el.key).toBe('ai-systems:g1:runs');
+        expect(el.props).toMatchObject({ initialSection: 'runs', routeOpenRunId: 'run-3', routeRunId: null });
+    });
+
     it('a2a-identities:<agent>:<section> opens the identity on a section', () => {
         const el = render('a2a-identities:agent-7:implementation');
         expect(nameOf(el)).toBe('AgentIdentitiesResourceTab');
@@ -124,7 +137,26 @@ describe('deep links', () => {
             showCreateModal: false,
         });
 
+        const identity = render('groups:u-1:governance:identity');
+        expect(identity.props).toMatchObject({
+            selectedGroupId: 'u-1',
+            initialDetailTab: 'governance',
+            initialGovernanceSection: 'identity',
+            initialGeneralSection: undefined,
+        });
+        expect(detail.props.initialGovernanceSection).toBeUndefined();
+
         expect(render('groups-create').props).toMatchObject({ selectedGroupId: undefined, showCreateModal: true });
+    });
+
+    it('groups:<id>:governance:<sub-tab> opens a Governance sub-tab, never a General section', () => {
+        expect(render('groups:u-1:governance:identity').props).toMatchObject({
+            selectedGroupId: 'u-1',
+            initialDetailTab: 'governance',
+            initialGovernanceSection: 'identity',
+            initialGeneralSection: undefined,
+        });
+        expect(render('groups:u-1:general:ownership').props.initialGovernanceSection).toBeUndefined();
     });
 
     it('Resource Groups navigates by setting a groups tab id', () => {

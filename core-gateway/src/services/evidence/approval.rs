@@ -42,13 +42,13 @@ pub struct AwaitingRecord {
 pub fn build_expired(
     tenant_id: &str,
     approval_request_id: &str,
-    expired_at: chrono::DateTime<chrono::Utc>,
+    expired_at: brutor_time::UtcDateTime,
     parent: Option<&AwaitingRecord>,
 ) -> Result<Minted, RecordError> {
     let mut b = RecordBuilder::new(
         format!("approval/{approval_request_id}/expired"),
         tenant_id.to_string(),
-        expired_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        expired_at.to_rfc3339_opts(brutor_time::SecondsFormat::Millis, true),
     );
     b.kind = kind::DECIDE.into();
     b.verdict = verdict::EXPIRED.into();
@@ -151,7 +151,7 @@ pub async fn seal_expired(pool: &PgPool, expired: &[(String, String)]) {
     if !key::is_enabled() || expired.is_empty() {
         return;
     }
-    let now = chrono::Utc::now();
+    let now = brutor_time::UtcDateTime::now();
     for (approval_id, tenant_id) in expired {
         let parent = awaiting_for(pool, tenant_id, approval_id).await;
         let minted = match build_expired(tenant_id, approval_id, now, parent.as_ref()) {
@@ -196,7 +196,13 @@ mod tests {
 
     #[test]
     fn expired_is_deferred_by_policy_and_supersedes_the_awaiting_record() {
-        let m = build_expired("tenant-a", "apr-9", chrono::Utc::now(), Some(&parent())).unwrap();
+        let m = build_expired(
+            "tenant-a",
+            "apr-9",
+            brutor_time::UtcDateTime::now(),
+            Some(&parent()),
+        )
+        .unwrap();
         let r = &m.record;
         assert_eq!(m.verdict, "expired");
         assert_eq!(r["verdict"], "expired");
@@ -218,7 +224,7 @@ mod tests {
 
     #[test]
     fn expiry_without_an_awaiting_record_still_seals_unchained() {
-        let m = build_expired("tenant-a", "apr-9", chrono::Utc::now(), None).unwrap();
+        let m = build_expired("tenant-a", "apr-9", brutor_time::UtcDateTime::now(), None).unwrap();
         assert!(m.record.get("chain").is_none());
         assert_eq!(m.record["system"], "ungoverned");
         assert_eq!(m.surface, "approval");

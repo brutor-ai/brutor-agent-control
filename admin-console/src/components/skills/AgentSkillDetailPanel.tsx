@@ -23,7 +23,6 @@ import {
     Gauge,
     Loader2,
     Layers,
-    Workflow,
     FolderOpen,
     Code2,
     Package,
@@ -40,6 +39,16 @@ import {
     Settings,
     Tag,
     FileClock,
+    Coins,
+    FileCheck,
+    Lock,
+    GitBranch,
+    Network,
+    ShieldAlert,
+    ShieldX,
+    Fingerprint,
+    Share2,
+    History,
 } from 'lucide-react';
 import {
     AgentSkillConfig,
@@ -55,6 +64,8 @@ import {
     SCRIPT_EXECUTION_MODES,
     ASSET_TYPES,
     ASSET_ENCODINGS,
+    assetEncodingOf,
+    type AssetEncoding,
     SKILL_CATEGORIES,
     SKILL_LICENSES,
     SKILL_DISCLOSURE_MODES,
@@ -62,18 +73,36 @@ import {
     type AgentSkillResourceUpdateRequest,
     type AgentSkillScriptUpdateRequest,
     type AgentSkillAssetUpdateRequest,
+    type SkillEgressRule,
+    type SkillRiskClass,
     isValidSkillName,
+    splitAllowedTools,
+    type SkillGatewayConfig,
+    isFixedSkillStatus,
 } from '../../lib/agentSkillTypes';
+import SkillEgressEditor from './SkillEgressEditor';
+import SkillRiskClassesEditor from './SkillRiskClassesEditor';
 import { ValidatedInput, ValidatedTextarea, type ValidationErrorsType as ValidationErrors } from '@/components/llm/config/FormValidation';
 import { AgentSkillStatusBadge } from './AgentSkillStatusBadge';
 import { ExecutionCard } from './AgentSkillExecutionCard';
 import { useGateway } from '../../hooks/useGateway';
+import SkillPriceEditor, { type SkillPriceChange } from './SkillPriceEditor';
+import { PRICE_UNIT, SKILL_PRICING_INVALID, pricingRefusalOf, priceBadgeText, resolveSkillPrice, type PricingRefusal } from '../../lib/declaredPrices';
+import FactSourceTrustToggle from '../common/FactSourceTrustToggle';
 import { downloadBlobAsFile } from '../../lib/agentSkillTypes';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
 import { GroupHierarchyTree } from '../../lib/groupTypes';
 // Tenant-wide per-skill Limits/Policies reuse the classic RG skill forms (DRY).
 import AuditInfoTab from '../common/AuditInfoTab';
+import SkillConformancePanel from './SkillConformancePanel';
+import SkillAdmissionPanel from './SkillAdmissionPanel';
+import SkillVersionsPanel from './SkillVersionsPanel';
+import SkillProvenancePanel from './SkillProvenancePanel';
+import SkillDistributionPanel from './SkillDistributionPanel';
+import SkillRevokeDialog from './SkillRevokeDialog';
+import SkillRevocationNotice from './SkillRevocationNotice';
+import type { RevokeResult } from '../../lib/skillLifecycle';
 import SkillLimitsForm from '../groups/subtabs/SkillLimitsForm';
 import NotInThisRelease from '../common/NotInThisRelease';
 import { shownValue } from '../../lib/unavailableSettings';
@@ -83,7 +112,7 @@ import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 
-type DetailTab = 'overview' | 'basic-info' | 'audit' | 'metadata' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'limits' | 'executions';
+type DetailTab = 'overview' | 'basic-info' | 'audit' | 'metadata' | 'groups' | 'content' | 'resources' | 'scripts' | 'assets' | 'network' | 'risk' | 'limits' | 'price' | 'executions' | 'conformance' | 'admission' | 'versions' | 'provenance' | 'distribution';
 
 interface AgentSkillDetailPanelProps {
     skill: AgentSkillConfig;
@@ -92,9 +121,22 @@ interface AgentSkillDetailPanelProps {
     onCopy: () => void;
     onDelete: () => void;
     onPublish: () => void;
+    /** The caller holds agent_skill:publish: without it, no Publish button. */
+    canPublish?: boolean;
+    /** The caller may scan (agent_skill:update or agent_skill:publish). */
+    canScan?: boolean;
+    /** The caller holds agent_skill:admission:manage (exceptions). */
+    canManageAdmission?: boolean;
+    /** The caller holds agent_skill:update: without it, no Revoke button. */
+    canRevoke?: boolean;
+    /** The version was revoked (final): the parent shows the revoked version. */
+    onRevoked?: (result: RevokeResult<AgentSkillConfig>) => void;
     onValidate: () => void;
     onDeprecate: (reason: string) => void;
     onArchive: () => void;
+    /** Create a new draft version copied from this one (`version` omitted:
+     *  the next patch). The parent opens the new draft. */
+    onNewVersion?: (version?: string) => Promise<void>;
     /** Callback to load executions (pagination) */
     loadExecutions?: (skillId: string, offset: number, limit: number) => Promise<{ executions: ExecutionSummary[]; total: number }>;
     /** Available standalone skills for workflow skill-node selector */
@@ -131,7 +173,7 @@ interface AgentSkillDetailPanelProps {
      *  pipes through to PATCH /v1/admin/agent-skills/{id}. Optional:
      *  the Save buttons are hidden when this is undefined. */
     onSave?: (
-        data: Partial<AgentSkillConfig> & { metadata?: Record<string, unknown>; group_ids?: string[] },
+        data: Partial<AgentSkillConfig> & { group_ids?: string[] },
     ) => Promise<string | void>;
 }
 
@@ -242,9 +284,15 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                                                          onCopy,
                                                                          onDelete,
                                                                          onPublish,
+                                                                         canPublish = false,
+                                                                         canScan = false,
+                                                                         canManageAdmission = false,
+                                                                         canRevoke = false,
+                                                                         onRevoked,
                                                                          onValidate,
                                                                          onDeprecate,
                                                                          onArchive,
+                                                                         onNewVersion,
                                                                          loadExecutions,
                                                                          loadResources,
                                                                          loadScripts,
@@ -269,11 +317,24 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     const confirm = useConfirm();
     const { gatewayClient } = useGateway();
     const [activeTab, setActiveTab] = useState<DetailTab>(initialTab || 'overview');
+    // The declared price as edited on the Price tab: null until it is
+    // changed; the Control Plane's refusal of the last save of it.
+    const [priceChange, setPriceChange] = useState<SkillPriceChange | null>(null);
+    const [priceRefusal, setPriceRefusal] = useState<PricingRefusal | null>(null);
+    const [savingPrice, setSavingPrice] = useState(false);
     const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
     const [executionTotal, setExecutionTotal] = useState(0);
     const [loadingExecutions, setLoadingExecutions] = useState(false);
     const [deprecateReason, setDeprecateReason] = useState('');
     const [showDeprecateForm, setShowDeprecateForm] = useState(false);
+    const [newVersion, setNewVersion] = useState('');
+    const [showNewVersionForm, setShowNewVersionForm] = useState(false);
+    const [versionBusy, setVersionBusy] = useState(false);
+    // The egress allow-list a new skill is created with (an existing
+    // skill's is saved from the Network tab).
+    const [createEgress, setCreateEgress] = useState<SkillEgressRule[]>([]);
+    // The risk classes a new skill is created with (null: not declared).
+    const [createRisk, setCreateRisk] = useState<SkillRiskClass[] | null>(null);
 
     // Resources / Scripts / Assets state
     const [resources, setResources] = useState<AgentSkillResource[]>([]);
@@ -312,13 +373,14 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
 
     const [showAssetForm, setShowAssetForm] = useState(false);
     const [editingAsset, setEditingAsset] = useState<AgentSkillAsset | null>(null);
-    const [assetForm, setAssetForm] = useState({ filename: '', description: '', asset_type: 'data', content: '', mime_type: '', encoding: 'utf-8' });
+    const [assetForm, setAssetForm] = useState({ filename: '', description: '', asset_type: 'data', content: '', mime_type: '', encoding: 'utf-8' as AssetEncoding });
 
     // -----------------------------------------------------------------
     // Basic Info / Metadata editable state. Initialised from `skill` and
     // re-synced via the useEffect below when the panel is reused for
-    // a different skill row. Edits are gated on `isDraft` — published
-    // skills render the same fields as read-only.
+    // a different skill row. Edits are gated on `canEdit` — a published,
+    // deprecated or archived version renders the same fields as read-only
+    // (its content is fixed).
     // -----------------------------------------------------------------
     const [name, setName] = useState(skill.name || '');
     const [description, setDescription] = useState(skill.description || '');
@@ -329,36 +391,31 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     const [license, setLicense] = useState(skill.license || '');
     const [enabled, setEnabled] = useState(skill.enabled ?? true);
     const [compatibility, setCompatibility] = useState(
-        (skill.compatibility || []).join(', '),
+        skill.compatibility || '',
     );
     const [allowedTools, setAllowedTools] = useState(
-        (skill.allowed_tools || []).join(', '),
+        skill.allowed_tools || '',
     );
     const [categoryEdit, setCategoryEdit] = useState<string>(
-        (skill.metadata?.category as string) || '',
+        skill.gateway_config?.category || '',
     );
     const [iconName, setIconName] = useState<string>(
-        (skill.metadata?.icon_name as string) || 'Sparkles',
-    );
-    const [costEstimate, setCostEstimate] = useState<string>(
-        skill.metadata?.cost_estimate_usd != null
-            ? String(skill.metadata.cost_estimate_usd)
-            : '',
+        skill.gateway_config?.icon_name || 'Sparkles',
     );
     const [approvalRequired, setApprovalRequired] = useState<boolean>(
-        Boolean(skill.metadata?.approval_required),
+        Boolean(skill.gateway_config?.approval_required),
     );
     const [rateLimitTier, setRateLimitTier] = useState<string>(
-        (skill.metadata?.rate_limit_tier as string) || 'standard',
+        skill.gateway_config?.rate_limit_tier || 'standard',
     );
     const [tagsInput, setTagsInput] = useState(
-        ((skill.metadata?.tags as string[]) || []).join(', '),
+        (skill.gateway_config?.tags || []).join(', '),
     );
     const [requiredMcpServers, setRequiredMcpServers] = useState(
-        ((skill.metadata?.required_mcp_servers as string[]) || []).join(', '),
+        (skill.gateway_config?.required_mcp_servers || []).join(', '),
     );
     const [requiredLlmModels, setRequiredLlmModels] = useState(
-        ((skill.metadata?.required_llm_models as string[]) || []).join(', '),
+        (skill.gateway_config?.required_llm_models || []).join(', '),
     );
     // SKILL.md content — editable in create mode and for drafts. Existing
     // skills hydrate from skill.skill_md_content; brand-new skills get the
@@ -390,23 +447,18 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
         setDisclosureMode(skill.disclosure_mode || 'progressive');
         setLicense(skill.license || '');
         setEnabled(skill.enabled ?? true);
-        setCompatibility((skill.compatibility || []).join(', '));
-        setAllowedTools((skill.allowed_tools || []).join(', '));
-        setCategoryEdit((skill.metadata?.category as string) || '');
-        setIconName((skill.metadata?.icon_name as string) || 'Sparkles');
-        setCostEstimate(
-            skill.metadata?.cost_estimate_usd != null
-                ? String(skill.metadata.cost_estimate_usd)
-                : '',
-        );
-        setApprovalRequired(Boolean(skill.metadata?.approval_required));
-        setRateLimitTier((skill.metadata?.rate_limit_tier as string) || 'standard');
-        setTagsInput(((skill.metadata?.tags as string[]) || []).join(', '));
+        setCompatibility(skill.compatibility || '');
+        setAllowedTools(skill.allowed_tools || '');
+        setCategoryEdit(skill.gateway_config?.category || '');
+        setIconName(skill.gateway_config?.icon_name || 'Sparkles');
+        setApprovalRequired(Boolean(skill.gateway_config?.approval_required));
+        setRateLimitTier(skill.gateway_config?.rate_limit_tier || 'standard');
+        setTagsInput((skill.gateway_config?.tags || []).join(', '));
         setRequiredMcpServers(
-            ((skill.metadata?.required_mcp_servers as string[]) || []).join(', '),
+            (skill.gateway_config?.required_mcp_servers || []).join(', '),
         );
         setRequiredLlmModels(
-            ((skill.metadata?.required_llm_models as string[]) || []).join(', '),
+            (skill.gateway_config?.required_llm_models || []).join(', '),
         );
         setSkillMdContent(
             skill.skill_md_content || (skill.id ? '' : DEFAULT_SKILL_MD),
@@ -422,12 +474,19 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     // user clicks "+ Create Skill" — that lets the same panel drive
     // create and edit without a separate modal.
     const isCreating = !skill.id;
-    const isDraft = skill.status === 'draft' || skill.status === 'validated';
+    // A draft's or a validated version's content (fields and files) changes;
+    // an edit of a validated one returns it to draft (the Control Plane does
+    // that). A published, deprecated or archived version is fixed and
+    // changed through a new version.
+    const isDraft = skill.status === 'draft' && !isCreating;
+    const isValidated = skill.status === 'validated' && !isCreating;
     const isPublished = skill.status === 'published' && !isCreating;
     const isDeprecated = skill.status === 'deprecated' && !isCreating;
     const isArchived = skill.status === 'archived' && !isCreating;
-    const isComposite = skill.metadata?.skill_type === 'composite';
-    const canEdit = (isDraft || isCreating) && !isPublished && !isArchived;
+    const isRevoked = skill.status === 'revoked' && !isCreating;
+    const [showRevoke, setShowRevoke] = useState(false);
+    const isLocked = !isCreating && isFixedSkillStatus(skill.status);
+    const canEdit = isDraft || isValidated || isCreating;
 
     // Load executions when tab changes (skip in create mode — no id)
     useEffect(() => {
@@ -787,14 +846,14 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     };
     const handleAssetEdit = async (asset: AgentSkillAsset) => {
         if (isCreating) {
-            setAssetForm({ filename: asset.filename, description: asset.description || '', asset_type: asset.asset_type || 'data', content: asset.content || '', mime_type: asset.mime_type || '', encoding: asset.encoding || 'utf-8' });
+            setAssetForm({ filename: asset.filename, description: asset.description || '', asset_type: asset.asset_type || 'data', content: asset.content || '', mime_type: asset.mime_type || '', encoding: assetEncodingOf(asset.encoding) });
             setEditingAsset(asset); setShowAssetForm(true);
             return;
         }
         if (!getAsset) return;
         try {
             const full = await getAsset(skill.id, asset.id);
-            setAssetForm({ filename: full.filename, description: full.description || '', asset_type: full.asset_type || 'data', content: full.content || '', mime_type: full.mime_type || '', encoding: full.encoding || 'utf-8' });
+            setAssetForm({ filename: full.filename, description: full.description || '', asset_type: full.asset_type || 'data', content: full.content || '', mime_type: full.mime_type || '', encoding: assetEncodingOf(full.encoding) });
             setEditingAsset(full); setShowAssetForm(true);
         } catch (err) { toast.error(failureSentence('Failed to load asset', err)); }
     };
@@ -832,9 +891,19 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
         { id: 'resources', label: 'Resources', icon: FolderOpen },
         { id: 'scripts', label: 'Scripts', icon: Code2 },
         { id: 'assets', label: 'Assets', icon: Package },
+        { id: 'network', label: 'Network', icon: Network },
+        { id: 'risk', label: 'Risk', icon: ShieldAlert },
         ...(onSave ? [
             { id: 'limits' as DetailTab, label: 'Limits', icon: Gauge },
+            { id: 'price' as DetailTab, label: 'Price', icon: Coins },
         ] : []),
+        ...(isCreating ? [] : [
+            { id: 'conformance' as DetailTab, label: 'Conformance', icon: FileCheck },
+            { id: 'admission' as DetailTab, label: 'Admission', icon: ShieldCheck },
+            { id: 'versions' as DetailTab, label: 'Versions', icon: History },
+            { id: 'provenance' as DetailTab, label: 'Provenance', icon: Fingerprint },
+            { id: 'distribution' as DetailTab, label: 'Distribution', icon: Share2 },
+        ]),
         ...(isCreating ? [] : [{ id: 'executions' as DetailTab, label: 'Executions', icon: Activity }]),
     ];
 
@@ -866,13 +935,70 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
         return Object.keys(errs).length === 0;
     };
 
-    const validateMetadata = (): boolean => {
-        const errs: ValidationErrors = {};
-        if (costEstimate && (isNaN(parseFloat(costEstimate)) || parseFloat(costEstimate) < 0)) {
-            errs.cost_estimate = 'Must be a non-negative number';
+    const handleNewVersion = async () => {
+        if (!onNewVersion) return;
+        setVersionBusy(true);
+        try {
+            await onNewVersion(newVersion.trim() || undefined);
+            setShowNewVersionForm(false);
+            setNewVersion('');
+        } catch (e) {
+            toast.error(errorMessage(e, 'Failed to create the new version'));
+        } finally {
+            setVersionBusy(false);
         }
-        setEditErrors(errs);
-        return Object.keys(errs).length === 0;
+    };
+
+    const handleSaveEgress = async (rules: SkillEgressRule[]) => {
+        if (isCreating) {
+            setCreateEgress(rules);
+            toast.success('Network access kept (applies on Create Skill)');
+            return;
+        }
+        if (!onSave) return;
+        setSavingEdits(true);
+        try {
+            await onSave({ egress_allowlist: rules });
+            toast.success('Network access saved');
+        } catch (e) {
+            toast.error(errorMessage(e, 'Failed to save the network access'));
+        } finally {
+            setSavingEdits(false);
+        }
+    };
+
+    const handleSaveRisk = async (value: SkillRiskClass[] | null) => {
+        if (isCreating) {
+            setCreateRisk(value);
+            toast.success('Risk classes kept (apply on Create Skill)');
+            return;
+        }
+        if (!onSave) return;
+        setSavingEdits(true);
+        try {
+            await onSave({ risk_classes: value });
+            toast.success('Risk classes saved');
+        } catch (e) {
+            toast.error(errorMessage(e, 'Failed to save the risk classes'));
+        } finally {
+            setSavingEdits(false);
+        }
+    };
+
+    // A fixed version's content is fixed, but whether the gateway serves
+    // it is not: the switch saves on its own, at once.
+    const handleTogglePublishedEnabled = async (next: boolean) => {
+        if (!onSave) return;
+        setEnabled(next);
+        setSavingEdits(true);
+        try {
+            await onSave({ enabled: next });
+        } catch (e) {
+            setEnabled(!next);
+            toast.error(errorMessage(e, 'Failed to change whether the skill is enabled'));
+        } finally {
+            setSavingEdits(false);
+        }
     };
 
     const handleSaveBasicInfo = async () => {
@@ -883,11 +1009,6 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
         }
         setSavingEdits(true);
         try {
-            // Preserve existing metadata — Basic Info doesn't own metadata
-            // keys, but the PATCH endpoint replaces metadata wholesale, so
-            // we resend whatever's on the skill plus any in-flight Metadata
-            // edits already in the form state. The Metadata save handler
-            // does the same in reverse.
             await onSave({
                 name: name.trim(),
                 description: description.trim(),
@@ -895,8 +1016,8 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                 license: license || undefined,
                 enabled,
                 disclosure_mode: disclosureMode,
-                compatibility: compatibility ? parseCsv(compatibility) : undefined,
-                allowed_tools: allowedTools ? parseCsv(allowedTools) : undefined,
+                compatibility: compatibility.trim() || undefined,
+                allowed_tools: allowedTools.trim() || undefined,
             });
             toast.success('Basic info saved');
         } catch (e) {
@@ -920,34 +1041,46 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
         }
     };
 
+    // The price is the operator's term, not the skill's content: it is saved
+    // on its own, on a published skill too.
+    const handleSavePrice = async () => {
+        if (!gatewayClient || !skill.id || priceChange === null || !priceChange.valid) return;
+        setSavingPrice(true);
+        setPriceRefusal(null);
+        try {
+            await gatewayClient.setAgentSkillPricing(skill.id, priceChange.table);
+            toast.success('Price saved');
+            setPriceChange(null);
+            onRefresh?.();
+        } catch (e) {
+            const refused = pricingRefusalOf(e, SKILL_PRICING_INVALID);
+            if (refused) setPriceRefusal(refused);
+            else toast.error(`Save failed: ${errorMessage(e, 'the price was not saved')}`);
+        } finally {
+            setSavingPrice(false);
+        }
+    };
+
+    // The product settings this panel's Metadata & Tags tab owns, as the
+    // API's `gateway_config` (replaced wholesale on PATCH, so the keys this
+    // tab does not own - input_schema, parameters, oauth_scopes_required -
+    // are carried over from the skill).
+    const gatewayConfigEdits = (): SkillGatewayConfig => ({
+        category: categoryEdit || undefined,
+        icon_name: iconName || undefined,
+        approval_required: approvalRequired || undefined,
+        rate_limit_tier: (rateLimitTier || undefined) as SkillGatewayConfig['rate_limit_tier'],
+        tags: tagsInput ? parseCsv(tagsInput) : undefined,
+        required_mcp_servers: requiredMcpServers ? parseCsv(requiredMcpServers) : undefined,
+        required_llm_models: requiredLlmModels ? parseCsv(requiredLlmModels) : undefined,
+    });
+
     const handleSaveMetadata = async () => {
         if (!onSave) return;
-        if (!validateMetadata()) {
-            toast.error('Please fix validation errors');
-            return;
-        }
         setSavingEdits(true);
         try {
             await onSave({
-                metadata: {
-                    ...(skill.metadata || {}),
-                    category: categoryEdit || undefined,
-                    icon_name: iconName || undefined,
-                    cost_estimate_usd: costEstimate ? parseFloat(costEstimate) : undefined,
-                    approval_required: approvalRequired || undefined,
-                    // rate_limit_tier is typed as a string-union on the
-                    // server-side Pydantic, but the <select> emits a
-                    // bare string. The union narrowing happens at the
-                    // boundary; the cast here narrows it for the payload.
-                    rate_limit_tier: (rateLimitTier || undefined) as
-                        | 'standard'
-                        | 'premium'
-                        | 'enterprise'
-                        | undefined,
-                    tags: tagsInput ? parseCsv(tagsInput) : undefined,
-                    required_mcp_servers: requiredMcpServers ? parseCsv(requiredMcpServers) : undefined,
-                    required_llm_models: requiredLlmModels ? parseCsv(requiredLlmModels) : undefined,
-                },
+                gateway_config: { ...skill.gateway_config, ...gatewayConfigEdits() },
             });
             toast.success('Metadata saved');
         } catch (e) {
@@ -971,43 +1104,34 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
             setActiveTab('basic-info');
             return;
         }
-        if (!validateMetadata()) {
-            toast.error('Please fix validation errors');
-            setActiveTab('metadata');
-            return;
-        }
         if (!skillMdContent.trim()) {
             toast.error('SKILL.md content is required');
             setActiveTab('content');
             return;
         }
+        if (priceChange !== null && !priceChange.valid) {
+            toast.error('Please fix the price');
+            setActiveTab('price');
+            return;
+        }
         setSavingEdits(true);
         try {
             const result = await onSave({
+                // The declared price, when one was set before the create.
+                ...(priceChange?.table ? { pricing: priceChange.table } : {}),
                 name: name.trim(),
                 description: description.trim(),
                 version: version.trim(),
                 license: license || undefined,
                 enabled,
                 disclosure_mode: disclosureMode,
-                compatibility: compatibility ? parseCsv(compatibility) : undefined,
-                allowed_tools: allowedTools ? parseCsv(allowedTools) : undefined,
+                compatibility: compatibility.trim() || undefined,
+                allowed_tools: allowedTools.trim() || undefined,
                 skill_md_content: skillMdContent,
                 group_ids: selectedGroupIds,
-                metadata: {
-                    category: categoryEdit || undefined,
-                    icon_name: iconName || undefined,
-                    cost_estimate_usd: costEstimate ? parseFloat(costEstimate) : undefined,
-                    approval_required: approvalRequired || undefined,
-                    rate_limit_tier: (rateLimitTier || undefined) as
-                        | 'standard'
-                        | 'premium'
-                        | 'enterprise'
-                        | undefined,
-                    tags: tagsInput ? parseCsv(tagsInput) : undefined,
-                    required_mcp_servers: requiredMcpServers ? parseCsv(requiredMcpServers) : undefined,
-                    required_llm_models: requiredLlmModels ? parseCsv(requiredLlmModels) : undefined,
-                },
+                egress_allowlist: createEgress,
+                risk_classes: createRisk,
+                gateway_config: gatewayConfigEdits(),
             });
             // The parent's create handler returns the new skill id. If
             // the user buffered any Resources / Scripts / Assets, POST
@@ -1098,15 +1222,6 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     {isCreating ? 'Create Agent Skill' : skill.name}
                                 </h2>
                                 {!isCreating && <AgentSkillStatusBadge status={skill.status} />}
-                                {!isCreating && (isComposite ? (
-                                    <span className="inline-flex items-center space-x-1 px-2 py-0.5 text-xs font-medium bg-primary-100 text-primary-700 rounded-full">
-                                        <Workflow className="w-3 h-3" /><span>Composite</span>
-                                    </span>
-                                ) : (
-                                    <span className="inline-flex items-center space-x-1 px-2 py-0.5 text-xs font-medium bg-surface-raised text-secondary rounded-full">
-                                        <Sparkles className="w-3 h-3" /><span>Standalone</span>
-                                    </span>
-                                ))}
                                 {!isCreating && (
                                     <span className="px-2 py-0.5 text-xs font-mono bg-surface-raised text-secondary rounded">v{skill.version}</span>
                                 )}
@@ -1138,16 +1253,22 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                         ) : (
                             <>
                                 {isDraft && (
-                                    <>
-                                        <button onClick={onValidate}
-                                                className="px-2.5 py-1.5 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition-colors flex items-center space-x-1">
-                                            <CheckCircle className="w-3.5 h-3.5" /><span>Validate</span>
-                                        </button>
-                                        <button onClick={onPublish}
-                                                className="px-2.5 py-1.5 text-xs font-medium text-green-700 bg-green-50 hover:bg-green-100 rounded-lg transition-colors flex items-center space-x-1">
-                                            <Globe className="w-3.5 h-3.5" /><span>Publish</span>
-                                        </button>
-                                    </>
+                                    <button onClick={onValidate}
+                                            className="px-2.5 py-1.5 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition-colors flex items-center space-x-1">
+                                        <CheckCircle className="w-3.5 h-3.5" /><span>Validate</span>
+                                    </button>
+                                )}
+                                {(isDraft || isValidated) && canPublish && (
+                                    <button onClick={onPublish}
+                                            className="px-2.5 py-1.5 text-xs font-medium text-green-700 bg-green-50 hover:bg-green-100 rounded-lg transition-colors flex items-center space-x-1">
+                                        <Globe className="w-3.5 h-3.5" /><span>Publish</span>
+                                    </button>
+                                )}
+                                {isLocked && onNewVersion && (
+                                    <button onClick={() => setShowNewVersionForm(!showNewVersionForm)}
+                                            className="px-2.5 py-1.5 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition-colors flex items-center space-x-1">
+                                        <GitBranch className="w-3.5 h-3.5" /><span>New version</span>
+                                    </button>
                                 )}
                                 {isPublished && (
                                     <button onClick={() => setShowDeprecateForm(!showDeprecateForm)}
@@ -1155,7 +1276,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         <AlertTriangle className="w-3.5 h-3.5" /><span>Deprecate</span>
                                     </button>
                                 )}
-                                {!isArchived && (
+                                {!isArchived && !isRevoked && (
                                     <button onClick={onArchive}
                                             className="px-2.5 py-1.5 text-xs font-medium text-secondary bg-surface-alt hover:bg-surface-raised rounded-lg transition-colors flex items-center space-x-1">
                                         <Archive className="w-3.5 h-3.5" /><span>Archive</span>
@@ -1185,10 +1306,21 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         className="px-2.5 py-1.5 text-xs font-medium text-secondary bg-surface-alt hover:bg-surface-raised rounded-lg transition-colors flex items-center space-x-1">
                                     <Copy className="w-3.5 h-3.5" /><span>Duplicate</span>
                                 </button>
-                                <button onClick={onDelete}
-                                        className="px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-lg transition-colors flex items-center space-x-1">
-                                    <Trash2 className="w-3.5 h-3.5" /><span>Delete</span>
-                                </button>
+                                {(isPublished || isDeprecated || isArchived) && canRevoke && (
+                                    <button onClick={() => setShowRevoke(true)}
+                                            title="Withdraw this version for good: final, cannot be undone"
+                                            data-testid="skill-revoke-open"
+                                            className="px-2.5 py-1.5 text-xs font-medium text-red-800 bg-red-100 hover:bg-red-200 rounded-lg transition-colors flex items-center space-x-1">
+                                        <ShieldX className="w-3.5 h-3.5" /><span>Revoke</span>
+                                    </button>
+                                )}
+                                {/* A revoked version is kept: its record and reason are audit history. */}
+                                {!isRevoked && (
+                                    <button onClick={onDelete}
+                                            className="px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-lg transition-colors flex items-center space-x-1">
+                                        <Trash2 className="w-3.5 h-3.5" /><span>Delete</span>
+                                    </button>
+                                )}
                             </>
                         )}
 
@@ -1199,6 +1331,19 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                         </button>
                     </div>
                 </div>
+
+                {showRevoke && (
+                    <SkillRevokeDialog
+                        skillId={skill.id}
+                        name={skill.name}
+                        version={skill.version}
+                        onClose={() => setShowRevoke(false)}
+                        onRevoked={(result) => {
+                            setShowRevoke(false);
+                            onRevoked?.(result);
+                        }}
+                    />
+                )}
 
                 {/* Deprecate form (inline below header) */}
                 {showDeprecateForm && (
@@ -1229,6 +1374,32 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                     </div>
                 )}
 
+                {/* New version form (inline below header) */}
+                {showNewVersionForm && (
+                    <div className="px-6 py-3 bg-primary-50 border-b border-primary-200">
+                        <label htmlFor="skill-new-version" className="block text-xs font-medium text-primary-800 mb-1">
+                            New version of {skill.name} (a draft copy of v{skill.version}: content, files, network access and groups)
+                        </label>
+                        <div className="flex items-center space-x-2">
+                            <input
+                                id="skill-new-version"
+                                type="text"
+                                value={newVersion}
+                                onChange={(e) => setNewVersion(e.target.value)}
+                                placeholder="Leave empty for the next patch, or e.g. 1.1.0"
+                                className="flex-1 px-3 py-1.5 text-sm border border-primary-300 rounded-md focus:ring-2 focus:ring-primary-500 min-h-0 min-w-0"
+                            />
+                            <button
+                                onClick={asyncHandler(handleNewVersion, 'click')}
+                                disabled={versionBusy || (newVersion.trim() !== '' && !/^\d+\.\d+\.\d+$/.test(newVersion.trim()))}
+                                className="px-3 py-1.5 text-xs font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-md disabled:opacity-50"
+                            >
+                                {versionBusy ? 'Creating…' : 'Create draft'}
+                            </button>
+                        </div>
+                    </div>
+                )}
+
                 {/* ── Body: sidebar tabs + content ── */}
                 <div className="flex flex-1 min-h-0 min-w-0">
 
@@ -1252,6 +1423,51 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
 
                     {/* Right content area */}
                     <div className="scroll-region">
+                        {isRevoked && (
+                            <div className="mx-6 mt-4" data-testid="skill-revoked-banner">
+                                <SkillRevocationNotice info={skill} />
+                                <p className="text-xs text-secondary mt-1">
+                                    Revocation is final: the gateway refuses this version everywhere, it never changes status again and its record is kept.
+                                    A pin or the active selection that names it leaves the name unavailable until it is moved (Versions tab).
+                                </p>
+                            </div>
+                        )}
+                        {isLocked && (
+                            <div data-testid="skill-version-locked"
+                                 className="mx-6 mt-4 px-3 py-2 text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded-md dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900 flex items-start space-x-2">
+                                <Lock className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                                <div className="min-w-0">
+                                    <p>
+                                        v{skill.version} is {skill.status}: its content and files are fixed.{' '}
+                                        Create a new version to change it.{' '}
+                                        Whether it is enabled, its limits, its standard distribution and its groups can still change.
+                                    </p>
+                                    {skill.content_hash && (
+                                        <p className="mt-1 font-mono break-all" title="SHA-256 of the version's content manifest; the skill runner verifies it before it runs anything">
+                                            Content hash {skill.content_hash}
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {isValidated && (
+                            <div data-testid="skill-version-validated"
+                                 className="mx-6 mt-4 px-3 py-2 text-xs bg-primary-50 text-primary-800 border border-primary-200 rounded-md flex items-start space-x-2">
+                                <CheckCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                                <div className="min-w-0">
+                                    <p>
+                                        v{skill.version} is validated: publishing it publishes exactly this content.
+                                        Editing its content or files returns it to draft, and it must be validated again.
+                                    </p>
+                                    {skill.content_hash && (
+                                        <p className="mt-1 font-mono break-all" title="SHA-256 of the validated content manifest">
+                                            Content hash {skill.content_hash}
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+                        )}
 
                         {/* ============= AUDIT INFO TAB ============= */}
                         {activeTab === 'audit' && (
@@ -1277,10 +1493,12 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
 
                         {activeTab === 'basic-info' && (
                             <div className="p-6 space-y-4 max-w-2xl">
-                                {isPublished && (
-                                    <div className="px-3 py-2 text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded-md dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900">
-                                        Published skills are immutable. To change Basic Info, publish a new version instead.
-                                    </div>
+                                {!isCreating && skill.id && (
+                                    <FactSourceTrustToggle
+                                        kind="skill"
+                                        trusted={skill.trusted_fact_source ?? false}
+                                        onSave={(value) => gatewayClient.setAgentSkillFactTrust(skill.id, value)}
+                                    />
                                 )}
                                 <ValidatedInput
                                     label="Skill Name"
@@ -1290,12 +1508,12 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     required
                                     placeholder="query-sales-data"
                                     helpText="Lowercase letters, digits, hyphens. Must start with letter."
-                                    disabled={isPublished}
+                                    disabled={isLocked}
                                 />
                                 <ValidatedTextarea
                                     label="Description"
                                     value={description}
-                                    onChange={isPublished ? () => {} : setDescription}
+                                    onChange={isLocked ? () => {} : setDescription}
                                     error={editErrors.description}
                                     required
                                     placeholder="What does this skill do? Describe the agent capability..."
@@ -1312,14 +1530,14 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         required
                                         placeholder="1.0.0"
                                         helpText="Semantic versioning: major.minor.patch"
-                                        disabled={isPublished}
+                                        disabled={isLocked}
                                     />
                                     <div>
                                         <label className="block text-sm font-medium text-secondary mb-1">License</label>
                                         <select
                                             value={license}
                                             onChange={(e) => setLicense(e.target.value)}
-                                            disabled={isPublished}
+                                            disabled={isLocked}
                                             className="w-full px-3 py-2 border border-strong rounded-md shadow-sm focus:ring-2 focus:ring-primary-500 focus:border-primary-500 bg-input"
                                         >
                                             <option value="">Select license...</option>
@@ -1330,20 +1548,20 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     </div>
                                 </div>
                                 <ValidatedInput
-                                    label="Compatible Agents"
+                                    label="Compatibility"
                                     value={compatibility}
                                     onChange={setCompatibility}
-                                    placeholder="claude-3, gpt-4, gemini-2 (comma-separated)"
-                                    helpText="Agent identifiers this skill is designed for"
-                                    disabled={isPublished}
+                                    placeholder="Requires git, docker and internet access"
+                                    helpText="Environment requirements, one string of at most 500 characters"
+                                    disabled={isLocked}
                                 />
                                 <ValidatedInput
                                     label="Allowed Tools"
                                     value={allowedTools}
                                     onChange={setAllowedTools}
-                                    placeholder="web-search, file-read, database-query (comma-separated)"
-                                    helpText="Pre-approved tool names the skill may invoke"
-                                    disabled={isPublished}
+                                    placeholder="Bash(git:*) Read"
+                                    helpText="Pre-approved tools the skill may use, separated by spaces"
+                                    disabled={isLocked}
                                 />
                                 <div>
                                     <label htmlFor="basic-disclosure" className="block text-sm font-medium text-secondary mb-1">
@@ -1353,7 +1571,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         id="basic-disclosure"
                                         value={disclosureMode}
                                         onChange={(e) => setDisclosureMode(e.target.value as SkillDisclosureMode)}
-                                        disabled={isPublished}
+                                        disabled={isLocked}
                                         className="w-full px-3 py-2 text-sm bg-surface border border-strong rounded-md focus:ring-primary-500 focus:border-primary-500"
                                     >
                                         {SKILL_DISCLOSURE_MODES.map((m) => (
@@ -1369,15 +1587,24 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         type="checkbox"
                                         id="basic-enabled"
                                         checked={enabled}
-                                        onChange={(e) => setEnabled(e.target.checked)}
-                                        disabled={isPublished}
+                                        onChange={(e) => {
+                                            if (isLocked) {
+                                                runBackground(handleTogglePublishedEnabled(e.target.checked), 'toggle skill enabled');
+                                            } else {
+                                                setEnabled(e.target.checked);
+                                            }
+                                        }}
+                                        disabled={isLocked && (!onSave || savingEdits)}
                                         className="h-4 w-4 text-primary-600 border-strong rounded focus:ring-primary-500"
                                     />
                                     <label htmlFor="basic-enabled" className="text-sm text-secondary">
                                         Skill enabled (available for execution)
                                     </label>
+                                    {isLocked && (
+                                        <span className="text-xs text-muted">Saved at once; a disabled skill is not served.</span>
+                                    )}
                                 </div>
-                                {!isPublished && !isCreating && onSave && (
+                                {!isLocked && !isCreating && onSave && (
                                     <div className="pt-3 border-t border-default flex justify-end">
                                         <button
                                             onClick={asyncHandler(handleSaveBasicInfo, 'click')}
@@ -1394,18 +1621,13 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                         {/* ============= METADATA & TAGS TAB ============= */}
                         {activeTab === 'metadata' && (
                             <div className="p-6 space-y-4 max-w-2xl">
-                                {isPublished && (
-                                    <div className="px-3 py-2 text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded-md dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900">
-                                        Published skills are immutable. Metadata changes require a new version.
-                                    </div>
-                                )}
                                 <div className="grid grid-cols-2 gap-4">
                                     <div>
                                         <label className="block text-sm font-medium text-secondary mb-1">Category</label>
                                         <select
                                             value={categoryEdit}
                                             onChange={(e) => setCategoryEdit(e.target.value)}
-                                            disabled={isPublished}
+                                            disabled={isLocked}
                                             className="w-full px-3 py-2 border border-strong rounded-md shadow-sm focus:ring-2 focus:ring-primary-500 bg-input"
                                         >
                                             <option value="">Select category...</option>
@@ -1420,7 +1642,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         onChange={setIconName}
                                         placeholder="Sparkles"
                                         helpText="Lucide icon name for UI display"
-                                        disabled={isPublished}
+                                        disabled={isLocked}
                                     />
                                 </div>
                                 <ValidatedInput
@@ -1429,27 +1651,15 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     onChange={setTagsInput}
                                     placeholder="analytics, reporting, sales (comma-separated)"
                                     helpText="Categorization tags for catalog filtering"
-                                    disabled={isPublished}
+                                    disabled={isLocked}
                                 />
                                 <div className="grid grid-cols-2 gap-4">
-                                    <ValidatedInput
-                                        label="Cost Estimate (USD)"
-                                        value={costEstimate}
-                                        onChange={setCostEstimate}
-                                        error={editErrors.cost_estimate}
-                                        type="number"
-                                        step="0.01"
-                                        min="0"
-                                        placeholder="0.05"
-                                        helpText="Estimated cost per execution"
-                                        disabled={isPublished}
-                                    />
                                     <div>
                                         <label className="block text-sm font-medium text-secondary mb-1">Rate Limit Tier</label>
                                         <select
                                             value={rateLimitTier}
                                             onChange={(e) => setRateLimitTier(e.target.value)}
-                                            disabled={isPublished}
+                                            disabled={isLocked}
                                             className="w-full px-3 py-2 border border-strong rounded-md shadow-sm focus:ring-2 focus:ring-primary-500 bg-input"
                                         >
                                             <option value="standard">Standard</option>
@@ -1464,7 +1674,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         id="approval-required"
                                         checked={approvalRequired}
                                         onChange={(e) => setApprovalRequired(e.target.checked)}
-                                        disabled={isPublished}
+                                        disabled={isLocked}
                                         className="h-4 w-4 text-primary-600 border-strong rounded focus:ring-primary-500"
                                     />
                                     <label htmlFor="approval-required" className="text-sm text-secondary">
@@ -1479,7 +1689,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                         onChange={setRequiredMcpServers}
                                         placeholder="sc-01JABCD, sc-02XYZAB (comma-separated server config IDs)"
                                         helpText="MCP ServerConfig IDs this skill depends on"
-                                        disabled={isPublished}
+                                        disabled={isLocked}
                                     />
                                     <div className="mt-3">
                                         <ValidatedInput
@@ -1488,11 +1698,24 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                             onChange={setRequiredLlmModels}
                                             placeholder="llm-01JABCD, rg-01XYZAB (comma-separated model/routing group IDs)"
                                             helpText="LLModel or RoutingGroup IDs this skill depends on"
-                                            disabled={isPublished}
+                                            disabled={isLocked}
                                         />
                                     </div>
                                 </div>
-                                {!isPublished && !isCreating && onSave && (
+                                {skill.metadata && Object.keys(skill.metadata).length > 0 && (
+                                    <div>
+                                        <label className="block text-sm font-medium text-secondary mb-1">Author metadata</label>
+                                        <dl className="text-xs grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                                            {Object.entries(skill.metadata).map(([k, v]) => (
+                                                <React.Fragment key={k}>
+                                                    <dt className="font-mono text-muted">{k}</dt>
+                                                    <dd className="font-mono text-secondary break-all">{v}</dd>
+                                                </React.Fragment>
+                                            ))}
+                                        </dl>
+                                    </div>
+                                )}
+                                {!isLocked && !isCreating && onSave && (
                                     <div className="pt-3 border-t border-default flex justify-end">
                                         <button
                                             onClick={asyncHandler(handleSaveMetadata, 'click')}
@@ -1592,20 +1815,20 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
 
                                 {/* Metadata */}
                                 <div className="grid grid-cols-3 gap-3">
-                                    <MetricCard icon={DollarSign} label="Cost Est."
-                                                value={skill.metadata?.cost_estimate_usd != null ? `$${skill.metadata.cost_estimate_usd.toFixed(2)}` : '—'} />
+                                    <MetricCard icon={DollarSign} label="Price"
+                                                value={priceBadgeText(resolveSkillPrice(skill.pricing), PRICE_UNIT.skill)} />
                                     <MetricCard icon={ShieldCheck} label="Approval"
-                                                value={skill.metadata?.approval_required ? 'Required' : 'Auto'} />
+                                                value={skill.gateway_config?.approval_required ? 'Required' : 'Auto'} />
                                     <MetricCard icon={Layers} label="Rate Tier"
-                                                value={skill.metadata?.rate_limit_tier || 'standard'} />
+                                                value={skill.gateway_config?.rate_limit_tier || 'standard'} />
                                 </div>
 
                                 {/* Allowed Tools */}
-                                {skill.allowed_tools && skill.allowed_tools.length > 0 && (
+                                {splitAllowedTools(skill.allowed_tools).length > 0 && (
                                     <div>
                                         <label className="block text-xs font-medium text-muted mb-1">Allowed Tools</label>
                                         <div className="flex flex-wrap gap-1">
-                                            {skill.allowed_tools.map(tool => (
+                                            {splitAllowedTools(skill.allowed_tools).map(tool => (
                                                 <code key={tool} className="px-2 py-0.5 text-xs bg-surface-raised text-secondary rounded">{tool}</code>
                                             ))}
                                         </div>
@@ -1613,17 +1836,17 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                 )}
 
                                 {/* Resource Dependencies */}
-                                {(skill.metadata?.required_mcp_servers?.length || skill.metadata?.required_llm_models?.length) && (
+                                {(skill.gateway_config?.required_mcp_servers?.length || skill.gateway_config?.required_llm_models?.length) && (
                                     <div>
                                         <label className="block text-xs font-medium text-muted mb-2">Resource Dependencies</label>
                                         <div className="space-y-1">
-                                            {skill.metadata?.required_mcp_servers?.map(id => (
+                                            {skill.gateway_config?.required_mcp_servers?.map(id => (
                                                 <div key={id} className="flex items-center space-x-2 text-xs">
                                                     <span className="text-muted">MCP Server:</span>
                                                     <code className="px-1.5 py-0.5 bg-surface-raised rounded">{id}</code>
                                                 </div>
                                             ))}
-                                            {skill.metadata?.required_llm_models?.map(id => (
+                                            {skill.gateway_config?.required_llm_models?.map(id => (
                                                 <div key={id} className="flex items-center space-x-2 text-xs">
                                                     <span className="text-muted">LLM Model:</span>
                                                     <code className="px-1.5 py-0.5 bg-surface-raised rounded">{id}</code>
@@ -1649,11 +1872,14 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                     </div>
                                 )}
 
+                                {isRevoked && <SkillRevocationNotice info={skill} />}
+
                                 {/* Deprecation Notice */}
                                 {isDeprecated && skill.deprecation_reason && (
                                     <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg">
                                         <h4 className="text-xs font-medium text-amber-800 mb-1">Deprecation Notice</h4>
                                         <p className="text-xs text-amber-700">{skill.deprecation_reason}</p>
+                                        <p className="text-xs text-amber-700 mt-1">Not resolvable by name any more; a group assigned this version still runs it by id.</p>
                                         {skill.deprecated_at && (
                                             <p className="text-xs text-amber-600 mt-1">Deprecated: {new Date(skill.deprecated_at).toLocaleString()}</p>
                                         )}
@@ -2058,7 +2284,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                                             </div>
                                             <div>
                                                 <label className="block text-xs font-medium text-secondary mb-1">Encoding</label>
-                                                <select value={assetForm.encoding} onChange={(e) => setAssetForm(f => ({ ...f, encoding: e.target.value }))}
+                                                <select value={assetForm.encoding} onChange={(e) => setAssetForm(f => ({ ...f, encoding: assetEncodingOf(e.target.value) }))}
                                                         className="w-full px-3 py-1.5 text-sm border border-strong rounded-lg focus:ring-2 focus:ring-primary-500">
                                                     {ASSET_ENCODINGS.map(e => <option key={e.value} value={e.value}>{e.label}</option>)}
                                                 </select>
@@ -2206,6 +2432,32 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                         )}
 
                         {/* ============= LIMITS TAB (tenant-wide) ============= */}
+                        {activeTab === 'network' && (
+                            <div className="p-6 space-y-4 max-w-3xl">
+                                <SkillEgressEditor
+                                    key={isCreating ? 'new' : `${skill.id}:${skill.updated_at ?? ''}`}
+                                    rules={isCreating ? createEgress : skill.egress_allowlist}
+                                    readOnly={isLocked || (!isCreating && !onSave)}
+                                    saving={savingEdits}
+                                    onSave={handleSaveEgress}
+                                    saveLabel={isCreating ? 'Keep for Create Skill' : 'Save network access'}
+                                />
+                            </div>
+                        )}
+
+                        {activeTab === 'risk' && (
+                            <div className="p-6 space-y-4 max-w-3xl">
+                                <SkillRiskClassesEditor
+                                    key={isCreating ? 'new' : `${skill.id}:${skill.updated_at ?? ''}`}
+                                    value={isCreating ? createRisk : skill.risk_classes}
+                                    readOnly={isLocked || (!isCreating && !onSave)}
+                                    saving={savingEdits}
+                                    onSave={handleSaveRisk}
+                                    saveLabel={isCreating ? 'Keep for Create Skill' : 'Save risk classes'}
+                                />
+                            </div>
+                        )}
+
                         {activeTab === 'limits' && (
                             <div className="p-6 space-y-4">
                                 <p className="text-sm text-secondary">
@@ -2239,7 +2491,71 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
                             </div>
                         )}
 
+                        {/* ============= PRICE TAB ============= */}
+                        {activeTab === 'price' && (
+                            <div className="p-6 space-y-4">
+                                <SkillPriceEditor
+                                    key={skill.id || 'new'}
+                                    stored={skill.pricing ?? null}
+                                    refusal={priceRefusal}
+                                    onChange={(change) => {
+                                        setPriceChange(change);
+                                        setPriceRefusal(null);
+                                    }}
+                                />
+                                {!isCreating && (
+                                    <div className="flex justify-end">
+                                        <button
+                                            type="button"
+                                            onClick={asyncHandler(handleSavePrice, 'click')}
+                                            disabled={savingPrice || priceChange === null || !priceChange.valid}
+                                            className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 disabled:opacity-50"
+                                        >
+                                            {savingPrice ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                                            Save Price
+                                        </button>
+                                    </div>
+                                )}
+                                {isCreating && (
+                                    <p className="text-xs text-muted">The price is saved with the skill when it is created.</p>
+                                )}
+                            </div>
+                        )}
+
+                        {/* ============= CONFORMANCE TAB ============= */}
+                        {activeTab === 'conformance' && !isCreating && (
+                            <SkillConformancePanel skillId={skill.id} version={skill.version} />
+                        )}
+
+                        {/* ============= ADMISSION TAB ============= */}
+                        {activeTab === 'admission' && !isCreating && (
+                            <SkillAdmissionPanel
+                                skillId={skill.id}
+                                status={skill.status}
+                                canScan={canScan}
+                                canManage={canManageAdmission}
+                                canPublish={canPublish}
+                            />
+                        )}
+
                         {/* ============= EXECUTIONS TAB ============= */}
+                        {activeTab === 'versions' && !isCreating && (
+                            <SkillVersionsPanel
+                                name={skill.name}
+                                currentSkillId={skill.id}
+                                canPublish={canPublish}
+                                onChanged={onRefresh}
+                            />
+                        )}
+
+                        {activeTab === 'provenance' && !isCreating && (
+                            <SkillProvenancePanel skillId={skill.id} fields={skill} />
+                        )}
+
+                        {activeTab === 'distribution' && !isCreating && (
+                            <SkillDistributionPanel skillId={skill.id} canPublish={canPublish} />
+                        )}
+
                         {activeTab === 'executions' && (
                             <div className="p-6">
                                 <ReadFailureNotice failure={readFailure('executions')} onRetry={askAgain} />

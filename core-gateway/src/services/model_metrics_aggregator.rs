@@ -211,7 +211,8 @@ pub async fn flush_once(
     }
     sql.push_str(") AS u(id, total, failed, tokens) WHERE llm_model.id = u.id");
 
-    let mut q = sqlx::query(&sql);
+    // The text is built from constants only; every value is bound.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for (id, total, failed, tokens) in &dirty {
         q = q.bind(id).bind(total).bind(failed).bind(tokens);
     }

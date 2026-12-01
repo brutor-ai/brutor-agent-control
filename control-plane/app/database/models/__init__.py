@@ -17,8 +17,15 @@ from app.database.models.admin import (
     TenantAdminSession
 )
 from app.database.models.admin_stream_ticket import AdminStreamTicket
+from app.database.models.admin_mfa import AdminMfaReset, AdminRecoveryCode
+from app.database.models.dcr import DcrInitialAccessToken
+from app.database.models.service_account import ServiceAccount, ServiceAccountToken
 from app.database.models.end_user import EndUser
+from app.database.models.end_user_mfa import EndUserMfaReset
+from app.database.models.end_user_idp_link import EndUserIdpLink
+from app.database.models.end_user_recovery_code import EndUserRecoveryCode
 from app.database.models.end_user_revoked_token import EndUserRevokedToken
+from app.database.models.portal_registration import PortalEmailOutbox, PortalSignupToken
 from app.database.models.end_user_group import (
     EndUserGroup,
     end_user_group_members,
@@ -27,6 +34,7 @@ from app.database.models.end_user_group import (
 from app.database.models.resource_group import ResourceGroup, resource_group_mcp_capabilities
 from app.database.models.resource_group_membership import ResourceGroupMembership
 from app.database.models.usage_log import UsageLog
+from app.database.models.usage_log_dead_letter import UsageLogDeadLetter
 from app.database.models.guardrail_config import GuardrailConfig
 from app.database.models.argument_policy import (
     ArgumentPolicy,
@@ -40,6 +48,7 @@ from app.database.models.prompt_cache_policy import (
     resource_group_prompt_cache_policies,
 )
 from app.database.models.guardrail_break_glass import GuardrailBreakGlass
+from app.database.models.tool_metadata_review import ToolMetadataReview
 from app.database.models.observed_agent_event import ObservedAgentEvent
 from app.database.models.usage_alert import UsageAlert
 from app.database.models.system_alert import SystemAlert
@@ -69,6 +78,13 @@ from app.database.models.scim_token import ScimToken
 from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.server_config import ServerConfig
 from app.database.models.proxy_log import ProxyLog
+from app.database.models.integration_source import IntegrationSource
+from app.database.models.integration_credential import IntegrationCredential
+from app.database.models.integration_token_use import IntegrationTokenUse
+from app.database.models.external_finding import ExternalFinding
+from app.database.models.cost_rollup import CostRollupDaily, CostRollupDay, CostRollupPruned
+from app.database.models.currency_rate import CurrencyRate
+from app.database.models.exact_numeric import ExactNumeric  # noqa: F401
 from app.database.models.proxy_metric import ProxyMetricEntry
 from app.database.models.audit_chain_checkpoint import AuditChainCheckpoint
 from app.database.models.audit_export_destination import AuditExportDestination
@@ -86,6 +102,7 @@ from app.database.models.system_operation_log import (
     ACTOR_TYPE_SYSTEM_ADMIN as SYSTEM_OPERATION_LOG_ACTOR_TYPE_SYSTEM_ADMIN,
     ACTOR_TYPE_TENANT_ADMIN as SYSTEM_OPERATION_LOG_ACTOR_TYPE_TENANT_ADMIN,
 )
+from app.database.models.runtime_log_level import RuntimeLogLevel
 from app.database.models.scheduler_runtime_state import (
     SchedulerRuntimeState,
     KNOWN_SCHEDULERS,
@@ -94,6 +111,8 @@ from app.database.models.mcp_registry import MCPRegistry
 from app.database.models.mcp_catalog_entry import MCPCatalogEntry
 from app.database.models.oauth_token import OAuthToken
 from app.database.models.oauth_cimd_client import OAuthCimdClient
+from app.database.models.oauth_facade_client import OAuthFacadeClient
+from app.database.models.mcp_service_token import MCPServiceToken
 from app.database.models.docker_deploy import DockerImage, DockerDeployment
 from app.database.models.kubernetes_deploy import KubernetesDeployment, KubernetesCluster
 from app.database.models.ecs_deploy import EcsDeployment
@@ -115,7 +134,9 @@ from app.database.models.llm_provider_catalog import (
 )
 from app.database.models.usage_import import (
     UsageImportCheckpoint,
+    UsageImportConnector,
     UsageImportRunLog,
+    UsageImportSupersession,
 )
 from app.database.models.llm_routing_group import LLMRoutingGroup, LLMRoutingGroupTier
 from app.database.models.llm_runner_machine import LLMRunnerMachine
@@ -128,6 +149,19 @@ from app.database.models.agent_skill_script import AgentSkillScript
 from app.database.models.agent_skill_asset import AgentSkillAsset
 from app.database.models.agent_skill_execution import AgentSkillExecution
 from app.database.models.agent_skill_dependency import AgentSkillDependency
+from app.database.models.agent_skill_admission import (
+    AgentSkillAdmissionException,
+    AgentSkillAdmissionPolicy,
+    AgentSkillScanEvidence,
+    AgentSkillScanRequest,
+)
+from app.database.models.agent_skill_distribution import AgentSkillDistributionClearance
+from app.database.models.agent_skill_inventory import (
+    AgentSkillDependencyInventory,
+    AgentSkillInventoryDependency,
+)
+from app.database.models.agent_skill_activation import AgentSkillActivation
+from app.database.models.agent_skill_active_version import AgentSkillActiveVersion
 from app.database.models.batch_job import BatchJob
 from app.database.models.batch_request import BatchRequest
 from app.database.models.policy_bundle import PolicyBundle, PolicyBundleEvent, PolicyTemplate
@@ -152,10 +186,13 @@ from app.database.models.kb_connector import (
     CRED_KIND_API_KEY,
     CRED_KIND_OAUTH,
     CRED_KIND_SERVICE_ACCOUNT,
+    KbAclResyncRequest,
+    KbSourceMembership,
     KbConnector,
     KbConnectorCredential,
     KbConnectorCheckpoint,
     KbConnectorRunLog,
+    KbOAuthState,
     RUN_STATUS_FAILURE,
     RUN_STATUS_RUNNING,
     RUN_STATUS_SUCCESS,
@@ -173,6 +210,8 @@ from app.database.models.kb_connector_identity import (
     MAPPING_SOURCE_SCIM,
     MAPPING_SOURCE_SELF_LINK,
 )
+from app.database.models.kb_embedding_space import KbEmbeddingSpace, KbReembedItem
+from app.database.models.kb_change_event import KbChangeEvent
 from app.database.models.media_file import MediaFile
 from app.database.models.video_generation_job import VideoGenerationJob
 from app.database.models.notification import Notification
@@ -189,11 +228,10 @@ from app.database.models.agent_card import (
 )
 from app.database.models.agent_card_capability import (
     AgentCardCapability,
-    HANDLER_TYPE_NOOP,
     HANDLER_TYPE_SKILL,
     VALID_HANDLER_TYPES,
 )
-from app.database.models.tenant_a2a_key import TenantA2AKey, KEY_ALGORITHM_ED25519
+from app.database.models.a2a_card_signing_key import A2ACardSigningKey, TenantA2ASettings
 from app.database.models.a2a_task import A2aTask, A2aPushNotificationConfig
 from app.database.models.ai_asset import (
     AiAsset,
@@ -244,6 +282,7 @@ from app.database.models.ai_system_health import (
 )
 # Shadow replay + the closed loop
 from app.database.models.ai_system_replay import (
+    AISystemChangePreview,
     AISystemReplayCase,
     AISystemReplayRun,
     AISystemReplaySuite,
@@ -316,6 +355,13 @@ from app.database.models.ai_system_run import (
     MAX_REOPENS_BEFORE_FRAGMENTED,
     DEFAULT_RUN_IDLE_TIMEOUT_SECONDS,
 )
+# Run policies, fact extractors and the run history they read
+from app.database.models.run_policy import RunPolicy
+from app.database.models.run_fact_extractor import RunFactExtractor
+from app.database.models.run_event_fact import RunEventFact
+from app.database.models.run_policy_decision import RunPolicyDecision
+from app.database.models.run_policy_named_action import RunPolicyNamedAction
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
 # Portal thumbs, the run ledger's only true-outcome signal
 from app.database.models.ai_system_run_feedback import AISystemRunFeedback
 # Composite AI Systems: declared dependency edges
@@ -341,9 +387,27 @@ from app.database.models.run_intervention import (
     STATUS_EFFECTIVE,
     STATUS_CLOSED,
 )  # noqa: F401 — the vocabulary travels with the model; see __all__ below
+# Runtime hooks: Enterprise-only tables, declared with the one schema.
+from app.database.models.ai_system_runtime_hooks import (
+    AISystemRuntimeHooks,
+    RUNTIME_HOOK_MODES,
+)  # noqa: F401
+from app.database.models.hook_decision import HookDecision, RUNTIME_HOOK_POINTS  # noqa: F401
+from app.database.models.hook_run_coverage import HookRunCoverage, COVERAGE_GAP_KINDS  # noqa: F401
+from app.database.models.acs_policy_attachment import AcsPolicyAttachment  # noqa: F401
 from app.database.models.agent_identity_approval_history import (
     AgentIdentityApprovalHistory,
 )
+from app.database.models.ai_system_gate_exception import AISystemGateException
+from app.database.models.credential_sighting import (
+    CredentialClientSighting,
+    CredentialNetworkSighting,
+    IdentityDetectionCursor,
+    SightingGap,
+)
+from app.database.models.brutor_token_key import BrutorTokenKey
+from app.database.models.issuer_signing_key import IssuerSigningKey
+from app.database.models.keyring import KeyringReencryptionStatus, KeyringVersion
 from app.database.models.agent_identity import (
     AgentIdentity,
     AgentGrant,
@@ -353,7 +417,13 @@ from app.database.models.agent_identity import (
     ENFORCEMENT_MODES,
     GRANT_ACTION_TYPES,
     GRANT_EFFECTS,
+    CREDENTIAL_BINDINGS,
 )
+# Proof of possession: the trust bundle sources of a SPIFFE identity provider
+# and their last good bundles, and denied agent certificates.
+from app.database.models.idp_trust_bundle_source import IdPTrustBundleSource, SOURCE_KINDS
+from app.database.models.idp_trust_bundle_snapshot import IdPTrustBundleSnapshot
+from app.database.models.agent_certificate_denial import AgentCertificateDenial
 # Observed releases of an agent identity's software.
 from app.database.models.agent_implementation_release import AgentImplementationRelease
 from app.database.models.semantic_policy import (
@@ -431,6 +501,13 @@ from app.database.models.compliance_documentation_export import (
 
 __all__ = [
     "AdminStreamTicket",
+    "AdminMfaReset",
+    "AdminRecoveryCode",
+    "EndUserMfaReset",
+    "EndUserRecoveryCode",
+    "DcrInitialAccessToken",
+    "ServiceAccount",
+    "ServiceAccountToken",
     # Compliance evidence programme
     "ActionRecord",
     "RECORD_KINDS",
@@ -475,6 +552,14 @@ __all__ = [
     "NOTICE_SURFACES",
     "ComplianceDocumentationExport",
     "RunIntervention",
+    "AISystemRuntimeHooks",
+    "RUNTIME_HOOK_MODES",
+    "HookDecision",
+    "HookRunCoverage",
+    "ExactNumeric",
+    "AcsPolicyAttachment",
+    "RUNTIME_HOOK_POINTS",
+    "COVERAGE_GAP_KINDS",
     "AISystemDependency",
     "AISystemBaselineEpoch",
     "AISystemIncidentWindow",
@@ -531,6 +616,7 @@ __all__ = [
 
     # End Users
     'EndUser',
+    'EndUserIdpLink',
     'EndUserGroup',
     'end_user_group_members',
     'resource_group_end_user_groups',
@@ -540,7 +626,9 @@ __all__ = [
     'resource_group_mcp_capabilities',
     'ResourceGroupMembership',
     'UsageLog',
+    'UsageLogDeadLetter',
     'GuardrailBreakGlass',
+    'ToolMetadataReview',
     'ObservedAgentEvent',
     'UsageAlert',
     'SystemAlert',
@@ -554,6 +642,15 @@ __all__ = [
     'AgentSkillAsset',
     'AgentSkillExecution',
     'AgentSkillDependency',
+    'AgentSkillScanEvidence',
+    'AgentSkillScanRequest',
+    'AgentSkillDependencyInventory',
+    'AgentSkillInventoryDependency',
+    'AgentSkillAdmissionPolicy',
+    'AgentSkillAdmissionException',
+    'AgentSkillActivation',
+    'AgentSkillDistributionClearance',
+    'AgentSkillActiveVersion',
 
     # LLM Server and Router
     'LLModel',
@@ -564,7 +661,9 @@ __all__ = [
     'slug_model_name',
     'LlmProvider',
     'UsageImportCheckpoint',
+    'UsageImportConnector',
     'UsageImportRunLog',
+    'UsageImportSupersession',
     'LlmProviderCatalog',
     'PROVIDER_CATALOG_SOURCES',
     'PROVIDER_CATALOG_SOURCE_BUILTIN',
@@ -586,6 +685,8 @@ __all__ = [
     'ServerConfig',
     'OAuthToken',
     'OAuthCimdClient',
+    'OAuthFacadeClient',
+    'MCPServiceToken',
 
     # Deployment
     'DockerImage',
@@ -604,6 +705,14 @@ __all__ = [
 
     # Proxy Logging/Metrics
     'ProxyLog',
+    'CostRollupDaily',
+    'CostRollupDay',
+    'IntegrationSource',
+    'IntegrationCredential',
+    'IntegrationTokenUse',
+    'ExternalFinding',
+    'CostRollupPruned',
+    'CurrencyRate',
     'ProxyMetricEntry',
 
     'HealthCheckConfig',
@@ -626,6 +735,12 @@ __all__ = [
     'KbConnectorCredential',
     'KbConnectorCheckpoint',
     'KbConnectorRunLog',
+    'KbAclResyncRequest',
+    'KbSourceMembership',
+    'KbOAuthState',
+    'KbEmbeddingSpace',
+    'KbReembedItem',
+    'KbChangeEvent',
     'resource_group_kb_connectors',
     'ALLOWED_CONNECTOR_TYPES',
     'ALLOWED_CRED_KINDS',
@@ -695,23 +810,23 @@ __all__ = [
     'SYSTEM_OPERATION_LOG_VALID_ACTOR_TYPES',
     'SYSTEM_OPERATION_LOG_ACTOR_TYPE_SYSTEM_ADMIN',
     'SYSTEM_OPERATION_LOG_ACTOR_TYPE_TENANT_ADMIN',
+    'RuntimeLogLevel',
     'SchedulerRuntimeState',
     'KNOWN_SCHEDULERS',
 
     # A2A (Agent-to-Agent)
     'AgentCard',
     'AgentCardCapability',
-    'TenantA2AKey',
+    'A2ACardSigningKey',
+    'TenantA2ASettings',
     'TRUST_TIER_UNSIGNED',
     'TRUST_TIER_TENANT_SIGNED',
     'TRUST_TIER_PARTNER_SIGNED',
     'TRUST_TIER_REVOKED',
     'VALID_TRUST_TIERS',
-    'KEY_ALGORITHM_ED25519',
 
     # A2A handler binding
     'HANDLER_TYPE_SKILL',
-    'HANDLER_TYPE_NOOP',
     'VALID_HANDLER_TYPES',
 
     # A2A v1.0 — stateful task surface
@@ -749,12 +864,26 @@ __all__ = [
     'AgentIdentity',
     'AgentIdentityApprovalHistory',
     'AgentGrant',
+    'AISystemGateException',
+    'CredentialNetworkSighting',
+    'CredentialClientSighting',
+    'IdentityDetectionCursor',
+    'SightingGap',
+    'BrutorTokenKey',
+    'IssuerSigningKey',
+    'KeyringReencryptionStatus',
+    'KeyringVersion',
     'ResourceGroupAgentMember',
     'AGENT_SOURCES',
     'AGENT_STATUSES',
     'ENFORCEMENT_MODES',
     'GRANT_ACTION_TYPES',
     'GRANT_EFFECTS',
+    'CREDENTIAL_BINDINGS',
+    'IdPTrustBundleSource',
+    'SOURCE_KINDS',
+    'IdPTrustBundleSnapshot',
+    'AgentCertificateDenial',
 
     # Shared AI Resource fields
     'ResourceAuthorshipMixin',
@@ -773,6 +902,7 @@ __all__ = [
     'NON_GREEN_STATES',
     'REPORT_TRIGGERS',
     'score_health',
+    'AISystemChangePreview',
     'AISystemReplayCase',
     'AISystemReplayRun',
     'AISystemReplaySuite',
@@ -815,6 +945,13 @@ __all__ = [
     # AI System Run ledger
     'AISystemRun',
     'AISystemRunFeedback',
+    # Run policies and the run history
+    'RunPolicy',
+    'RunFactExtractor',
+    'RunEventFact',
+    'RunPolicyDecision',
+    'RunPolicyNamedAction',
+    'MCPServerToolFactTrust',
     'SessionBudgetReset',
     'TERMINAL_STATES',
     'FINALIZED_BY',
@@ -842,4 +979,6 @@ __all__ = [
     'NotificationDelivery',
     'NotificationSubscription',
     "EndUserRevokedToken",
+    "PortalEmailOutbox",
+    "PortalSignupToken",
 ]

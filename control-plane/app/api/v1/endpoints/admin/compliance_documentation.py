@@ -22,7 +22,8 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import (
@@ -46,7 +47,7 @@ from app.database.models.resource_mixins import actor_name
 from app.services.compliance import documentation as svc
 
 
-class DocumentationExportSummary(BaseModel):
+class DocumentationExportSummary(BrutorModel):
     id: str
     tenant_id: str
     ai_system_id: str
@@ -66,9 +67,18 @@ class DocumentationExportOut(DocumentationExportSummary):
     seal: SealStatus
 
 
-class DocumentationExportList(BaseModel):
+class DocumentationExportList(BrutorModel):
+    """One page of an AI System's documentation exports, newest first."""
+
     items: List[DocumentationExportSummary]
-    total: int
+    total: int = Field(..., description="Every export matching, not only this page's")
+    limit: int
+    offset: int
+
+
+#: The export list's page: its default and largest size.
+EXPORT_PAGE_DEFAULT = 100
+EXPORT_PAGE_MAX = 500
 
 
 def create_compliance_documentation_router(logger: BrutorLogger) -> APIRouter:
@@ -134,6 +144,8 @@ def create_compliance_documentation_router(logger: BrutorLogger) -> APIRouter:
     def list_documentation_exports(
         ai_system_id: str,
         framework: Optional[str] = Query(None),
+        limit: int = Query(EXPORT_PAGE_DEFAULT, ge=1, le=EXPORT_PAGE_MAX, description="Exports per page"),
+        offset: int = Query(0, ge=0, description="Exports to skip"),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -148,9 +160,17 @@ def create_compliance_documentation_router(logger: BrutorLogger) -> APIRouter:
         )
         if framework:
             q = q.filter(ComplianceDocumentationExport.framework_id == framework)
-        rows = q.order_by(ComplianceDocumentationExport.created_at.desc()).limit(100).all()
+        rows = (
+            q.order_by(ComplianceDocumentationExport.created_at.desc(), ComplianceDocumentationExport.id.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
         return DocumentationExportList(
-            items=[DocumentationExportSummary(**r.summary_dict()) for r in rows], total=len(rows)
+            items=[DocumentationExportSummary(**r.summary_dict()) for r in rows],
+            total=q.count(),
+            limit=limit,
+            offset=offset,
         )
 
     return router

@@ -40,6 +40,8 @@ const STORED = {
     allowed_issuers: null,
     max_token_lifetime_s: 900,
     max_key_ttl_days: 90,
+    network_findings_include_workload: true,
+    key_refused_network_classes: ['other'],
     max_user_key_ttl_days: 30,
 };
 
@@ -82,6 +84,8 @@ describe('TenantIdentityDefaultPanel', () => {
             allowed_issuers: null,
             max_token_lifetime_s: 3600,
             max_key_ttl_days: null,
+            network_findings_include_workload: false,
+            key_refused_network_classes: [],
             max_user_key_ttl_days: 60,
         };
         await waitFor(() => expect(mockUpdate).toHaveBeenCalledWith(sent));
@@ -130,5 +134,13 @@ describe('TenantIdentityDefaultPanel', () => {
         render(<TenantIdentityDefaultPanel tenant={{ id: 't1', identity_policy_default: { mode: 'enforce' } }} />);
         expect(screen.getByTestId('tenant-identity-error')).toHaveTextContent(/could not be read/);
         expect(screen.queryByRole('button', { name: /save/i })).not.toBeInTheDocument();
+    });
+});
+
+describe('TenantIdentityDefaultPanel: network-bound keys in production', () => {
+    it('shows the setting beside the default, off when the tenant holds none', () => {
+        render(<TenantIdentityDefaultPanel tenant={{ id: 't1', identity_policy_default: null }} />);
+        expect(screen.getByTestId('network-bound-keys')).toBeInTheDocument();
+        expect(screen.getByTestId('network-bound-state')).toHaveTextContent(/^Off/);
     });
 });

@@ -589,6 +589,21 @@ describe('AssurancePanel', () => {
         await waitFor(() => expect(mockHistory).toHaveBeenCalledTimes(2));
     });
 
+    it('reaches the snapshots past the first page', async () => {
+        const all = Array.from({ length: 55 }, (_, i) => ({
+            id: `asr-${i}`, ai_system_id: 'sys-1', period_hours: 720, trigger: 'scheduled', created_at: '2026-07-29T09:00:00Z',
+        }));
+        mockHistory.mockImplementation((_id: string, q: { limit: number; offset: number }) =>
+            Promise.resolve({ reports: all.slice(q.offset, q.offset + q.limit), total: 55, limit: q.limit, offset: q.offset }),
+        );
+        render(<AssurancePanel aiSystemId="sys-1" initialSubTab="snapshots" />);
+        expect(await screen.findByTestId('snapshot-asr-0')).toBeInTheDocument();
+        expect(screen.queryByTestId('snapshot-asr-54')).toBeNull();
+        fireEvent.click(screen.getByTestId('assurance-snapshots-next'));
+        expect(await screen.findByTestId('snapshot-asr-54')).toBeInTheDocument();
+        expect(mockHistory).toHaveBeenLastCalledWith('sys-1', { limit: 50, offset: 50 });
+    });
+
     it('lists captured snapshots with their contract version', async () => {
         mockHistory.mockResolvedValue({
             total: 1,
@@ -763,7 +778,7 @@ describe('AssurancePanel — envelope terms that are enforced and not graded', (
                         { term: 'max_cost_per_run_usd', label: 'Cost ceiling for one run', status: 'met' },
                         {
                             term: 'max_new_runs_per_window',
-                            label: 'New runs per credential in a window',
+                            label: 'New runs per principal in a window',
                             status: 'not_graded',
                             detail: 'enforced at the gateway on every call; no worst case is recorded to grade it against',
                         },

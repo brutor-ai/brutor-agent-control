@@ -15,7 +15,7 @@
  *   node ui_assert_proxy_log.mjs
  *
  * Env:
- *   BRUTOR_VIDEOGEN   path to brutor-video-gen (default: repo sibling)
+ *   BRUTOR_VIDEOGEN   path to brutor-video-gen (default: beside the repository)
  *   BRUTOR_HEADFUL=1  run headed (debugging)
  * Output (stdout, last line): {"ok":true,"correlation_ids":[...],"text":"..."}
  * Any failure -> non-zero exit + {"ok":false,"error":"..."} on stdout.
@@ -25,7 +25,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 
 const VIDEOGEN = process.env.BRUTOR_VIDEOGEN
-  || path.resolve(new URL('.', import.meta.url).pathname, '../../../../brutor-video-gen');
+  || path.resolve(new URL('.', import.meta.url).pathname, '../../../../../brutor-video-gen');
 
 async function main() {
   if (!existsSync(VIDEOGEN)) throw new Error(`brutor-video-gen not found at ${VIDEOGEN} (set BRUTOR_VIDEOGEN)`);

@@ -6,14 +6,17 @@ OAuth Token Model
 Stores encrypted OAuth access and refresh tokens
 """
 
+import uuid
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 
-from sqlalchemy import Column, String, Text, DateTime, Integer, Index, UniqueConstraint, Boolean, ForeignKey
+from sqlalchemy import Column, String, Text, DateTime, Integer, Index, UniqueConstraint, Boolean, ForeignKey, text, event, DDL
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
 from sqlalchemy.orm import validates
 
 from app.database import Base
+from app.services.keyring.context import Row
 
 
 class OAuthToken(Base):
@@ -81,8 +84,8 @@ class OAuthToken(Base):
     # Encrypted access_token used to authenticate requests with the MCP Server
     encrypted_access_token = Column(
         Text,
-        nullable=False,
-        comment="Encrypted OAuth access token"
+        nullable=True,
+        comment="Encrypted OAuth access token; NULL once the token is revoked"
     )
 
     encrypted_refresh_token = Column(
@@ -123,6 +126,19 @@ class OAuthToken(Base):
 
     revoked = Column(Boolean, default=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    credential_generation = Column(
+        UUID(as_uuid=True),
+        # The server makes it for the core's inserts; the ORM's own inserts
+        # make it here, which works on every database the tests use.
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+        comment=(
+            "A random value every MCP access and refresh token the OAuth facade issues for "
+            "this credential carries; replaced on every revocation "
+            "(trg_oauth_tokens_credential_generation), which refuses every earlier token."
+        ),
+    )
 
     # Tracking
     created_at = Column(
@@ -166,6 +182,11 @@ class OAuthToken(Base):
         nullable=False,
         comment="Last update timestamp"
     )
+
+    def secret_row(self, column: str) -> Row:
+        """The row a secret of this credential (`column`) is sealed for: the
+        core writes them sealed for it."""
+        return Row("oauth_tokens", column, str(self.id), self.tenant_id)
 
     # Constraints and Indexes
     __table_args__ = (
@@ -369,3 +390,33 @@ class OAuthToken(Base):
             True if valid, False otherwise
         """
         return len(self.validate()) == 0
+
+
+# A revocation replaces `credential_generation`. The database does it (the core
+# revokes tokens too), by the function and trigger revision
+# `fxb_mcp_jwt_credential_gen` makes; `create_all` makes the same.
+CREDENTIAL_GENERATION_FUNCTION = """
+CREATE FUNCTION oauth_tokens_new_credential_generation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.revoked IS TRUE AND OLD.revoked IS NOT TRUE THEN
+        NEW.credential_generation := gen_random_uuid();
+    END IF;
+    RETURN NEW;
+END
+$$
+"""
+
+CREDENTIAL_GENERATION_TRIGGER = """
+CREATE TRIGGER trg_oauth_tokens_credential_generation
+BEFORE UPDATE OF revoked ON oauth_tokens
+FOR EACH ROW EXECUTE FUNCTION oauth_tokens_new_credential_generation()
+"""
+
+
+@event.listens_for(OAuthToken.__table__, "after_create")
+def _install_credential_generation_trigger(target, connection, **_):
+    if connection.dialect.name != "postgresql":
+        return
+    connection.execute(DDL(CREDENTIAL_GENERATION_FUNCTION))
+    connection.execute(DDL(CREDENTIAL_GENERATION_TRIGGER))

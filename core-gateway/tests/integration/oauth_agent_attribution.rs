@@ -43,7 +43,7 @@ async fn record_agent_use_stamps_actor_on_token(pool: PgPool) {
         )
         .await;
 
-    let row: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+    let row: (Option<String>, Option<brutor_time::UtcDateTime>) = sqlx::query_as(
         "SELECT last_actor_agent_id, last_used_by_agent_at FROM oauth_tokens \
          WHERE tenant_id = 'tenant-oa' AND idp_user_id = 'user-sub-1' AND mcp_server_id = 'mcp-srv-1'",
     )

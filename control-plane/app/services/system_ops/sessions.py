@@ -62,11 +62,15 @@ The helpers run synchronously off a SQLAlchemy Session because every
 caller (FastAPI's threadpool path used by the system_ops router)
 already holds one — there's no async DB driver in the path and
 adding `async` would complicate the call sites without measurable
-speedup for the small result sets these queries return (capped at 50).
+speedup for the small pages these queries return (at most 500 rows).
+
+Every list is a page: `limit` rows from `offset`, with the count of every
+matching row, ordered on a unique last column so consecutive pages neither
+repeat nor skip a row.
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from sqlalchemy import desc, func, or_
 from sqlalchemy.orm import Session
@@ -95,10 +99,9 @@ SessionKind = Literal["admin", "portal", "api_key"]
 
 VALID_KINDS = (KIND_ADMIN, KIND_PORTAL, KIND_API_KEY)
 
-# Default page size — small because the table is operator-facing and
-# the alternative (one giant list) hides the high-cardinality reality
-# behind a misleading "matches" count. The endpoint accepts an
-# override per-request but caps at 500 to keep the response cheap.
+# Default page size: the table is operator-facing, and the rest of the
+# list is one page turn away (`offset`, against the `total`). The endpoint
+# accepts up to 500 per page.
 DEFAULT_LIMIT = 50
 
 # Portal sessions are derived from rolling proxy_log activity. 24h is
@@ -199,8 +202,9 @@ def list_admin_sessions(
     tenant_id: str,
     *,
     limit: int = DEFAULT_LIMIT,
-) -> List[Dict[str, Any]]:
-    """Active tenant-admin sessions for one tenant.
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Active tenant-admin sessions for one tenant: one page and the total.
 
     The query intentionally excludes `SystemAdminSession` rows. System
     admin sessions live in their own table and are NOT tenant-scoped;
@@ -216,14 +220,15 @@ def list_admin_sessions(
     act right now".
     """
     cutoff = datetime.now(timezone.utc)
+    q = db.query(TenantAdminSession).filter(
+        TenantAdminSession.tenant_id == tenant_id,
+        TenantAdminSession.is_active.is_(True),
+        TenantAdminSession.expires_at > cutoff,
+    )
+    total = q.count()
     rows = (
-        db.query(TenantAdminSession)
-        .filter(
-            TenantAdminSession.tenant_id == tenant_id,
-            TenantAdminSession.is_active.is_(True),
-            TenantAdminSession.expires_at > cutoff,
-        )
-        .order_by(desc(TenantAdminSession.last_activity))
+        q.order_by(desc(TenantAdminSession.last_activity), TenantAdminSession.id)
+        .offset(offset)
         .limit(limit)
         .all()
     )
@@ -248,7 +253,7 @@ def list_admin_sessions(
             extra={"risk_score": float(row.risk_score or 0.0)},
         )
         for row in rows
-    ]
+    ], total
 
 
 # ---------------------------------------------------------------------------
@@ -261,8 +266,10 @@ def list_portal_sessions(
     tenant_id: str,
     *,
     limit: int = DEFAULT_LIMIT,
-) -> List[Dict[str, Any]]:
-    """Live portal sessions in the last 24h, ordered most-recent-first.
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Live portal sessions in the last 24h, ordered most-recent-first:
+    one page and the total.
 
     There is no portal session table; the runtime stamps a per-session
     id (`end_user_session_id`) on every request. This rollup aggregates
@@ -290,7 +297,7 @@ def list_portal_sessions(
         ProxyLog.gateway_user_username,
     )
 
-    rows = (
+    grouped = (
         db.query(
             ProxyLog.end_user_session_id.label("session_id"),
             user_id_col.label("user_id"),
@@ -306,9 +313,19 @@ def list_portal_sessions(
             # API Keys tab. NULL `api_key_id` is the canonical "this
             # was a JWT request" marker (see `a073_proxy_logs_api_key_attr`).
             ProxyLog.api_key_id.is_(None),
+            # A row without a session id is no session. Filtered in SQL, so
+            # the page and the total count the same rows.
+            ProxyLog.end_user_session_id.isnot(None),
+            ProxyLog.end_user_session_id != "",
         )
         .group_by(ProxyLog.end_user_session_id, user_id_col)
-        .order_by(desc(func.max(ProxyLog.timestamp)))
+    )
+    total = grouped.order_by(None).count()
+    rows = (
+        grouped.order_by(
+            desc(func.max(ProxyLog.timestamp)), ProxyLog.end_user_session_id, user_id_col
+        )
+        .offset(offset)
         .limit(limit)
         .all()
     )
@@ -332,8 +349,7 @@ def list_portal_sessions(
             tenant_id=tenant_id,
         )
         for row in rows
-        if row.session_id  # Defensive: end_user_session_id is NOT NULL but skip empty strings.
-    ]
+    ], total
 
 
 # ---------------------------------------------------------------------------
@@ -346,8 +362,10 @@ def list_api_keys(
     tenant_id: str,
     *,
     limit: int = DEFAULT_LIMIT,
-) -> List[Dict[str, Any]]:
-    """API keys that are usable RIGHT NOW for the given tenant.
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """API keys that are usable RIGHT NOW for the given tenant: one page
+    and the total.
 
     "Usable" means `enabled=True`, `revoked=False`, and either
     no `expires_at` or `expires_at` is in the future. The Sessions
@@ -360,15 +378,16 @@ def list_api_keys(
     is causing this load right now".
     """
     now = datetime.now(timezone.utc)
+    q = db.query(APIKey).filter(
+        APIKey.tenant_id == tenant_id,
+        APIKey.enabled.is_(True),
+        APIKey.revoked.is_(False),
+        or_(APIKey.expires_at.is_(None), APIKey.expires_at > now),
+    )
+    total = q.count()
     rows = (
-        db.query(APIKey)
-        .filter(
-            APIKey.tenant_id == tenant_id,
-            APIKey.enabled.is_(True),
-            APIKey.revoked.is_(False),
-            or_(APIKey.expires_at.is_(None), APIKey.expires_at > now),
-        )
-        .order_by(desc(APIKey.last_used_at), desc(APIKey.created_at))
+        q.order_by(desc(APIKey.last_used_at), desc(APIKey.created_at), APIKey.id)
+        .offset(offset)
         .limit(limit)
         .all()
     )
@@ -396,7 +415,7 @@ def list_api_keys(
             },
         )
         for row in rows
-    ]
+    ], total
 
 
 # ---------------------------------------------------------------------------

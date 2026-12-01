@@ -21,7 +21,7 @@ export const CONTAINER_INSTALL_REFUSED = {
     status: 400,
     body: {
         detail: {
-            error: 'enterprise_edition_feature',
+            code: 'enterprise_edition_feature',
             feature: 'deployment',
             message:
                 'Containerised install is part of the Brutor Enterprise Edition. This installation runs ' +
@@ -37,7 +37,7 @@ export function identityProtocolUnavailable(name: string, protocol: string, acti
         status: 409,
         body: {
             detail: {
-                error: 'identity_protocol_unavailable',
+                code: 'identity_protocol_unavailable',
                 protocol,
                 message:
                     `Identity Provider '${name}' uses the identity protocol '${protocol}', ` +

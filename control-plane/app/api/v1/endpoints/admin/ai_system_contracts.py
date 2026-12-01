@@ -39,10 +39,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from pydantic import Field, ConfigDict, StrictBool
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
+from app.constants.outcomes import BASIS_FIELDS, MAX_VALIDITY_SECONDS
+from app.core.refusal import Refusal
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
@@ -57,14 +60,19 @@ from app.database.models.ai_system_lifecycle_event import (
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
+from app.core.sync_bridge import block_on
+from app.services import admin_audit
+from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services import ai_system_contract_service as contracts
 from app.services import ai_system_envelope as envelope_service
 from app.services import ai_system_outcome_catalogue as outcome_catalogue
 from app.services import ai_system_lifecycle_gate as gate
+from app.services import credential_forms
 from app.services.ai_system_closure import resolve_closure
+from app.services.compliance.profile import system_frameworks
 
 
-class ContractResponse(BaseModel):
+class ContractResponse(BrutorModel):
     id: str
     ai_system_id: str
     version: int
@@ -75,7 +83,6 @@ class ContractResponse(BaseModel):
     diff_summary: Optional[Dict[str, Any]] = None
     lifecycle_stage_at_promotion: Optional[str] = None
     dry_run_summary: Optional[Dict[str, Any]] = None
-    replay_run_id: Optional[str] = None
     created_by: Optional[str] = None
     created_at: Optional[str] = None
     approved_by: Optional[str] = None
@@ -89,7 +96,7 @@ class ContractResponse(BaseModel):
     resolved_closure: Optional[Dict[str, Any]] = None
 
 
-class ContractListResponse(BaseModel):
+class ContractListResponse(BrutorModel):
     contracts: List[ContractResponse]
     total: int
     active_version: Optional[int] = None
@@ -103,7 +110,7 @@ class ContractListResponse(BaseModel):
     )
 
 
-class MintResponse(BaseModel):
+class MintResponse(BrutorModel):
     contract: ContractResponse
     created: bool = Field(
         ...,
@@ -115,7 +122,7 @@ class MintResponse(BaseModel):
     )
 
 
-class OffendingCredential(BaseModel):
+class OffendingCredential(BrutorModel):
     credential_ref: Optional[str] = None
     credential_kind: str
     credential_assurance: Optional[str] = None
@@ -123,7 +130,81 @@ class OffendingCredential(BaseModel):
     last_seen: Optional[str] = None
 
 
-class RequirementResponse(BaseModel):
+class CredentialFormView(BrutorModel):
+    form: str
+    level: Literal["key", "bound_key", "workload", "workload_pop"]
+    credential_kind: str
+    label: str
+
+
+class AgentUnableView(BrutorModel):
+    agent_id: str
+    name: str
+    idp_server_id: Optional[str] = None
+    group_id: str
+    reason: Literal["issuer_not_allowed", "form_not_offered", "no_credential", "below_level"]
+    #: The level the group the agent acts in requires.
+    required: Literal["key", "bound_key", "workload", "workload_pop"]
+    required_differs: bool
+    #: The highest level the agent can present through a form offered.
+    reaches: Optional[Literal["key", "bound_key", "workload", "workload_pop"]] = None
+    forms: List[str]
+    forms_not_offered: List[str]
+    #: Every registered form, with whether the agent can present it and, when
+    #: not, the registry's reason codes (`app.services.credential_forms`):
+    #: the same verdicts as the AI System's credential forms route.
+    form_verdicts: List["FormVerdictView"]
+
+
+#: Why an agent cannot present a form: the registry's one list of codes.
+AgentFormReason = Literal[credential_forms.AGENT_REASONS]  # type: ignore[valid-type]
+
+
+class FormVerdictView(BrutorModel):
+    form: str
+    presentable: bool
+    reasons: List[AgentFormReason]
+
+
+AgentUnableView.model_rebuild()
+
+
+class PresentabilityView(BrutorModel):
+    required: Literal["key", "bound_key", "workload", "workload_pop"]
+    stage: str
+    lowered_by: List[Literal["gate_exception", "tenant_setting"]]
+    installation_offers_level: bool
+    offered_forms: List[CredentialFormView]
+    forms_at_level: List[str]
+    agents_total: int
+    agents_unable: List[AgentUnableView]
+    agents_unable_total: int
+    docs_url: str
+
+
+class IdentityFloorEvidence(BrutorModel):
+    lowered_by: List[Literal["gate_exception", "tenant_setting"]]
+    tenant_setting: Optional[Dict[str, Any]] = None
+    gate_exception: Optional[Dict[str, Any]] = None
+
+
+class OffendingAction(BrutorModel):
+    action: str = Field(..., description="The protected action (its data-scope name).")
+    calls: int
+    last_seen: Optional[str] = None
+    continuity: Literal["asserted", "minted"] = Field(
+        ..., description="The weaker proof it ran with: a run id the caller asserted, or none at all."
+    )
+
+
+class OffendingRunPolicy(BrutorModel):
+    policy_id: str
+    code: str
+    reason: Optional[str] = None
+    message: str
+
+
+class RequirementResponse(BrutorModel):
     key: str
     label: str
     satisfied: bool
@@ -132,16 +213,48 @@ class RequirementResponse(BaseModel):
     #: level, newest first (at most 20), and their total.
     offending_credentials: Optional[List[OffendingCredential]] = None
     offending_total: Optional[int] = None
+    #: `run_policies_enforceable` when unmet: the enabled enforce run
+    #: policies a check blocks (at most 20), each with its check; the
+    #: total is `offending_total`.
+    offending_policies: Optional[List[OffendingRunPolicy]] = None
+    #: `workload_identity_enforced` when a lowered production floor
+    #: satisfied it: `lowered_by` (`gate_exception`, `tenant_setting`), the
+    #: tenant setting and the gate exception in force (each null when it
+    #: did not apply).
+    evidence: Optional[IdentityFloorEvidence] = None
+    #: `workload_identity_enforced` when unmet: every reason that applies,
+    #: in order (`identity_policy_unresolved`,
+    #: `identity_policy_below_production`, `required_level_not_presentable`,
+    #: `credentials_below_level`).
+    unmet_reasons: Optional[
+        List[
+            Literal[
+                "identity_policy_unresolved",
+                "identity_policy_below_production",
+                "required_level_not_presentable",
+                "credentials_below_level",
+                "run_continuity_optional",
+                "protected_actions_without_continuity",
+            ]
+        ]
+    ] = None
+    #: `workload_identity_enforced` when its level cannot be presented: the
+    #: level, the forms this installation offers, the agents that cannot
+    #: present it (at most 20, with the total).
+    presentability: Optional[PresentabilityView] = None
+    #: `run_continuity_enforced` when unmet: the protected actions that ran
+    #: without a run handle or a verified chain in the last 7 days (at most 20).
+    offending_actions: Optional[List[OffendingAction]] = None
 
 
-class TransitionOption(BaseModel):
+class TransitionOption(BrutorModel):
     to_stage: str
     allowed: bool
     requirements: List[RequirementResponse]
     unmet: List[RequirementResponse]
 
 
-class SuccessorResponse(BaseModel):
+class SuccessorResponse(BrutorModel):
     """Where a deprecated system's capability went, if anywhere."""
 
     successor_system_id: Optional[str] = None
@@ -149,10 +262,13 @@ class SuccessorResponse(BaseModel):
     no_successor_declared: Optional[bool] = None
 
 
-class LifecycleResponse(BaseModel):
+class LifecycleResponse(BrutorModel):
     ai_system_id: str
     current_stage: Optional[str] = None
     eu_ai_act_risk_tier: Optional[str] = None
+    #: The compliance profile's framework blocks, read with the EU tier for
+    #: the high-risk floor (Korea's `classification: high_impact`).
+    compliance_frameworks: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     autonomy_level: Optional[str] = None
     transitions: List[TransitionOption]
     #: Only meaningful once the deprecate question has been put.
@@ -193,15 +309,21 @@ def _lifecycle_rows(
     ]
 
 
-class ApproveRequest(BaseModel):
+class ApproveRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     note: Optional[str] = Field(None, max_length=2000)
 
 
-class RejectRequest(BaseModel):
+class RejectRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     reason: str = Field(..., min_length=1, max_length=2000)
 
 
-class TransitionRequest(BaseModel):
+class TransitionRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     to_stage: str
     #: The accountable approver. Defaults to the admin performing the
     #: transition; name someone else only when a person who is not logged in
@@ -211,7 +333,7 @@ class TransitionRequest(BaseModel):
     no_successor: bool = False
 
 
-class EnvelopeTerm(BaseModel):
+class EnvelopeTerm(BrutorModel):
     """One term an operating envelope can declare, and what a value of it
     must be. A declaration outside these is refused (422)."""
 
@@ -220,8 +342,14 @@ class EnvelopeTerm(BaseModel):
     direction: Literal["max", "min"] = Field(
         ..., description="Which way is stricter: a `max` term is a ceiling, a `min` term a floor."
     )
-    unit: Literal["usd", "count", "seconds", "rate"] = Field(
-        ..., description="`usd`: dollars. `count` and `seconds`: whole numbers. `rate`: a share from 0 to 1."
+    unit: Literal["usd", "count", "seconds", "rate", "flag", "map"] = Field(
+        ...,
+        description=(
+            "`usd`: dollars. `count` and `seconds`: whole numbers. `rate`: a share from 0 to 1. "
+            "`flag`: declared as `true` or not declared (`false` is refused: omit the term). "
+            "`map`: an object of whole numbers by key (`map_keys`), at most `max_entries` entries, "
+            "each from `minimum` to `maximum`."
+        ),
     )
     signal: Literal["cost", "reliability"] = Field(..., description="The health component a breach degrades.")
     enforced: bool = Field(
@@ -239,7 +367,8 @@ class EnvelopeTerm(BaseModel):
     maximum: Optional[float] = Field(
         None,
         description=(
-            "The largest value accepted (inclusive). `new_runs_window_seconds`: 2678400, 31 days."
+            "The largest value accepted (inclusive). `new_runs_window_seconds`: 2678400, 31 days; "
+            "`max_open_runs_per_principal`: 100000."
         ),
     )
     default: Optional[float] = Field(
@@ -256,11 +385,23 @@ class EnvelopeTerm(BaseModel):
             "`max_new_runs_per_window` counts in, and is refused without it."
         ),
     )
+    map_keys: Optional[Literal["action", "surface"]] = Field(
+        None, description="A `map` term: what its keys are, a canonical action or a surface (`mcp`, `system`, `skill`, `a2a`)."
+    )
+    max_entries: Optional[int] = Field(None, description="A `map` term: the most entries it may hold.")
+    covers: Optional[List[str]] = Field(
+        None,
+        description=(
+            "A price requirement flag: the price kinds a call of which is refused without a "
+            "declared price (`tool`, `skill`, `a2a_task` for `require_tool_prices`; `resource`, "
+            "`prompt` for `require_resource_prices`)."
+        ),
+    )
 
 
-class EnvelopeResponse(BaseModel):
+class EnvelopeResponse(BrutorModel):
     ai_system_id: str
-    operating_envelope: Optional[Dict[str, float]] = None
+    operating_envelope: Optional[Dict[str, Union[StrictBool, float, Dict[str, int]]]] = None
     known_terms: Dict[str, EnvelopeTerm] = Field(
         ..., description="Every term an envelope can declare, by its key in `operating_envelope`."
     )
@@ -274,20 +415,146 @@ class EnvelopeResponse(BaseModel):
     )
 
 
-class EnvelopeUpdateRequest(BaseModel):
+class EnvelopeUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
-    operating_envelope: Optional[Dict[str, float]] = Field(
+    operating_envelope: Optional[Dict[str, Union[StrictBool, float, Dict[str, int]]]] = Field(
         None,
         description=(
-            "Declared operating-envelope terms ({term: bound}). None or {} "
+            "Declared operating-envelope terms ({term: bound}; a flag term "
+            "such as require_tool_prices is `true`). None or {} "
             "clears the declaration. Unknown terms are refused — a term "
             "nobody evaluates is a promise nobody keeps."
         ),
     )
 
 
-class OutcomeExpect(BaseModel):
+class RunContinuitySource(BrutorModel):
+    kind: Literal["setting", "production_default"] = Field(
+        ...,
+        description=(
+            "`setting`: a declared value above the default of its AI System; "
+            "`production_default`: the default of an AI System in production (active or "
+            "deprecated) that enforces a data-scope rule."
+        ),
+    )
+    group_id: str = Field(..., description="The AI System whose value it is: this one, or one it is nested in.")
+
+
+class ProtectedAction(BrutorModel):
+    action: str = Field(
+        ...,
+        description="The data-scope name: the bare MCP tool name, `skill:<skill name>` or `a2a:<agent card name>`.",
+    )
+    source: Literal["data_scope"] = Field(..., description="What protects it: an enforced data-scope rule names it.")
+
+
+class PrincipalCeiling(BrutorModel):
+    value: int = Field(..., description="The bound.")
+    source: Literal["envelope", "default"] = Field(
+        ...,
+        description=(
+            "`envelope`: declared in the operating envelope; `default`: the gateway's default, "
+            "which applies whenever the envelope declares none, whatever the run continuity."
+        ),
+    )
+
+
+class PrincipalCeilings(BrutorModel):
+    max_new_runs_per_window: PrincipalCeiling
+    new_runs_window_seconds: PrincipalCeiling
+    max_open_runs_per_principal: PrincipalCeiling
+
+
+class RunContinuityResponse(BrutorModel):
+    ai_system_id: str
+    run_continuity: Literal["optional", "required_for_protected", "required"] = Field(
+        ..., description="The value declared for this AI System."
+    )
+    effective: Literal["optional", "required_for_protected", "required"] = Field(
+        ...,
+        description=(
+            "What the gateway asks of the steps acting in this AI System: the strictest of the "
+            "declared values and production defaults of every AI System it is nested in, itself included."
+        ),
+    )
+    effective_source: Optional[RunContinuitySource] = Field(
+        None, description="Where the effective value comes from; null when it is optional."
+    )
+    protected_actions: List[ProtectedAction] = Field(
+        default_factory=list,
+        description="The actions a step must carry a run handle or a verified delegation chain for under `required_for_protected`.",
+    )
+    principal_ceilings: PrincipalCeilings = Field(
+        ..., description="What one principal acting in this AI System is bounded by."
+    )
+    config_drifted: bool = Field(
+        False,
+        description=(
+            "Changing run continuity changes the resolved closure: the active contract no longer "
+            "matches live config until a new version is minted and approved."
+        ),
+    )
+
+
+class RunContinuityUpdateRequest(BrutorModel):
+
+    model_config = ConfigDict(extra="forbid")
+    run_continuity: str = Field(
+        ...,
+        description=(
+            "`optional`, `required_for_protected` or `required` (full replace). Any other value is "
+            "refused 422 `run_continuity_invalid` with the values accepted."
+        ),
+    )
+
+
+class SkillActivationResponse(BrutorModel):
+    ai_system_id: str
+    skill_activation: Literal["optional", "required"] = Field(
+        ...,
+        description=(
+            "`required`: every skill verb, and every call a skill scopes, must present its skill "
+            "activation handle (refused `SKILL_ACTIVATION_REQUIRED` otherwise). `optional`: a call "
+            "that presents none is still judged under every skill active in its run."
+        ),
+    )
+    ttl_secs: int = Field(
+        ...,
+        description=(
+            "How long an activation stays usable after its last use (sliding), in seconds: 60 to "
+            "86400. Never past a day from its issue."
+        ),
+    )
+    run_continuity: Literal["optional", "required_for_protected", "required"] = Field(
+        ..., description="The AI System's declared run continuity (`required` is needed by `required`)."
+    )
+    config_drifted: bool = Field(
+        False,
+        description=(
+            "Changing these settings changes the resolved closure: the active contract no longer "
+            "matches live config until a new version is minted and approved."
+        ),
+    )
+
+
+class SkillActivationUpdateRequest(BrutorModel):
+
+    model_config = ConfigDict(extra="forbid")
+    skill_activation: Literal["optional", "required"] = Field(
+        ...,
+        description=(
+            "`optional` or `required` (full replace). `required` is accepted only while the AI "
+            "System's run continuity is `required` (422 `skill_activation_needs_run_continuity`)."
+        ),
+    )
+    ttl_secs: int = Field(
+        1800, ge=60, le=86400,
+        description="The sliding lifetime of an activation, in seconds (60 to 86400; default 1800).",
+    )
+
+
+class OutcomeExpect(BrutorModel):
     """What a run reporting the outcome must look like: a cheap outcome needs evidence."""
 
     max_actions: Optional[int] = None
@@ -297,14 +564,41 @@ class OutcomeExpect(BaseModel):
     forbids_capabilities: Optional[List[str]] = None
 
 
-class OutcomeVariantDecl(BaseModel):
+class OutcomeVariantDecl(BrutorModel):
     id: str
     label: str
     description: Optional[str] = None
     expect: Optional[OutcomeExpect] = None
 
 
-class OutcomeDecl(BaseModel):
+class OutcomeBasisDecl(BrutorModel):
+    """What the delegate must report its outcome rests on — normalised: the
+    outcome's and every variant's (`ai_system_outcome_catalogue._basis`)."""
+
+    require: List[str] = Field(
+        ...,
+        description=(
+            "The basis fields the delegate must report, in the canonical order: "
+            + ", ".join(f"`{f}`" for f in BASIS_FIELDS)
+            + "."
+        ),
+    )
+    max_validity_seconds: int = Field(
+        ...,
+        description=f"How long at most a caller may rely on the basis (1–{MAX_VALIDITY_SECONDS}).",
+    )
+    require_signature: Optional[bool] = Field(
+        None,
+        # The normal form: the member only when true, as stored and hashed.
+        exclude_if=lambda v: v is None,
+        description=(
+            "`true`: the delegate must sign its basis with a key on its card. "
+            "Absent when not required."
+        ),
+    )
+
+
+class OutcomeDecl(BrutorModel):
     """One declared outcome — normalised (`ai_system_outcome_catalogue`)."""
 
     id: str
@@ -312,10 +606,13 @@ class OutcomeDecl(BaseModel):
     description: Optional[str] = None
     counts_toward_baseline: bool
     expect: Optional[OutcomeExpect] = None
+    basis: Optional[OutcomeBasisDecl] = Field(
+        None, description="What the delegate must report this outcome rests on; null = no basis."
+    )
     variants: Optional[List[OutcomeVariantDecl]] = None
 
 
-class OutcomesResponse(BaseModel):
+class OutcomesResponse(BrutorModel):
     ai_system_id: str
     outcomes: Optional[List[OutcomeDecl]] = Field(
         None,
@@ -342,7 +639,7 @@ class OutcomesResponse(BaseModel):
     )
 
 
-class OutcomesUpdateRequest(BaseModel):
+class OutcomesUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     outcomes: Optional[List[Dict[str, Any]]] = Field(
@@ -437,8 +734,11 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
     ) -> Dict[str, Any]:
         from app.services.ai_system_lifecycle_gate import (
             DEFAULT_REQUIREMENTS,
+            HIGH_RISK_FLOOR_CONDITION,
             IDENTITY_FLOOR_TRANSITIONS,
             REQ_HUMAN_APPROVAL,
+            REQ_RUN_CONTINUITY,
+            REQ_RUN_POLICIES_ENFORCEABLE,
             REQ_WORKLOAD_IDENTITY,
             REQUIREMENT_LABELS,
         )
@@ -461,12 +761,12 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             ],
             # Stated rather than implied: a tenant may relax a transition to
             # nothing, but the gate re-adds human approval for a high-risk
-            # system, and workload identity on every way into `active`,
-            # afterwards. An editor that let an operator "remove" either
+            # system, and workload identity and enforceable run policies on
+            # every way into `active`, afterwards. An editor that let an operator "remove" either
             # without saying so would misrepresent what was saved.
             "immutable_floors": [
                 {
-                    "condition": "eu_ai_act_risk_tier == 'high'",
+                    "condition": HIGH_RISK_FLOOR_CONDITION,
                     "always_required": [REQ_HUMAN_APPROVAL],
                     "note": (
                         "Re-added by the gate after any tenant override. A policy "
@@ -476,7 +776,13 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
                 {
                     "condition": "to_stage == 'active'",
                     "transitions": list(IDENTITY_FLOOR_TRANSITIONS),
-                    "always_required": [REQ_WORKLOAD_IDENTITY],
+                    "always_required": [REQ_WORKLOAD_IDENTITY, REQ_RUN_POLICIES_ENFORCEABLE],
+                    "note": "Re-added by the gate after any tenant override.",
+                },
+                {
+                    "condition": "to_stage == 'active' and the system's data scope enforces a rule",
+                    "transitions": list(IDENTITY_FLOOR_TRANSITIONS),
+                    "always_required": [REQ_RUN_CONTINUITY],
                     "note": "Re-added by the gate after any tenant override.",
                 },
             ],
@@ -525,6 +831,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def put_envelope(
+        request: Request,
         ai_system_id: str,
         payload: EnvelopeUpdateRequest,
         tenant_id: Optional[str] = Query(None),
@@ -543,9 +850,16 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         except envelope_service.EnvelopeValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+        before = {"operating_envelope": system.operating_envelope}
         system.operating_envelope = normalized
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_envelope_update",
+                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
+                           before=before, after={"operating_envelope": normalized})
         db.flush()
         db.commit()
+        # The gateway enforces the live envelope from its cached group: tell
+        # every replica now, not at the cache's expiry.
+        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
 
         logger.info(
             "AI System operating envelope updated",
@@ -562,6 +876,194 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             known_terms=envelope_service.known_terms(),
             config_drifted=contracts.is_config_drifted(db, system),
         )
+
+    # ------------------------------------------------------------------
+    # Run continuity — how strictly the steps acting in this AI System must
+    # prove they belong to their run. Stored on the system, folded into the
+    # closure when it is not `optional`.
+    # ------------------------------------------------------------------
+
+    def _load_ai_system(db: Session, tenant_id: str, ai_system_id: str) -> ResourceGroup:
+        """An AI System of the tenant; any other id, a plain group's
+        included, is not found: the value is an AI System's."""
+        system = (
+            db.query(ResourceGroup)
+            .filter(ResourceGroup.id == ai_system_id, ResourceGroup.tenant_id == tenant_id)
+            .first()
+        )
+        if system is None or system.group_type != GroupType.AI_SYSTEM:
+            raise Refusal(404, "ai_system_not_found", f"No AI System {ai_system_id!r} in this tenant")
+        return system
+
+    @router.get(
+        "/admin/ai-systems/{ai_system_id}/run-continuity",
+        response_model=RunContinuityResponse,
+        summary="The run continuity of an AI System: declared, effective, protected actions, principal ceilings",
+    )
+    def get_run_continuity(
+        ai_system_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> RunContinuityResponse:
+        from app.services import run_continuity
+
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        system = _load_ai_system(db, resolved, ai_system_id)
+        return RunContinuityResponse(**run_continuity.settings(db, system))
+
+    @router.put(
+        "/admin/ai-systems/{ai_system_id}/run-continuity",
+        response_model=RunContinuityResponse,
+        summary="Declare the run continuity of an AI System",
+        description=(
+            "Full replace. The value is a floor: the production default of an AI System in "
+            "production that enforces a data-scope rule (`required_for_protected`) still applies "
+            "over a declared `optional`. Changing it makes live config drift from the active "
+            "contract."
+        ),
+    )
+    def put_run_continuity(
+        request: Request,
+        ai_system_id: str,
+        payload: RunContinuityUpdateRequest,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+    ) -> RunContinuityResponse:
+        from app.database.models.resource_group import RUN_CONTINUITY_LEVELS
+        from app.services import run_continuity
+
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        system = _load_ai_system(db, resolved, ai_system_id)
+        value = payload.run_continuity
+        if value not in RUN_CONTINUITY_LEVELS:
+            raise Refusal(
+                422,
+                "run_continuity_invalid",
+                f"{value!r} is not a run continuity; use one of {', '.join(RUN_CONTINUITY_LEVELS)}",
+                allowed=list(RUN_CONTINUITY_LEVELS),
+            )
+        from app.database.models.resource_group import RUN_CONTINUITY_REQUIRED, SKILL_ACTIVATION_REQUIRED
+
+        if system.skill_activation == SKILL_ACTIVATION_REQUIRED and value != RUN_CONTINUITY_REQUIRED:
+            raise Refusal(
+                422,
+                "run_continuity_needed_by_skill_activation",
+                "The AI System requires skill activation handles, which needs run_continuity "
+                "'required'; set skill_activation to 'optional' first",
+            )
+        before = {"run_continuity": system.run_continuity}
+        system.run_continuity = value
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_run_continuity_update",
+                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
+                           before=before, after={"run_continuity": value})
+        db.flush()
+        db.commit()
+        # The gateway reads the value with the cached group chain; a
+        # resource_group message drops the tenant's groups, so every group
+        # below this system (which inherits the value) is read again too.
+        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
+        logger.info(
+            "AI System run continuity updated",
+            extra={"tenant_id": resolved, "ai_system_id": ai_system_id, "run_continuity": value,
+                   "actor": getattr(admin, "username", None)},
+        )
+        return RunContinuityResponse(**run_continuity.settings(db, system))
+
+    # ------------------------------------------------------------------
+    # Skill activations — whether the system's calls must present their
+    # skill activation handle, and how long an activation stays usable.
+    # Part of the closure: a change is a reviewed contract diff.
+    # ------------------------------------------------------------------
+
+    def _skill_activation_answer(db: Session, system) -> SkillActivationResponse:
+        from app.database.models.resource_group import (
+            RUN_CONTINUITY_OPTIONAL,
+            SKILL_ACTIVATION_OPTIONAL,
+            SKILL_ACTIVATION_TTL_DEFAULT_SECS,
+        )
+        from app.services import ai_system_contract_service as contracts
+
+        return SkillActivationResponse(
+            ai_system_id=system.id,
+            skill_activation=system.skill_activation or SKILL_ACTIVATION_OPTIONAL,
+            ttl_secs=system.skill_activation_ttl_secs or SKILL_ACTIVATION_TTL_DEFAULT_SECS,
+            run_continuity=system.run_continuity or RUN_CONTINUITY_OPTIONAL,
+            config_drifted=contracts.is_config_drifted(db, system),
+        )
+
+    @router.get(
+        "/admin/ai-systems/{ai_system_id}/skill-activation",
+        response_model=SkillActivationResponse,
+        summary="Whether an AI System's calls must present their skill activation handle",
+    )
+    def get_skill_activation(
+        ai_system_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> SkillActivationResponse:
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        system = _load_ai_system(db, resolved, ai_system_id)
+        return _skill_activation_answer(db, system)
+
+    @router.put(
+        "/admin/ai-systems/{ai_system_id}/skill-activation",
+        response_model=SkillActivationResponse,
+        summary="Declare whether an AI System's calls must present their skill activation handle",
+        description=(
+            "Full replace. `required` needs run continuity `required` (a handle is bound to its "
+            "run). Changing it makes live config drift from the active contract."
+        ),
+    )
+    def put_skill_activation(
+        request: Request,
+        ai_system_id: str,
+        payload: SkillActivationUpdateRequest,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+    ) -> SkillActivationResponse:
+        from app.database.models.resource_group import RUN_CONTINUITY_REQUIRED, SKILL_ACTIVATION_REQUIRED
+
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        system = _load_ai_system(db, resolved, ai_system_id)
+        if (
+            payload.skill_activation == SKILL_ACTIVATION_REQUIRED
+            and system.run_continuity != RUN_CONTINUITY_REQUIRED
+        ):
+            raise Refusal(
+                422,
+                "skill_activation_needs_run_continuity",
+                "skill_activation 'required' needs run_continuity 'required': a handle is bound to its run",
+                run_continuity=system.run_continuity,
+            )
+        before = {"skill_activation": system.skill_activation, "ttl_secs": system.skill_activation_ttl_secs}
+        system.skill_activation = payload.skill_activation
+        system.skill_activation_ttl_secs = payload.ttl_secs
+        after = {"skill_activation": payload.skill_activation, "ttl_secs": payload.ttl_secs}
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_skill_activation_update",
+                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
+                           before=before, after=after)
+        db.flush()
+        db.commit()
+        # The gateway reads the settings with the cached group chain.
+        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
+        logger.info(
+            "AI System skill activation updated",
+            extra={"tenant_id": resolved, "ai_system_id": ai_system_id, **after,
+                   "actor": getattr(admin, "username", None)},
+        )
+        return _skill_activation_answer(db, system)
 
     # ------------------------------------------------------------------
     # Declared outcomes — how a run may end. Stored on the
@@ -609,6 +1111,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def put_outcomes(
+        request: Request,
         ai_system_id: str,
         payload: OutcomesUpdateRequest,
         tenant_id: Optional[str] = Query(None),
@@ -624,7 +1127,11 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         except outcome_catalogue.CatalogueValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors)
 
+        before = {"declared_outcomes": system.declared_outcomes}
         system.declared_outcomes = normalized
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_outcomes_update",
+                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
+                           before=before, after={"declared_outcomes": normalized})
         db.flush()
         db.commit()
         logger.info(
@@ -711,6 +1218,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         summary="Mint a contract from the current resolved configuration",
     )
     def mint_contract(
+        request: Request,
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         force: bool = Query(
@@ -734,6 +1242,11 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         contract, created = contracts.mint(
             db, system, created_by=getattr(admin, "username", None), force=force
         )
+        if created:
+            admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_mint",
+                               resource_type="ai_system_contract",
+                               after=_contract_dict(contract, include_closure=False),
+                               resource_id=contract.id, tenant_id=resolved)
         db.commit()
         db.refresh(contract)
         return MintResponse(
@@ -834,6 +1347,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         summary="Record approval of a draft contract",
     )
     def approve_contract(
+        request: Request,
         contract_id: str,
         tenant_id: Optional[str] = Query(None),
         payload: ApproveRequest = Body(default=ApproveRequest()),
@@ -844,12 +1358,17 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         contract = _load_contract(db, resolved, contract_id)
+        before = _contract_dict(contract, include_closure=False)
         try:
             contracts.approve(
                 db, contract, approved_by=getattr(admin, "username", "unknown")
             )
         except contracts.ContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_approve",
+                           resource_type="ai_system_contract", before=before,
+                           after=_contract_dict(contract, include_closure=False),
+                           resource_id=contract.id, tenant_id=resolved)
         db.commit()
         db.refresh(contract)
         return ContractResponse(**_contract_dict(contract, include_closure=False))
@@ -860,6 +1379,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         summary="Refuse a draft contract",
     )
     def reject_contract(
+        request: Request,
         contract_id: str,
         payload: RejectRequest,
         tenant_id: Optional[str] = Query(None),
@@ -870,10 +1390,15 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         contract = _load_contract(db, resolved, contract_id)
+        before = _contract_dict(contract, include_closure=False)
         try:
             contracts.reject(db, contract, reason=payload.reason)
         except contracts.ContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_reject",
+                           resource_type="ai_system_contract", before=before,
+                           after=_contract_dict(contract, include_closure=False),
+                           resource_id=contract.id, tenant_id=resolved)
         db.commit()
         db.refresh(contract)
         return ContractResponse(**_contract_dict(contract, include_closure=False))
@@ -884,6 +1409,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         summary="Make this contract the one governing runs",
     )
     def promote_contract(
+        request: Request,
         contract_id: str,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -894,10 +1420,15 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         contract = _load_contract(db, resolved, contract_id)
         system = _load_system(db, resolved, contract.ai_system_id)
+        before = _contract_dict(contract, include_closure=False)
         try:
             contracts.promote(db, contract, lifecycle_stage=system.lifecycle_stage)
         except contracts.ContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_promote",
+                           resource_type="ai_system_contract", before=before,
+                           after=_contract_dict(contract, include_closure=False),
+                           resource_id=contract.id, tenant_id=resolved)
         db.commit()
         # The promotion is an epoch boundary in the tenant
         # log. Sealed after the commit so the core attributes the record to
@@ -1019,6 +1550,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             ai_system_id=ai_system_id,
             current_stage=system.lifecycle_stage,
             eu_ai_act_risk_tier=system.eu_ai_act_risk_tier,
+            compliance_frameworks=system_frameworks(db, system),
             autonomy_level=closure.get("autonomy_level"),
             transitions=options,
             succession=SuccessorResponse(
@@ -1049,6 +1581,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def transition(
+        request: Request,
         ai_system_id: str,
         payload: TransitionRequest,
         tenant_id: Optional[str] = Query(None),
@@ -1109,15 +1642,14 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             no_successor=payload.no_successor,
         )
         if not decision.allowed:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": decision.refusal_message(),
-                    "decision": decision.to_dict(),
-                },
-            )
+            raise Refusal(409, "lifecycle_gate_refused", decision.refusal_message(), decision=decision.to_dict())
 
         previous = system.lifecycle_stage
+        before = {
+            "lifecycle_stage": previous,
+            "successor_system_id": system.successor_system_id,
+            "no_successor_declared": system.no_successor_declared,
+        }
         system.lifecycle_stage = payload.to_stage
 
         # Record the succession answer rather than discarding it once the
@@ -1142,9 +1674,45 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
                 recorded_by_id=getattr(admin, "id", None),
                 successor_system_id=payload.successor_id,
                 no_successor=bool(payload.no_successor),
+                # The identity floor the transition was held to (the level,
+                # what lowered it, the look-back window), and for a floor
+                # lowered by a gate exception or the tenant setting the
+                # evidence of what lowered it, kept with the transition so it
+                # outlives a later change of either.
+                details=(
+                    {"identity_floor": decision.identity_floor()}
+                    if decision.identity_floor() is not None
+                    else None
+                ),
             )
         )
-        db.flush()
+        from app.services.production_presentability import ProductionEntryRefused
+
+        # The stage is written first: the table's guard refuses a system
+        # entering service at a level nobody can present (`before_flush`),
+        # and only a write it let through is recorded.
+        try:
+            db.flush()
+        except ProductionEntryRefused as exc:
+            # The gate said yes and the table said no: what the system
+            # needs stopped being presentable between the two (an agent
+            # joined, an issuer was disabled). Refused like the gate, in
+            # the gate's shape.
+            db.rollback()
+            held = decision.held_by_presentability(exc.presentability)
+            raise Refusal(
+                409, "lifecycle_gate_refused", held.refusal_message(), reason=exc.code, decision=held.to_dict()
+            ) from exc
+        admin_audit.record(
+            request, db, admin, admin_type, action="ai_system_lifecycle_transition",
+            resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved, before=before,
+            after={
+                "lifecycle_stage": system.lifecycle_stage,
+                "successor_system_id": system.successor_system_id,
+                "no_successor_declared": system.no_successor_declared,
+            },
+            details={"approved_by": approver, "decision": decision.to_dict()},
+        )
         db.commit()
 
         logger.info(

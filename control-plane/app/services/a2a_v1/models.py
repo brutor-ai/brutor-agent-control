@@ -32,7 +32,6 @@ from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import (
-    BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
@@ -40,6 +39,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from app.core.model_base import BrutorModel
 from pydantic.alias_generators import to_camel
 
 
@@ -93,7 +93,7 @@ BRUTOR_DELEGATION_EXTENSION_URI: str = (
 # =============================================================================
 
 
-class _A2AModel(BaseModel):
+class _A2AModel(BrutorModel):
     """Common base class: camelCase aliases + unknown-field rejection."""
 
     model_config = ConfigDict(

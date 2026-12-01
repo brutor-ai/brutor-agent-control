@@ -229,14 +229,14 @@ async fn run_failures_raise_only_for_errored_and_exhausted(pool: PgPool) {
 async fn approval_expiry_sweep_raises_inbox_items(pool: PgPool) {
     sqlx::query(
         r#"INSERT INTO tool_approval_requests
-           (id, tenant_id, server_config_id, server_name, capability_type,
+           (originating_delegation_depth, id, tenant_id, server_config_id, server_name, capability_type,
             capability_name, requester_type, requester_group_id, status,
             timeout_seconds, expires_at, created_at)
            VALUES
-           ('apr-1', 't1', 'srv-1', 'payments', 'tool', 'send_payment',
+           (0, 'apr-1', 't1', 'srv-1', 'payments', 'tool', 'send_payment',
             'user', 'rg-1', 'pending', 60,
             NOW() - INTERVAL '5 minutes', NOW() - INTERVAL '6 minutes'),
-           ('apr-2', 't1', 'srv-1', 'payments', 'tool', 'send_payment',
+           (0, 'apr-2', 't1', 'srv-1', 'payments', 'tool', 'send_payment',
             'user', 'rg-1', 'pending', 60,
             NOW() + INTERVAL '1 hour', NOW())"#,
     )

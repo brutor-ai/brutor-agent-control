@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from app.core.end_user.services.authentication import EndUserAuthentication
 from app.core.logging_system import BrutorLogger
 from app.services.config_manager import ConfigManager
-from app.services.guardrails.guardrails_service import GuardrailsService
 from app.services.llm.model.llm_models_manager import LLModelsManager
 from app.services.llm.router.llm_router_service import LLMRouterService
 from app.services.mcp.server.mcp_server_manager import MCPServerManager
@@ -39,7 +38,6 @@ class Services:
 
     logger: BrutorLogger
     config_manager: ConfigManager
-    guardrails_service: GuardrailsService
     mcp_server_manager: MCPServerManager
     virtual_server_manager: VirtualServerManager
     server_config_manager: ServerConfigManager
@@ -62,7 +60,6 @@ def build_services(logger: BrutorLogger) -> Services:
     """
     config_manager = ConfigManager(logger=logger)
 
-    guardrails_service = GuardrailsService(logger=logger)
     virtual_server_manager = VirtualServerManager(logger)
     server_config_manager = ServerConfigManager(logger)
     proxy_logs_service = UnifiedProxyLogService(logger)
@@ -80,7 +77,6 @@ def build_services(logger: BrutorLogger) -> Services:
     return Services(
         logger=logger,
         config_manager=config_manager,
-        guardrails_service=guardrails_service,
         mcp_server_manager=mcp_server_manager,
         virtual_server_manager=virtual_server_manager,
         server_config_manager=server_config_manager,

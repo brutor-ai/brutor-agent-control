@@ -11,13 +11,15 @@ re-use the same query/pagination conventions.
 
 from typing import Optional, List, Literal
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 
 # Lifecycle states the Rust proxy writes to `video_generation_jobs.status`.
 VideoJobStatus = Literal[
     "pending",
     "submitted",
+    "cancelling",
     "succeeded",
     "failed",
     "cancelled",
@@ -26,6 +28,7 @@ VideoJobStatus = Literal[
 VIDEO_JOB_STATUSES: List[str] = [
     "pending",
     "submitted",
+    "cancelling",
     "succeeded",
     "failed",
     "cancelled",
@@ -35,8 +38,24 @@ VIDEO_JOB_STATUSES: List[str] = [
 # decide whether to show Cancel / Retry actions.
 VIDEO_JOB_TERMINAL_STATUSES: List[str] = ["succeeded", "failed", "cancelled"]
 
+# The states a cancel changes: `cancelling` is in flight already (the
+# gateway is cancelling the job at the provider).
+VIDEO_JOB_CANCELLABLE_STATUSES: List[str] = ["pending", "submitted"]
 
-class VideoJobPaginationInfo(BaseModel):
+# The gateway's cancel statement, `video_pipeline::CANCEL_SET_SQL` in the
+# Core Gateway (`tests/test_video_job_cancel.py` holds the two equal): a job
+# not yet sent is `cancelled`, a job the provider has (or may have: its submission was
+# sent and the answer lost) is `cancelling`.
+VIDEO_JOB_CANCEL_SET_SQL = (
+    "status = CASE WHEN status = 'pending' AND provider_request_id IS NULL "
+    "AND submit_started_at IS NULL THEN 'cancelled' ELSE 'cancelling' END, "
+    "completed_at = CASE WHEN status = 'pending' AND provider_request_id IS NULL "
+    "AND submit_started_at IS NULL THEN CURRENT_TIMESTAMP ELSE completed_at END, "
+    "updated_at = CURRENT_TIMESTAMP"
+)
+
+
+class VideoJobPaginationInfo(BrutorModel):
     """Standard pagination envelope, copied from the batch-jobs API."""
     page: int
     page_size: int
@@ -44,7 +63,7 @@ class VideoJobPaginationInfo(BaseModel):
     total_pages: int
 
 
-class VideoJobSummary(BaseModel):
+class VideoJobSummary(BrutorModel):
     """Row in the admin list view. Trimmed to the columns the table
     actually renders to keep the payload small under heavy filtering
     (the proxy logs every poll error to the row's `error` column,
@@ -83,7 +102,7 @@ class VideoJobDetail(VideoJobSummary):
     error: Optional[str] = None
 
 
-class VideoJobQueryRequest(BaseModel):
+class VideoJobQueryRequest(BrutorModel):
     """Filter / sort / paginate input for the admin list endpoint.
 
     Mirrors `BatchJobQueryRequest` so the admin UI's filter bar can
@@ -91,6 +110,9 @@ class VideoJobQueryRequest(BaseModel):
     operators commonly want "everything that's not done" (i.e.
     `pending` + `submitted`) in one query.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     status: Optional[List[str]] = Field(
         None,
         description="Filter by status (OR within the list).",
@@ -126,32 +148,32 @@ class VideoJobQueryRequest(BaseModel):
     sort_order: Literal["asc", "desc"] = "desc"
 
 
-class VideoJobListResponse(BaseModel):
+class VideoJobListResponse(BrutorModel):
     jobs: List[VideoJobSummary]
     pagination: VideoJobPaginationInfo
 
 
-class VideoJobDetailResponse(BaseModel):
+class VideoJobDetailResponse(BrutorModel):
     job: VideoJobDetail
 
 
-class VideoJobCancelResponse(BaseModel):
+class VideoJobCancelResponse(BrutorModel):
     job_id: str
     new_status: VideoJobStatus
     message: str
 
 
-class VideoJobDeleteResponse(BaseModel):
+class VideoJobDeleteResponse(BrutorModel):
     job_id: str
     deleted: bool
 
 
-class VideoStatusCount(BaseModel):
+class VideoStatusCount(BrutorModel):
     status: VideoJobStatus
     count: int
 
 
-class VideoModelStats(BaseModel):
+class VideoModelStats(BrutorModel):
     """Aggregate cost / count per model. Helps an admin spot a
     runaway model burning the budget."""
     model_id: Optional[str] = None
@@ -162,7 +184,7 @@ class VideoModelStats(BaseModel):
     total_cost_usd: float = 0.0
 
 
-class VideoStatisticsResponse(BaseModel):
+class VideoStatisticsResponse(BrutorModel):
     total_jobs: int
     by_status: List[VideoStatusCount]
     total_cost_usd: float = 0.0

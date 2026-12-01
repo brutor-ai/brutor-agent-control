@@ -1,0 +1,18 @@
+Third-party fixture: the MCP Skills extension's JSON Schema, pinned.
+
+schema.json
+  Upstream:  https://github.com/modelcontextprotocol/ext-skills
+  Path:      schema/beta/schema.json
+  Release:   v0.1.0 (prerelease, Beta), tag commit 26f41b51fca69fecaf93c8a5a72f8ea37355101d
+  SHA-256:   75895cdbf0044e8286212326122b0daf731b99904b99972e449836777b7dbc57
+  Licence:   SPDX-License-Identifier: Apache-2.0 (LICENSE, copied from the repository root
+             at the same commit). The base protocol types it embeds (MCP 2026-07-28) carry
+             the MCP project's notice, spec.LICENSE (copied from schema/beta/spec.LICENSE
+             at the same commit).
+  Copied unchanged. The normative text is specification/beta/skills.mdx at the same
+  commit; the extension's types are schema/beta/schema.ts.
+
+Used by tests/integration/mcp_skills_server.rs: every answer of the Agent Skills
+server's MCP Skills extension is validated against it. Replace the three files
+together, from one tagged release, and change the pin in
+src/services/mcp_skills_server.rs (EXT_SKILLS_VERSION, EXT_SKILLS_COMMIT).

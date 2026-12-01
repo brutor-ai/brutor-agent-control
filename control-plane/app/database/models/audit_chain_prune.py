@@ -17,13 +17,20 @@ declared, and the survivors still link to what was declared — and keep
 A chain interleaves every tenant the writer process served, so a
 tenant-scoped prune produces many short runs; `runs` stores them
 compactly. Rows are append-only: a prune record is itself evidence.
+
+Every record is sealed by the Core Gateway with the audit key
+(`POST /v1/audit/prunes/seal`, before the rows are deleted): the gateway
+checks that the declared rows exist with the declared tail hashes, sets
+`pruned_at`, and signs the record. The verifier accepts a record only under
+a seal by a trusted audit key; an unsealed record declares nothing, and a
+record whose seal fails makes the chain `forged`.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Column, DateTime, Index, Integer, String, func
+from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, Index, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.database import Base
@@ -56,7 +63,22 @@ class AuditChainPrune(Base):
         server_default=func.now(),
     )
 
+    signature = Column(
+        String(128),
+        nullable=True,
+        comment="The Core Gateway's seal over the record's canonical bytes (64 bytes, hex).",
+    )
+    public_key = Column(
+        String(182),
+        nullable=True,
+        comment=(
+            "Audit public key, hex: Ed25519 (64 characters) or the DER "
+            "SubjectPublicKeyInfo of a P-256 key (182 characters)."
+        ),
+    )
+
     __table_args__ = (
+        CheckConstraint("(signature IS NULL) = (public_key IS NULL)", name="ck_audit_chain_prunes_seal_complete"),
         Index("ix_audit_chain_prunes_chain_range", "chain_id", "seq_min", "seq_max"),
         Index("ix_audit_chain_prunes_tenant", "tenant_id", "pruned_at"),
     )
@@ -73,4 +95,7 @@ class AuditChainPrune(Base):
             "reason": self.reason,
             "actor": self.actor,
             "pruned_at": self.pruned_at.isoformat() if self.pruned_at else None,
+            "sealed": self.signature is not None,
+            "signature": self.signature,
+            "public_key": self.public_key,
         }

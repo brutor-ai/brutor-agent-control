@@ -59,13 +59,27 @@ pub(crate) async fn topology(pool: &PgPool) -> String {
     common::seed_api_key(pool, T, RG, Some(7600), "f600-key").await
 }
 
-pub(crate) fn encrypted(plain: &str) -> String {
+/// `plain` sealed for the `provider_config` of the model `id` (of `T`).
+pub(crate) fn encrypted(id: &str, plain: &str) -> String {
+    encrypted_for(id, T, plain)
+}
+
+/// `plain` sealed for the `provider_config` of the model `id` of `tenant`.
+pub(crate) fn encrypted_for(id: &str, tenant: &str, plain: &str) -> String {
     EncryptionService::new("test-encryption-key-32-chars-ok!")
-        .encrypt(plain)
+        .encrypt_row(
+            brutor_gateway_core::services::encryption::Row::new(
+                "llm_model",
+                "provider_config",
+                id,
+                Some(tenant),
+            ),
+            plain,
+        )
         .expect("encrypt")
 }
 
-fn aws_config(session: bool) -> String {
+fn aws_config(id: &str, session: bool) -> String {
     let mut config = json!({
         "aws_access_key_id": KEY_ID,
         "aws_secret_access_key": SECRET,
@@ -74,7 +88,7 @@ fn aws_config(session: bool) -> String {
     if session {
         config["aws_session_token"] = json!(SESSION_TOKEN);
     }
-    encrypted(&config.to_string())
+    encrypted(id, &config.to_string())
 }
 
 /// A row of `provider` named `model_name`, with the made-up AWS credential
@@ -108,7 +122,7 @@ pub(crate) async fn seed_row(
     )
     .bind(id)
     .bind(api_url)
-    .bind(aws_config(false))
+    .bind(aws_config(id, false))
     .bind(prices.0)
     .bind(prices.1)
     .execute(pool)
@@ -687,8 +701,9 @@ chat_rows_served!(
 
 /// The whole translation: system messages, text and image parts, tool
 /// definitions, an assistant tool call and its result in the history, the
-/// inference parameters; and the parameters Converse has no field for are
-/// not sent.
+/// inference parameters; and the parameters Converse has no field for, at
+/// values that change nothing, are not sent (another value is refused by
+/// name: `a_penalty_converse_cannot_carry_is_refused_by_name`).
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_chat_request_is_translated_to_converse(pool: PgPool) {
     let mock = converse_mock(json!({
@@ -743,11 +758,12 @@ async fn a_chat_request_is_translated_to_converse(pool: PgPool) {
             "temperature": 0.2,
             "top_p": 0.9,
             "stop": ["END"],
-            "seed": 7,
-            "presence_penalty": 0.5,
-            "frequency_penalty": 0.5,
-            "logit_bias": {"50256": -100},
-            "user": "u-1"
+            "n": 1,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
+            "logit_bias": {},
+            "logprobs": false,
+            "parallel_tool_calls": true
         }),
     )
     .await;
@@ -818,7 +834,7 @@ async fn the_other_spellings_reach_converse(pool: PgPool) {
     )
     .await;
     sqlx::query("UPDATE llm_model SET provider_config = $1 WHERE id = $2")
-        .bind(aws_config(true))
+        .bind(aws_config(MODEL, true))
         .bind(MODEL)
         .execute(&pool)
         .await
@@ -1250,7 +1266,19 @@ features_refused!(
         "bedrock",
         "bedrock/global.amazon.nova-2-lite-v1:0",
         json!({"tools": one_tool(), "stream": true}),
-        "tools with streaming"
+        "takes no tools on a stream"
+    ),
+    a_penalty_converse_cannot_carry_is_refused_by_name = (
+        "bedrock",
+        "bedrock/amazon.nova-pro-v1:0",
+        json!({"frequency_penalty": 0.5}),
+        "`frequency_penalty` is not supported"
+    ),
+    a_seed_converse_cannot_carry_is_refused_by_name = (
+        "bedrock",
+        "bedrock/amazon.nova-pro-v1:0",
+        json!({"seed": 7}),
+        "`seed` is not supported"
     ),
     an_image_by_url_is_refused = (
         "bedrock",
@@ -2109,7 +2137,8 @@ async fn stored_text(pool: &PgPool) -> String {
         "evidence_receipts",
     ] {
         let rows: Vec<(String,)> =
-            sqlx::query_as(&format!("SELECT row_to_json(t)::text FROM {table} t"))
+            // The test's own SQL text.
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT row_to_json(t)::text FROM {table} t")))
                 .fetch_all(pool)
                 .await
                 .unwrap_or_else(|e| panic!("read {table}: {e}"));
@@ -2166,7 +2195,7 @@ async fn the_aws_credential_stays_in_the_gateway(pool: PgPool) {
     ] {
         seed_row(&pool, id, "bedrock", name, Some(&url), mode, (1.0, 1.0)).await;
         sqlx::query("UPDATE llm_model SET provider_config = $1 WHERE id = $2")
-            .bind(aws_config(true))
+            .bind(aws_config(id, true))
             .bind(id)
             .execute(&pool)
             .await
@@ -2462,16 +2491,21 @@ async fn a_region_that_is_not_a_region_is_not_sent_anywhere(pool: PgPool) {
         (1.0, 1.0),
     )
     .await;
-    let config = encrypted(
-        &json!({"aws_access_key_id": KEY_ID, "aws_secret_access_key": SECRET,
-                "aws_region": "x.attacker.example/"})
-        .to_string(),
-    );
-    sqlx::query("UPDATE llm_model SET provider_config = $1")
-        .bind(config)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Both rows, each with the region sealed for its own row.
+    for id in [MODEL, "m-f600-titan"] {
+        let config = encrypted(
+            id,
+            &json!({"aws_access_key_id": KEY_ID, "aws_secret_access_key": SECRET,
+                    "aws_region": "x.attacker.example/"})
+            .to_string(),
+        );
+        sqlx::query("UPDATE llm_model SET provider_config = $1 WHERE id = $2")
+            .bind(config)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let state = egress.state(pool.clone());
     for (route, body) in [
         ("/chat/completions", chat_body(json!({}))),

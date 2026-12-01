@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>Brutor.AgentAuth.Aws</RootNamespace>
+    <PackageId>Brutor.AgentAuth.Aws</PackageId>
+    <Description>AWS IAM for Brutor.AgentAuth: the aws source, a SigV4-signed sts:GetCallerIdentity request from the AWS SDK's default credential chain, exchanged at the gateway.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Brutor.AgentAuth/Brutor.AgentAuth.csproj" />
+    <PackageReference Include="AWSSDK.Core" />
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
+    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
+    <InternalsVisibleTo Include="Brutor.AgentAuth.Tests" />
+    <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="" />
+  </ItemGroup>
+</Project>

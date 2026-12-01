@@ -29,11 +29,11 @@
 //! - **ext**: lowercase ASCII alphanumeric, length 1..=8. No `.`,
 //!   no `/`. Caller passes the extension *without* the leading
 //!   dot.
-//! - **date components**: derived from a `chrono::DateTime<Utc>`
+//! - **date components**: derived from a `UtcDateTime`
 //!   the caller supplies — we don't accept yyyy/mm strings to
 //!   prevent path-traversal via injected date values.
 
-use chrono::{DateTime, Datelike, Utc};
+use brutor_time::UtcDateTime;
 use std::fmt;
 
 /// Asset class. Mirrors `MediaFile.kind` in
@@ -114,7 +114,7 @@ impl ObjectKey {
         kind: MediaKind,
         file_id: &str,
         ext: &str,
-        when: DateTime<Utc>,
+        when: UtcDateTime,
     ) -> Result<Self, KeyError> {
         validate_tenant_id(tenant_id)?;
         validate_file_id(file_id)?;
@@ -254,10 +254,10 @@ fn validate_ext(s: &str) -> Result<(), KeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use brutor_time::UtcDateTime;
 
-    fn dt(y: i32, m: u32, d: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap()
+    fn dt(y: i32, m: u32, d: u32) -> UtcDateTime {
+        UtcDateTime::from_ymd_hms(y, m, d, 0, 0, 0).unwrap()
     }
 
     #[test]

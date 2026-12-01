@@ -46,11 +46,8 @@ export interface A2ALimits {
     chain?: ChainLimits;
 }
 
-/** The A2A limits the gateway does not act on in this release: no alert is raised before the invocation cap. */
-const A2A_LIMITS_NOT_AVAILABLE: readonly UnavailableSetting[] = [
-    { path: ['invocations', 'daily_warning_percent'], label: 'Daily warning (%)' },
-    { path: ['invocations', 'monthly_warning_percent'], label: 'Monthly warning (%)' },
-];
+/** The A2A limits the gateway does not act on in this release: none. */
+const A2A_LIMITS_NOT_AVAILABLE: readonly UnavailableSetting[] = [];
 
 interface A2ALimitsFormProps {
     value: A2ALimits | Record<string, any>;
@@ -130,9 +127,32 @@ const A2ALimitsForm: React.FC<A2ALimitsFormProps> = ({
                     min={0}
                     disabled={disabled}
                 />
+                <LimitRow
+                    label="Daily warning (%)"
+                    value={limits.invocations?.daily_warning_percent ?? null}
+                    inheritedValue={getNestedNum(inherited, 'invocations', 'daily_warning_percent')}
+                    effectiveValue={getNestedNum(effective, 'invocations', 'daily_warning_percent')}
+                    onChange={v => setNum('invocations', 'daily_warning_percent', v)}
+                    min={0}
+                    max={100}
+                    isPercent
+                    disabled={disabled}
+                />
+                <LimitRow
+                    label="Monthly warning (%)"
+                    value={limits.invocations?.monthly_warning_percent ?? null}
+                    inheritedValue={getNestedNum(inherited, 'invocations', 'monthly_warning_percent')}
+                    effectiveValue={getNestedNum(effective, 'invocations', 'monthly_warning_percent')}
+                    onChange={v => setNum('invocations', 'monthly_warning_percent', v)}
+                    min={0}
+                    max={100}
+                    isPercent
+                    disabled={disabled}
+                />
                 <p className="text-xs text-muted">
                     Invocation caps always block once the daily or monthly limit
-                    is reached — the same as the frequency limits below.
+                    is reached. An alert is raised at the warning percentage of
+                    each (default 80% a day, 90% a month; 0: no warning).
                 </p>
             </Section>
 

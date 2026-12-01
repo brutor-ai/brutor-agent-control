@@ -31,16 +31,16 @@ proofs and bundle digests from it — `tests/test_evidence_rust_interop.py`).
 
 | Path | Files | What |
 |---|---|---|
-| `keys/well-known.json` | 1 | The corpus deployment's `/.well-known/brutor-evidence-keys.json`: one active and one retired Ed25519 key |
+| `keys/well-known.json` | 1 | The corpus deployment's `/.well-known/brutor-evidence-keys.json`: an active and a retired Ed25519 key and an active P-256 key |
 | `keys/stranger.json` | 1 | A keys document from another deployment (for `untrusted_kid` cases) |
 | `keys/witness.json` | 1 | The witness's public key — the pin for every `scitt` receipt |
-| `records/positive/*.json` | 24 | Records that verify (`ok: true`), one per verdict, effect status and chain relation, plus digest, canonicalisation and key-status cases |
-| `records/negative/*.json` | 17 | Records that fail one named rule each |
-| `heads/*.json` | 9 | Signed tree heads: first head, adjacent heads, non-adjacent with and without a proof, fork, rewritten history, wrong log, bad signature, untrusted kid |
+| `records/positive/*.json` | 25 | Records that verify (`ok: true`), one per verdict, effect status and chain relation, plus digest, canonicalisation and key-status cases |
+| `records/negative/*.json` | 20 | Records that fail one named rule each |
+| `heads/*.json` | 12 | Signed tree heads: first head, adjacent heads, non-adjacent with and without a proof, fork, wrong log, bad signature, untrusted kid, an ES256 head, an EdDSA head chained from an ES256 one, a P-256 kid under an EdDSA header |
 | `receipts/*.json` | 9 | Witness receipts: 4 RFC 9942 (`scitt`) and 5 RFC 3161 (`rfc3161`) cases |
-| `bundles/golden/*.json` | 4 | Evidence bundles that verify |
-| `bundles/tampered/*.json` | 15 | One tampering each of a golden bundle |
-| `bundles/expect.json` | 1 | The expected outcome of every bundle file under every trust configuration it is checked with (21 cases) |
+| `bundles/golden/*.json` | 5 | Evidence bundles that verify |
+| `bundles/tampered/*.json` | 16 | One tampering each of a golden bundle |
+| `bundles/expect.json` | 1 | The expected outcome of every bundle file under every trust configuration it is checked with (23 cases) |
 | `logs/inclusion.json` | 1 | RFC 6962 inclusion proofs of a 13-entry log, positive and negative |
 | `logs/consistency.json` | 1 | RFC 6962 consistency proofs for every `1 ≤ m < n ≤ 13`, and negative cases |
 | `logs/store-nodes.json` | 1 | The complete-subtree node set a store-backed log of 13 leaves holds |
@@ -64,9 +64,16 @@ proofs and bundle digests from it — `tests/test_evidence_rust_interop.py`).
 * Finding codes are stable identifiers. The prose beside them is not.
 * Keys: the corpus signing keys are derived from
   `SHA-256("brutor-verify/vectors/v1/<label>")` with labels
-  `deployment-key`, `retired-key`, `stranger-key`, `witness-key`. They are
-  published on purpose and sign nothing but this corpus. A `kid` is the raw
-  32-byte Ed25519 public key (hex in JSON, bstr in COSE).
+  `deployment-key`, `retired-key`, `stranger-key`, `witness-key` (Ed25519
+  seeds) and `deployment-key-p256` (a P-256 scalar). They are published on
+  purpose and sign nothing but this corpus.
+* The kid rules: a `kid` **is** the signer's public key (hex in JSON, bstr
+  in COSE), in one form per algorithm. EdDSA (−8): the raw 32-byte Ed25519
+  key. ES256 (−7): the DER SubjectPublicKeyInfo of the P-256 key, uncompressed
+  point (91 bytes). Evidence is signed with nothing else: any other `alg` is
+  `alg_unsupported`, and a `kid` that is not in the form its header's `alg`
+  names is `kid_invalid` (both errors). ES256 signatures are `r ‖ s` with
+  `s` in low-S form.
 
 ## Keys
 
@@ -78,7 +85,10 @@ proofs and bundle digests from it — `tests/test_evidence_rust_interop.py`).
   "issuer": "urn:brutor:deployment:vectors",
   "keys": [ { "kid": "<64 hex>", "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
               "x": "<base64url of the same 32 bytes>", "use": "sig",
-              "issuer": "...", "status": "active" | "retired", "scope": "deployment" } ],
+              "issuer": "...", "status": "active" | "retired", "scope": "deployment" },
+            { "kid": "<182 hex: the P-256 SPKI DER>", "kty": "EC", "crv": "P-256", "alg": "ES256",
+              "x": "<base64url, 32 bytes>", "y": "<base64url, 32 bytes>", "use": "sig",
+              "issuer": "...", "status": "active", "scope": "deployment" } ],
   "statement_content_type": "application/vnd.brutor.action-record+json",
   "tree_head_content_type": "application/vnd.brutor.tree-head+cbor",
   "record_schema": "ai.brutor/action-record/v1"
@@ -143,14 +153,14 @@ the body itself as a JSON string when it is not JSON.
 `statement_b64` is a COSE_Sign1 (CBOR tag 18):
 
 ```text
-protected   = { 1: -8,                       ; EdDSA
-                4: <32-byte public key>,     ; kid
+protected   = { 1: -8 | -7,                  ; EdDSA or ES256
+                4: <public key>,             ; kid, by the kid rules
                 15: { 1: iss, 2: sub },      ; CWT claims (RFC 9597: label 15, never 13)
                 258: -16,                    ; payload hash alg = SHA-256 (RFC 9995)
                 259: "application/vnd.brutor.action-record+json" }
 unprotected = {}                             ; receipts (394) only on Transparent Statements
 payload     = <32 raw bytes> == record_id
-signature   = Ed25519( CBOR(["Signature1", protected_bstr, h'', payload]) )
+signature   = Ed25519 | ES256 ( CBOR(["Signature1", protected_bstr, h'', payload]) )
 ```
 
 There is **no label 3** in hash-envelope mode. `iss` is
@@ -159,7 +169,9 @@ The protected header is a deterministically encoded map (RFC 8949 §4.2.1:
 shortest-form integers, keys sorted length-first then bytewise); a verifier
 must sign-check the **bytes as received**, never a re-encoding.
 
-Verification: decode; `alg` must be −8; take `kid`; decide trust from the
+Verification: decode; `alg` must be −8 or −7 (`alg_unsupported` —
+`neg/es384-statement`); the `kid` must be in the form `alg` names
+(`kid_invalid` — `neg/es256-kid-under-eddsa-header`); decide trust from the
 keys document; verify the signature; then **bind**: the payload must equal
 the record's *recomputed* identity (`statement_payload_mismatch` otherwise —
 `neg/wrong-statement-payload`, `neg/tampered-content`). A statement over a
@@ -181,7 +193,7 @@ Fixed order; structured result; never throws; no clock, network or model.
 | 7 claims never above derived | `expect.effect_mode` is derived from the effect block, never from what the record claims | (asserted through `effect_mode`) |
 | 8 unknown vocabulary | a verdict or decision outside the known set is info, never an error, never graded up | `unknown_vocabulary_value` (info) |
 | honesty | `human_disposed: true` with `approver: policy` | `dishonest_human_disposed` (warning) |
-| statement | trust and binding, above | `untrusted_kid`, `kid_retired` (info), `signature_invalid`, `statement_payload_mismatch` |
+| statement | kid rules, trust and binding, above | `alg_unsupported`, `kid_invalid`, `untrusted_kid`, `kid_retired` (info), `signature_invalid`, `statement_payload_mismatch` |
 
 The full code list, with severities, is in
 `crates/brutor-evidence/src/verify.rs` (records) and
@@ -212,7 +224,7 @@ enforces that.
 A head is a Signed Statement in **Full-Content** mode:
 
 ```text
-protected = { 1: -8, 3: "application/vnd.brutor.tree-head+cbor", 4: <kid>,
+protected = { 1: -8 | -7, 3: "application/vnd.brutor.tree-head+cbor", 4: <kid>,
               15: { 1: <log_id>, 2: "<log_id>#<tree_size>" } }
 payload   = CBOR map { "log_id": tstr, "tree_size": uint, "root": bstr(32),
                        "prev_size": uint, "prev_root": bstr(32) | bstr(0),
@@ -224,7 +236,8 @@ payload   = CBOR map { "log_id": tstr, "tree_size": uint, "root": bstr(32),
 (`prev_size` 0). `log_id` is opaque (a SHA-256 of deployment and tenant
 identifiers), never the tenant id.
 
-Verification: content type; signature under a trusted kid; `iss`/`sub`
+Verification: content type; the kid rules (`kid_invalid` —
+`es256-kid-under-eddsa-header`); signature under a trusted kid; `iss`/`sub`
 match the payload (`head_malformed`); when `prev_size > 0` the embedded
 proof must carry `prev_root` to `root` (`head_consistency_invalid` —
 `embedded-proof-fails`). Against a previous head: same log
@@ -254,7 +267,7 @@ never assumed (`consistency_undetermined`, `non-adjacent-without-proof`).
 **`scitt`** — an RFC 9942 COSE Receipt for the `RFC9162_SHA256` structure:
 
 ```text
-protected   = { 1: -8, 15: { 6: iat }?, 395: 1 }                 ; vds from the PROTECTED header only
+protected   = { 1: -8, 4: <kid>, 15: { 6: iat }?, 395: 1 }       ; vds from the PROTECTED header only
 unprotected = { 396: { -1: [ bstr( CBOR([tree_size, leaf_index, [path bstr(32)...]]) ) ] } }
 payload     = nil (detached); the signed bytes are the 32-byte tree root
 ```
@@ -376,8 +389,8 @@ directory proves about it:
    right.
 2. **COSE_Sign1** (`records/`, `heads/`): RFC 9052 §4.4 `Sig_structure` with
    empty external AAD, over the protected bytes as received; Ed25519 (RFC
-   8032); reject non-unique map keys; `kid` = raw key; CWT claims at label
-   **15**.
+   8032) or ES256 (P-256, RFC 9053); reject non-unique map keys; the kid
+   rules; CWT claims at label **15**.
 3. **Bind** the statement to the artefact: hash envelope payload ==
    `record_id` (records); Full-Content payload decodes to a head whose
    `log_id`/`tree_size` match `iss`/`sub` (heads).
@@ -410,24 +423,30 @@ second implementation too, and optionally drives the upstream **Go**
 verifier (`scitt-cose-go-verify`, veraison/go-cose + fxamacker/cbor) and
 `openssl ts -verify` for the RFC 3161 tokens.
 
-What it cross-checks: every record statement (envelope, signature under
-the kid, labels 258/259 and no label 3, payload == recomputed `record_id`,
-trust status against the keys document); every tree head (label 3, iss/sub
-vs payload, embedded and supplied consistency proofs); every root, inclusion
+What it cross-checks: the keys document (every JWK, Ed25519 or P-256, is
+the key its `kid` is); every record statement (the kid rules, reimplemented
+on the `cryptography` key parsers, against the `alg_unsupported` and
+`kid_invalid` codes; the EdDSA or ES256 signature under the key the kid
+names, ES256 in low-S form; labels 258/259 and no label 3, payload ==
+recomputed `record_id`, trust status against the keys document); every tree
+head (the kid rules, label 3, iss/sub vs payload, embedded and supplied
+consistency proofs); every root, inclusion
 path, consistency proof and stored node of the 13-entry log — **generated**
 by upstream from the entries and compared to ours node for node, not only
 verified; every `scitt` receipt (verdict, `tree_size`, `leaf_index`, `iat`,
-no vendor-private labels) and RFC 3161 token; and the golden bundles: all
+the kid at label 4 is the witness key, no vendor-private labels) and RFC 3161 token; and the golden bundles: all
 statements, both heads, every proof, the Transparent Statement's attached
 receipt, and the newest head's root **recomputed from the entries** with
 upstream's recursive MTH (the bundle carries every entry: the records plus
 the earlier head's own log entry).
 
-Run it (scitt-cose is not a dependency of this repo, so CI does not):
+The interop job of `core-gateway.yml` runs it on every change, with
+scitt-cose at the version and hashes `interop/requirements.txt` pins (its
+`requirements.in` says how it is written). By hand:
 
 ```text
 python3 -m venv /tmp/scitt-venv
-/tmp/scitt-venv/bin/pip install /path/to/scitt-cose        # or: pip install scitt-cose
+/tmp/scitt-venv/bin/pip install --require-hashes --only-binary :all: -r vectors/interop/requirements.txt
 SCITT_PYTHON=/tmp/scitt-venv/bin/python \
   cargo test -p brutor-verify --test vectors -- --ignored interop_scitt_cose
 # with the Go verifier as well:

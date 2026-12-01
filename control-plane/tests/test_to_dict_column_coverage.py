@@ -84,7 +84,7 @@ def test_run_summary_declares_what_to_dict_emits():
         Path(__file__).resolve().parent.parent
         / "app" / "api" / "v1" / "models" / "admin" / "ai_system_run.py"
     ).read_text()
-    start = models_src.index("class RunSummary(BaseModel):")
+    start = models_src.index("class RunSummary(BrutorModel):")
     nxt = models_src.find("\nclass ", start + 10)
     summary = models_src[start:nxt if nxt > 0 else len(models_src)]
     declared = set(re.findall(r"^\s{4}(\w+)\s*:", summary, re.M))

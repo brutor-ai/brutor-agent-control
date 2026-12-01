@@ -22,8 +22,8 @@ from sqlalchemy import text
 from app.api.v1.endpoints.admin.guardrails import create_guardrails_router
 from app.core.logging_system import BrutorLogger
 from app.database.models.guardrail_config import GuardrailConfig
-from app.services.guardrails.guardrails_service import GuardrailsService
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.guardrail_payloads import surfaces
 
 pytestmark = pytest.mark.skipif(os.environ.get("BRUTOR_PG_TESTS") != "1", reason="needs PostgreSQL (BRUTOR_PG_TESTS=1)")
 
@@ -44,7 +44,7 @@ def h():
     log = BrutorLogger("guardrail-surfaces-pg")
     for url in throwaway_pg_database("guardrail_surfaces"):
         harness = build_admin_harness(
-            [create_guardrails_router(GuardrailsService(logger=log), log, encryption_service=None)], database_url=url
+            [create_guardrails_router(log, encryption_service=None)], database_url=url
         )
         yield harness
         harness.close()
@@ -67,7 +67,7 @@ def test_a_row_made_without_lists_has_none(h):
 
 
 def test_a_configuration_created_through_the_api_without_lists_has_none(h):
-    r = h.client.post(BASE, json={"name": "api-default", "builtin": {"secrets_enabled": True}}, headers=h.headers("t1"))
+    r = h.client.post(BASE, json={"name": "api-default", "builtin": {"secrets_enabled": True}, "surfaces": surfaces(chat_input=True)}, headers=h.headers("t1"))
     assert r.status_code in (200, 201), r.text
     body = r.json()
     config_id = body.get("id") or body["config"]["id"]
@@ -77,7 +77,10 @@ def test_a_configuration_created_through_the_api_without_lists_has_none(h):
 def test_a_list_that_was_chosen_is_stored_as_it_was_chosen(h):
     chosen = ["chat_input", "mcp_output"]
     r = h.client.post(
-        BASE, json={"name": "api-chosen", "builtin": {"secrets_surfaces": chosen, "pii_surfaces": []}}, headers=h.headers("t1")
+        BASE,
+        json={"name": "api-chosen", "builtin": {"secrets_surfaces": chosen, "pii_surfaces": []},
+              "surfaces": surfaces(chat_input=True)},
+        headers=h.headers("t1"),
     )
     assert r.status_code in (200, 201), r.text
     body = r.json()

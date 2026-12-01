@@ -134,12 +134,16 @@ def _step_failed():
 
 
 def _run_steps_join(q):
-    """Join a run query to its steps — the (tenant_id, root_task_id) index."""
+    """Join a run query to its steps — the (tenant_id, root_task_id) index.
+    The opening of a run is not a step."""
+    from app.services.governed_calls import is_call
+
     return q.select_from(AISystemRun).join(
         ProxyLog,
         and_(
             ProxyLog.tenant_id == AISystemRun.tenant_id,
             ProxyLog.root_task_id == AISystemRun.root_task_id,
+            is_call(ProxyLog.proxy_type),
         ),
     )
 
@@ -194,11 +198,8 @@ class RunSignalService:
         now = datetime.now(timezone.utc)
         window_start, window_end = resolve_window(period_hours, start, end)
 
-        # Replays are simulations against recorded traffic. They
-        # must never move an operational number.
         conds = [
             AISystemRun.tenant_id == tenant_id,
-            AISystemRun.is_replay.is_(False),
         ]
         if ai_system_id:
             conds.append(AISystemRun.ai_system_id == ai_system_id)
@@ -258,8 +259,12 @@ class RunSignalService:
             _one(no_work_cond),                                                # 17 no-work runs
             func.coalesce(func.sum(case((no_work_cond, cost), else_=0)), 0),   # 18 no-work cost
             *step_bucket_cols,                                                 # 19..
+            # After the buckets: declared tool spend and unpriced calls.
+            func.coalesce(func.sum(func.coalesce(AISystemRun.tool_cost_usd, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(AISystemRun.unpriced_tool_call_count, 0)), 0),
         ).one()
         bucket_base = 19
+        tool_cost_at = bucket_base + len(step_bucket_cols)
 
         total = int(agg[0] or 0)
         processed = int(agg[2] or 0)
@@ -328,6 +333,9 @@ class RunSignalService:
         cost_signal = CostPerRunSignal(
             processed_runs=processed,
             total_cost_usd=round(float(agg[1] or 0), 8),
+            tool_cost_usd=round(float(agg[tool_cost_at] or 0), 8),
+            model_cost_usd=round(float(agg[1] or 0) - float(agg[tool_cost_at] or 0), 8),
+            unpriced_tool_call_count=int(agg[tool_cost_at + 1] or 0),
             cost_per_processed_outcome=(
                 round(float(agg[3] or 0) / processed, 8) if processed else None
             ),
@@ -662,7 +670,6 @@ class RunSignalService:
         conds = [
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id == ai_system_id,
-            AISystemRun.is_replay.is_(False),
         ]
         if window_start is not None:
             conds.append(AISystemRun.started_at >= window_start)
@@ -697,6 +704,7 @@ class RunSignalService:
             func.coalesce(func.sum(AISystemRun.tool_error_count), 0),
             # Over the work population only: AVG ignores the NULLs.
             func.avg(case((work_cond, func.coalesce(AISystemRun.action_count, 0)), else_=None)),
+            func.coalesce(func.sum(AISystemRun.tool_cost_usd), 0.0),
         )
         for c in conds:
             q = q.filter(c)
@@ -728,7 +736,7 @@ class RunSignalService:
                 bucket_day = row[0]
                 bucket_start = f"{str(bucket_day)[:10]}T00:00:00Z"
             (runs, n_success, n_no_work, n_deviation, n_failed, n_not_decisive,
-             cost, processed_cost, calls, errors, avg_actions) = row[n_keys:]
+             cost, processed_cost, calls, errors, avg_actions, tool_cost) = row[n_keys:]
             model_calls, model_errors = model_by_bucket.get(
                 tuple(str(v) for v in row[:n_keys]), (0, 0)
             )
@@ -743,6 +751,7 @@ class RunSignalService:
                     failed=int(n_failed),
                     not_decisive=int(n_not_decisive),
                     cost_usd=round(float(cost or 0.0), 6),
+                    tool_cost_usd=round(float(tool_cost or 0.0), 6),
                     processed_cost_usd=round(float(processed_cost or 0.0), 6),
                     cost_per_processed_outcome=(
                         round(float(processed_cost or 0.0) / n_success, 6)

@@ -1,6 +1,6 @@
 [package]
 name = "brutor-gateway-core"
-version = "0.11.32"
+version = "0.11.33"
 edition = "2024"
 description = "Brutor Agent Control Core Gateway: high-performance proxy layer in Rust"
 license = "Apache-2.0"
@@ -20,10 +20,18 @@ exclude = ["enterprise"]
 
 [dependencies]
 brutor-cose = { path = "crates/brutor-cose" }
+# Every UTC instant: jiff underneath, the platform's wire format on top
+# (RFC 3339 strings, sqlx timestamptz/timestamp).
+brutor-time = { path = "crates/brutor-time", features = ["postgres"] }
+# Calendar arithmetic and civil dates (brutor-time's own library).
+jiff = { version = "1.0.2", default-features = false, features = ["std"] }
 brutor-ctlog = { path = "crates/brutor-ctlog" }
 brutor-evidence = { path = "crates/brutor-evidence" }
 brutor-aac = { path = "crates/brutor-aac" }
 brutor-tsp = { path = "crates/brutor-tsp" }
+# The installation keyring: versioned keys, envelopes, rotation, key
+# backends (services/encryption.rs and the token signing keys).
+brutor-keyring = { path = "crates/brutor-keyring", features = ["providers", "cose"] }
 # Receipt grading shared with the offline verifier (no CLI deps).
 brutor-verify = { path = "crates/brutor-verify", default-features = false }
 # Field paths in seal-API 422s (already in the tree via axum).
@@ -31,9 +39,12 @@ serde_path_to_error = "0.1"
 
 # Web framework
 axum = { version = "0.8", features = ["macros", "ws", "multipart"] }
-axum-extra = { version = "0.10", features = ["typed-header"] }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "propagate-header"] }
+# The `Body` trait, to wrap a response body so an admitted call's audit slot
+# lives as long as its (possibly streamed) body. Already in the tree through
+# axum and hyper (hyperium, MIT); no new crate.
+http-body = "1"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -62,13 +73,14 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2",
     "system-proxy",
 ] }
-reqwest-eventsource = "0.6"
 
 # Database
-sqlx = { version = "0.8", features = [
-    "runtime-tokio-rustls",
+# 0.9: the workers' version. `runtime-tokio` + `tls-rustls-ring` is what
+# 0.8's `runtime-tokio-rustls` (deleted in 0.9) enabled.
+sqlx = { version = "0.9", features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
     "postgres",
-    "chrono",
     "json",
     "uuid",
     # `macros` enables `#[sqlx::test]` for the DB-integration harness in
@@ -78,13 +90,28 @@ sqlx = { version = "0.8", features = [
     "macros",
 ] }
 
-# Redis
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+# Redis. With rustls: a `rediss://` REDIS_URL connects with TLS, verified
+# against the system's root certificates (ca-certificates in the image), for a
+# Redis that requires in-transit encryption (ElastiCache, Memorystore, Azure
+# Cache). 0.27 had no TLS feature on here, so `rediss://` was refused; its
+# `tls-rustls` would have pulled the unmaintained rustls-pemfile
+# (RUSTSEC-2025-0134) and forced rustls's `ring` provider. 0.32's adds no
+# crate to the graph (tokio-rustls and rustls-native-certs are in it already)
+# and drops itertools 0.13 and socket2 0.5. BSD-3-Clause. The rustls
+# configuration it builds uses the process's provider:
+# `services::tls_crypto::ensure_crypto_provider` installs it first.
+redis = { version = "0.32", features = ["tokio-rustls-comp", "connection-manager"] }
 
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: numbers are parsed exactly (the nearest double), in both
+# gateways alike: the Enterprise gateway's JSON Schema validator turns it on,
+# and a feature unifies over a build, so the Community gateway names it too
+# and both read JSON the same way (scripts/serde-json-features-guard.sh).
+# Evidence hashing is unaffected: it refuses non-integral numbers or writes
+# them in the ECMAScript form (tests/serde_json_float_roundtrip.rs).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # serde_yml removed: was only used by the retired skill_source_sync
 # scheduler. Config-import YAML parsing now happens in
 # gateway-control via PyYAML.
@@ -92,12 +119,23 @@ serde_json = "1"
 # Auth & Crypto
 jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 sha2 = "0.10"
+# SHA-1 for the OCSP CertID of a request (RFC 5019 profiles SHA-1; a
+# response with a SHA-256 CertID is accepted too) and for an OCSP
+# responder's key hash (RFC 6960 ResponderID byKey). Never a signature or
+# an integrity check of ours. RustCrypto, the sha2 family; in the graph
+# through sqlx and the AWS SDK. MIT / Apache-2.0.
+sha1 = "0.10"
 hex = "0.4"
 hmac = "0.12"
-pbkdf2 = { version = "0.12", features = ["simple"] }
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+# The opaque run handle: XChaCha20-Poly1305 (a random 192-bit nonce per
+# handle) under a per-tenant key (HKDF-SHA256). RustCrypto; MIT / Apache-2.0.
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
 base64 = "0.22"
+# The system's root certificates, to which BRUTOR_EXTRA_CA_FILE's are added
+# for the Redis client (services::extra_ca). Already in the graph (redis and
+# reqwest's native roots); MIT / Apache-2.0 / ISC.
+rustls-native-certs = "0.8"
 rand = "0.9"
 # Ed25519 signing — used by A2A v1.0 JWS Agent Card signatures.
 # v2.x is the current stable API. `rand_core` feature pulls in the
@@ -123,21 +161,33 @@ tracing-opentelemetry = "0.33"
 opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
 # Defaults off: they add the HTTP exporter and a blocking reqwest
-# client, metrics and logs pipelines this crate does not use.
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
+# client, metrics and logs pipelines this crate does not use. `tls-aws-lc`
+# and `tls-roots`: an https endpoint is exported to over TLS (tonic's rustls
+# with the process's aws-lc-rs provider, the system's roots, and
+# BRUTOR_EXTRA_CA_FILE's through services::extra_ca::otlp_tls_config);
+# without them an https endpoint could not be used at all and telemetry had
+# to travel in clear. tokio-rustls, rustls-native-certs and aws-lc-rs are in
+# the graph already.
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace", "tls-aws-lc", "tls-roots"] }
 
 # Prometheus metrics — exposes /metrics endpoint for scraping
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
+# The level type of sqlx's pool options (the main pool times every checkout:
+# services::diagnostics::main_pool_options). Already in the tree through sqlx and tracing.
+log = "0.4"
 
-# GCP authentication (Vertex AI backend)
-gcp_auth = "0.12"
-# Direct, to install the process's TLS crypto provider before gcp_auth builds
-# its client: the graph enables both `ring` and
-# `aws-lc-rs` on rustls, so rustls cannot pick one and gcp_auth's first token
-# request panicked. Already in the graph at this version (reqwest, sqlx,
-# hyper-rustls, the AWS SDK); no new crate. Apache-2.0 / ISC / MIT.
+# Direct, to install the process's TLS crypto provider (the graph enables
+# both `ring` and `aws-lc-rs` on rustls, so rustls cannot pick one by itself)
+# and to configure TLS in services::extra_ca. Already in the graph at this
+# version (reqwest, sqlx, hyper-rustls, the AWS SDK); no new crate.
+# Apache-2.0 / ISC / MIT.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# DPoP proofs (RFC 9449): the proof's public key is parsed and validated
+# (an EC point not on P-256 is refused as a key, not as a signature) and its
+# fixed-width ES256 signature verified. Already the TLS and JWT provider and
+# the keyring's primitive (1.18.1 in the lock): no new crate. Apache-2.0 AND ISC.
+aws-lc-rs = "1"
 
 # AWS S3 — production backend for the multimodal Files API.
 # Same SDK drives both AWS S3 (SaaS) and MinIO (trial
@@ -152,9 +202,68 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 # is the SDK's current hyper 1 + rustls 0.23 client, the one aws-config already uses.
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "sigv4a", "default-https-client", "rt-tokio"] }
 aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
+# The SDK's own HTTP client, built here with a trust store of the system's
+# roots and BRUTOR_EXTRA_CA_FILE's (services::extra_ca::aws_http_client): an
+# S3-compatible store under the installation's or an operator's CA verifies.
+# Already in the graph at this version with this feature (aws-config,
+# aws-sdk-s3); no new crate. Apache-2.0.
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
+
+# ── Mutual TLS: the mTLS and proxy listeners, X.509-SVIDs ──────────────────
+# The TLS accept loop of the mTLS and proxy listeners: a rustls server
+# session per TCP connection, on the process's aws-lc-rs provider. Was a
+# dev-dependency (the OTLP TLS test stub); in the graph at this version
+# through hyper-rustls, redis and tonic. Also TLS to an https:// egress proxy
+# (services::egress_proxy, its relay). rustls project; MIT / Apache-2.0 /
+# ISC.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+# Serving the application router on an accepted TLS connection, HTTP/1.1 and
+# HTTP/2 chosen by ALPN, with upgrades (WebSocket routes) and a graceful
+# stop per connection. axum serves the plain listener through the same
+# crate. Was a dev-dependency; in the graph through axum and reqwest.
+# hyperium; MIT.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
+# Chain verification of client certificates for one tenant's trust domain
+# (EndEntityCert::verify_for_usage with client_auth), the same verifier
+# rustls runs in the handshake; 0.103.17 at least, the release the shared
+# X.509-SVID cases were verified with, which also carries the CRL types the
+# revocation checks use. In the graph through rustls. ISC.
+rustls-webpki = "0.103.17"
+# DER and PEM certificate and key types (its `pem` module decodes the
+# listeners' certificate and key files). In the graph through rustls.
+# MIT / Apache-2.0.
+rustls-pki-types = { version = "1.14", features = ["std"] }
+# Parsing the X.509-SVID profile of a client certificate: version,
+# basicConstraints, keyUsage, the subjectAltName URIs and the validity, with
+# strict DER. RustCrypto; in the graph through brutor-tsp. Apache-2.0 / MIT.
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# OCSP requests and responses for the revocation checks of client
+# certificates (RFC 6960): BasicOCSPResponse, CertID. RustCrypto, on the
+# der and x509-cert versions already in the graph; new crate, maintained
+# with x509-cert. Apache-2.0 / MIT.
+x509-ocsp = "0.2"
+# Swapping a listener's TLS configuration (a reloaded server certificate, a
+# changed set of trust anchors, the proxy CAs) whole, without a lock on the
+# handshake path. In the graph through tokio-postgres and moka. MIT /
+# Apache-2.0.
+arc-swap = "1"
 
 # In-memory caching (TTL, LRU, async-ready)
 moka = { version = "0.12", features = ["future", "sync"] }
+
+# Reads an operator's IP intelligence database (MaxMind DB format: MaxMind
+# GeoLite2 / GeoIP2 ASN and Country, IPinfo) to label a client address's
+# network with its ASN and country, for the network findings only (never an
+# enforcement input). Necessity: the format is a binary search tree with its
+# own data encoding; a reader of our own would be a second, less tested
+# parser of operator-supplied files. Maintenance: the reference Rust reader,
+# maintained by a MaxMind engineer, regular releases. ISC. No default
+# features: the file is read into memory (no `mmap`, which is `unsafe` to
+# open), UTF-8 validated (no `unsafe-str-decode`). Transitive: `ipnetwork`
+# (MIT OR Apache-2.0); `memchr`, `serde`, `thiserror` already in the graph.
+# No network access. Brutor ships no database file.
+maxminddb = { version = "0.33", default-features = false }
 
 # Bounded CEL profile for Continuous Assurance Checks (the
 # engine evaluates the run ledger's facts). `json` gives lossless
@@ -166,7 +275,10 @@ cel = { version = "0.14", features = ["json"] }
 
 
 # Utilities
-chrono = { version = "0.4", features = ["serde"] }
+# CEL's timestamp value is a chrono type (cel::Value::Timestamp, through
+# cel's default `chrono` feature): services/cel_profile.rs builds one, and
+# nothing else names chrono (tests/chrono_guard.rs). No clock, no serde.
+chrono = { version = "0.4", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 ulid = "1"
 url = "2"
@@ -177,6 +289,11 @@ thiserror = "2"
 dotenvy = "0.15"
 anyhow = "1"
 regex-lite = "0.1"
+# The engine of CEL `matches` (the `cel` crate's own, same version), used
+# directly so run-policy conditions compile each literal pattern once; and
+# the built-in guardrail detectors' matchers (lazy DFA with literal
+# prefilters; already in the tree through cel, shellwords and utoipa-gen).
+regex = "1.12"
 
 # Argument-policy analyzers (POLICY-10 AST checks).
 # `visitor` feature exposes visit_relations() so we can walk
@@ -188,13 +305,46 @@ shellwords = "1.1"
 tokio-stream = "0.1"
 tokio-util = "0.7"
 
-# OpenAPI / Swagger UI
+# OpenAPI / Swagger UI. `vendored`: the Swagger UI zip is the
+# utoipa-swagger-ui-vendored crate (crates.io, its sha256 in Cargo.lock), never
+# a download from GitHub at build time (tests/third_party_licenses_guard.rs).
 utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "10", features = ["axum"] }
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
+
+# The standard bundle of an Agent Skill version (`services::skill_distribution`,
+# the Portal's local install). Deflate only. Already in this workspace's graph
+# at this version (utoipa-swagger-ui), so no new crate; the Enterprise
+# workspace used it for the same bundle before it moved here. MIT; maintained.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+# The MCP Skills extension's conformance tests validate every answer against
+# the pinned ext-skills v0.1.0 `schema.json` (JSON Schema 2020-12,
+# tests/fixtures/mcp_skills_ext/). The exact version the Enterprise workspace
+# pins for its runtime-hooks schemas; no default features (no HTTP or file
+# resolution: every $ref is inside the one document). MIT; actively
+# maintained. Tests only.
+jsonschema = { version = "=0.60.2", default-features = false }
+# An RSA key made per test run (the Vertex AI service-account tests sign
+# with it), so no private key is written into the sources. In the graph at
+# this version (rustls, jsonwebtoken); no new crate. ISC / Apache-2.0.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # HTTP mocking for integration tests
 wiremock = "0.6"
+# Test certificates minted at test time (client and server chains, CRLs for
+# the revocation tests): no private key is ever committed. Dev-dependency
+# only, on the aws-lc-rs provider the gateway uses (no ring). rustls
+# project; MIT / Apache-2.0.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+# The listener tests' HTTP/1.1 and HTTP/2 clients over one TLS connection
+# each (hyper's client connections). The crate is a dependency already;
+# the feature adds no crate. MIT. (Its server side, and hyper-util's, which
+# the OTLP collector stub of the live TLS test serves gRPC over HTTP/2 behind
+# TLS with, are dependencies of the gateway itself: the TLS listeners.)
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+# Validity times of the minted test certificates (rcgen's own time type).
+# In the graph through rcgen and the AWS SDK. MIT / Apache-2.0.
+time = "0.3"
 # Tower test utilities for route handler tests
 tower = { version = "0.5", features = ["util"] }
 # Hyper body utilities for reading response bodies in tests
@@ -235,7 +385,51 @@ name = "jsonrpc_body"
 harness = false
 
 [[bench]]
+name = "audit_admission"
+harness = false
+
+[[bench]]
 name = "argument_analysis"
+harness = false
+
+[[bench]]
+name = "run_identity"
+harness = false
+
+[[bench]]
+name = "cel_profile"
+harness = false
+
+[[bench]]
+name = "guardrail_annotate"
+harness = false
+
+[[bench]]
+name = "run_policy"
+harness = false
+
+[[bench]]
+name = "run_policy_complete"
+harness = false
+
+[[bench]]
+name = "tool_pricing"
+harness = false
+
+[[bench]]
+name = "dpop_verify"
+harness = false
+
+[[bench]]
+name = "mtls_handshake"
+harness = false
+
+[[bench]]
+name = "trust_bundles"
+harness = false
+
+[[bench]]
+name = "guardrail_detectors"
 harness = false
 
 [features]

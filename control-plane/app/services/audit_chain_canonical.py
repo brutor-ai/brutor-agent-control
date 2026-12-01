@@ -16,30 +16,41 @@ standard library only, so it can be lifted out and run anywhere.
 
 Two implementations of one format is the thing the core's verifier warns
 against (drift makes honest rows fail). What makes it safe here is that
-drift cannot land quietly: `tests/test_audit_chain_v5.py` pins the same
+drift cannot land quietly: `tests/test_audit_chain_v6.py` pins the same
 fixed rows to the same hashes the core's `audit_chain::tests` pin and the
 RFC 8785 vectors the core's `jcs::tests` pin, and `tests/test_audit_chain_v3.py`
 parses the core's `V3_FIELDS`, `V4_ADDED_FIELDS`, `V5_ADDED_FIELDS`,
-`CHAIN_EXCLUDED_COLUMNS` and version constants so the field lists and the
-known format cannot diverge.
+`V6_ADDED_FIELDS`, `CHAIN_EXCLUDED_COLUMNS` and version constants so the
+field lists and the known format cannot diverge.
 
 ## The format
 
-One format, `v5`: the one this release writes and the one this
+One format, `v6`: the one this release writes and the one this
 verifier computes, like the core's `audit_chain::row_matches`. A row must
 name it in `chain_version` and hash to its stored value under it; a row that
 names another format, or none, does not verify. The tag is also the first
 field inside the hashed bytes, so a row cannot be given the label without
 having been sealed under it.
 
-The bytes: `b"v5\\0"`, then for each field in `V3_FIELDS`, then each in
-`V4_ADDED_FIELDS`, then each in `V5_ADDED_FIELDS`, and finally prev_hash:
+The bytes: `b"v6\\0"`, then for each field in `V3_FIELDS`, then each in
+`V4_ADDED_FIELDS`, then each in `V5_ADDED_FIELDS`, then each in
+`V6_ADDED_FIELDS`, and finally prev_hash:
 NULL → `0x00`; present → `0x01 ‖ u32-BE byte length ‖ UTF-8`. Booleans are `"1"`/`"0"`, integers
 decimal, the timestamp RFC 3339 UTC with exactly six fractional digits and
 `Z` (truncated to microseconds — what `timestamptz` stores). The JSON
 decision records (`V4_ADDED_FIELDS`) are each their RFC 8785 (JCS) text;
 SQL NULL and a JSON `null` document both encode as absent. The credential
 fields (`V5_ADDED_FIELDS`) are plain strings, like the `V3_FIELDS` scalars.
+Then the outcome fields and the run-policy decisions (`V6_ADDED_FIELDS`):
+`outcome_id` and `outcome_basis_conformance` as plain strings,
+`outcome_basis` and `run_policy_decisions` as their JCS text.
+
+What `v6` seals of a delegate's basis is its sealed form: each record id as
+its keyed hash `id_hmac` (`rid1:<kid>:<hex>`) and the raw text as its keyed
+digest `raw_hmac` (`rraw1:<kid>:<hex>`). The clear record ids and raw text
+are in `outcome_basis_clear`, outside the chain, where an erasure removes
+them; they are never an input of the canonical bytes. Sealing a reported
+outcome records what was reported, untampered; it does not make it trusted.
 """
 
 from __future__ import annotations
@@ -53,7 +64,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 #: The row format: the one this release writes and the one verified.
-CANONICAL_VERSION = "v5"
+CANONICAL_VERSION = "v6"
 #: Every row format the verifier computes. Mirrors `audit_chain::KNOWN_VERSIONS`.
 KNOWN_VERSIONS = (CANONICAL_VERSION,)
 
@@ -161,10 +172,25 @@ V5_ADDED_FIELDS: Tuple[str, ...] = (
     "credential_policy_outcome",
 )
 
-#: The canonical field order of the format.
-V5_FIELDS: Tuple[str, ...] = V3_FIELDS + V4_ADDED_FIELDS + V5_ADDED_FIELDS
+#: What follows V5_ADDED_FIELDS: the outcome a step reported, the basis a
+#: delegate gave for it in its sealed form (record ids and the raw text only
+#: as keyed hashes), the gateway's judgement of that basis, and the
+#: run-policy decisions taken on the step. Mirrors `audit_chain::V6_ADDED_FIELDS`.
+V6_ADDED_FIELDS: Tuple[str, ...] = (
+    "outcome_id",
+    "outcome_basis",
+    "outcome_basis_conformance",
+    "run_policy_decisions",
+)
 
-JSON_FIELDS = frozenset(V4_ADDED_FIELDS)
+#: The canonical field order of the format.
+V6_FIELDS: Tuple[str, ...] = V3_FIELDS + V4_ADDED_FIELDS + V5_ADDED_FIELDS + V6_ADDED_FIELDS
+
+#: The covered fields hashed as their RFC 8785 text. Mirrors
+#: `audit_chain::SEALED_JSON_FIELDS`.
+SEALED_JSON_FIELDS: Tuple[str, ...] = V4_ADDED_FIELDS + ("outcome_basis", "run_policy_decisions")
+
+JSON_FIELDS = frozenset(SEALED_JSON_FIELDS)
 
 BOOL_FIELDS = frozenset(
     {
@@ -179,7 +205,7 @@ INT_FIELDS = frozenset({"http_status_code", "delegation_depth"})
 
 #: Every proxy_logs column OUTSIDE the chain, and why. Mirrors
 #: `audit_chain::CHAIN_EXCLUDED_COLUMNS` (reason = the Rust `Excluded`
-#: variant); together with V5_FIELDS it must partition the ORM's columns.
+#: variant); together with V6_FIELDS it must partition the ORM's columns.
 CHAIN_EXCLUDED_COLUMNS: Dict[str, str] = {
     "chain_id": "ChainMechanics",
     "chain_seq": "ChainMechanics",
@@ -190,12 +216,25 @@ CHAIN_EXCLUDED_COLUMNS: Dict[str, str] = {
     "request_body_preview": "RemovableContent",
     "response_headers": "RemovableContent",
     "response_body_preview": "RemovableContent",
+    # The keyring versions the keyed PII placeholders in the stored bodies
+    # name: derived from the bodies, which are outside the chain, and cleared
+    # with them when retention prunes or erasure removes them.
+    "pii_placeholder_kids": "RemovableContent",
     "idp_user_email": "ErasableIdentifier",
     "idp_user_username": "ErasableIdentifier",
     "gateway_user_username": "ErasableIdentifier",
     "client_ip": "ErasableIdentifier",
+    # The client address's network (its /24 or /48) is an identifier erasure
+    # clears; its class and cloud or AS label are labels beside it.
+    "source_network": "ErasableIdentifier",
     "user_agent": "ErasableIdentifier",
+    # The clear record ids and raw text of a delegate's basis. The sealed
+    # outcome_basis holds their keyed hashes, which stay after an erasure
+    # removes these.
+    "outcome_basis_clear": "ErasableIdentifier",
     "api_key_name": "Label",
+    "network_class": "Label",
+    "network_label": "Label",
     "correlation_id": "CallerCorrelation",
     "parent_request_id": "CallerCorrelation",
     "request_id": "CallerCorrelation",
@@ -206,10 +245,6 @@ CHAIN_EXCLUDED_COLUMNS: Dict[str, str] = {
     "step_id": "CallerCorrelation",
     "step_name": "CallerCorrelation",
     "turn_seq": "CallerCorrelation",
-    # The client's X-Brutor-Outcome-Id on the run-closing
-    # step. The client's label for the run, judged at finalize and recorded
-    # on the run; like the step name, not a fact the gateway attests.
-    "outcome_id": "CallerCorrelation",
     "request_size_bytes": "Metering",
     "response_size_bytes": "Metering",
     "duration_ms": "Metering",
@@ -217,6 +252,16 @@ CHAIN_EXCLUDED_COLUMNS: Dict[str, str] = {
     "llm_completion_tokens": "Metering",
     "llm_total_tokens": "Metering",
     "llm_estimated_cost_usd": "Metering",
+    # The declared price of a dispatched priced call, the mark of an
+    # unpriced one or of a waived charge, and its price kind: metering
+    # beside the model cost.
+    "tool_cost_usd": "Metering",
+    "tool_unpriced": "Metering",
+    "tool_charge_waived": "Metering",
+    "priced_kind": "Metering",
+    "tool_list_currency": "Metering",
+    "tool_list_price": "Metering",
+    "tool_fx_rate": "Metering",
     "media_images_generated": "Metering",
     "media_audio_chars": "Metering",
     "media_audio_seconds_input": "Metering",
@@ -414,7 +459,7 @@ def _push(out: bytearray, value: Optional[str]) -> None:
 def canonical_row_bytes(row: Any, prev_hash: str) -> bytes:
     """The canonical bytes of a row under the format (see the module text)."""
     out = bytearray(CANONICAL_VERSION.encode("ascii") + b"\x00")
-    for name in V5_FIELDS:
+    for name in V6_FIELDS:
         _push(out, _field_text(name, _get(row, name)))
     _push(out, prev_hash)
     return bytes(out)
@@ -497,7 +542,7 @@ def chain_evidence(row: Any) -> Dict[str, Any]:
     columns plus every field the format covers, under their column names,
     JSON-safe (timestamp as ISO-8601 at full stored precision)."""
     fields: Dict[str, Any] = {}
-    for name in V5_FIELDS:
+    for name in V6_FIELDS:
         value = _get(row, name)
         if name == "timestamp" and value is not None:
             value = _as_utc(value).isoformat()

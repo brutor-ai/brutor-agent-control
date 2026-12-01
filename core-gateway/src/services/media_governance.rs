@@ -325,14 +325,14 @@ pub fn enforce_audio_speech(
                 max: f32::MAX,
             });
         }
-    } else if let Some(max_v) = max {
-        if req.speed > max_v {
-            return Err(MediaGovernanceError::SpeedOutOfRange {
-                speed: req.speed,
-                min: 0.0,
-                max: max_v,
-            });
-        }
+    } else if let Some(max_v) = max
+        && req.speed > max_v
+    {
+        return Err(MediaGovernanceError::SpeedOutOfRange {
+            speed: req.speed,
+            min: 0.0,
+            max: max_v,
+        });
     }
 
     Ok(())
@@ -436,13 +436,13 @@ pub fn enforce_image_generation(
         }
     }
 
-    if let Some(max) = g.get("max_n").and_then(|v| v.as_u64()) {
-        if req.n as u64 > max {
-            return Err(MediaGovernanceError::ImageCountExceeded {
-                n: req.n,
-                max: max as u32,
-            });
-        }
+    if let Some(max) = g.get("max_n").and_then(|v| v.as_u64())
+        && req.n as u64 > max
+    {
+        return Err(MediaGovernanceError::ImageCountExceeded {
+            n: req.n,
+            max: max as u32,
+        });
     }
 
     if let Some(cap) = g.get("max_prompt_characters").and_then(|v| v.as_u64()) {
@@ -477,15 +477,14 @@ pub fn enforce_video_generation(
         return Ok(());
     };
 
-    if let Some(max) = g.get("max_duration_seconds").and_then(|v| v.as_u64()) {
-        if let Some(dur) = req.duration_seconds {
-            if dur as u64 > max {
-                return Err(MediaGovernanceError::DurationExceeded {
-                    duration: dur,
-                    max: max as u32,
-                });
-            }
-        }
+    if let Some(max) = g.get("max_duration_seconds").and_then(|v| v.as_u64())
+        && let Some(dur) = req.duration_seconds
+        && dur as u64 > max
+    {
+        return Err(MediaGovernanceError::DurationExceeded {
+            duration: dur,
+            max: max as u32,
+        });
     }
 
     if let (Some(res), Some(wl_v)) = (req.resolution, g.get("resolution_whitelist")) {
@@ -543,13 +542,13 @@ pub fn enforce_embedding(
         }
     }
 
-    if let Some(max) = g.get("max_batch_size").and_then(|v| v.as_u64()) {
-        if req.batch_size as u64 > max {
-            return Err(MediaGovernanceError::BatchTooLarge {
-                n: req.batch_size,
-                max: max as u32,
-            });
-        }
+    if let Some(max) = g.get("max_batch_size").and_then(|v| v.as_u64())
+        && req.batch_size as u64 > max
+    {
+        return Err(MediaGovernanceError::BatchTooLarge {
+            n: req.batch_size,
+            max: max as u32,
+        });
     }
 
     Ok(())

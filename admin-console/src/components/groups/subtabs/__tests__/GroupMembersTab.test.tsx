@@ -109,7 +109,8 @@ describe('GroupMembersTab', () => {
         await waitFor(() =>
             expect(toast.success).toHaveBeenCalledWith('Members Added', '1 member added to Engineering.'),
         );
-        expect(screen.queryByText('Search Users')).toBeNull();
+        // The toast fires before the modal's state is cleared and rendered.
+        await waitFor(() => expect(screen.queryByText('Search Users')).toBeNull());
         // Reloaded so the new member appears.
         expect(gateway.fetchGroupMembers).toHaveBeenCalledTimes(2);
     });
@@ -315,10 +316,17 @@ describe('GroupMembersTab', () => {
     describe('bound user groups', () => {
         const bound = { id: 'ug-1', name: 'sso', display_name: 'SSO Users', source: 'saml', member_count: 1 };
         const free = { id: 'ug-2', name: 'contractors', source: 'manual', member_count: 4 };
+        /** The route as the server answers it: `search` is a case-insensitive name or display-name substring. */
+        const serveGroups = (all: Array<{ id: string; name: string; display_name?: string; source: string; member_count: number }>) =>
+            gatewayClient.fetchEndUserGroups.mockImplementation((q: { search?: string; limit: number }) => {
+                const needle = (q.search ?? '').toLowerCase();
+                const hits = all.filter((g) => `${g.name} ${g.display_name ?? ''}`.toLowerCase().includes(needle));
+                return Promise.resolve({ groups: hits.slice(0, q.limit), pagination: { total: hits.length, offset: 0, limit: q.limit, returned: Math.min(q.limit, hits.length) } });
+            });
 
         it('never offers a group that is already bound, and binds the selection', async () => {
             gatewayClient.fetchResourceGroupBoundUserGroups.mockResolvedValue({ end_user_groups: [bound] });
-            gatewayClient.fetchEndUserGroups.mockResolvedValue({ groups: [bound, free] });
+            serveGroups([bound, free]);
             gatewayClient.bindResourceGroupToUserGroups.mockResolvedValue({});
             await renderTab();
             expect(await screen.findByText('SSO Users')).toBeInTheDocument();
@@ -328,7 +336,7 @@ describe('GroupMembersTab', () => {
 
             fireEvent.click(screen.getByRole('button', { name: 'Bind User Group' }));
             await screen.findByText('contractors');
-            expect(gatewayClient.fetchEndUserGroups).toHaveBeenCalledWith({ limit: 500 });
+            expect(gatewayClient.fetchEndUserGroups).toHaveBeenCalledWith({ limit: 100 });
             // Only the unbound one is on offer (the bound name appears once, in the list).
             expect(screen.getAllByText('SSO Users')).toHaveLength(1);
 
@@ -336,8 +344,10 @@ describe('GroupMembersTab', () => {
             expect(bindBtn).toBeDisabled();
 
             fireEvent.change(screen.getByPlaceholderText('Search user groups…'), { target: { value: 'zz' } });
-            expect(screen.getByText('No user groups match the search.')).toBeInTheDocument();
+            expect(await screen.findByText('No user groups match the search.')).toBeInTheDocument();
+            expect(gatewayClient.fetchEndUserGroups).toHaveBeenLastCalledWith({ limit: 100, search: 'zz' });
             fireEvent.change(screen.getByPlaceholderText('Search user groups…'), { target: { value: 'contr' } });
+            await screen.findByText('contractors');
 
             fireEvent.click(within(screen.getByText('contractors').closest('label') as HTMLElement).getByRole('checkbox'));
             fireEvent.click(screen.getByRole('button', { name: 'Bind 1' }));
@@ -352,11 +362,28 @@ describe('GroupMembersTab', () => {
                 ),
             );
             expect(gatewayClient.fetchResourceGroupBoundUserGroups).toHaveBeenCalledTimes(2);
-            expect(screen.queryByPlaceholderText('Search user groups…')).toBeNull();
+            // The toast fires before the dialog's state is cleared and rendered.
+            await waitFor(() => expect(screen.queryByPlaceholderText('Search user groups…')).toBeNull());
+        });
+
+        it('finds a group past the first page by searching the server, and says when more match', async () => {
+            const many = Array.from({ length: 600 }, (_, i) => ({ id: `ug-m${i}`, name: `team-${i}`, source: 'manual', member_count: 1 }));
+            serveGroups([...many, { id: 'ug-late', name: 'zebra-ops', display_name: 'Zebra Operations', source: 'manual', member_count: 2 }]);
+            await renderTab();
+            fireEvent.click(screen.getByRole('button', { name: 'Bind User Group' }));
+            await screen.findByText('team-0');
+            expect(screen.queryByText('Zebra Operations')).toBeNull();
+            expect(screen.getByTestId('user-group-matches-note')).toHaveTextContent('Showing 100 of 601 matching user groups.');
+
+            fireEvent.change(screen.getByPlaceholderText('Search user groups…'), { target: { value: 'ZEBRA' } });
+
+            expect(await screen.findByText('Zebra Operations')).toBeInTheDocument();
+            expect(gatewayClient.fetchEndUserGroups).toHaveBeenLastCalledWith({ limit: 100, search: 'ZEBRA' });
+            expect(screen.queryByTestId('user-group-matches-note')).toBeNull();
         });
 
         it('reports a bind failure and keeps the picker open', async () => {
-            gatewayClient.fetchEndUserGroups.mockResolvedValue({ groups: [free] });
+            serveGroups([free]);
             gatewayClient.bindResourceGroupToUserGroups.mockRejectedValue(new Error('conflict'));
             await renderTab();
             fireEvent.click(screen.getByRole('button', { name: 'Bind User Group' }));

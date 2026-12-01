@@ -27,6 +27,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 from app.database.models.mcp_capability_snapshot import MCPCapabilitySnapshot
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
 from app.database.models.mcp_server import MCPServer
 from app.database.models.system_alert import SystemAlert
 from app.database.models.tenant import Tenant
@@ -69,6 +70,7 @@ def db():
             tables=[
                 Tenant.__table__,
                 MCPServer.__table__,
+                MCPServerToolFactTrust.__table__,
                 MCPCapabilitySnapshot.__table__,
                 SystemAlert.__table__,
             ],

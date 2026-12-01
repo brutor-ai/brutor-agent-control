@@ -631,39 +631,40 @@ async fn build_proxy_log_records_the_request_carriers_via_the_auth_snapshot() {
 
 // -- fingerprint ------------------------------------------------------------
 
-/// The canonical encoding is pinned by a fixed vector: a change to the
-/// encoding must be a new domain version, not a silent edit.
+/// The canonical component encoding is pinned by a fixed vector: a change
+/// to the encoding must be a new domain version, not a silent edit.
 #[test]
 fn fingerprint_encoding_is_pinned() {
-    let mut expected = Sha256::new();
-    expected.update(b"brutor.implementation_fingerprint.v1");
-    expected.update([1u8]);
-    expected.update(19u32.to_be_bytes());
-    expected.update(b"python-httpx/0.28.1");
-    expected.update([0u8]); // no MCP name
-    expected.update([0u8]); // no MCP version
-    expected.update([1u8]);
-    expected.update(4u32.to_be_bytes());
-    expected.update(b"abcd");
-    let want = format!("sha256:{}", hex::encode(expected.finalize()));
-    let got =
-        implementation_fingerprint(Some("python-httpx/0.28.1"), None, None, Some("abcd")).unwrap();
-    assert_eq!(got, want);
-    assert_eq!(
-        got.len(),
-        71,
-        "fits ai_system_runs.implementation_fingerprint"
-    );
+    let got = component_fingerprint("user_agent.llm", &[Some("python-httpx/0.28.1")]);
     assert_eq!(
         got,
         "sha256:".to_string()
             + &hex::encode(Sha256::digest(
                 [
-                    &b"brutor.implementation_fingerprint.v1"[..],
+                    &b"brutor.implementation_fingerprint.v2"[..],
+                    &[1, 0, 0, 0, 14],
+                    b"user_agent.llm",
+                    &[0, 0, 0, 1],
                     &[1, 0, 0, 0, 19],
                     b"python-httpx/0.28.1",
-                    &[0, 0, 1, 0, 0, 0, 4],
-                    b"abcd",
+                ]
+                .concat()
+            ))
+    );
+    assert_eq!(got.len(), 71, "sha256: + 64 hex");
+    // A two-value component (the MCP client) with an absent version.
+    assert_eq!(
+        component_fingerprint("mcp_client", &[Some("mcp"), None]),
+        "sha256:".to_string()
+            + &hex::encode(Sha256::digest(
+                [
+                    &b"brutor.implementation_fingerprint.v2"[..],
+                    &[1, 0, 0, 0, 10],
+                    b"mcp_client",
+                    &[0, 0, 0, 2],
+                    &[1, 0, 0, 0, 3],
+                    b"mcp",
+                    &[0],
                 ]
                 .concat()
             ))
@@ -671,17 +672,137 @@ fn fingerprint_encoding_is_pinned() {
 }
 
 #[test]
-fn fingerprint_is_injective_across_field_boundaries() {
+fn fingerprint_is_injective_across_field_and_component_boundaries() {
     // A separator-based encoding would collide these two.
-    let a = implementation_fingerprint(Some("ab"), Some("c"), None, None);
-    let b = implementation_fingerprint(Some("a"), Some("bc"), None, None);
-    assert_ne!(a, b);
+    assert_ne!(
+        component_fingerprint("mcp_client", &[Some("ab"), Some("c")]),
+        component_fingerprint("mcp_client", &[Some("a"), Some("bc")])
+    );
     // Absent differs from empty.
     assert_ne!(
-        implementation_fingerprint(Some(""), None, None, None),
-        implementation_fingerprint(None, Some(""), None, None)
+        component_fingerprint("mcp_client", &[Some(""), None]),
+        component_fingerprint("mcp_client", &[None, Some("")])
     );
-    assert_eq!(implementation_fingerprint(None, None, None, None), None);
+    // Equal text in two components never shares a fingerprint.
+    assert_ne!(
+        component_fingerprint("user_agent.llm", &[Some("x")]),
+        component_fingerprint("user_agent.mcp", &[Some("x")])
+    );
+    // The overflow marker (n = 0) is no real value's fingerprint.
+    assert_ne!(
+        overflow_fingerprint("instructions", &[]),
+        component_fingerprint("instructions", &[Some("")])
+    );
+}
+
+fn observed<'a>(calls: &[(&'a str, Vec<Option<&'a str>>)]) -> ImplementationFingerprints {
+    ImplementationFingerprints::from_observations(calls.iter().cloned())
+}
+
+#[test]
+fn a_component_is_the_same_whatever_else_the_run_presented() {
+    let llm = ("user_agent.llm", vec![Some("OpenAI/Python 1.54.0")]);
+    let instr = ("instructions", vec![Some("abcd")]);
+    let mcp = ("mcp_client", vec![Some("mcp"), Some("1.9.0")]);
+    let llm_only = observed(&[llm.clone(), instr.clone()]);
+    let tool = observed(&[mcp.clone(), llm.clone(), instr.clone(), mcp]);
+    for c in ["user_agent.llm", "instructions"] {
+        assert_eq!(llm_only.component(c), tool.component(c), "{c}");
+    }
+    assert!(
+        llm_only.component("mcp_client").is_none(),
+        "not presented: absent"
+    );
+    // Order and repetition within a run do not matter.
+    assert_eq!(observed(&[instr.clone(), llm.clone(), instr]), llm_only);
+    assert_eq!(
+        llm_only.all().len(),
+        2,
+        "one fingerprint per presented value"
+    );
+}
+
+#[test]
+fn nothing_presented_is_no_fingerprint() {
+    let none = observed(&[]);
+    assert!(none.is_empty());
+    assert_eq!(none.to_json(), None);
+    assert!(none.all().is_empty());
+}
+
+#[test]
+fn the_stored_form_round_trips() {
+    let fps = observed(&[
+        ("user_agent.mcp", vec![Some("python-httpx/0.28.1")]),
+        ("instructions", vec![Some("b")]),
+        ("instructions", vec![Some("a")]),
+    ]);
+    let json = fps.to_json().expect("presented");
+    assert_eq!(json["instructions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(ImplementationFingerprints::from_json(Some(&json)), fps);
+    let mut sorted = fps.all();
+    sorted.sort();
+    assert_eq!(fps.all(), sorted, "the run fact is sorted");
+}
+
+#[test]
+fn past_the_cap_the_overflow_marker_covers_every_value() {
+    let values: Vec<String> = (0..MAX_VALUES_PER_COMPONENT + 5)
+        .map(|i| format!("v{i:03}"))
+        .collect();
+    let run = |last: &str| {
+        let mut calls: Vec<(&str, Vec<Option<&str>>)> = values
+            .iter()
+            .map(|v| ("instructions", vec![Some(v.as_str())]))
+            .collect();
+        calls.push(("instructions", vec![Some(last)]));
+        ImplementationFingerprints::from_observations(calls)
+    };
+    let a = run("v000");
+    assert_eq!(
+        a.component("instructions").map(|s| s.len()),
+        Some(MAX_VALUES_PER_COMPONENT + 1),
+        "the first values kept, plus the marker"
+    );
+    // A value past the cap is not recorded itself, but it moves the marker.
+    let b = run("changed");
+    assert_ne!(a, b);
+    assert_eq!(
+        a.component("instructions")
+            .unwrap()
+            .difference(b.component("instructions").unwrap())
+            .count(),
+        1,
+        "only the marker differs"
+    );
+}
+
+proptest! {
+    /// Any interleaving of the same calls gives the same fingerprints:
+    /// what a run presented, never the order it presented it in.
+    #[test]
+    fn the_fingerprints_do_not_depend_on_call_order(
+        calls in proptest::collection::vec((0usize..3, 0usize..4), 0..40),
+        seed in any::<u64>(),
+    ) {
+        let names = ["user_agent.llm", "mcp_client", "instructions"];
+        let vals = ["a", "b", "c", "d"];
+        let obs: Vec<(&str, Vec<Option<&str>>)> =
+            calls.iter().map(|(c, v)| (names[*c], vec![Some(vals[*v])])).collect();
+        let mut shuffled = obs.clone();
+        let n = shuffled.len();
+        if n > 1 {
+            let mut x = seed;
+            for i in (1..n).rev() {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                shuffled.swap(i, (x >> 33) as usize % (i + 1));
+            }
+        }
+        prop_assert_eq!(
+            ImplementationFingerprints::from_observations(obs),
+            ImplementationFingerprints::from_observations(shuffled)
+        );
+    }
 }
 
 #[test]

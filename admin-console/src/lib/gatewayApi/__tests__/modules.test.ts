@@ -6,7 +6,7 @@
 /**
  * The API client's module registry.
  *
- * The client is a base plus 42 modules, composed onto one prototype. These
+ * The client is a base plus 47 modules, composed onto one prototype. These
  * tests hold the composition to what a single class offers: every method
  * answered once, by one module,
  * with the base's session and request method underneath; an extension's
@@ -20,7 +20,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import type { EnterpriseFeature } from '../../../app/editions';
 import { GatewayApiClient } from '../../gatewayApiClient';
 import { GatewayApiBase } from '../base';
 import {
@@ -35,7 +34,7 @@ import { NOT_SOURCE_DIRS, importedPaths, scanRoots, sourceName } from '../../../
 /**
  * The modules of the edition under test (`test/underTest.ts`): the built-in
  * (Community) ones and, where the Enterprise package runs this file again,
- * the Enterprise extension's after them. All 42 are held to the same
+ * the Enterprise extension's after them. All 47 are held to the same
  * rules, and the client they are checked on is the one composed of
  * them all.
  */
@@ -52,7 +51,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const MODULE_DIR = resolve(HERE, '..');
 
 /** The Enterprise modules and their features. */
-const RECORDED_ENTERPRISE: Record<string, EnterpriseFeature> = {
+const RECORDED_ENTERPRISE: Record<string, string> = {
     multiTenant: 'multi_tenant',
     portal: 'portal',
     discovery: 'discovery',
@@ -64,6 +63,8 @@ const RECORDED_ENTERPRISE: Record<string, EnterpriseFeature> = {
     promptCache: 'prompt_cache',
     responseCache: 'response_cache',
     knowledgeBase: 'knowledge_base',
+    runtimeHooks: 'runtime_hooks',
+    acsAttachments: 'runtime_hooks',
 };
 
 const methodsOf = (mixin: ApiModuleSpec['mixin']): string[] =>
@@ -78,10 +79,10 @@ describe('the built-in API modules', () => {
     it('have unique names and a known feature or none', () => {
         const names = ALL_MODULES.map((m) => m.name);
         expect(new Set(names).size).toBe(names.length);
-        expect(names.length).toBe(HAS_ENTERPRISE ? 41 : 30);
-        // The built-in ones are the Community Edition's: the first 30, none of an Enterprise feature.
+        expect(names.length).toBe(HAS_ENTERPRISE ? 47 : 34);
+        // The built-in ones are the Community Edition's: the first 34, none of an Enterprise feature.
         expect(ALL_MODULES.slice(0, BUILTIN_API_MODULES.length)).toEqual(BUILTIN_API_MODULES);
-        expect(BUILTIN_API_MODULES.length).toBe(30);
+        expect(BUILTIN_API_MODULES.length).toBe(34);
         expect(BUILTIN_API_MODULES.filter((m) => m.feature !== null)).toEqual([]);
         // `feature` is typed `EnterpriseFeature | null`, so an unknown name
         // does not compile; what is checked here is the names and the count.

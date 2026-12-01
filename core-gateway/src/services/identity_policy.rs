@@ -5,15 +5,16 @@
 //!
 //! Three pure parts and one call:
 //!
-//! * [`IdentityPolicy`]: the six-member policy a group (and the tenant
+//! * [`IdentityPolicy`]: the eight-member policy a group (and the tenant
 //!   default) stores, with the writer's validation rules ([`IdentityPolicy::validate`]).
 //!   A stored value that fails them is read as the strictest policy
 //!   ([`IdentityPolicy::from_stored`]): a writer bug never opens the floor.
 //! * [`resolve`]: the effective policy of a call from the tenant default and
 //!   the acting group's ancestor chain. Every contribution (the development
 //!   default, the tenant default, each group's explicit policy, the
-//!   production lifecycle default of an AI System, the high-risk floor) is a
-//!   floor; field by field, the stricter wins. The control plane resolves
+//!   production lifecycle default of an AI System, the high-risk floor of a
+//!   `high` or `unacceptable` risk tier) is a floor; field by field, the
+//!   stricter wins. The control plane resolves
 //!   the same way; both are held to `tests/fixtures/identity_policy_resolver.json`.
 //! * [`judge`]: a credential against an effective policy: `met`,
 //!   `below_policy` (audit mode: the call proceeds and the row says so),
@@ -25,7 +26,12 @@
 //!   call, and turns a refusal into
 //!   [`AuthError::CredentialAssuranceInsufficient`], which carries the
 //!   [`CredentialRequirement`] every surface's envelope states
-//!   ([`refusal_response`], [`attach_requirement`]).
+//!   ([`refusal_response`], [`CredentialRequirement::refusal`]). Before the
+//!   ladder it applies the policy's refused network classes to an API key
+//!   (`key_refused_network_classes`, decided in the one module that may read
+//!   a call's network class): enforce mode refuses with
+//!   [`AuthError::NetworkPolicyRefused`], audit mode records the audit
+//!   verdict.
 //!
 //! The policy store: [`policy_for_call`] reads the caller's bound group's
 //! chain from the group cache ([`GroupIdentity`], loaded with the group) and
@@ -40,6 +46,7 @@ use serde_json::{Map, Value};
 
 use crate::models::auth::{AuthContext, CredentialAssurance, CredentialKind};
 use crate::services::auth::AuthError;
+use crate::services::risk_tier::{high_risk_classification, is_high_risk_tier};
 
 /// The public documentation site. The refusal body's `docs_url` is built
 /// from it and [`CREDENTIAL_ERRORS_PATH`].
@@ -62,27 +69,126 @@ pub const REQUIREMENT_DETAIL_TYPE: &str = "type.brutor.ai/CredentialRequirement"
 /// `proxy_logs.error_type` of a refused call's row.
 pub const ERROR_TYPE: &str = "credential_policy";
 
-/// The six members of a policy, in their stored order.
-pub const POLICY_FIELDS: [&str; 6] = [
+/// `proxy_logs.error_type` of the row of an API key refused for the network
+/// it was used from: sighted like a bound key's refusal.
+pub const NETWORK_ERROR_TYPE: &str = "credential_network";
+
+/// The eight members of a policy, in their stored order.
+pub const POLICY_FIELDS: [&str; 8] = [
     "mode",
     "min_assurance",
     "allow_user_keys",
     "allowed_issuers",
     "max_token_lifetime_s",
     "max_key_ttl_days",
+    "network_findings_include_workload",
+    "key_refused_network_classes",
 ];
+
+/// The network classes a policy refuses API keys from: a set of the six
+/// class names. Empty refuses nothing. Stored and returned sorted (byte
+/// order); combined by union, so a child may add a class and never remove
+/// an inherited one. What a call's own class is, and whether it is in the
+/// set, is decided only by the rule's module (see [`judge_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct RefusedClasses(u8);
+
+impl RefusedClasses {
+    /// The class names, in the vocabulary's order (bit `i` is name `i`).
+    pub const VOCABULARY: [&'static str; 6] = [
+        "loopback",
+        "private",
+        "cgnat",
+        "link_local",
+        "cloud",
+        "other",
+    ];
+
+    /// Refuses nothing.
+    pub const fn none() -> Self {
+        Self(0)
+    }
+
+    /// Refuses every class.
+    pub const fn all() -> Self {
+        Self((1 << Self::VOCABULARY.len()) - 1)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the set holds the class named `name`.
+    pub fn contains(self, name: &str) -> bool {
+        Self::VOCABULARY
+            .iter()
+            .position(|n| *n == name)
+            .is_some_and(|i| self.0 & (1 << i) != 0)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every class `other` refuses, this refuses too.
+    pub const fn covers(self, other: Self) -> bool {
+        other.0 & !self.0 == 0
+    }
+
+    /// The names, sorted (the stored form).
+    pub fn names(self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = Self::VOCABULARY
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.0 & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The writer's rules: a JSON array (never null) of distinct class
+    /// names, lower case, any order, 0 to 6 of them.
+    fn parse(value: &Value) -> Result<Self, &'static str> {
+        let items = value.as_array().ok_or(
+            "an array of class names (loopback, private, cgnat, link_local, cloud, other)",
+        )?;
+        let mut set = Self::none();
+        for item in items {
+            let name = item.as_str().ok_or(
+                "entries are class names (loopback, private, cgnat, link_local, cloud, other)",
+            )?;
+            let i = Self::VOCABULARY.iter().position(|n| *n == name).ok_or(
+                "entries are class names (loopback, private, cgnat, link_local, cloud, other)",
+            )?;
+            if set.0 & (1 << i) != 0 {
+                return Err("entries must be distinct");
+            }
+            set.0 |= 1 << i;
+        }
+        Ok(set)
+    }
+}
 
 /// Lifecycle stages in which an AI System is in production.
 pub const PRODUCTION_STAGES: [&str; 3] = ["active", "deprecated", "retired"];
-
-/// Risk tiers that carry the high-risk floor.
-pub const HIGH_RISK_TIERS: [&str; 2] = ["high", "unacceptable"];
 
 /// The lifetime ceiling of a workload token, whatever the policy says.
 pub const TOKEN_LIFETIME_CEILING_S: u32 = 3600;
 
 /// The personal-key ceiling when no tenant default sets one.
 pub const DEFAULT_MAX_USER_KEY_TTL_DAYS: u32 = 90;
+
+/// The key-lifetime ceiling of a lowered production floor (a gate exception
+/// or the tenant's "network-bound keys accepted in production" setting).
+pub const PRODUCTION_BOUND_KEY_TTL_DAYS: u32 = 90;
+
+/// The narrowest a bound key's networks must be under a lowered production
+/// floor when the tenant states no narrower lengths: an IPv4 range of at
+/// least this prefix length...
+pub const BOUND_KEY_MIN_IPV4_PREFIX: u8 = 28;
+/// ...and an IPv6 range of at least this one.
+pub const BOUND_KEY_MIN_IPV6_PREFIX: u8 = 64;
 
 /// `audit` lets a call below the policy through and records it; `enforce`
 /// refuses it. `audit` < `enforce`.
@@ -122,6 +228,15 @@ pub struct IdentityPolicy {
     pub max_token_lifetime_s: u32,
     /// `None`: no ceiling.
     pub max_key_ttl_days: Option<u32>,
+    /// Workload credentials are included in the network findings (a
+    /// credential on a new network, on two at once, used by a new client),
+    /// which the control plane raises; key credentials always are. `true`
+    /// is the stricter value. Carried and validated here, never read by an
+    /// enforcement path.
+    pub network_findings_include_workload: bool,
+    /// The network classes API keys of the group may not be used from
+    /// (plain and bound keys; no other credential kind). Combined by union.
+    pub key_refused_network_classes: RefusedClasses,
 }
 
 /// Why a stored policy is not one: the first member that fails.
@@ -141,6 +256,8 @@ impl IdentityPolicy {
             allowed_issuers: None,
             max_token_lifetime_s: TOKEN_LIFETIME_CEILING_S,
             max_key_ttl_days: None,
+            network_findings_include_workload: false,
+            key_refused_network_classes: RefusedClasses::none(),
         }
     }
 
@@ -154,10 +271,12 @@ impl IdentityPolicy {
             allowed_issuers: Some(Vec::new()),
             max_token_lifetime_s: 60,
             max_key_ttl_days: Some(1),
+            network_findings_include_workload: true,
+            key_refused_network_classes: RefusedClasses::all(),
         }
     }
 
-    /// The writer's rules: exactly the six members, each of its type and in
+    /// The writer's rules: exactly the eight members, each of its type and in
     /// its range.
     pub fn validate(value: &Value) -> Result<Self, InvalidPolicy> {
         let object = value.as_object().ok_or(InvalidPolicy {
@@ -243,6 +362,17 @@ impl IdentityPolicy {
                     })? as u32,
             ),
         };
+        let network_findings_include_workload = member("network_findings_include_workload")?
+            .as_bool()
+            .ok_or_else(|| {
+                invalid(
+                    "network_findings_include_workload",
+                    "must be a JSON boolean",
+                )
+            })?;
+        let key_refused_network_classes =
+            RefusedClasses::parse(member("key_refused_network_classes")?)
+                .map_err(|problem| invalid("key_refused_network_classes", problem))?;
         Ok(Self {
             mode,
             min_assurance,
@@ -250,6 +380,8 @@ impl IdentityPolicy {
             allowed_issuers,
             max_token_lifetime_s,
             max_key_ttl_days,
+            network_findings_include_workload,
+            key_refused_network_classes,
         })
     }
 
@@ -262,6 +394,8 @@ impl IdentityPolicy {
             "allowed_issuers": self.allowed_issuers,
             "max_token_lifetime_s": self.max_token_lifetime_s,
             "max_key_ttl_days": self.max_key_ttl_days,
+            "network_findings_include_workload": self.network_findings_include_workload,
+            "key_refused_network_classes": self.key_refused_network_classes.names(),
         })
     }
 
@@ -278,6 +412,11 @@ impl IdentityPolicy {
             },
             max_token_lifetime_s: self.max_token_lifetime_s.min(other.max_token_lifetime_s),
             max_key_ttl_days: min_ceiling(self.max_key_ttl_days, other.max_key_ttl_days),
+            network_findings_include_workload: self.network_findings_include_workload
+                || other.network_findings_include_workload,
+            key_refused_network_classes: self
+                .key_refused_network_classes
+                .union(other.key_refused_network_classes),
         }
     }
 }
@@ -340,10 +479,25 @@ pub struct ChainNode {
     pub is_ai_system: bool,
     pub lifecycle_stage: Option<String>,
     pub risk_tier: Option<String>,
+    /// The group's compliance profile framework blocks (an AI System with a
+    /// profile): read with `risk_tier` for the high-risk decision (Korea's
+    /// classification lives there).
+    pub frameworks: Option<Value>,
     pub identity_policy: Option<IdentityPolicy>,
-    /// An unexpired exception to the workload-identity gate requirement
-    /// (expiry judged by whoever loads it).
+    /// An unexpired, unrevoked exception to the workload-identity gate
+    /// requirement (expiry judged by whoever builds the node:
+    /// [`GroupIdentity::chain_at`]).
     pub gate_exception: bool,
+    /// The run continuity the group stores (`resource_groups.run_continuity`),
+    /// as stored; read for AI Systems only (`run_continuity`).
+    pub run_continuity: Option<String>,
+    /// Whether the AI System's governed calls must present a skill
+    /// activation handle (`resource_groups.skill_activation`: `optional` or
+    /// `required`), as stored; read for AI Systems only (`skill_activation`).
+    pub skill_activation: Option<String>,
+    /// The sliding lifetime of the system's skill activations, in seconds
+    /// (`resource_groups.skill_activation_ttl_secs`).
+    pub skill_activation_ttl_secs: Option<i32>,
 }
 
 impl ChainNode {
@@ -356,9 +510,7 @@ impl ChainNode {
     }
 
     fn high_risk(&self) -> bool {
-        self.risk_tier
-            .as_deref()
-            .is_some_and(|tier| HIGH_RISK_TIERS.contains(&tier))
+        is_high_risk_tier(self.risk_tier.as_deref(), self.frameworks.as_ref())
     }
 }
 
@@ -371,6 +523,9 @@ pub struct ResolverInput {
     /// The AI System the call is attributed to: the acting group or one of
     /// its ancestors.
     pub attributed_ai_system_id: Option<String>,
+    /// The tenant's "network-bound keys accepted in production" setting is
+    /// on: it lowers every production floor as a gate exception does.
+    pub network_bound_keys_in_production: bool,
 }
 
 /// Where a winning value came from.
@@ -382,6 +537,8 @@ pub enum SourceKind {
     Lifecycle,
     RiskFloor,
     Intersection,
+    /// Two or more contributions refuse network classes: their union.
+    Union,
 }
 
 impl SourceKind {
@@ -393,6 +550,7 @@ impl SourceKind {
             SourceKind::Lifecycle => "lifecycle",
             SourceKind::RiskFloor => "risk_floor",
             SourceKind::Intersection => "intersection",
+            SourceKind::Union => "union",
         }
     }
 }
@@ -404,6 +562,7 @@ pub struct PolicySource {
     pub stage: Option<String>,
     pub risk_tier: Option<String>,
     pub lowered_by_exception: bool,
+    pub lowered_by_tenant_setting: bool,
 }
 
 impl PolicySource {
@@ -414,6 +573,7 @@ impl PolicySource {
             stage: None,
             risk_tier: None,
             lowered_by_exception: false,
+            lowered_by_tenant_setting: false,
         }
     }
 
@@ -433,12 +593,20 @@ impl PolicySource {
         if self.lowered_by_exception {
             object.insert("lowered_by_exception".into(), Value::Bool(true));
         }
+        if self.lowered_by_tenant_setting {
+            object.insert("lowered_by_tenant_setting".into(), Value::Bool(true));
+        }
         Value::Object(object)
+    }
+
+    /// Whether this source is a lowered production floor.
+    pub fn lowered(&self) -> bool {
+        self.lowered_by_exception || self.lowered_by_tenant_setting
     }
 }
 
 /// The source of each policy member, in [`POLICY_FIELDS`] order.
-pub type PolicySources = [PolicySource; 6];
+pub type PolicySources = [PolicySource; 8];
 
 /// A call's resolved policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +636,8 @@ struct Contribution {
     allowed_issuers: Option<Option<Vec<String>>>,
     max_token_lifetime_s: Option<u32>,
     max_key_ttl_days: Option<Option<u32>>,
+    network_findings_include_workload: Option<bool>,
+    key_refused_network_classes: Option<RefusedClasses>,
 }
 
 impl Contribution {
@@ -480,6 +650,8 @@ impl Contribution {
             allowed_issuers: Some(policy.allowed_issuers.clone()),
             max_token_lifetime_s: Some(policy.max_token_lifetime_s),
             max_key_ttl_days: Some(policy.max_key_ttl_days),
+            network_findings_include_workload: Some(policy.network_findings_include_workload),
+            key_refused_network_classes: Some(policy.key_refused_network_classes),
         }
     }
 
@@ -492,14 +664,20 @@ impl Contribution {
             allowed_issuers: None,
             max_token_lifetime_s: None,
             max_key_ttl_days: None,
+            network_findings_include_workload: None,
+            key_refused_network_classes: None,
         }
     }
 }
 
-/// The contributions of an input, in resolution order.
+/// The contributions of an input, in resolution order. A production
+/// lifecycle floor is lowered to `bound_key` with a 90-day key ceiling by a
+/// gate exception on its node or by the tenant setting, never when any node
+/// of the chain is high risk.
 fn contributions(
     tenant_default: Option<&IdentityPolicyDefault>,
     chain: &[ChainNode],
+    tenant_setting: bool,
 ) -> Vec<Contribution> {
     let mut out = vec![Contribution::whole(
         &IdentityPolicy::development_default(),
@@ -519,19 +697,21 @@ fn contributions(
             out.push(Contribution::whole(policy, source));
         }
         if node.in_production() {
-            let lowered = node.gate_exception && !any_high_risk;
             let mut source = PolicySource::of(SourceKind::Lifecycle);
             source.group_id = Some(node.id.clone());
             source.stage = node.lifecycle_stage.clone();
-            source.lowered_by_exception = lowered;
+            source.lowered_by_exception = node.gate_exception && !any_high_risk;
+            source.lowered_by_tenant_setting = tenant_setting && !any_high_risk;
+            let lowered = source.lowered();
             let mut c = Contribution::partial(source);
             c.mode = Some(Mode::Enforce);
-            c.min_assurance = Some(if lowered {
-                CredentialAssurance::BoundKey
-            } else {
-                CredentialAssurance::Workload
-            });
             c.allow_user_keys = Some(false);
+            if lowered {
+                c.min_assurance = Some(CredentialAssurance::BoundKey);
+                c.max_key_ttl_days = Some(Some(PRODUCTION_BOUND_KEY_TTL_DAYS));
+            } else {
+                c.min_assurance = Some(CredentialAssurance::Workload);
+            }
             out.push(c);
         }
         if node.high_risk() {
@@ -554,7 +734,11 @@ fn contributions(
 fn risk_source(node: &ChainNode) -> PolicySource {
     let mut source = PolicySource::of(SourceKind::RiskFloor);
     source.group_id = Some(node.id.clone());
-    source.risk_tier = node.risk_tier.clone();
+    // What made the group high risk: its EU AI Act tier, or another
+    // framework's classification (Korea's `high_impact`).
+    source.risk_tier =
+        high_risk_classification(node.risk_tier.as_deref(), node.frameworks.as_ref())
+            .map(str::to_string);
     source
 }
 
@@ -598,6 +782,37 @@ fn combine(contributions: &[Contribution]) -> (IdentityPolicy, PolicySources) {
         },
     );
 
+    let (network_findings_include_workload, workload_findings_src) = winner(
+        contributions,
+        |c| c.network_findings_include_workload,
+        |a, b| *a && !*b,
+    );
+
+    // Refused network classes: the union of every contribution's. The
+    // source is the one contribution that refuses any, or the union of two
+    // or more; when none refuses any, the first that carries the member.
+    let carried: Vec<(RefusedClasses, &PolicySource)> = contributions
+        .iter()
+        .filter_map(|c| c.key_refused_network_classes.map(|set| (set, &c.source)))
+        .collect();
+    let refusing: Vec<&(RefusedClasses, &PolicySource)> =
+        carried.iter().filter(|(set, _)| !set.is_empty()).collect();
+    let (key_refused_network_classes, refused_classes_src) = match refusing.as_slice() {
+        [] => (
+            RefusedClasses::none(),
+            carried.first().map_or_else(
+                || PolicySource::of(SourceKind::Default),
+                |(_, s)| (*s).clone(),
+            ),
+        ),
+        [(set, source)] => (*set, (*source).clone()),
+        many => (
+            many.iter()
+                .fold(RefusedClasses::none(), |acc, (set, _)| acc.union(*set)),
+            PolicySource::of(SourceKind::Union),
+        ),
+    };
+
     // Issuers: the intersection of every list.
     let lists: Vec<(&Vec<String>, &PolicySource)> = contributions
         .iter()
@@ -637,6 +852,8 @@ fn combine(contributions: &[Contribution]) -> (IdentityPolicy, PolicySources) {
             allowed_issuers,
             max_token_lifetime_s,
             max_key_ttl_days,
+            network_findings_include_workload,
+            key_refused_network_classes,
         },
         [
             mode_src,
@@ -645,6 +862,8 @@ fn combine(contributions: &[Contribution]) -> (IdentityPolicy, PolicySources) {
             issuers_src,
             lifetime_src,
             ttl_src,
+            workload_findings_src,
+            refused_classes_src,
         ],
     )
 }
@@ -693,20 +912,30 @@ fn looser_fields(own: &IdentityPolicy, floor: &IdentityPolicy) -> Vec<&'static s
     {
         out.push("max_key_ttl_days");
     }
+    if floor.network_findings_include_workload && !own.network_findings_include_workload {
+        out.push("network_findings_include_workload");
+    }
+    if !own
+        .key_refused_network_classes
+        .covers(floor.key_refused_network_classes)
+    {
+        out.push("key_refused_network_classes");
+    }
     out
 }
 
 /// The effective policy of a call (the one algorithm both planes run).
 pub fn resolve(input: &ResolverInput) -> EffectivePolicy {
     let tenant_default = input.tenant_default.as_ref();
-    let (mut effective, sources) = combine(&contributions(tenant_default, &input.chain));
+    let setting = input.network_bound_keys_in_production;
+    let (mut effective, sources) = combine(&contributions(tenant_default, &input.chain, setting));
 
     // A call attributed to an ancestor AI System is judged by the stricter
     // of the acting chain and the chain cut at that system.
     if let Some(attributed) = &input.attributed_ai_system_id
         && let Some(at) = input.chain.iter().position(|n| &n.id == attributed)
     {
-        let (cut, _) = combine(&contributions(tenant_default, &input.chain[..=at]));
+        let (cut, _) = combine(&contributions(tenant_default, &input.chain[..=at], setting));
         effective = effective.stricter(&cut);
     }
 
@@ -714,7 +943,7 @@ pub fn resolve(input: &ResolverInput) -> EffectivePolicy {
     let own = without_own
         .last_mut()
         .and_then(|acting| acting.identity_policy.take());
-    let (inherited_floor, _) = combine(&contributions(tenant_default, &without_own));
+    let (inherited_floor, _) = combine(&contributions(tenant_default, &without_own, setting));
     let put_refused_fields = own
         .map(|own| looser_fields(&own, &inherited_floor))
         .unwrap_or_default();
@@ -785,6 +1014,10 @@ pub struct IdentityVerdict {
     pub reason: Option<Reason>,
     /// The policy's minimum level.
     pub required: CredentialAssurance,
+    /// The policy's refused network classes refuse (enforce mode) or would
+    /// refuse (audit mode) this API key's call; `None` when they decide
+    /// nothing for it.
+    pub network: Option<crate::services::KeyNetworkVerdict>,
 }
 
 /// The facts the judge reads about a credential.
@@ -820,15 +1053,24 @@ pub fn judge_credential(
             outcome: Outcome::Exempt,
             reason: None,
             required,
+            network: None,
         };
     }
     let mut reasons = Vec::new();
     if credential.assurance.is_none_or(|level| level < required) {
         reasons.push(Reason::BelowMinimum);
     }
+    // A certificate's lifetime counts its backdated `notBefore` (SPIRE: 10 s),
+    // which the certificate verifier admits on top of the ceiling: so does the
+    // policy's lifetime, or a 1 h X.509-SVID would meet no policy at all.
+    let backdating = if credential.kind == CredentialKind::X509Svid {
+        crate::mtls::svid::BACKDATING_SECS
+    } else {
+        0
+    };
     if credential
         .token_lifetime_s
-        .is_some_and(|lifetime| lifetime > i64::from(policy.max_token_lifetime_s))
+        .is_some_and(|lifetime| lifetime > i64::from(policy.max_token_lifetime_s) + backdating)
     {
         reasons.push(Reason::TokenLifetimeExceedsPolicy);
     }
@@ -848,6 +1090,7 @@ pub fn judge_credential(
             outcome: Outcome::Met,
             reason: None,
             required,
+            network: None,
         },
         Some(reason) => IdentityVerdict {
             outcome: match policy.mode {
@@ -856,6 +1099,7 @@ pub fn judge_credential(
             },
             reason: Some(reason),
             required,
+            network: None,
         },
     }
 }
@@ -874,13 +1118,37 @@ pub fn judge(auth: &AuthContext, policy: &IdentityPolicy) -> IdentityVerdict {
 /// every group from the root to the group itself, each with its name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupIdentity {
-    /// Root first, the group itself last.
+    /// Root first, the group itself last. `gate_exception` is never set
+    /// here: whether an exception is in force depends on the time
+    /// ([`Self::chain_at`]).
     pub chain: Vec<ChainNode>,
     /// Each node's display name, in [`Self::chain`] order.
     pub names: Vec<String>,
+    /// When each node's active gate exception expires (epoch seconds), in
+    /// [`Self::chain`] order; `None`: none in force when loaded.
+    pub exceptions_until: Vec<Option<i64>>,
 }
 
 impl GroupIdentity {
+    /// The chain as it stands at `now` (epoch seconds): an exception counts
+    /// until its expiry, on the process clock, whether or not a change
+    /// notification has arrived since.
+    pub fn chain_at(&self, now: i64) -> Vec<ChainNode> {
+        self.chain
+            .iter()
+            .enumerate()
+            .map(|(i, node)| ChainNode {
+                gate_exception: self
+                    .exceptions_until
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|until| until > now),
+                ..node.clone()
+            })
+            .collect()
+    }
+
     /// The position of the AI System a call of this group is attributed to:
     /// the group itself or its nearest ancestor that is one.
     pub fn ai_system(&self) -> Option<usize> {
@@ -903,12 +1171,28 @@ pub async fn load_group_identity(
         Option<String>,
         Option<String>,
         Option<Value>,
+        Option<Value>,
         String,
+        Option<i64>,
+        String,
+        String,
+        i32,
     );
+    // The latest expiry of the node's exceptions to the workload-identity
+    // requirement that are unrevoked and unexpired now (at most one is, the
+    // control plane holds that).
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, group_type::text, lifecycle_stage, eu_ai_act_risk_tier, identity_policy, \
-                COALESCE(NULLIF(display_name, ''), name) \
-           FROM resource_groups WHERE tenant_id = $1 AND id = ANY($2)",
+        "SELECT rg.id, rg.group_type::text, rg.lifecycle_stage, rg.eu_ai_act_risk_tier, \
+                (SELECT p.frameworks FROM ai_system_compliance_profiles p \
+                  WHERE p.tenant_id = rg.tenant_id AND p.ai_system_id = rg.id), \
+                rg.identity_policy, COALESCE(NULLIF(rg.display_name, ''), rg.name), \
+                (SELECT CAST(EXTRACT(EPOCH FROM MAX(e.expires_at)) AS BIGINT) \
+                   FROM ai_system_gate_exceptions e \
+                  WHERE e.tenant_id = rg.tenant_id AND e.ai_system_id = rg.id \
+                    AND e.requirement = 'workload_identity_enforced' \
+                    AND e.revoked_at IS NULL AND e.expires_at > now()), \
+                rg.run_continuity, rg.skill_activation, rg.skill_activation_ttl_secs \
+           FROM resource_groups rg WHERE rg.tenant_id = $1 AND rg.id = ANY($2)",
     )
     .bind(tenant_id)
     .bind(self_first)
@@ -916,7 +1200,19 @@ pub async fn load_group_identity(
     .await?;
     let mut identity = GroupIdentity::default();
     for id in self_first.iter().rev() {
-        let (_, group_type, stage, tier, policy, name) = rows
+        let (
+            _,
+            group_type,
+            stage,
+            tier,
+            frameworks,
+            policy,
+            name,
+            exception_until,
+            continuity,
+            activation,
+            activation_ttl,
+        ) = rows
             .iter()
             .find(|row| &row.0 == id)
             .ok_or(sqlx::Error::RowNotFound)?;
@@ -929,14 +1225,18 @@ pub async fn load_group_identity(
                 .is_some_and(|t| t.eq_ignore_ascii_case("ai_system")),
             lifecycle_stage: stage.as_deref().map(str::to_ascii_lowercase),
             risk_tier: tier.as_deref().map(str::to_ascii_lowercase),
+            frameworks: frameworks.clone().filter(|v| !v.is_null()),
             identity_policy: policy
                 .as_ref()
                 .filter(|v| !v.is_null())
                 .map(|v| IdentityPolicy::from_stored(v, id)),
-            // Gate exceptions are not stored yet: none lowers a floor.
             gate_exception: false,
+            run_continuity: Some(continuity.clone()),
+            skill_activation: Some(activation.clone()),
+            skill_activation_ttl_secs: Some(*activation_ttl),
         });
         identity.names.push(name.clone());
+        identity.exceptions_until.push(*exception_until);
     }
     Ok(identity)
 }
@@ -945,6 +1245,9 @@ pub async fn load_group_identity(
 #[derive(Debug, Clone)]
 pub struct CallPolicy {
     pub resolved: EffectivePolicy,
+    /// The narrowest a bound key's networks must be under a lowered
+    /// production floor: the tenant setting's lengths, else the defaults.
+    pub min_prefix: MinPrefix,
     /// The acting group (the caller's bound group) and its name.
     pub group: Option<(String, String)>,
     /// The AI System the call is attributed to, and its name.
@@ -953,21 +1256,53 @@ pub struct CallPolicy {
 
 impl CallPolicy {
     /// The policy of `identity` (the acting group's chain, possibly empty)
-    /// under the tenant's default.
-    pub fn of(tenant_default: Option<IdentityPolicyDefault>, identity: &GroupIdentity) -> Self {
+    /// under the tenant's default and its network-bound keys setting, at
+    /// `now` (epoch seconds).
+    pub fn of(
+        tenant_default: Option<IdentityPolicyDefault>,
+        setting: Option<NetworkBoundSetting>,
+        identity: &GroupIdentity,
+        now: i64,
+    ) -> Self {
         let named = |i: usize| (identity.chain[i].id.clone(), identity.names[i].clone());
         let ai_system = identity.ai_system().map(named);
         let group = identity.chain.len().checked_sub(1).map(named);
         let resolved = resolve(&ResolverInput {
             tenant_default,
-            chain: identity.chain.clone(),
+            chain: identity.chain_at(now),
             attributed_ai_system_id: ai_system.as_ref().map(|(id, _)| id.clone()),
+            network_bound_keys_in_production: setting.is_some(),
         });
         Self {
             resolved,
+            min_prefix: setting.map_or_else(MinPrefix::default, |s| s.min_prefix),
             group,
             ai_system,
         }
+    }
+
+    /// Whether the effective minimum level comes from a lowered production
+    /// floor (a gate exception, or the tenant setting).
+    pub fn lowered(&self) -> bool {
+        self.resolved.sources[1].lowered()
+    }
+
+    /// Who a refusal under this policy names: the AI System, else the
+    /// acting group, else the tenant.
+    pub fn subject(&self) -> String {
+        subject(
+            self.ai_system.as_ref().map(|(_, name)| name.as_str()),
+            self.group.as_ref().map(|(_, name)| name.as_str()),
+        )
+    }
+}
+
+/// Who refused: the AI System, else the acting group, else the tenant.
+fn subject(ai_system_name: Option<&str>, group_name: Option<&str>) -> String {
+    match (ai_system_name, group_name) {
+        (Some(name), _) => format!("AI System '{name}'"),
+        (None, Some(name)) => format!("Resource group '{name}'"),
+        (None, None) => "This tenant's identity policy".to_string(),
     }
 }
 
@@ -1033,7 +1368,198 @@ pub async fn policy_for_call(
             return Err(unavailable("the tenant"));
         }
     };
-    Ok(CallPolicy::of(tenant_default, &identity))
+    let setting = match crate::services::tenant_cache::network_bound_setting(state, &policy_tenant)
+        .await
+    {
+        Ok(setting) => setting,
+        Err(e) => {
+            tracing::error!(error = %e, tenant_id = %policy_tenant, "tenant network-bound keys setting unreadable; refusing");
+            return Err(unavailable("the tenant"));
+        }
+    };
+    Ok(CallPolicy::of(
+        tenant_default,
+        setting,
+        &identity,
+        now_epoch_s(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Bound keys: the tenant setting and the level a key reaches
+// ---------------------------------------------------------------------------
+
+/// The narrowest a bound key's networks must be under a lowered production
+/// floor: an IPv4 range at least `/ipv4`, an IPv6 range at least `/ipv6`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinPrefix {
+    pub ipv4: u8,
+    pub ipv6: u8,
+}
+
+impl Default for MinPrefix {
+    fn default() -> Self {
+        Self {
+            ipv4: BOUND_KEY_MIN_IPV4_PREFIX,
+            ipv6: BOUND_KEY_MIN_IPV6_PREFIX,
+        }
+    }
+}
+
+/// The tenant's "network-bound keys accepted in production" setting
+/// (`tenants.network_bound_keys_in_production`), when it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkBoundSetting {
+    pub min_prefix: MinPrefix,
+}
+
+impl NetworkBoundSetting {
+    /// The stored value, read the way an enforcement path must: null is
+    /// off, and so is a value that is not the setting (the setting only
+    /// lowers floors, so the strict reading of a bad value is "off"; the
+    /// error is logged).
+    pub fn from_stored(value: Option<&Value>, tenant_id: &str) -> Option<Self> {
+        let value = value.filter(|v| !v.is_null())?;
+        let length = |object: &Map<String, Value>,
+                      member: &str,
+                      range: std::ops::RangeInclusive<u64>,
+                      default: u8| {
+            match object.get(member) {
+                None => Some(default),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| range.contains(n))
+                    .and_then(|n| u8::try_from(n).ok()),
+            }
+        };
+        let parsed = value.as_object().and_then(|object| {
+            let known = [
+                "min_ipv4_prefix_length",
+                "min_ipv6_prefix_length",
+                "enabled_at",
+                "enabled_by",
+            ];
+            if object.keys().any(|k| !known.contains(&k.as_str())) {
+                return None;
+            }
+            Some(Self {
+                min_prefix: MinPrefix {
+                    ipv4: length(
+                        object,
+                        "min_ipv4_prefix_length",
+                        28..=32,
+                        BOUND_KEY_MIN_IPV4_PREFIX,
+                    )?,
+                    ipv6: length(
+                        object,
+                        "min_ipv6_prefix_length",
+                        64..=128,
+                        BOUND_KEY_MIN_IPV6_PREFIX,
+                    )?,
+                },
+            })
+        });
+        if parsed.is_none() {
+            tracing::error!(
+                tenant_id,
+                "stored network-bound keys setting is invalid; read as off"
+            );
+        }
+        parsed
+    }
+}
+
+/// A network-bound key used from outside its networks (or from an unknown
+/// address): refused at authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsideAllowedNetworks;
+
+/// The level a key reaches at authentication: `bound_key` when it has
+/// allowed networks, the client is inside one of them, and it has an
+/// expiry; otherwise `key`. A key with allowed networks used from outside
+/// them, or by a client whose address is unknown, is refused.
+pub fn provisional_key_level(
+    binding: Option<&crate::models::auth::KeyBinding>,
+    client_ip: Option<std::net::IpAddr>,
+) -> Result<CredentialAssurance, OutsideAllowedNetworks> {
+    let Some(binding) = binding else {
+        return Ok(CredentialAssurance::Key);
+    };
+    let inside = client_ip.is_some_and(|ip| binding.allowed_cidrs.iter().any(|c| c.contains(ip)));
+    if !inside {
+        return Err(OutsideAllowedNetworks);
+    }
+    Ok(if binding.expires_at.is_some() {
+        CredentialAssurance::BoundKey
+    } else {
+        CredentialAssurance::Key
+    })
+}
+
+/// Whether some network is wider than `min` allows.
+fn wider_than(cidrs: &[crate::services::trusted_proxies::Cidr], min: MinPrefix) -> bool {
+    cidrs
+        .iter()
+        .any(|c| c.prefix_len() < if c.is_ipv4() { min.ipv4 } else { min.ipv6 })
+}
+
+/// The level a key reaches once the call's policy is known: a provisional
+/// `bound_key` drops to `key` when the key lives longer than the policy's
+/// key ceiling allows (its expiry beyond `now` plus `max_key_ttl_days`), or
+/// when the minimum level comes from a lowered production floor and one of
+/// its networks is wider than `min_prefix`. Pure.
+pub fn final_key_level(
+    provisional: CredentialAssurance,
+    binding: Option<&crate::models::auth::KeyBinding>,
+    effective: &IdentityPolicy,
+    lowered: bool,
+    min_prefix: MinPrefix,
+    now: i64,
+) -> CredentialAssurance {
+    let Some(binding) = binding.filter(|_| provisional == CredentialAssurance::BoundKey) else {
+        return provisional;
+    };
+    let beyond_ceiling = match (effective.max_key_ttl_days, binding.expires_at) {
+        (Some(days), Some(expires_at)) => {
+            expires_at > now.saturating_add(i64::from(days).saturating_mul(86_400))
+        }
+        // `bound_key` was reached with an expiry; none here is a
+        // contradiction, read strictly.
+        (_, None) => true,
+        (None, Some(_)) => false,
+    };
+    if beyond_ceiling || (lowered && wider_than(&binding.allowed_cidrs, min_prefix)) {
+        CredentialAssurance::Key
+    } else {
+        CredentialAssurance::BoundKey
+    }
+}
+
+/// Settle the level `auth` presents under `call` before it is judged and
+/// recorded: a bound key's provisional level may drop ([`final_key_level`]).
+/// Every other credential is left as authentication stated it.
+pub fn finalize_level(auth: &mut AuthContext, call: &CallPolicy, now: i64) {
+    if auth.credential_kind != CredentialKind::ApiKey {
+        return;
+    }
+    let Some(level) = auth.credential_assurance else {
+        return;
+    };
+    auth.credential_assurance = Some(final_key_level(
+        level,
+        auth.credential_detail.key_binding.as_ref(),
+        &call.resolved.effective,
+        call.lowered(),
+        call.min_prefix,
+        now,
+    ));
+}
+
+/// Now, in epoch seconds (the process clock).
+pub fn now_epoch_s() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,11 +1608,7 @@ impl CredentialRequirement {
 
     /// Who refused: the AI System, else the acting group, else the tenant.
     fn subject(&self) -> String {
-        match (&self.ai_system_name, &self.group_name) {
-            (Some(name), _) => format!("AI System '{name}'"),
-            (None, Some(name)) => format!("Resource group '{name}'"),
-            (None, None) => "This tenant's identity policy".to_string(),
-        }
+        subject(self.ai_system_name.as_deref(), self.group_name.as_deref())
     }
 
     /// The human sentence, without the code.
@@ -1138,106 +1660,54 @@ impl std::fmt::Display for CredentialRequirement {
     }
 }
 
-/// Put the requirement into a refusal body, where the surface's envelope
-/// has room for it:
-///
-/// * an OpenAI-shaped `{"error": {...}}`: `type`, `code` and
-///   `credential_requirement` inside `error`;
-/// * Anthropic's `{"type": "error", "error": {...}}`: `credential_requirement`
-///   inside `error`;
-/// * a `google.rpc` status (`error.status`, Gemini and A2A v1): `code` 403,
-///   `PERMISSION_DENIED`, and the requirement appended to `details` with
-///   its `@type`;
-/// * a coded refusal `{"error": "<sentence>"}`: `code` and
-///   `credential_requirement` beside it.
-pub fn attach_requirement(body: &mut Value, requirement: &CredentialRequirement) {
-    let members = requirement.to_json();
-    let Some(object) = body.as_object_mut() else {
-        return;
-    };
-    let anthropic = object.get("type").and_then(Value::as_str) == Some("error");
-    match object.get_mut("error") {
-        Some(Value::Object(error)) if anthropic => {
-            error.insert("type".into(), Value::from("permission_error"));
-            error.insert("credential_requirement".into(), members);
+impl CredentialRequirement {
+    /// The refusal as every envelope carries it
+    /// ([`refusal_envelope`](crate::services::refusal_envelope)): 403, the
+    /// code, the sentence, the `credential_requirement` member and the
+    /// `Brutor-Credential-Required` header naming the required level.
+    pub fn refusal(&self) -> crate::services::refusal_envelope::Refusal<'static> {
+        crate::services::refusal_envelope::Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: REFUSAL_CODE,
+            sentence: self.sentence(),
+            member: Some(("credential_requirement", self.to_json())),
+            detail_type: Some(REQUIREMENT_DETAIL_TYPE),
+            fields: Vec::new(),
+            header: Some((
+                axum::http::HeaderName::from_static(CREDENTIAL_REQUIRED_HEADER),
+                HeaderValue::from_static(self.required.as_str()),
+            )),
         }
-        Some(Value::Object(error)) if error.get("status").is_some_and(Value::is_string) => {
-            error.insert("code".into(), Value::from(403));
-            error.insert("status".into(), Value::from("PERMISSION_DENIED"));
-            let mut detail = Map::new();
-            detail.insert("@type".into(), Value::from(REQUIREMENT_DETAIL_TYPE));
-            if let Value::Object(members) = members {
-                detail.extend(members);
-            }
-            match error.get_mut("details") {
-                Some(Value::Array(details)) => details.push(Value::Object(detail)),
-                _ => {
-                    error.insert("details".into(), Value::Array(vec![Value::Object(detail)]));
-                }
-            }
-        }
-        Some(Value::Object(error)) => {
-            error.insert("type".into(), Value::from("permission_error"));
-            error.insert("code".into(), Value::from(REFUSAL_CODE));
-            error.insert("credential_requirement".into(), members);
-        }
-        Some(Value::String(_)) => {
-            object.insert("code".into(), Value::from(REFUSAL_CODE));
-            object.insert("credential_requirement".into(), members);
-        }
-        _ => {}
     }
-}
-
-/// Name the required level in the response's header.
-pub fn attach_required_header(response: &mut Response, requirement: &CredentialRequirement) {
-    response.headers_mut().insert(
-        CREDENTIAL_REQUIRED_HEADER,
-        HeaderValue::from_static(requirement.required.as_str()),
-    );
 }
 
 /// The surface's own refusal `envelope` for `error`; a credential refusal
 /// also gets its requirement in the body and the header. Every surface
 /// answers a failed [`judge_call`] through here.
 pub async fn refusal_response(error: &AuthError, envelope: Response) -> Response {
-    let AuthError::CredentialAssuranceInsufficient(requirement) = error else {
-        return envelope;
-    };
-    let (mut parts, body) = envelope.into_parts();
-    // A refusal body is a few hundred bytes the surface just built. One
-    // that cannot be read is replaced by the canonical envelope: the caller
-    // is still refused, and still told why.
-    let bytes = match axum::body::to_bytes(body, 1 << 20).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::error!(error = %e, "refusal body unreadable; answering with the canonical envelope");
-            axum::body::Bytes::from(
-                serde_json::json!({"error": {"message": requirement.message()}}).to_string(),
-            )
+    match error {
+        AuthError::CredentialAssuranceInsufficient(requirement) => {
+            crate::services::refusal_envelope::respond(&requirement.refusal(), envelope).await
         }
-    };
-    let body = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(mut value) => {
-            attach_requirement(&mut value, requirement);
-            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-            axum::body::Body::from(serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec()))
+        AuthError::NetworkPolicyRefused(refusal) => {
+            crate::services::refusal_envelope::respond(refusal, envelope).await
         }
-        Err(_) => axum::body::Body::from(bytes),
-    };
-    let mut response = Response::from_parts(parts, body);
-    attach_required_header(&mut response, requirement);
-    response
+        _ => envelope,
+    }
 }
 
 /// Write the one `proxy_logs` row of a refused call: on the surface of the
 /// request's route (outside the evidence surfaces, an authentication row),
-/// status 403, `access_denied`, `error_type` [`ERROR_TYPE`], the sentence,
-/// the acting group, and the credential facts with the `refused` verdict.
+/// status 403, `access_denied`, `error_type` [`ERROR_TYPE`] (a credential
+/// below the ladder) or [`NETWORK_ERROR_TYPE`] (an API key from a refused
+/// network), the refusal's text, the acting group, and the credential facts
+/// with the `refused` verdict.
 fn record_refusal(
     state: &crate::services::AppState,
     auth: &AuthContext,
-    requirement: &CredentialRequirement,
+    group_id: Option<String>,
+    error_type: &'static str,
+    error_message: &str,
 ) {
     let (route, label, method) = crate::services::refused_agent_credential::current_request()
         .unwrap_or_else(|| {
@@ -1252,7 +1722,6 @@ fn record_refusal(
         None => (crate::constants::proxy::OAUTH, label),
     };
     let correlation_id = ulid::Ulid::new().to_string();
-    let sentence = requirement.sentence();
     let mut log = crate::services::proxy_logger::build_proxy_log(
         proxy_type,
         auth,
@@ -1263,23 +1732,30 @@ fn record_refusal(
         StatusCode::FORBIDDEN.as_u16(),
         0.0,
         false,
-        Some(&sentence),
+        Some(error_message),
         &correlation_id,
     );
     log.proxy_subtype = Some(crate::constants::proxy_subtype::ACCESS_DENIED.to_string());
-    log.error_type = Some(ERROR_TYPE.to_string());
-    log.resource_group_id = requirement.group_id.clone();
+    log.error_type = Some(error_type.to_string());
+    log.resource_group_id = group_id;
     state
         .background_writer
         .write_proxy_log(state.db.clone(), log);
 }
 
 /// What every governed surface calls once authentication made `auth`:
-/// resolve the call's policy ([`policy_for_call`]), [`judge`] the
-/// credential, store the verdict on the context, and refuse when the
-/// verdict is `refused`. The first refusal of a context writes its row
-/// ([`record_refusal`]); a context judged before keeps its first verdict, so
-/// a surface that judges in two places writes one row.
+/// resolve the call's policy ([`policy_for_call`]), settle the key's level
+/// ([`finalize_level`]), apply the policy's refused network classes to an
+/// API key, [`judge`] the credential, store the verdict on the context, and
+/// refuse when the verdict is `refused`. The first refusal of a context
+/// writes its row ([`record_refusal`]); a context judged before keeps its
+/// first verdict, so a surface that judges in two places writes one row.
+///
+/// The network rule is decided before the ladder and by the effective
+/// policy's mode, like every other member: in enforce mode a refused
+/// network is answered with [`AuthError::NetworkPolicyRefused`] (whatever
+/// the ladder would say); in audit mode the call proceeds and its verdict
+/// is `below_policy` (the audit verdict its row records).
 pub async fn judge_call(
     state: &crate::services::AppState,
     auth: &mut AuthContext,
@@ -1290,29 +1766,75 @@ pub async fn judge_call(
         return Ok(verdict);
     }
     let call = policy_for_call(state, auth).await?;
-    let (verdict, first) = settle(auth, &call.resolved.effective);
+    finalize_level(auth, &call, now_epoch_s());
+    let (verdict, first) = match auth.identity_verdict {
+        Some(verdict) => (verdict, false),
+        None => {
+            let network = crate::services::source_network::key_refusal::judge(
+                auth,
+                &call,
+                &state.network_classification.snapshot(),
+                brutor_time::UtcDateTime::now(),
+            );
+            let verdict = with_network(judge(auth, &call.resolved.effective), network);
+            auth.identity_verdict = Some(verdict);
+            (verdict, true)
+        }
+    };
     if verdict.outcome != Outcome::Refused {
         return Ok(verdict);
     }
+    if let Some(network) = verdict.network.filter(|n| n.enforced()) {
+        if first {
+            record_refusal(
+                state,
+                auth,
+                call.group.as_ref().map(|(id, _)| id.clone()),
+                NETWORK_ERROR_TYPE,
+                &network.message(&call),
+            );
+        }
+        return Err(AuthError::NetworkPolicyRefused(Box::new(
+            network.refusal(&call),
+        )));
+    }
     let requirement = CredentialRequirement::of(auth, &call, &verdict);
     if first {
-        record_refusal(state, auth, &requirement);
+        record_refusal(
+            state,
+            auth,
+            requirement.group_id.clone(),
+            ERROR_TYPE,
+            &requirement.sentence(),
+        );
     }
     Err(AuthError::CredentialAssuranceInsufficient(Box::new(
         requirement,
     )))
 }
 
-/// The verdict of `auth` under `policy`: the one stored on the context, or
-/// a new one, stored. `true` when it is new.
-fn settle(auth: &mut AuthContext, policy: &IdentityPolicy) -> (IdentityVerdict, bool) {
-    match auth.identity_verdict {
-        Some(verdict) => (verdict, false),
-        None => {
-            let verdict = judge(auth, policy);
-            auth.identity_verdict = Some(verdict);
-            (verdict, true)
-        }
+/// The ladder's verdict with the network rule's: a refusal (enforce mode)
+/// refuses the call whatever the ladder said; a would-be refusal (audit
+/// mode) makes a met call `below_policy`, and a ladder verdict below the
+/// policy stays one. Either is kept on the verdict.
+pub fn with_network(
+    ladder: IdentityVerdict,
+    network: Option<crate::services::KeyNetworkVerdict>,
+) -> IdentityVerdict {
+    let Some(rule) = network else {
+        return ladder;
+    };
+    let outcome = if rule.enforced() {
+        Outcome::Refused
+    } else if ladder.outcome == Outcome::Met {
+        Outcome::BelowPolicy
+    } else {
+        ladder.outcome
+    };
+    IdentityVerdict {
+        outcome,
+        network: Some(rule),
+        ..ladder
     }
 }
 
@@ -1327,6 +1849,58 @@ mod tests {
             min_assurance: min,
             ..IdentityPolicy::development_default()
         }
+    }
+
+    /// An X.509-SVID's lifetime is `notAfter - notBefore`, and SPIRE backdates
+    /// `notBefore` (10 s): its default 1 h certificate lives 3610 s. The
+    /// certificate verifier admits that backdating on top of the ceiling, and
+    /// so does the judge's `max_token_lifetime_s`; a token gets no such allowance.
+    #[test]
+    fn a_spire_certificate_backdated_within_the_allowance_meets_the_lifetime() {
+        let pop = IdentityPolicy {
+            max_token_lifetime_s: 3600,
+            ..policy(Mode::Enforce, CredentialAssurance::WorkloadPop)
+        };
+        let certificate = |lifetime: i64| JudgedCredential {
+            kind: CredentialKind::X509Svid,
+            assurance: Some(CredentialAssurance::WorkloadPop),
+            is_user_key: false,
+            idp_server_id: Some("idp-spire"),
+            token_lifetime_s: Some(lifetime),
+        };
+        let spire = judge_credential(&certificate(3610), &pop);
+        assert_eq!((spire.outcome, spire.reason), (Outcome::Met, None));
+        let edge = judge_credential(
+            &certificate(3600 + crate::mtls::svid::BACKDATING_SECS),
+            &pop,
+        );
+        assert_eq!(edge.outcome, Outcome::Met);
+        let longer = judge_credential(
+            &certificate(3600 + crate::mtls::svid::BACKDATING_SECS + 1),
+            &pop,
+        );
+        assert_eq!(longer.reason, Some(Reason::TokenLifetimeExceedsPolicy));
+        let shorter = IdentityPolicy {
+            max_token_lifetime_s: 600,
+            ..pop.clone()
+        };
+        assert_eq!(
+            judge_credential(&certificate(610), &shorter).outcome,
+            Outcome::Met
+        );
+        assert_eq!(
+            judge_credential(&certificate(3610), &shorter).reason,
+            Some(Reason::TokenLifetimeExceedsPolicy)
+        );
+        let token = JudgedCredential {
+            kind: CredentialKind::WorkloadToken,
+            assurance: Some(CredentialAssurance::WorkloadPop),
+            ..certificate(3610)
+        };
+        assert_eq!(
+            judge_credential(&token, &pop).reason,
+            Some(Reason::TokenLifetimeExceedsPolicy)
+        );
     }
 
     #[test]
@@ -1408,24 +1982,139 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_context_keeps_its_first_verdict() {
+    /// The network rule's verdict for a key from a private address under a
+    /// tenant default of `mode` refusing `private`.
+    fn private_refused(mode: Mode) -> crate::services::KeyNetworkVerdict {
+        let mut policy = IdentityPolicy::development_default();
+        policy.mode = mode;
+        policy.key_refused_network_classes =
+            RefusedClasses::parse(&serde_json::json!(["private"])).unwrap();
+        let call = CallPolicy::of(
+            Some(IdentityPolicyDefault {
+                policy,
+                max_user_key_ttl_days: 90,
+            }),
+            None,
+            &GroupIdentity::default(),
+            0,
+        );
         let mut auth = make_auth_context(AuthType::ApiKey, "t");
-        let stored = IdentityVerdict {
-            outcome: Outcome::Refused,
+        auth.client_ip = Some("10.0.0.1".into());
+        crate::services::source_network::key_refusal::judge(
+            &auth,
+            &call,
+            &crate::services::source_network::Snapshot::default(),
+            brutor_time::UtcDateTime::now(),
+        )
+        .expect("refused")
+    }
+
+    #[test]
+    fn the_network_rule_composes_with_the_ladder_by_mode() {
+        let met = IdentityVerdict {
+            outcome: Outcome::Met,
+            reason: None,
+            required: CredentialAssurance::Key,
+            network: None,
+        };
+        let below = IdentityVerdict {
+            outcome: Outcome::BelowPolicy,
             reason: Some(Reason::BelowMinimum),
             required: CredentialAssurance::Workload,
+            network: None,
         };
-        auth.identity_verdict = Some(stored);
-        let default = IdentityPolicy::development_default();
-        assert_eq!(settle(&mut auth, &default), (stored, false));
-        assert_eq!(auth.identity_verdict, Some(stored));
+        assert_eq!(with_network(met, None), met);
 
-        let mut fresh = make_auth_context(AuthType::ApiKey, "t");
-        let (verdict, first) = settle(&mut fresh, &default);
-        assert!(first);
-        assert_eq!(verdict.outcome, Outcome::Met);
-        assert_eq!(fresh.identity_verdict, Some(verdict));
+        // Enforce: refused whatever the ladder said, the ladder's facts kept.
+        let enforced = private_refused(Mode::Enforce);
+        for ladder in [met, below] {
+            let v = with_network(ladder, Some(enforced));
+            assert_eq!(v.outcome, Outcome::Refused);
+            assert_eq!((v.reason, v.required), (ladder.reason, ladder.required));
+            assert_eq!(v.network, Some(enforced));
+        }
+        // Audit: a met call is below policy; one below stays below.
+        let audit = private_refused(Mode::Audit);
+        assert!(!audit.enforced());
+        let v = with_network(met, Some(audit));
+        assert_eq!((v.outcome, v.network), (Outcome::BelowPolicy, Some(audit)));
+        let v = with_network(below, Some(audit));
+        assert_eq!(
+            (v.outcome, v.reason),
+            (Outcome::BelowPolicy, Some(Reason::BelowMinimum))
+        );
+    }
+
+    #[test]
+    fn refused_classes_parse_store_sorted_and_combine_by_union() {
+        let set = |v: serde_json::Value| RefusedClasses::parse(&v);
+        assert_eq!(set(serde_json::json!([])), Ok(RefusedClasses::none()));
+        let two = set(serde_json::json!(["private", "cgnat"])).unwrap();
+        assert_eq!(two.names(), vec!["cgnat", "private"]);
+        assert!(two.contains("cgnat") && !two.contains("cloud") && !two.contains("Cgnat"));
+        assert_eq!(
+            RefusedClasses::all().names(),
+            vec![
+                "cgnat",
+                "cloud",
+                "link_local",
+                "loopback",
+                "other",
+                "private"
+            ]
+        );
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("cloud"),
+            serde_json::json!(["Cloud"]),
+            serde_json::json!(["cloud", "cloud"]),
+            serde_json::json!([1]),
+            serde_json::json!(["public"]),
+        ] {
+            assert!(set(bad.clone()).is_err(), "{bad}");
+        }
+        let cloud = set(serde_json::json!(["cloud"])).unwrap();
+        let both = cloud.union(two);
+        assert!(both.covers(cloud) && both.covers(two) && !cloud.covers(both));
+        assert!(cloud.covers(RefusedClasses::none()));
+    }
+
+    /// A refusal for a refused network is answered through the surface's own
+    /// envelope with its code and `network_requirement` member.
+    #[tokio::test]
+    async fn a_network_refusal_is_answered_through_the_envelope() {
+        use axum::response::IntoResponse;
+        let refusal =
+            AuthError::NetworkPolicyRefused(Box::new(crate::services::refusal_envelope::Refusal {
+                status: StatusCode::FORBIDDEN,
+                code: "API_KEY_NETWORK_CLASS_REFUSED",
+                sentence: "AI System 'x' refuses API keys used from cloud networks".into(),
+                member: Some(("network_requirement", serde_json::json!({"reason": "r"}))),
+                detail_type: Some("type.brutor.ai/NetworkRequirement"),
+                fields: Vec::new(),
+                header: None,
+            }));
+        assert_eq!(refusal.status_code(), StatusCode::FORBIDDEN);
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("API_KEY_NETWORK_CLASS_REFUSED: AI System")
+        );
+        let envelope = (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"error": {"message": refusal.to_string()}})),
+        )
+            .into_response();
+        let response = refusal_response(&refusal, envelope).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"]["network_requirement"]["reason"], "r",
+            "{body}"
+        );
     }
 
     fn requirement(reason: Reason) -> CredentialRequirement {
@@ -1510,6 +2199,11 @@ mod tests {
                 "docs_url": "https://docs.brutor.ai/build-an-agent/identity/errors/#credential_assurance_insufficient",
             })
         );
+    }
+
+    /// The requirement put into a body as every surface's envelope does.
+    fn attach_requirement(body: &mut Value, r: &CredentialRequirement) {
+        crate::services::refusal_envelope::attach(body, &r.refusal());
     }
 
     #[test]
@@ -1612,6 +2306,104 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_tenant_setting_is_read_fail_closed_as_off() {
+        let read = |v: Value| NetworkBoundSetting::from_stored(Some(&v), "t");
+        assert_eq!(NetworkBoundSetting::from_stored(None, "t"), None);
+        assert_eq!(read(Value::Null), None);
+        assert_eq!(
+            read(serde_json::json!({})).unwrap().min_prefix,
+            MinPrefix::default()
+        );
+        let stored = read(serde_json::json!({
+            "min_ipv4_prefix_length": 30, "min_ipv6_prefix_length": 96,
+            "enabled_at": "2026-11-18T12:00:00Z", "enabled_by": "admin"
+        }))
+        .unwrap();
+        assert_eq!(stored.min_prefix, MinPrefix { ipv4: 30, ipv6: 96 });
+        for bad in [
+            serde_json::json!({"min_ipv4_prefix_length": 24}),
+            serde_json::json!({"min_ipv6_prefix_length": 129}),
+            serde_json::json!({"min_ipv4_prefix_length": "28"}),
+            serde_json::json!({"trusted": true}),
+            serde_json::json!([28, 64]),
+            serde_json::json!(true),
+        ] {
+            assert_eq!(read(bad.clone()), None, "{bad}");
+        }
+    }
+
+    /// An exception counts until its expiry, on the clock the chain is read
+    /// at.
+    #[test]
+    fn an_exception_counts_until_its_expiry() {
+        let identity = GroupIdentity {
+            chain: vec![ChainNode {
+                id: "sys".into(),
+                is_ai_system: true,
+                lifecycle_stage: Some("active".into()),
+                ..Default::default()
+            }],
+            names: vec!["Sys".into()],
+            exceptions_until: vec![Some(1_000)],
+        };
+        assert!(identity.chain_at(999)[0].gate_exception);
+        assert!(!identity.chain_at(1_000)[0].gate_exception);
+        let before = CallPolicy::of(None, None, &identity, 999);
+        assert_eq!(
+            before.resolved.effective.min_assurance,
+            CredentialAssurance::BoundKey
+        );
+        assert!(before.lowered());
+        let after = CallPolicy::of(None, None, &identity, 1_000);
+        assert_eq!(
+            after.resolved.effective.min_assurance,
+            CredentialAssurance::Workload
+        );
+        assert!(!after.lowered());
+        // The tenant setting, with its own lengths.
+        let setting = NetworkBoundSetting {
+            min_prefix: MinPrefix { ipv4: 30, ipv6: 64 },
+        };
+        let by_setting = CallPolicy::of(None, Some(setting), &identity, 1_000);
+        assert!(by_setting.lowered());
+        assert_eq!(by_setting.min_prefix.ipv4, 30);
+        assert_eq!(by_setting.resolved.effective.max_key_ttl_days, Some(90));
+    }
+
+    /// Only an API key's level is settled again; a key judged `bound_key`
+    /// under a lowered floor with a wide range drops to `key`.
+    #[test]
+    fn finalize_level_lowers_only_a_bound_key() {
+        use crate::models::auth::KeyBinding;
+        use crate::services::trusted_proxies::Cidr;
+        let identity = GroupIdentity {
+            chain: vec![ChainNode {
+                id: "sys".into(),
+                is_ai_system: true,
+                lifecycle_stage: Some("active".into()),
+                ..Default::default()
+            }],
+            names: vec!["Sys".into()],
+            exceptions_until: vec![Some(i64::MAX)],
+        };
+        let call = CallPolicy::of(None, None, &identity, 0);
+        let mut key = make_auth_context(AuthType::ApiKey, "t");
+        key.credential_assurance = Some(CredentialAssurance::BoundKey);
+        key.credential_detail.key_binding = Some(KeyBinding {
+            allowed_cidrs: vec![Cidr::parse("10.0.0.0/24").unwrap()],
+            expires_at: Some(86_400),
+        });
+        finalize_level(&mut key, &call, 0);
+        assert_eq!(key.credential_assurance, Some(CredentialAssurance::Key));
+        let mut token = make_auth_context(AuthType::IdpOauth, "t");
+        finalize_level(&mut token, &call, 0);
+        assert_eq!(
+            token.credential_assurance,
+            Some(CredentialAssurance::Workload)
+        );
+    }
+
+    #[test]
     fn a_chain_attributes_the_call_to_its_nearest_ai_system() {
         let node = |id: &str, ai: bool, stage: Option<&str>| ChainNode {
             id: id.into(),
@@ -1626,8 +2418,9 @@ mod tests {
                 node("team", false, None),
             ],
             names: vec!["Root".into(), "Screening".into(), "Team".into()],
+            exceptions_until: vec![None, None, None],
         };
-        let call = CallPolicy::of(None, &identity);
+        let call = CallPolicy::of(None, None, &identity, 0);
         assert_eq!(call.ai_system, Some(("sys".into(), "Screening".into())));
         assert_eq!(call.group, Some(("team".into(), "Team".into())));
         assert_eq!(call.resolved.effective.mode, Mode::Enforce);
@@ -1636,7 +2429,7 @@ mod tests {
             CredentialAssurance::Workload
         );
         // No group: the tenant default, else the development default.
-        let none = CallPolicy::of(None, &GroupIdentity::default());
+        let none = CallPolicy::of(None, None, &GroupIdentity::default(), 0);
         assert_eq!(none.group, None);
         assert_eq!(
             none.resolved.effective,

@@ -12,14 +12,15 @@
  * reads the packages of the production build's modules, checks each one's
  * licence against the one allowed list (`scripts/third-party-licenses.json`)
  * and writes `THIRD_PARTY_LICENSES` into the build. These tests hold the
- * guard (an unknown or a disallowed licence fails), the dompurify election,
- * the format, the committed file against package-lock.json, and the two
+ * guard (an unknown or a disallowed licence fails), an election of one licence of several,
+ * the format, the committed file against the root package-lock.json, and the two
  * Dockerfiles to the image paths.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+import { builtForTest } from '../../scripts/sibling-repositories.mjs';
 import {
     licenceProblems,
     packageDirOf,
@@ -38,7 +39,7 @@ describe('the allowed list', () => {
         expect(new Set(policy.allowed).size).toBe(policy.allowed.length);
     });
 
-    it('does not allow MPL-2.0: dompurify is taken under Apache-2.0', () => {
+    it('does not allow MPL-2.0', () => {
         expect(policy.allowed).not.toContain('MPL-2.0');
     });
 });
@@ -78,18 +79,21 @@ describe('resolveLicence', () => {
         expect(resolveLicence('example', '(GPL-2.0-only OR LGPL-3.0-only)', policy).problems).toHaveLength(1);
     });
 
-    it('takes dompurify under Apache-2.0, the licence chosen of its two', () => {
-        expect(resolveLicence('dompurify', '(MPL-2.0 OR Apache-2.0)', policy)).toEqual({
+    // A package offered under two licences, of which one is elected.
+    const electing = { ...policy, elections: { ...policy.elections, dual: { licence: 'Apache-2.0', files: ['LICENSE'], why: 'the chosen one of two' } } };
+
+    it('takes a package under the licence elected of the ones it offers', () => {
+        expect(resolveLicence('dual', '(MPL-2.0 OR Apache-2.0)', electing)).toEqual({
             licence: 'Apache-2.0',
             problems: [],
         });
         // The election holds even if MPL-2.0 were allowed one day.
-        const wider = { ...policy, allowed: ['MPL-2.0', ...policy.allowed] };
-        expect(resolveLicence('dompurify', '(MPL-2.0 OR Apache-2.0)', wider).licence).toBe('Apache-2.0');
+        const wider = { ...electing, allowed: ['MPL-2.0', ...electing.allowed] };
+        expect(resolveLicence('dual', '(MPL-2.0 OR Apache-2.0)', wider).licence).toBe('Apache-2.0');
     });
 
     it('refuses an election the package does not offer', () => {
-        expect(resolveLicence('dompurify', 'MPL-2.0', policy).problems[0]).toMatch(/elected Apache-2.0/);
+        expect(resolveLicence('dual', 'MPL-2.0', electing).problems[0]).toMatch(/elected Apache-2.0/);
     });
 });
 
@@ -181,7 +185,8 @@ function listed(file: string): [string, string][] {
     return block.split('\n').map((line) => line.split(' ').slice(0, 2) as [string, string]);
 }
 
-const lock = JSON.parse(readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8')) as {
+// The repository root's lock: one for every npm workspace of the repository.
+const lock = JSON.parse(readFileSync(path.join(ROOT, '..', 'package-lock.json'), 'utf8')) as {
     packages: Record<string, { version?: string }>;
 };
 const locked = new Set(
@@ -193,47 +198,33 @@ describe.each([
     ['Enterprise', 'enterprise/THIRD_PARTY_LICENSES', 'enterprise/dist/THIRD_PARTY_LICENSES'],
 ])('the committed THIRD_PARTY_LICENSES (%s)', (_edition, committed, built) => {
     const file = path.join(ROOT, committed);
-    const present = existsSync(file); // a Community tree alone has no enterprise/
+    // A Community tree alone has no enterprise/; where the edition's directory is there, so is its file.
+    const present = !committed.startsWith('enterprise/') || existsSync(path.join(ROOT, 'enterprise'));
 
-    it('lists packages at the version package-lock.json records (a copy inside another package excepted)', () => {
-        if (!present) return;
-        const pairs = listed(file).filter(([name]) => name !== 'dompurify');
+    it.skipIf(!present)('lists packages at the version package-lock.json records', () => {
+        const pairs = listed(file);
         expect(pairs.length).toBeGreaterThan(10);
         expect(pairs.filter(([name, version]) => !locked.has(`${name} ${version}`))).toEqual([]);
     });
 
-    it('lists React, the bundler helpers (vite) and Tailwind, and nothing of Brutor', () => {
-        if (!present) return;
+    it.skipIf(!present)('lists React, the bundler helpers (vite) and Tailwind, and nothing of Brutor', () => {
         const names = listed(file).map(([name]) => name);
         expect(names).toEqual(expect.arrayContaining(['react', 'vite', 'tailwindcss']));
-        expect(names.some((name) => name.startsWith('brutor-'))).toBe(false);
+        expect(names.some((name) => name.startsWith('brutor-') || name.startsWith('@brutor/'))).toBe(false);
     });
 
-    it('matches the build, when there is one', () => {
-        const output = path.join(ROOT, built);
-        if (!present || !existsSync(output)) return;
+    // The build's copy, where this edition is in the tree; without a build the test is skipped, or fails
+    // where every input is required (the CI builds first).
+    const output = path.join(ROOT, built);
+    const hasBuild = present && builtForTest(output, `the ${_edition} THIRD_PARTY_LICENSES of the build`);
+    it.skipIf(!hasBuild)('matches the build', () => {
         expect(readFileSync(output, 'utf8')).toBe(readFileSync(file, 'utf8'));
     });
 });
 
-describe('DOMPurify, of which monaco-editor carries a copy', () => {
-    it('is not in the Community build, which has no editor', () => {
-        expect(readFileSync(path.join(ROOT, 'THIRD_PARTY_LICENSES'), 'utf8')).not.toMatch(/^dompurify /m);
-    });
-
-    // A Community tree alone has no enterprise/.
-    const file = path.join(ROOT, 'enterprise/THIRD_PARTY_LICENSES');
-    it.skipIf(!existsSync(file))('is in the Enterprise build under Apache-2.0, with the Apache-2.0 text and not the MPL-2.0 one', () => {
-        const text = readFileSync(file, 'utf8');
-        expect(text).toMatch(/^dompurify \S+ Apache-2\.0 \[offered as \(MPL-2\.0 OR Apache-2\.0\)\]$/m);
-        expect(text).toMatch(/^Apache-2\.0\nUsed by: dompurify [^\n]*\n-+\n\s*Apache License\n\s*Version 2\.0, January 2004/m);
-        expect(text).not.toContain('Mozilla Public License');
-    });
-});
-
 describe.each([
-    ['Community', 'Dockerfile', '/app/dist', 'THIRD_PARTY_LICENSES'],
-    ['Enterprise', 'enterprise/Dockerfile', '/app/enterprise/dist', 'enterprise/THIRD_PARTY_LICENSES'],
+    ['Community', 'Dockerfile', '/app/admin-console/dist', 'THIRD_PARTY_LICENSES'],
+    ['Enterprise', 'enterprise/Dockerfile', '/app/admin-console/enterprise/dist', 'enterprise/THIRD_PARTY_LICENSES'],
 ])('the %s image', (_edition, dockerfile, dist, committed) => {
     const file = path.join(ROOT, dockerfile);
     const text = existsSync(file) ? readFileSync(file, 'utf8') : '';

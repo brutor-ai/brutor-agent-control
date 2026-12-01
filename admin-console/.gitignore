@@ -155,3 +155,5 @@ ehthumbs.db
 
 # GitHub remote MCP Server info
 github-app-info.txt
+# The page the policy editor's browser test builds (removed after the run).
+enterprise/src/test/policyEditorHarness/.page-*/

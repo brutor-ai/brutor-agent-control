@@ -47,10 +47,13 @@ from app.database.models.admin import (
     TenantAdminAuditLog,
     TenantAdminSession,
 )
+from app.database.models.admin_mfa import AdminRecoveryCode
 from app.database.models.end_user import EndUser
 from app.database.models.tenant import Tenant
 from app.services.mfa.totp_service import seal_totp_secret
-from tests.admin_endpoint_harness import JWT_SECRET, PASSWORD, build_admin_harness
+from tests.admin_endpoint_harness import PASSWORD, build_admin_harness
+from tests.issuer_tokens import foreign_sign_in_token, read_session, read_sign_in, shared_secret_token, sign_in_token
+from tests.totp_codes import next_code, totp_steps  # noqa: F401 (totp_steps: an autouse fixture)
 
 LOGIN = "/v1/admin/users/tenant/login"
 SYS_LOGIN = "/v1/admin/users/system/login"
@@ -83,14 +86,14 @@ def bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def forged(token_type: str, admin_id: str, *, tenant_id="t1", admin_type="tenant", minutes: int = 10,
-           secret: str = JWT_SECRET) -> str:
-    now = datetime.now(timezone.utc)
-    return jwt.encode(
-        {"type": token_type, "admin_id": admin_id, "tenant_id": tenant_id, "admin_type": admin_type,
-         "iat": now, "exp": now + timedelta(minutes=minutes)},
-        secret, algorithm="HS256",
-    )
+def forged(h, token_type: str, admin_id: str, *, tenant_id="t1", admin_type="tenant", minutes: int = 10,
+           expired: bool = False, foreign_key: bool = False) -> str:
+    """A token of the sign-in issuer with these claims, signed with its real
+    key (or, `foreign_key`, with a key it never had)."""
+    claims = {"type": token_type, "admin_id": admin_id, "tenant_id": tenant_id, "admin_type": admin_type}
+    if foreign_key:
+        return foreign_sign_in_token(h.Factory, claims, minutes=minutes)
+    return sign_in_token(h.Factory, claims, minutes=minutes, expired=expired)
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +231,9 @@ def admin_row(h, username: str) -> SimpleNamespace:
     try:
         a = s.query(TenantAdmin).filter(TenantAdmin.username == username).one()
         return SimpleNamespace(
-            id=a.id, totp_enabled=a.totp_enabled, totp_secret=a.totp_secret, backup_codes=a.backup_codes,
-            failed_login_attempts=a.failed_login_attempts, is_locked=a.is_locked, last_login=a.last_login,
+            id=a.id, totp_enabled=a.totp_enabled, totp_secret=a.totp_secret,
+            recovery_codes=[c.code_sha256 for c in s.query(AdminRecoveryCode).filter(AdminRecoveryCode.admin_id == a.id)],
+            failed_login_attempts=a.failed_login_attempts, is_active=a.is_active, last_login=a.last_login,
         )
     finally:
         s.close()
@@ -241,7 +245,7 @@ def give_2fa(h, username: str) -> str:
 
     def _w(s):
         a = s.query(TenantAdmin).filter(TenantAdmin.username == username).one()
-        a.totp_secret = seal_totp_secret(secret)
+        a.totp_secret = seal_totp_secret(a, secret)
         a.totp_enabled = True
         a.totp_verified_at = datetime.now(timezone.utc)
     h.seed(_w)
@@ -250,7 +254,7 @@ def give_2fa(h, username: str) -> str:
 
 def add_admin(h, tenant_id: str, username: str) -> None:
     def _w(s):
-        UnifiedAuthService(jwt_secret=JWT_SECRET).create_tenant_admin(
+        UnifiedAuthService().create_tenant_admin(
             username=username, email=f"{username}@{tenant_id}.example", password=PASSWORD,
             tenant_id=tenant_id, db=s, role_id=f"role-{tenant_id}-admin",
         )
@@ -297,7 +301,7 @@ def session_token(h, username: str = "admin_t1", tenant_id: str = "t1") -> str:
 def session_token_2fa(h, secret: str, username: str = "admin_t1", tenant_id: str = "t1") -> str:
     r = password_login(h, username, tenant_id)
     assert r.status_code == 200 and r.json().get("requires_2fa") is True, r.text
-    r = h.client.post(LOGIN_2FA, json={"temp_token": r.json()["temp_token"], "code": pyotp.TOTP(secret).now()})
+    r = h.client.post(LOGIN_2FA, json={"temp_token": r.json()["temp_token"], "code": next_code(secret)})
     assert r.status_code == 200, r.text
     return r.json()["token"]
 
@@ -333,7 +337,7 @@ class TestATenantAdminNeedsItsOwn2FAFirst:
     def test_a_setup_that_was_never_verified_is_not_2fa(self, h):
         def _w(s):
             a = s.query(TenantAdmin).filter(TenantAdmin.username == "admin_t1").one()
-            a.totp_secret = seal_totp_secret(pyotp.random_base32())
+            a.totp_secret = seal_totp_secret(a, pyotp.random_base32())
             a.totp_enabled = False
         h.seed(_w)
         r = h.client.patch(CURRENT, json={"mfa_policy": "required_admins"}, headers=h.headers("t1"))
@@ -394,25 +398,25 @@ class TestEnrolmentAtSignIn:
     def test_verify_enables_2fa_and_signs_in(self, h, challenge):
         secret = h.client.post(ENROLL_SETUP, json={"temp_token": challenge["temp_token"]}).json()["secret"]
         r = h.client.post(
-            ENROLL_VERIFY, json={"temp_token": challenge["temp_token"], "code": pyotp.TOTP(secret).now()}
+            ENROLL_VERIFY, json={"temp_token": challenge["temp_token"], "code": next_code(secret)}
         )
         assert r.status_code == 200, r.text
         body = r.json()
-        # The full response of a sign-in, plus the backup codes, once.
-        assert set(body) == SESSION_KEYS | {"backup_codes"}
-        assert len(body["backup_codes"]) == 10 and len(set(body["backup_codes"])) == 10
+        # The full response of a sign-in, plus the recovery codes, once.
+        assert set(body) == SESSION_KEYS | {"recovery_codes"}
+        assert len(body["recovery_codes"]) == 10 and len(set(body["recovery_codes"])) == 10
         assert body["token_type"] == "bearer" and body["admin_type"] == "tenant"
         assert body["tenant_id"] == "t1" and body["tenant_display_name"] == "T1"
         assert body["admin"]["username"] == "admin_t1" and body["admin"]["totp_enabled"] is True
 
         row = admin_row(h, "admin_t1")
         assert row.totp_enabled and row.totp_secret
-        assert len(row.backup_codes) == 10 and not set(row.backup_codes) & set(body["backup_codes"])
+        assert len(row.recovery_codes) == 10 and not set(row.recovery_codes) & set(body["recovery_codes"])
         assert row.failed_login_attempts == 0 and row.last_login is not None
         assert active_sessions(h) == 1
 
         # A real session: the token is an admin token and the routes take it.
-        claims = jwt.decode(body["access_token"], JWT_SECRET, algorithms=["HS256"])
+        claims = read_session(h.Factory, body["access_token"])
         assert claims["typ"] == "admin" and claims["tenant_id"] == "t1" and claims["jti"]
         me = h.client.get(ME, headers=bearer(body["access_token"]))
         assert me.status_code == 200 and me.json()["username"] == "admin_t1"
@@ -421,22 +425,22 @@ class TestEnrolmentAtSignIn:
         # From now on: password, then a code.
         nxt = password_login(h).json()
         assert nxt.get("requires_2fa") is True and "requires_2fa_enrollment" not in nxt
-        r = h.client.post(LOGIN_2FA, json={"temp_token": nxt["temp_token"], "code": pyotp.TOTP(secret).now()})
+        r = h.client.post(LOGIN_2FA, json={"temp_token": nxt["temp_token"], "code": next_code(secret)})
         assert r.status_code == 200, r.text
-        # A backup code works as the second factor.
+        # A recovery code works as the second factor.
         nxt = password_login(h).json()
-        r = h.client.post(LOGIN_2FA, json={"temp_token": nxt["temp_token"], "code": body["backup_codes"][0]})
+        r = h.client.post(LOGIN_2FA, json={"temp_token": nxt["temp_token"], "code": body["recovery_codes"][0]})
         assert r.status_code == 200, r.text
 
     def test_the_session_is_the_same_as_a_sign_in_without_the_policy(self, h, challenge):
         normal = password_login(h, "admin_t2", "t2").json()
         secret = h.client.post(ENROLL_SETUP, json={"temp_token": challenge["temp_token"]}).json()["secret"]
         enrolled = h.client.post(
-            ENROLL_VERIFY, json={"temp_token": challenge["temp_token"], "code": pyotp.TOTP(secret).now()}
+            ENROLL_VERIFY, json={"temp_token": challenge["temp_token"], "code": next_code(secret)}
         ).json()
-        assert set(enrolled) - {"backup_codes"} == set(normal)
-        a = jwt.decode(normal["access_token"], JWT_SECRET, algorithms=["HS256"])
-        b = jwt.decode(enrolled["access_token"], JWT_SECRET, algorithms=["HS256"])
+        assert set(enrolled) - {"recovery_codes"} == set(normal)
+        a = read_session(h.Factory, normal["access_token"])
+        b = read_session(h.Factory, enrolled["access_token"])
         assert set(a) == set(b)
         assert a["permissions"] and sorted(a["permissions"]) == sorted(b["permissions"])
         assert b["exp"] - b["iat"] == a["exp"] - a["iat"] == enrolled["expires_in"]
@@ -450,16 +454,16 @@ class TestEnrolmentAtSignIn:
         h.client.post(ENROLL_SETUP, json={"temp_token": challenge["temp_token"]})
         r = h.client.post(ENROLL_VERIFY, json={"temp_token": challenge["temp_token"], "code": "000000"})
         assert r.status_code == 401, r.text
-        assert "access_token" not in r.text and "backup_codes" not in r.text
+        assert "access_token" not in r.text and "recovery_codes" not in r.text
         row = admin_row(h, "admin_t1")
-        assert not row.totp_enabled and row.backup_codes is None
+        assert not row.totp_enabled and row.recovery_codes == []
         assert row.failed_login_attempts == 1
         assert active_sessions(h) == 0
 
     def test_the_token_cannot_be_replayed_after_it_was_used(self, h, challenge):
         token = challenge["temp_token"]
         secret = h.client.post(ENROLL_SETUP, json={"temp_token": token}).json()["secret"]
-        code = pyotp.TOTP(secret).now()
+        code = next_code(secret)
         assert h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": code}).status_code == 200
         sealed = admin_row(h, "admin_t1").totp_secret
         # Within its ten minutes, the same token: no second session, no new secret.
@@ -483,26 +487,27 @@ class TestEnrolmentAtSignIn:
         assert admin_row(h, "admin_t1").totp_secret == sealed
         assert active_sessions(h) == 0
 
-    def test_wrong_codes_lock_the_account_like_the_2fa_login(self, h, challenge):
+    def test_wrong_codes_count_like_the_2fa_login_and_never_lock(self, h, challenge):
+        from starlette.testclient import TestClient
+
         token = challenge["temp_token"]
         secret = h.client.post(ENROLL_SETUP, json={"temp_token": token}).json()["secret"]
-        for attempt in range(1, 5):
+        for attempt in range(1, 6):
             r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": "000000"})
             assert r.status_code == 401, f"attempt {attempt}: {r.status_code}"
-            # Signing in again with the password hands out a new token, not a clean counter.
-            if attempt < 4:
-                token = enrolment_challenge(h)["temp_token"]
             assert admin_row(h, "admin_t1").failed_login_attempts == attempt
-        r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": "000000"})
-        assert r.status_code == 423, r.text
+        # The second step's limit per account: the sixth try is refused unread.
+        r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": next_code(secret)})
+        assert r.status_code == 429 and r.json()["detail"]["code"] == "rate_limited", r.text
         row = admin_row(h, "admin_t1")
-        assert row.is_locked and row.failed_login_attempts == 5 and not row.totp_enabled
-        # Locked: the right code is refused, a new secret is refused, the password is refused.
-        r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": pyotp.TOTP(secret).now()})
-        assert r.status_code == 423, r.text
-        assert h.client.post(ENROLL_SETUP, json={"temp_token": token}).status_code == 423
-        assert password_login(h).status_code == 401
-        assert active_sessions(h) == 0 and not admin_row(h, "admin_t1").totp_enabled
+        assert row.is_active and not row.totp_enabled
+        # Wrong codes count toward the account's proof of work: the password
+        # step, from anywhere, now needs it too.
+        r = TestClient(h.app, client=("192.0.2.77", 40000)).post(
+            "/v1/admin/users/tenant/login", json={"username": "admin_t1", "password": PASSWORD, "tenant_id": "t1"}
+        )
+        assert r.status_code == 428 and r.json()["detail"]["code"] == "proof_of_work_required", r.text
+        assert active_sessions(h) == 0
 
     def test_a_correct_code_clears_earlier_failures(self, h, challenge):
         token = challenge["temp_token"]
@@ -510,12 +515,12 @@ class TestEnrolmentAtSignIn:
         for _ in range(2):
             h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": "000000"})
         assert admin_row(h, "admin_t1").failed_login_attempts == 2
-        r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": pyotp.TOTP(secret).now()})
+        r = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": next_code(secret)})
         assert r.status_code == 200, r.text
         assert admin_row(h, "admin_t1").failed_login_attempts == 0
 
-    @pytest.mark.parametrize("state", [{"is_locked": True}, {"is_active": False}])
-    def test_a_locked_or_deactivated_admin_cannot_enrol(self, h, challenge, state):
+    @pytest.mark.parametrize("state", [{"is_active": False}])
+    def test_a_deactivated_admin_cannot_enrol(self, h, challenge, state):
         def _w(s):
             s.query(TenantAdmin).filter(TenantAdmin.username == "admin_t1").update(state)
         h.seed(_w)
@@ -534,7 +539,7 @@ class TestEnrolmentAtSignIn:
     def test_enrolment_is_audited_without_secrets(self, h, challenge):
         token = challenge["temp_token"]
         setup = h.client.post(ENROLL_SETUP, json={"temp_token": token}).json()
-        code = pyotp.TOTP(setup["secret"]).now()
+        code = next_code(setup["secret"])
         body = h.client.post(ENROLL_VERIFY, json={"temp_token": token, "code": code}).json()
         s = h.Factory()
         try:
@@ -546,7 +551,7 @@ class TestEnrolmentAtSignIn:
         assert "tenant_admin_login_2fa_enrollment_required" in actions
         assert "mfa_2fa_setup" in actions and "mfa_2fa_enable" in actions
         assert "admin_login_2fa_enrollment" in actions
-        for secret_material in (setup["secret"], code, token, body["access_token"], *body["backup_codes"]):
+        for secret_material in (setup["secret"], code, token, body["access_token"], *body["recovery_codes"]):
             assert secret_material not in blob
 
 
@@ -611,7 +616,7 @@ class TestSignInWhenThePolicyRequires2FA:
         assert body["tenant_display_name"] == "T1"
         assert body["admin"] == {"username": "admin_t1", "email": "admin@t1.example"}
         assert active_sessions(h) == 0
-        claims = jwt.decode(body["temp_token"], JWT_SECRET, algorithms=["HS256"])
+        claims = read_sign_in(h.Factory, body["temp_token"])
         assert claims["type"] == "2fa_enrollment"
         assert "typ" not in claims and "jti" not in claims and "permissions" not in claims
         assert claims["admin_id"] == admin_row(h, "admin_t1").id
@@ -637,8 +642,8 @@ class TestSignInWhenThePolicyRequires2FA:
         r = password_login(h)
         body = r.json()
         assert body.get("requires_2fa") is True and "requires_2fa_enrollment" not in body
-        assert jwt.decode(body["temp_token"], JWT_SECRET, algorithms=["HS256"])["type"] == "2fa_challenge"
-        r = h.client.post(LOGIN_2FA, json={"temp_token": body["temp_token"], "code": pyotp.TOTP(secret).now()})
+        assert read_sign_in(h.Factory, body["temp_token"])["type"] == "2fa_challenge"
+        r = h.client.post(LOGIN_2FA, json={"temp_token": body["temp_token"], "code": next_code(secret)})
         assert r.status_code == 200 and r.json()["token"]
 
     def test_a_wrong_password_is_still_just_refused(self, h):
@@ -668,7 +673,7 @@ class TestTheEnrolmentTokenIsNotASession:
     def test_verify_token_refuses_it(self, h, token):
         s = h.Factory()
         try:
-            assert UnifiedAuthService(jwt_secret=JWT_SECRET).verify_token(token, s) is None
+            assert UnifiedAuthService().verify_token(token, s) is None
         finally:
             s.close()
 
@@ -726,7 +731,7 @@ class TestTheEnrolEndpointsTakeOnlyAnEnrolmentToken:
         assert active_sessions(h) == 0
 
     def test_a_2fa_challenge_token_is_refused(self, h, admin_id):
-        for r in self._both(h, forged("2fa_challenge", admin_id, minutes=5)):
+        for r in self._both(h, forged(h, "2fa_challenge", admin_id, minutes=5)):
             assert r.status_code == 401, r.text
         self._untouched(h)
 
@@ -746,15 +751,13 @@ class TestTheEnrolEndpointsTakeOnlyAnEnrolmentToken:
         assert admin_row(h, "admin_t1").totp_secret is None
 
     def test_a_token_with_no_type_is_refused(self, h, admin_id):
-        now = datetime.now(timezone.utc)
-        token = jwt.encode({"admin_id": admin_id, "tenant_id": "t1", "admin_type": "tenant",
-                            "iat": now, "exp": now + timedelta(minutes=5)}, JWT_SECRET, algorithm="HS256")
+        token = sign_in_token(h.Factory, {"admin_id": admin_id, "tenant_id": "t1", "admin_type": "tenant"}, minutes=5)
         for r in self._both(h, token):
             assert r.status_code == 401, r.text
         self._untouched(h)
 
     def test_an_expired_token_is_refused(self, h, admin_id):
-        for r in self._both(h, forged("2fa_enrollment", admin_id, minutes=-1)):
+        for r in self._both(h, forged(h, "2fa_enrollment", admin_id, expired=True)):
             assert r.status_code == 401, r.text
         self._untouched(h)
 
@@ -764,8 +767,15 @@ class TestTheEnrolEndpointsTakeOnlyAnEnrolmentToken:
             assert r.status_code == 401, r.text
         self._untouched(h)
 
+    def test_an_enrolment_token_signed_with_the_shared_secret_is_refused(self, h, admin_id):
+        token = shared_secret_token({"type": "2fa_enrollment", "admin_id": admin_id, "tenant_id": "t1",
+                                     "admin_type": "tenant"})
+        for r in self._both(h, token):
+            assert r.status_code == 401, r.text
+        self._untouched(h)
+
     def test_a_token_signed_with_another_key_is_refused(self, h, admin_id):
-        for r in self._both(h, forged("2fa_enrollment", admin_id, secret="not-the-secret")):
+        for r in self._both(h, forged(h, "2fa_enrollment", admin_id, foreign_key=True)):
             assert r.status_code == 401, r.text
         self._untouched(h)
 
@@ -778,17 +788,19 @@ class TestTheEnrolEndpointsTakeOnlyAnEnrolmentToken:
         self._untouched(h)
 
     def test_a_token_naming_the_admin_in_another_tenant_is_refused(self, h, admin_id):
-        for r in self._both(h, forged("2fa_enrollment", admin_id, tenant_id="t2")):
+        for r in self._both(h, forged(h, "2fa_enrollment", admin_id, tenant_id="t2")):
             assert r.status_code == 401, r.text
         self._untouched(h)
 
     def test_a_token_naming_nobody_is_refused(self, h, admin_id):
-        for r in self._both(h, forged("2fa_enrollment", "no-such-admin")):
+        for r in self._both(h, forged(h, "2fa_enrollment", "no-such-admin")):
             assert r.status_code == 401, r.text
 
-    def test_a_missing_token_is_a_validation_error_not_a_pass(self, h, admin_id):
-        assert h.client.post(ENROLL_SETUP, json={}).status_code == 422
-        assert h.client.post(ENROLL_VERIFY, json={"code": "123456"}).status_code == 422
+    def test_a_missing_token_is_refused_not_a_pass(self, h, admin_id):
+        # Neither in the body (a script) nor as the second-step cookie (a
+        # browser): the sign-in has to start again.
+        assert h.client.post(ENROLL_SETUP, json={}).status_code == 401
+        assert h.client.post(ENROLL_VERIFY, json={"code": "123456"}).status_code == 401
         self._untouched(h)
 
 
@@ -798,7 +810,7 @@ class TestDisablingWhileThePolicyRequires2FA:
         secret = give_2fa(h, "admin_t1")
         token = session_token_2fa(h, secret)
         set_policy(h, "t1", stored)
-        r = h.client.post(DISABLE, json={"code": pyotp.TOTP(secret).now()}, headers=bearer(token))
+        r = h.client.post(DISABLE, json={"code": next_code(secret)}, headers=bearer(token))
         assert r.status_code == 409, r.text
         assert "required" in r.json()["detail"].lower()
         row = admin_row(h, "admin_t1")
@@ -807,7 +819,7 @@ class TestDisablingWhileThePolicyRequires2FA:
     def test_optional_still_lets_them(self, h):
         secret = give_2fa(h, "admin_t1")
         token = session_token_2fa(h, secret)
-        r = h.client.post(DISABLE, json={"code": pyotp.TOTP(secret).now()}, headers=bearer(token))
+        r = h.client.post(DISABLE, json={"code": next_code(secret)}, headers=bearer(token))
         assert r.status_code == 200, r.text
         assert not admin_row(h, "admin_t1").totp_enabled
 
@@ -815,7 +827,7 @@ class TestDisablingWhileThePolicyRequires2FA:
         secret = give_2fa(h, "admin_t1")
         token = session_token_2fa(h, secret)
         set_policy(h, "t2", "required_all")
-        r = h.client.post(DISABLE, json={"code": pyotp.TOTP(secret).now()}, headers=bearer(token))
+        r = h.client.post(DISABLE, json={"code": next_code(secret)}, headers=bearer(token))
         assert r.status_code == 200, r.text
 
 

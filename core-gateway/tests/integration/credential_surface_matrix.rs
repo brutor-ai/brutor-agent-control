@@ -28,6 +28,62 @@
 //! (met), a person's own key on it (refused, 403), the platform service key
 //! (exempt) and a key on the development system (met). Only their columns
 //! were added; no other cell changed.
+//! Re-recorded on purpose once more for workload issuer presets and bound
+//! keys: three credentials were added: a network-bound key inside its range
+//! on an `active` AI System whose floor a gate exception lowers
+//! ([`LOWERED_SYSTEM`], met), a network-bound key used from outside its
+//! range (refused at authentication, 403), and a token of an exchange-only
+//! issuer (`entra`) presented directly (401). Every identity provider of the
+//! matrix is now a workload issuer (`generic_oidc`), as a provider must be
+//! to authenticate a workload. Only their columns were added; no other cell
+//! changed.
+//! Re-recorded on purpose once more for three changes, each checked cell by
+//! cell against the recording of the change alone: a credential is bound to
+//! its own tenant (an administrator's or a portal session of another tenant
+//! is refused, 403, wherever it was answered otherwise: 31 cells each); the
+//! `gateway` session token type is gone (`gateway`,
+//! `gateway@session_store_down` and `gateway_other_tenant` answer as no
+//! credential, 401: 239 cells); and the portal's knowledge-base connector
+//! list authenticates its caller (its row).
+//! Three rows were added (`GET /ready` and the portal's two self-registration
+//! routes); no other cell changed.
+//! Five rows were added when the table came to cover every router the
+//! application mounts, not only the route modules: the tenants' token key
+//! set (the token service's router) and the API document with its viewer (a
+//! library's router). No other cell changed.
+//! Recorded again when a subject that is no end user (`admin_tenant`,
+//! `admin_system`, `platform_key`) stopped being answered 503 for the group
+//! memberships it cannot hold: on the six MCP routes it is refused, 403,
+//! and on `GET /v1/proxy/llm/models/{model_id}` the model is not found, 404,
+//! as for any caller no group grants it (21 cells, checked cell by cell
+//! against the comparison before the recording). No other cell changed.
+//! Recorded again for the Portal's lists and default deny: an API key bound
+//! to an active AI System asking the Portal's model list or one model is
+//! refused as no Portal session (401, was 403: 4 cells); a Portal session
+//! asking a model it may not call finds no such model (404, was 403: 2
+//! cells); a group's usage alerts answer a Portal session 403 (was 200: 2
+//! cells); the acknowledge route was deleted, and its row with it. No other
+//! cell changed.
+//! Recorded again when the table came to cover the routes mounted since it
+//! was last completed, checked cell by cell against the recording before.
+//! Columns: the nine credentials added since (the Portal's cookie session
+//! in five forms, an administrator's cookie, and the OAuth facade's MCP
+//! access and refresh tokens). Rows: 32 routes added to the table (the
+//! assurance conditions and run-policy backtests, the audit export and
+//! prune seal, the network classification and trust bundles, the guardrail
+//! test, a run's events, the protected-resource metadata in both forms, the
+//! runtime hooks, the prompt-cache pattern check, the Portal's session,
+//! recovery codes, CSP reports and OAuth links) and 11 the table listed and
+//! the recording lacked; the rows of two deleted routes left. Cells, each
+//! by a change made on purpose: `/health`, `/healthz` and `/v1/version`
+//! answer a credential (the health detail is the platform's, the version
+//! needs a valid credential: 167 cells); the six MCP routes answer a call
+//! with no credential 401, the tenant taken from the server id (6 cells);
+//! the enrolment step takes its token from the body or the sign-in cookie,
+//! so an empty body is 401, and a cookie from an unlisted origin 403 (62
+//! cells; the row is no longer listed open); a skill named by a caller of
+//! no group is refused 403 before it is looked up (4 cells). No other cell
+//! changed.
 //!
 //! ## How the surfaces are enumerated
 //!
@@ -76,6 +132,9 @@ pub(crate) const DEVELOPMENT_SYSTEM: &str = "rg-matrix-development";
 pub(crate) const USER: i32 = 1;
 /// An end user whose sessions were ended after the token was issued.
 pub(crate) const CUT_OFF_USER: i32 = 2;
+/// An AI System in production whose floor an active gate exception lowers
+/// to `bound_key`.
+pub(crate) const LOWERED_SYSTEM: &str = "rg-matrix-lowered";
 /// The end user whose own key is on [`ACTIVE_SYSTEM`] (a member of it). Not
 /// [`USER`]: the portal sessions of the matrix name a user of no group.
 pub(crate) const PERSONAL_KEY_USER: i32 = 4;
@@ -100,6 +159,8 @@ pub(crate) enum Send {
     Json(&'static str),
     /// A multipart form with one small file part.
     Multipart,
+    /// An `application/x-www-form-urlencoded` body.
+    Form(&'static str),
 }
 
 pub(crate) struct Route {
@@ -111,6 +172,8 @@ pub(crate) struct Route {
     path: &'static str,
     pub(crate) method: &'static str,
     send: Send,
+    /// The query string the route's extractors require (empty: none).
+    query: &'static str,
 }
 
 pub(crate) const fn r(
@@ -126,6 +189,15 @@ pub(crate) const fn r(
         path,
         method,
         send,
+        query: "",
+    }
+}
+
+impl Route {
+    /// The row asked with `query`: for a route whose query extractor
+    /// refuses a request without it before the route authenticates.
+    pub(crate) const fn with_query(self, query: &'static str) -> Route {
+        Route { query, ..self }
     }
 }
 
@@ -135,6 +207,8 @@ pub(crate) const A2A_MESSAGE: Send =
 pub(crate) const A2A_INVOKE: Send =
     Send::Json(r#"{"target_card_id":"c","capability":"x","message":{}}"#);
 pub(crate) const NONE: Send = Send::Nothing;
+/// A view of an MCP App: the resource it is of.
+pub(crate) const JSON_URI: Send = Send::Json(r#"{"uri":"ui://none"}"#);
 
 /// Every route of the gateway. `any(...)` routes are asked with GET and POST.
 pub(crate) const ROUTES: &[Route] = &[
@@ -349,7 +423,7 @@ pub(crate) const ROUTES: &[Route] = &[
         NONE,
     ),
     r(
-        "batch.rs",
+        "batch/routes.rs",
         "/v1/proxy/batch",
         "/jobs",
         "POST",
@@ -357,23 +431,23 @@ pub(crate) const ROUTES: &[Route] = &[
             r#"{"model":"m","requests":[{"custom_id":"a","body":{"messages":[{"role":"user","content":"hi"}]}}]}"#,
         ),
     ),
-    r("batch.rs", "/v1/proxy/batch", "/jobs", "GET", NONE),
+    r("batch/routes.rs", "/v1/proxy/batch", "/jobs", "GET", NONE),
     r(
-        "batch.rs",
+        "batch/routes.rs",
         "/v1/proxy/batch",
         "/jobs/{batch_job_id}",
         "GET",
         NONE,
     ),
     r(
-        "batch.rs",
+        "batch/routes.rs",
         "/v1/proxy/batch",
         "/jobs/{batch_job_id}/cancel",
         "POST",
         EMPTY,
     ),
     r(
-        "batch.rs",
+        "batch/routes.rs",
         "/v1/proxy/batch",
         "/jobs/{batch_job_id}/results",
         "GET",
@@ -592,6 +666,7 @@ pub(crate) const ROUTES: &[Route] = &[
         "GET",
         NONE,
     ),
+    r("runs.rs", "/v1/runs", "/", "POST", EMPTY),
     r("runs.rs", "/v1/runs", "/{root_task_id}/end", "POST", EMPTY),
     r("runs.rs", "/v1/runs", "/{root_task_id}", "GET", NONE),
     r(
@@ -621,6 +696,65 @@ pub(crate) const ROUTES: &[Route] = &[
         "/checks/backtest",
         "POST",
         Send::Json(r#"{"check_id":"c","version":1}"#),
+    ),
+    // --- The token exchange, and the internal token verification ---------
+    // Both routers declare their paths whole and are merged.
+    r(
+        "auth_token.rs",
+        "",
+        "/v1/auth/token",
+        "POST",
+        Send::Form(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+             &subject_token=e30.e30.c2ln\
+             &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt",
+        ),
+    ),
+    r(
+        "identity_internal.rs",
+        "",
+        "/v1/internal/identity/verify-token",
+        "POST",
+        Send::Json(
+            r#"{"idp_server_id":"idp-none","token":"e30.e30.c2ln","resource_group_id":null}"#,
+        ),
+    ),
+    r(
+        "identity_internal.rs",
+        "",
+        "/v1/internal/identity/verify-certificate",
+        "POST",
+        Send::Json(
+            r#"{"idp_server_id":"idp-none","certificate_pem":"x","resource_group_id":null}"#,
+        ),
+    ),
+    r(
+        "identity_internal.rs",
+        "",
+        "/v1/internal/identity/pop-capabilities",
+        "GET",
+        NONE,
+    ),
+    r(
+        "identity_internal.rs",
+        "",
+        "/.well-known/brutor-session-keys.json",
+        "GET",
+        NONE,
+    ),
+    r(
+        "forwarded_canary.rs",
+        "",
+        "/.well-known/brutor-forwarded-certificate-canary/{c}",
+        "GET",
+        NONE,
+    ),
+    r(
+        "kb_retrieval_preview.rs",
+        "/v1/internal/kb",
+        "/retrieval-preview",
+        "POST",
+        Send::Json(r#"{"collection_ids":["kc-none"],"query":"q","end_user_id":null}"#),
     ),
     // --- Approvals ---------------------------------------------------------
     r("approvals.rs", "/v1/approvals", "/", "GET", NONE),
@@ -658,7 +792,21 @@ pub(crate) const ROUTES: &[Route] = &[
     r(
         "portal_auth.rs",
         "/v1/portal/auth",
+        "/registration",
+        "GET",
+        NONE,
+    ),
+    r(
+        "portal_auth.rs",
+        "/v1/portal/auth",
         "/register",
+        "POST",
+        EMPTY,
+    ),
+    r(
+        "portal_auth.rs",
+        "/v1/portal/auth",
+        "/register/complete",
         "POST",
         EMPTY,
     ),
@@ -760,13 +908,6 @@ pub(crate) const ROUTES: &[Route] = &[
     r(
         "portal_alerts.rs",
         "/v1/portal/alerts",
-        "/{alert_id}/acknowledge",
-        "POST",
-        EMPTY,
-    ),
-    r(
-        "portal_alerts.rs",
-        "/v1/portal/alerts",
         "/group/{group_id}",
         "GET",
         NONE,
@@ -818,9 +959,16 @@ pub(crate) const ROUTES: &[Route] = &[
     r(
         "portal_kb_identities.rs",
         "/v1/portal/kb-identities",
-        "/",
+        "/oauth/{connector_id}/start",
         "POST",
         EMPTY,
+    ),
+    r(
+        "portal_kb_identities.rs",
+        "/v1/portal/kb-identities",
+        "/oauth/complete",
+        "POST",
+        Send::Json(r#"{"state":"s","code":"c"}"#),
     ),
     r(
         "portal_kb_identities.rs",
@@ -832,9 +980,9 @@ pub(crate) const ROUTES: &[Route] = &[
     r(
         "portal_mcp_apps.rs",
         "/v1/portal/mcp-apps",
-        "/{server_id}/resource",
-        "GET",
-        NONE,
+        "/{server_id}/views",
+        "POST",
+        JSON_URI,
     ),
     r("portal_mcps.rs", "/v1/portal/servers", "/", "GET", NONE),
     r(
@@ -911,6 +1059,13 @@ pub(crate) const ROUTES: &[Route] = &[
         NONE,
     ),
     r(
+        "portal_mcp_app_views.rs",
+        "/v1/public/mcp-app-views",
+        "/{token}",
+        "GET",
+        NONE,
+    ),
+    r(
         "icons.rs",
         "/v1/assets",
         "/mcp-servers/{server_id}/icon",
@@ -945,26 +1100,280 @@ pub(crate) const ROUTES: &[Route] = &[
     // credential: every kind of credential gets the 404 of a link that is
     // not valid (and the assembly here has no filesystem store).
     r("media.rs", "/v1/media", "/{*key}", "GET", NONE),
+    // After the media row, so that no row moves to another shard. Readiness
+    // takes no credential (503 here: no Redis policy was read).
+    r("gateway.rs", "", "/ready", "GET", NONE),
+    // Routers outside the route modules, at the end of the table (a row's
+    // place decides its shard): the tenants' token key set, which the token
+    // service declares, and the API document with its viewer, which a
+    // library builds (`LIBRARY_ROUTERS`).
+    r(
+        "services/token_service/jwks.rs",
+        "",
+        "/.well-known/brutor-token-keys/{tenant_id}",
+        "GET",
+        NONE,
+    ),
+    r("openapi.rs", "", "/api-docs/openapi.json", "GET", NONE),
+    r("openapi.rs", "", "/docs", "GET", NONE),
+    r("openapi.rs", "", "/docs/", "GET", NONE),
+    r("openapi.rs", "", "/docs/{*rest}", "GET", NONE),
+    // The edition before a credential: added when the version came to need
+    // a credential (the end of the table, so that no row moves to another
+    // shard).
+    r("gateway.rs", "", "/v1/auth/info", "GET", NONE),
+    // The routes mounted since the table was last completed, at its end so
+    // that no recorded row moves to another shard. Each is asked with a body
+    // its extractors take, so the cell says what the route's own
+    // authentication answers.
+    r(
+        "assurance_checks.rs",
+        "/v1/assurance",
+        "/conditions/compile",
+        "POST",
+        Send::Json(r#"{"profile":"none","expression":"true"}"#),
+    ),
+    r(
+        "assurance_checks.rs",
+        "/v1/assurance",
+        "/conditions/schema",
+        "GET",
+        NONE,
+    ),
+    r(
+        "run_policy_assurance.rs",
+        "/v1/assurance",
+        "/run-policies/backtest-jobs",
+        "POST",
+        EMPTY,
+    ),
+    r(
+        "run_policy_assurance.rs",
+        "/v1/assurance",
+        "/run-policies/backtest-jobs/{job_id}",
+        "GET",
+        NONE,
+    ),
+    r(
+        "run_policy_assurance.rs",
+        "/v1/assurance",
+        "/run-policies/backtest-jobs/{job_id}",
+        "DELETE",
+        NONE,
+    ),
+    r(
+        "run_policy_assurance.rs",
+        "/v1/assurance",
+        "/run-policies/backtest-jobs/{job_id}/samples",
+        "GET",
+        NONE,
+    ),
+    r(
+        "run_policy_assurance.rs",
+        "/v1/assurance",
+        "/run-policies/propose",
+        "POST",
+        EMPTY,
+    ),
+    r(
+        "audit.rs",
+        "/v1/audit",
+        "/chains/{chain_id}/export",
+        "GET",
+        NONE,
+    ),
+    r("audit.rs", "/v1/audit", "/prunes/seal", "POST", EMPTY),
+    r(
+        "identity_internal.rs",
+        "",
+        "/v1/internal/identity/network-classification",
+        "GET",
+        NONE,
+    ),
+    r(
+        "identity_internal.rs",
+        "",
+        "/v1/internal/identity/trust-bundles/{idp_server_id}",
+        "GET",
+        NONE,
+    ),
+    r(
+        "guardrails_internal.rs",
+        "",
+        "/v1/internal/guardrails/test",
+        "POST",
+        Send::Json(r#"{"config_id":"gc-none","surface":"llm_input","content":"x"}"#),
+    ),
+    r("runs.rs", "/v1/runs", "/{root_task_id}/events", "GET", NONE),
+    r(
+        "vmcp.rs",
+        "/v1/proxy/vmcp",
+        "/{virtual_server_id}/.well-known/oauth-protected-resource",
+        "GET",
+        NONE,
+    ),
+    // The root-level form of the protected-resource metadata (RFC 9728
+    // section 3.1), nested at `/.well-known/oauth-protected-resource`.
+    r(
+        "mcp.rs",
+        "/.well-known/oauth-protected-resource",
+        "/v1/proxy/mcp/{server_id}",
+        "GET",
+        NONE,
+    ),
+    r(
+        "mcp.rs",
+        "/.well-known/oauth-protected-resource",
+        "/v1/proxy/vmcp/{virtual_server_id}",
+        "GET",
+        NONE,
+    ),
+    // Mounted by Enterprise extensions (`MOUNTED_BY_AN_EXTENSION`).
+    r(
+        "prompt_cache/pattern_validation.rs",
+        "",
+        "/v1/internal/prompt-cache/validate-patterns",
+        "POST",
+        Send::Json(r#"{"patterns":["x"]}"#),
+    ),
+    r(
+        "runtime_hooks.rs",
+        "/v1/runtime-hooks",
+        "/evaluate",
+        "POST",
+        EMPTY,
+    ),
+    r(
+        "runtime_hooks.rs",
+        "/v1/runtime-hooks",
+        "/report",
+        "POST",
+        EMPTY,
+    ),
+    r(
+        "runtime_hooks.rs",
+        "/v1/runtime-hooks",
+        "/profile",
+        "GET",
+        NONE,
+    ),
+    r(
+        "runtime_hooks.rs",
+        "/v1/runtime-hooks",
+        "/acs-manifest",
+        "GET",
+        NONE,
+    ),
+    r(
+        "runtime_hooks.rs",
+        "/v1/internal/runtime-hooks",
+        "/status",
+        "GET",
+        NONE,
+    ),
+    r(
+        "runtime_hooks_internal.rs",
+        "/v1/internal/runtime-hooks/acs",
+        "/validate",
+        "POST",
+        Send::Json(
+            r#"{"tenant_id":"tenant-matrix","group_id":"rg-matrix","manifest_yaml":"x","has_model_access":false}"#,
+        ),
+    ),
+    r(
+        "runtime_hooks_internal.rs",
+        "/v1/internal/runtime-hooks/acs",
+        "/evaluate",
+        "POST",
+        Send::Json(
+            r#"{"tenant_id":"tenant-matrix","group_id":"rg-matrix","attachment_id":"a","context":{}}"#,
+        ),
+    ),
+    r("portal_auth.rs", "/v1/portal/auth", "/session", "GET", NONE),
+    r(
+        "portal_auth.rs",
+        "/v1/portal/auth",
+        "/2fa/recovery-codes",
+        "POST",
+        Send::Json(r#"{"code":"000000"}"#),
+    ),
+    r(
+        "portal_csp_reports.rs",
+        "/v1/portal/csp-reports",
+        "/",
+        "POST",
+        Send::Json(r#"{"csp-report":{}}"#),
+    ),
+    r(
+        "portal_oauth.rs",
+        "/v1/portal/oauth",
+        "/connections",
+        "GET",
+        NONE,
+    )
+    .with_query("mcp_server_ids=none"),
+    r("portal_oauth.rs", "/v1/portal/oauth", "/links", "GET", NONE),
+    r(
+        "portal_oauth.rs",
+        "/v1/portal/oauth",
+        "/links/{link_id}",
+        "DELETE",
+        NONE,
+    ),
+    r(
+        "portal_oauth.rs",
+        "/v1/portal/oauth",
+        "/{mcp_server_id}/{idp_id}/connect",
+        "POST",
+        Send::Json(r#"{"code":"c","client_id":"c","redirect_uri":"https://app.example/cb"}"#),
+    ),
+    r(
+        "portal_oauth.rs",
+        "/v1/portal/oauth",
+        "/{mcp_server_id}",
+        "DELETE",
+        NONE,
+    ),
 ];
 
 /// Route modules whose routes are not part of `app::router`: `/metrics` is
 /// served on its own listener (`app::metrics_router`), behind no credential
-/// of this matrix.
-pub(crate) const NOT_IN_THE_APPLICATION: &[&str] = &["metrics.rs"];
+/// of this matrix; a partner's findings only on the mTLS listener
+/// (`app::mtls_router_with`, held there by
+/// `tests/integration_route_listener_guard.rs`), where the client
+/// certificate is the credential.
+pub(crate) const NOT_IN_THE_APPLICATION: &[&str] = &["metrics.rs", "integrations.rs"];
 
 impl Route {
     pub(crate) fn name(&self) -> String {
         format!("{} {}{}", self.method, self.mount, self.path)
     }
 
-    /// The request path: parameters filled with values that name nothing.
+    /// The row as an assembly's route table prints it: a router's own "/"
+    /// is the mount itself.
+    pub(crate) fn mounted_name(&self) -> String {
+        match self.path {
+            "/" => format!("{} {}", self.method, self.mount),
+            path => format!("{} {}{path}", self.method, self.mount),
+        }
+    }
+
+    /// The request path: parameters filled with values that name nothing,
+    /// and the row's query string.
     pub(crate) fn uri(&self) -> String {
+        match self.query {
+            "" => self.path_uri(),
+            query => format!("{}?{query}", self.path_uri()),
+        }
+    }
+
+    fn path_uri(&self) -> String {
         // A router's own "/" is the mount itself.
         let template = match self.path {
             "/" => self.mount.to_string(),
             path => format!("{}{path}", self.mount),
         };
-        let mut uri = template
+        template
             .split('/')
             .map(|segment| match segment {
                 "{tenant_id}" => TENANT,
@@ -979,11 +1388,7 @@ impl Route {
                 s => s,
             })
             .collect::<Vec<_>>()
-            .join("/");
-        if self.module == "portal_mcp_apps.rs" {
-            uri.push_str("?uri=ui%3A%2F%2Fnone");
-        }
-        uri
+            .join("/")
     }
 }
 
@@ -997,6 +1402,51 @@ pub(crate) enum Carry {
     XApiKey(String),
     Authorization(String),
     XGatewayAuthorization(String),
+    /// A browser's session cookie, with the `Origin` and `X-CSRF-Token` the
+    /// page sends beside it.
+    Cookie {
+        token: String,
+        origin: &'static str,
+        csrf: Option<String>,
+    },
+}
+
+/// The cookie the Enterprise Portal keeps its session in. A Community
+/// assembly reads no cookie: its cells answer as a request with none.
+pub(crate) const PORTAL_SESSION_COOKIE: &str = "__Host-brutor_portal_session";
+
+/// The origin the matrix's browser requests come from: listed in the test
+/// configuration's `BRUTOR_CORS_ORIGINS`.
+pub(crate) const BROWSER_ORIGIN: &str = "http://localhost:3001";
+
+/// A page of another site.
+const UNBROWSER_ORIGIN: &str = "https://evil.example";
+
+/// The CSRF token of a portal session: `<kid>.<HMAC-SHA256 of the jti>`
+/// under the keyring's `session-csrf` key (context `portal`), as the
+/// Enterprise gateway makes it, from the test configuration's key.
+pub(crate) fn portal_csrf_token(jti: &str) -> String {
+    let config = brutor_gateway_core::config::AppConfig::for_test(String::new());
+    brutor_gateway_core::services::session_cookie::csrf_token(
+        &brutor_gateway_core::services::encryption::EncryptionService::new(&config.encryption_key),
+        b"portal",
+        jti,
+    )
+    .expect("a CSRF token")
+}
+
+/// `claims` in the session cookie, from `origin`, with the session's CSRF
+/// token when `with_csrf`.
+fn cookie_of(claims: Value, origin: &'static str, with_csrf: bool) -> Carry {
+    let jti = claims["jti"]
+        .as_str()
+        .expect("a session with a jti")
+        .to_string();
+    Carry::Cookie {
+        token: sign(&claims),
+        origin,
+        csrf: with_csrf.then(|| portal_csrf_token(&jti)),
+    }
 }
 
 pub(crate) struct World {
@@ -1015,6 +1465,10 @@ pub(crate) struct World {
     pub(crate) active_system_personal_key: String,
     pub(crate) development_system_api_key: String,
     pub(crate) platform_key: String,
+    /// A network-bound key of [`LOWERED_SYSTEM`] whose range holds the
+    /// matrix's peer address, and one of [`GROUP`] whose range does not.
+    pub(crate) bound_key_inside: String,
+    pub(crate) bound_key_outside: String,
     pub(crate) tenant_admin_jti: String,
     pub(crate) system_admin_jti: String,
     pub(crate) revoked_admin_jti: String,
@@ -1049,6 +1503,10 @@ const WL_NO_GROUP_SUB: &str = "spiffe://matrix/no-group";
 const WL_ACTIVE_SYSTEM_SUB: &str = "spiffe://matrix/active-system";
 /// An enabled agent of [`OTHER_TENANT`], a member of a group of that tenant.
 const WL_OTHER_SUB: &str = "spiffe://matrix-other/agent";
+/// An exchange-only (`entra`) identity provider of [`TENANT`] and an
+/// enabled agent of it, a member of [`GROUP`].
+const WL_ENTRA_ISSUER: &str = "https://login.microsoftonline.com/matrix/v2.0";
+const WL_ENTRA_SUB: &str = "matrix-managed-identity";
 
 impl WorkloadWorld {
     /// A token of `sub` signed by the identity provider at `issuer`.
@@ -1079,6 +1537,88 @@ impl WorkloadWorld {
     }
 }
 
+/// The Brutor tokens of the matrix: signed by the tenant's own signing key
+/// (S3's test key 0; the other tenant's is key 1) for [`WL_AGENT`] acting in
+/// [`GROUP`], as the token exchange issues them.
+pub(crate) struct BrutorTokens;
+
+/// Who a matrix Brutor token is issued as: `(gateway public URL, tenant,
+/// agent, group, idp, subject, test key)`.
+type BrutorIssue = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    usize,
+);
+
+impl BrutorTokens {
+    /// The public URL of every state the matrix builds
+    /// (`AppConfig::for_test`).
+    const PUBLIC_URL: &'static str = "http://localhost:8100";
+    const OURS: BrutorIssue = (
+        Self::PUBLIC_URL,
+        TENANT,
+        WL_AGENT,
+        GROUP,
+        "idp-matrix",
+        WL_SUB,
+        0,
+    );
+    const OTHER_TENANT: BrutorIssue = (
+        Self::PUBLIC_URL,
+        OTHER_TENANT,
+        "agent-matrix-other",
+        "rg-matrix-other",
+        "idp-matrix-other",
+        WL_OTHER_SUB,
+        1,
+    );
+    const OTHER_GATEWAY: BrutorIssue = (
+        "https://another-gateway.example",
+        TENANT,
+        WL_AGENT,
+        GROUP,
+        "idp-matrix",
+        WL_SUB,
+        0,
+    );
+
+    /// A token of `issue`, issued `age_s` ago for `lifetime_s`.
+    fn token(issue: BrutorIssue, age_s: i64, lifetime_s: i64) -> String {
+        use brutor_gateway_core::services::token_service::brutor_token;
+        let (public_url, tenant_id, agent_id, group, idp, subject, key) = issue;
+        let issued = now() - age_s;
+        let grant = brutor_token::Grant {
+            tenant_id,
+            agent_id,
+            acting_group_id: group,
+            idp_server_id: idp,
+            parent_subject: subject,
+            parent_exp: Some(issued + lifetime_s),
+            policy_max_token_lifetime_s: lifetime_s,
+        };
+        let (claims, _) =
+            brutor_token::claims(public_url, &grant, issued, &brutor_token::new_jti())
+                .expect("claims");
+        let pem = super::brutor_token_use::TEST_EC_KEYS[key].0;
+        let signer = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).expect("the test key");
+        brutor_token::sign(super::brutor_token_use::kid(key), &signer, &claims).expect("signed")
+    }
+
+    /// Each tenant's active signing key.
+    async fn seed(pool: &PgPool) {
+        brutor_gateway_core::services::token_service::signing_keys::clear_cache();
+        let state = common::new_state(pool.clone());
+        for (tenant, key) in [(TENANT, 0), (OTHER_TENANT, 1)] {
+            super::brutor_token_use::seed_token_key(pool, &state, tenant, key, "active", None)
+                .await;
+        }
+    }
+}
+
 async fn seed_workload_world(pool: &PgPool) -> WorkloadWorld {
     let jwks = wl::mock_jwks(WL_KID).await;
     let jwks_uri = format!("{}/jwks", jwks.uri());
@@ -1091,8 +1631,20 @@ async fn seed_workload_world(pool: &PgPool) -> WorkloadWorld {
         &jwks_uri,
     )
     .await;
+    wl::seed_idp(pool, "idp-matrix-entra", TENANT, WL_ENTRA_ISSUER, &jwks_uri).await;
+    sqlx::query("UPDATE idp_servers SET workload_kind = 'entra' WHERE id = 'idp-matrix-entra'")
+        .execute(pool)
+        .await
+        .expect("an exchange-only issuer");
     common::seed_resource_group(pool, "rg-matrix-other", OTHER_TENANT).await;
     for (agent, tenant, idp, sub, group) in [
+        (
+            "agent-matrix-entra",
+            TENANT,
+            "idp-matrix-entra",
+            WL_ENTRA_SUB,
+            Some(GROUP),
+        ),
         (WL_AGENT, TENANT, "idp-matrix", WL_SUB, Some(GROUP)),
         (
             "agent-matrix-disabled",
@@ -1155,29 +1707,40 @@ async fn seed_workload_world(pool: &PgPool) -> WorkloadWorld {
     .execute(pool)
     .await
     .expect("expire agent identity");
+    BrutorTokens::seed(pool).await;
     WorkloadWorld { _jwks: jwks }
 }
 
 pub(crate) fn now() -> i64 {
-    common::db_now().timestamp()
+    common::db_now().unix_seconds()
 }
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub(crate) fn sign_with(claims: &Value, secret: &str) -> String {
-    use jsonwebtoken::{EncodingKey, Header, encode};
-    encode(
-        &Header::default(),
-        claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .expect("encode")
+/// A session token of `claims` signed with a key of its issuer that no
+/// gateway holds (`wrong`: which wrong key, for the record only).
+pub(crate) fn sign_with(claims: &Value, _wrong: &str) -> String {
+    use brutor_gateway_core::services::session_issuer_keys::{KeyStatus, SessionIssuer};
+    use common::session_keys::{TestKey, generate, mint_with};
+    static UNKNOWN: std::sync::OnceLock<(TestKey, TestKey)> = std::sync::OnceLock::new();
+    let (admin, portal) = UNKNOWN.get_or_init(|| {
+        (
+            generate(SessionIssuer::ControlPlane, KeyStatus::Active, None),
+            generate(SessionIssuer::Portal, KeyStatus::Active, None),
+        )
+    });
+    let key = match claims.get("typ").and_then(Value::as_str) {
+        Some("portal") => portal,
+        _ => admin,
+    };
+    mint_with(key, claims.clone())
 }
 
+/// A session token of `claims` signed with the test issuer key of its type.
 pub(crate) fn sign(claims: &Value) -> String {
-    sign_with(claims, common::TEST_JWT_SECRET)
+    common::session_keys::mint(claims)
 }
 
 /// An unsigned token (`alg: none`) with the claims of a valid portal session.
@@ -1240,6 +1803,11 @@ pub(crate) const CREDENTIALS: &[&str] = &[
     "api_key_unknown",
     "portal",
     "portal_x_gateway",
+    // A browser's portal session: the Enterprise gateway's HttpOnly cookie,
+    // from the listed origin, without and with the session's CSRF token. A
+    // read passes with the cookie alone, a write needs the token.
+    "portal_cookie",
+    "portal_cookie_csrf",
     "portal_expired",
     "portal_revoked",
     "portal_before_cutoff",
@@ -1296,6 +1864,37 @@ pub(crate) const CREDENTIALS: &[&str] = &[
     "api_key_personal_active_system",
     "platform_key",
     "api_key_development_system",
+    // Bound keys and issuer presets: a network-bound key inside its range on
+    // a production system whose floor an exception lowers (met), one used
+    // from outside its range (refused at authentication), and an
+    // exchange-only issuer's token presented directly (401).
+    "api_key_bound_inside_lowered_system",
+    "api_key_bound_outside",
+    "workload_exchange_only_issuer",
+    // Brutor tokens (what the token exchange issues), verified against the
+    // gateway's public URL for the request: one that stands answers as the
+    // agent's own workload token does, on every surface. Expired, issued for
+    // another tenant, or issued by another gateway (its issuer and audience
+    // another public URL): no credential.
+    "brutor_token",
+    "brutor_token_expired",
+    "brutor_token_other_tenant",
+    "brutor_token_other_gateway",
+    // The Portal's session in its browser cookie, the page's origin and CSRF
+    // token beside it: answered where the session in a header is. Without
+    // the CSRF token, or from another site, a write is refused (403); an
+    // administrator's session in the cookie is no Portal session (401).
+    "cookie_portal",
+    "cookie_portal_no_csrf",
+    "cookie_portal_unlisted_origin",
+    "cookie_portal_expired",
+    "cookie_admin",
+    // The OAuth facade's tokens for the person's credential on
+    // [`OAUTH_SERVER`]: an access token is a credential only on that
+    // server's own MCP route (which no route of the matrix names), a refresh
+    // token only at the facade's refresh grant. Refused on every surface.
+    "mcp_access_token",
+    "mcp_refresh_token",
 ];
 
 pub(crate) fn credential(kind: &str, world: &World) -> Carry {
@@ -1309,6 +1908,8 @@ pub(crate) fn credential(kind: &str, world: &World) -> Carry {
         "api_key_unknown" => XApiKey("sk_brutor_api_test_nobody_has_this_key".into()),
         "portal" => Authorization(sign(&portal_claims(USER, TENANT))),
         "portal_x_gateway" => XGatewayAuthorization(sign(&portal_claims(USER, TENANT))),
+        "portal_cookie" => cookie_of(portal_claims(USER, TENANT), BROWSER_ORIGIN, false),
+        "portal_cookie_csrf" => cookie_of(portal_claims(USER, TENANT), BROWSER_ORIGIN, true),
         "portal_expired" => Authorization(sign(&with(
             portal_claims(USER, TENANT),
             "exp",
@@ -1443,8 +2044,77 @@ pub(crate) fn credential(kind: &str, world: &World) -> Carry {
         "api_key_personal_active_system" => XApiKey(world.active_system_personal_key.clone()),
         "platform_key" => XApiKey(world.platform_key.clone()),
         "api_key_development_system" => XApiKey(world.development_system_api_key.clone()),
+        "api_key_bound_inside_lowered_system" => XApiKey(world.bound_key_inside.clone()),
+        "api_key_bound_outside" => XApiKey(world.bound_key_outside.clone()),
+        "workload_exchange_only_issuer" => {
+            Authorization(WorkloadWorld::token(WL_ENTRA_ISSUER, WL_ENTRA_SUB, 3600))
+        }
+        "brutor_token" => Authorization(BrutorTokens::token(BrutorTokens::OURS, 0, 900)),
+        "brutor_token_expired" => {
+            Authorization(BrutorTokens::token(BrutorTokens::OURS, 1_000, 900))
+        }
+        "brutor_token_other_tenant" => {
+            Authorization(BrutorTokens::token(BrutorTokens::OTHER_TENANT, 0, 900))
+        }
+        "brutor_token_other_gateway" => {
+            Authorization(BrutorTokens::token(BrutorTokens::OTHER_GATEWAY, 0, 900))
+        }
+        "cookie_portal" => cookie_of(portal_claims(USER, TENANT), BROWSER_ORIGIN, true),
+        "cookie_portal_no_csrf" => cookie_of(portal_claims(USER, TENANT), BROWSER_ORIGIN, false),
+        "cookie_portal_unlisted_origin" => {
+            cookie_of(portal_claims(USER, TENANT), UNBROWSER_ORIGIN, true)
+        }
+        "cookie_portal_expired" => cookie_of(
+            with(portal_claims(USER, TENANT), "exp", json!(now() - 3600)),
+            BROWSER_ORIGIN,
+            true,
+        ),
+        "cookie_admin" => cookie_of(
+            tenant_admin_claims(world, &world.tenant_admin_jti),
+            BROWSER_ORIGIN,
+            true,
+        ),
+        "mcp_access_token" => Authorization(facade_tokens().access_token),
+        "mcp_refresh_token" => {
+            Authorization(facade_tokens().refresh_token.expect("a refresh token"))
+        }
         other => panic!("no credential named {other}"),
     }
+}
+
+/// The OAuth facade's pair for a subject of [`OAUTH_SERVER`]'s facade, as
+/// the gateway of the matrix issues it: signed by [`TENANT`]'s active token
+/// key (test key 0, [`BrutorTokens::seed`]), for its public URL.
+fn facade_tokens() -> brutor_gateway_core::services::mcp_access_token::Issued {
+    use brutor_gateway_core::services::mcp_access_token as mat;
+    let config = brutor_gateway_core::config::AppConfig::for_test(String::new());
+    let pem = super::brutor_token_use::TEST_EC_KEYS[0].0;
+    let signer = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).expect("the test key");
+    mat::sign_pair(
+        super::brutor_token_use::kid(0),
+        &signer,
+        &config.public_url,
+        &mat::Grant {
+            tenant_id: TENANT,
+            subject: "matrix-subject",
+            mcp_server_id: OAUTH_SERVER,
+            idp_id: "idp-matrix",
+            audience: &mat::resource(&config.public_url, "mcp", OAUTH_SERVER),
+            credential_generation: "00000000-0000-4000-8000-000000000000",
+            client_id: None,
+            username: None,
+            email: None,
+            name: None,
+            refresh: Some(mat::RefreshGrant {
+                family: "matrix-grant",
+                jti: "matrix-refresh",
+                expires_at: now() + 3600,
+            }),
+        },
+        now(),
+        3600,
+    )
+    .expect("the facade's tokens")
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,8 +2127,8 @@ pub(crate) async fn seed_admin(pool: &PgPool, kind: &str, tenant: Option<&str>) 
         None => {
             sqlx::query(
                 "INSERT INTO system_admins (id, username, email, password_hash, is_active, \
-                 is_locked, failed_login_attempts, permissions, totp_enabled) \
-                 VALUES ($1, $1, $1 || '@test.local', 'x', true, false, 0, '[]'::json, false)",
+                 failed_login_attempts, permissions, totp_enabled) \
+                 VALUES ($1, $1, $1 || '@test.local', 'x', true, 0, '[]'::json, false)",
             )
             .bind(&id)
             .execute(pool)
@@ -1478,8 +2148,8 @@ pub(crate) async fn seed_admin(pool: &PgPool, kind: &str, tenant: Option<&str>) 
             .expect("role");
             sqlx::query(
                 "INSERT INTO tenant_admins (id, tenant_id, role_id, username, email, \
-                 password_hash, is_active, is_locked, failed_login_attempts, totp_enabled) \
-                 VALUES ($1, $2, $3, $1, $1 || '@test.local', 'x', true, false, 0, false)",
+                 password_hash, is_active, failed_login_attempts, totp_enabled) \
+                 VALUES ($1, $2, $3, $1, $1 || '@test.local', 'x', true, 0, false)",
             )
             .bind(&id)
             .bind(tenant)
@@ -1512,7 +2182,11 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
     common::seed_tenant(pool, TENANT).await;
     common::seed_tenant(pool, OTHER_TENANT).await;
     common::seed_resource_group(pool, GROUP, TENANT).await;
-    for (system, stage) in [(ACTIVE_SYSTEM, "active"), (DEVELOPMENT_SYSTEM, "approved")] {
+    for (system, stage) in [
+        (ACTIVE_SYSTEM, "active"),
+        (DEVELOPMENT_SYSTEM, "approved"),
+        (LOWERED_SYSTEM, "active"),
+    ] {
         common::seed_resource_group(pool, system, TENANT).await;
         sqlx::query(
             "UPDATE resource_groups SET group_type = 'AI_SYSTEM', lifecycle_stage = $2 \
@@ -1623,6 +2297,39 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
             .await;
     let platform_key = common::seed_key(pool, TENANT, None, true, "matrix-platform").await;
 
+    sqlx::query(
+        "INSERT INTO ai_system_gate_exceptions \
+         (id, tenant_id, ai_system_id, requirement, granted_level, justification, granted_by, \
+          expires_at) \
+         VALUES ('gx-matrix', $1, $2, 'workload_identity_enforced', 'bound_key', \
+                 'the workload issuer is being rolled out this quarter', 'matrix', \
+                 now() + interval '30 days')",
+    )
+    .bind(TENANT)
+    .bind(LOWERED_SYSTEM)
+    .execute(pool)
+    .await
+    .expect("gate exception");
+    let bound_key_inside =
+        common::seed_shared_group_api_key(pool, TENANT, LOWERED_SYSTEM, "matrix-bound-inside")
+            .await;
+    let bound_key_outside =
+        common::seed_shared_group_api_key(pool, TENANT, GROUP, "matrix-bound-outside").await;
+    for (name, cidrs) in [
+        ("matrix-bound-inside", "[\"127.0.0.0/28\"]"),
+        ("matrix-bound-outside", "[\"10.99.0.0/28\"]"),
+    ] {
+        sqlx::query(
+            "UPDATE api_keys SET allowed_cidrs = $2::jsonb, \
+                    expires_at = now() + interval '30 days' WHERE name = $1",
+        )
+        .bind(name)
+        .bind(cidrs)
+        .execute(pool)
+        .await
+        .expect("bind the key to its networks");
+    }
+
     let workload = seed_workload_world(pool).await;
 
     World {
@@ -1630,6 +2337,8 @@ pub(crate) async fn seed_world(pool: &PgPool) -> World {
         active_system_personal_key,
         development_system_api_key,
         platform_key,
+        bound_key_inside,
+        bound_key_outside,
         api_key,
         revoked_api_key,
         disabled_agent_api_key,
@@ -1657,6 +2366,17 @@ pub(crate) fn request(route: &Route, carry: Carry) -> Request<Body> {
         Carry::XGatewayAuthorization(token) => {
             headers.push(("x-gateway-authorization", format!("Bearer {token}")))
         }
+        Carry::Cookie {
+            token,
+            origin,
+            csrf,
+        } => {
+            headers.push(("cookie", format!("{PORTAL_SESSION_COOKIE}={token}")));
+            headers.push(("origin", origin.to_string()));
+            if let Some(csrf) = csrf {
+                headers.push(("x-csrf-token", csrf));
+            }
+        }
     }
     request_with(route, &headers)
 }
@@ -1673,6 +2393,9 @@ pub(crate) fn request_with(route: &Route, headers: &[(&'static str, String)]) ->
         Send::Nothing => builder.body(Body::empty()),
         Send::Json(body) => builder
             .header("content-type", "application/json")
+            .body(Body::from(body)),
+        Send::Form(body) => builder
+            .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(body)),
         Send::Multipart => builder
             .header("content-type", "multipart/form-data; boundary=matrix")
@@ -1832,6 +2555,10 @@ pub(crate) fn expected_of_a_community_assembly(mut expected: Matrix) -> Matrix {
         let refused = row["garbage_bearer"];
         let unread = row["none"];
         for (kind, cell) in row.iter_mut() {
+            // A Community assembly reads no session cookie.
+            if kind.starts_with("cookie_") {
+                *cell = unread;
+            }
             if kind.starts_with("portal") {
                 *cell = if header_not_read(route, kind) {
                     unread
@@ -1873,6 +2600,42 @@ pub(crate) const NOT_A_401_AND_NOT_A_CREDENTIAL: &[(&str, &str, &str)] = &[
         "the route reads an MCP token from `Authorization` or the body and never looks at \
          `X-Gateway-Authorization`: the request is one with no token (400)",
     ),
+    (
+        "POST /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/revoke",
+        "portal_cookie",
+        "the route reads an MCP token from `Authorization` or the body and never reads a \
+         cookie: the request is one with no token (400)",
+    ),
+    (
+        "POST /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/revoke",
+        "portal_cookie_csrf",
+        "the route reads an MCP token from `Authorization` or the body and never reads a \
+         cookie: the request is one with no token (400)",
+    ),
+    (
+        "GET /health",
+        "portal_cookie",
+        "a probe: the route reads a credential from its headers only, never a cookie, so the \
+         request carries none and is answered the status (200), as without the cookie",
+    ),
+    (
+        "GET /health",
+        "portal_cookie_csrf",
+        "a probe: the route reads a credential from its headers only, never a cookie, so the \
+         request carries none and is answered the status (200), as without the cookie",
+    ),
+    (
+        "GET /healthz",
+        "portal_cookie",
+        "a probe: the route reads a credential from its headers only, never a cookie, so the \
+         request carries none and is answered the status (200), as without the cookie",
+    ),
+    (
+        "GET /healthz",
+        "portal_cookie_csrf",
+        "a probe: the route reads a credential from its headers only, never a cookie, so the \
+         request carries none and is answered the status (200), as without the cookie",
+    ),
 ];
 
 pub(crate) fn listed_as_not_a_401(route: &str, kind: &str) -> bool {
@@ -1905,16 +2668,30 @@ pub(crate) const MOUNTED_BY_AN_EXTENSION: &[(&str, &str)] = &[
     ("/v1/portal/notifications", "/v1/portal"),
     ("/v1/portal/servers", "/v1/portal"),
     ("/v1/portal/mcp-apps", "/v1/portal"),
+    ("/v1/public/mcp-app-views", "/v1/public"),
     ("/v1/portal/settings", "/v1/portal"),
     ("/v1/assets/connector-icons", "/v1/assets"),
+    ("/v1/internal/kb", "/v1/internal"),
+    ("/v1/portal/oauth", "/v1/portal"),
+    ("/v1/portal/csp-reports", "/v1/portal"),
+    ("/v1/runtime-hooks", "/v1"),
+    ("/v1/internal/runtime-hooks", "/v1/internal"),
+    ("/v1/internal/runtime-hooks/acs", "/v1/internal"),
+    // Merged with its path whole (the row's mount is empty).
+    ("/v1/internal/prompt-cache", "/v1/internal"),
 ];
 
-/// The prefix an extension-mounted route sits under, when it is one.
+/// The prefix an extension-mounted route sits under, when it is one: its
+/// row's mount is an extension's, or, for a router merged with its paths
+/// whole (an empty mount), its path is under one.
 pub(crate) fn extension_mount_parent(route: &str) -> Option<&'static str> {
     ROUTES.iter().find(|r| r.name() == route).and_then(|r| {
         MOUNTED_BY_AN_EXTENSION
             .iter()
-            .find(|(mount, _)| *mount == r.mount)
+            .find(|(mount, _)| {
+                *mount == r.mount
+                    || (r.mount.is_empty() && r.path.starts_with(&format!("{mount}/")))
+            })
             .map(|(_, parent)| *parent)
     })
 }
@@ -1939,6 +2716,7 @@ pub(crate) async fn answers_where_no_route_is(
         path: "/zz-no-assembly-serves-this/jobs",
         method: route.method,
         send: route.send,
+        query: route.query,
     };
     let app = make_app();
     let mut row = BTreeMap::new();
@@ -2066,17 +2844,38 @@ community_shards!(
     a_community_assembly_refuses_portal_sessions_everywhere_7 = 7,
 );
 
+/// The cells whose credential is a session of another tenant than the
+/// request's `X-Tenant-ID` names, in a token the tenant layer verifies (the
+/// full assembly registers both types).
+pub(crate) const SESSIONS_OF_ANOTHER_TENANT: &[&str] =
+    &["admin_other_tenant", "portal_other_tenant"];
+
 /// The request reached the route's authentication: with no credential a
 /// route either refuses (401/403) or is one of the surfaces listed in
 /// `OPEN_WITHOUT_A_CREDENTIAL`. A row that answers 400/404/422 for *every*
 /// credential would say nothing about authentication.
+///
+/// A session of another tenant than the request names is not a credential
+/// the route is asked about: the tenant layer refuses it (403) on every
+/// route, open ones included, before the route runs.
 #[test]
 fn every_recorded_row_tells_credentials_apart_or_is_listed_as_open() {
     let matrix = read_fixture();
     let mut silent = Vec::new();
     for (route, row) in &matrix {
         let none = row["none"];
-        let all_same = row.values().all(|s| *s == none);
+        for cell in SESSIONS_OF_ANOTHER_TENANT {
+            if row[*cell] != 403 {
+                silent.push(format!(
+                    "{route}: {cell}={}, a session of another tenant served",
+                    row[*cell]
+                ));
+            }
+        }
+        let all_same = row
+            .iter()
+            .filter(|(cell, _)| !SESSIONS_OF_ANOTHER_TENANT.contains(&cell.as_str()))
+            .all(|(_, s)| *s == none);
         let listed = OPEN_WITHOUT_A_CREDENTIAL.iter().any(|(r, _)| r == route);
         if all_same != listed {
             silent.push(format!(
@@ -2148,6 +2947,65 @@ fn a_key_of_an_agent_that_does_not_stand_answers_as_a_revoked_key_on_every_route
         .expect("the model listing")
         .insert("api_key_revoked_agent".to_string(), 200);
     assert_eq!(keys_of_fallen_agents_served(&holed).len(), 1);
+}
+
+/// A Brutor token is verified against the gateway's public URL for the
+/// request, which the request scope carries. On every surface, one that
+/// stands answers what the agent's own workload token answers there: had a
+/// surface no public URL in scope, the token would be refused (401) where the
+/// workload token is served. An expired one, another tenant's and another
+/// gateway's answer what a bearer that verifies as nothing answers.
+#[test]
+fn a_brutor_token_answers_as_the_agents_workload_token_on_every_surface() {
+    let recording = read_fixture();
+    let apart = brutor_tokens_apart(&recording);
+    assert!(apart.is_empty(), "{}", apart.join("\n"));
+
+    // The check, against a recording it must not accept: a surface that
+    // cannot verify the token (no public URL in its scope).
+    for (kind, status) in [("brutor_token", 401), ("brutor_token_other_gateway", 200)] {
+        let mut holed = recording.clone();
+        holed
+            .get_mut("POST /v1/proxy/llm/chat/completions")
+            .expect("the chat route")
+            .insert(kind.to_string(), status);
+        assert_eq!(brutor_tokens_apart(&holed).len(), 1, "{kind} {status}");
+    }
+}
+
+/// Routes where a Brutor token that stands answers differently from the
+/// agent's workload token, and why.
+const BRUTOR_TOKEN_DIFFERS: &[(&str, &str)] = &[(
+    "GET /v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/tokens",
+    "the stored tokens are listed per identity provider subject; a Brutor token names the \
+     agent, not a subject (400: no user identity to list for)",
+)];
+
+pub(crate) fn brutor_tokens_apart(recording: &Matrix) -> Vec<String> {
+    let mut apart = Vec::new();
+    for (route, row) in recording {
+        let (workload, nothing) = (row["workload"], row["garbage_bearer"]);
+        let differs = BRUTOR_TOKEN_DIFFERS.iter().any(|(r, _)| r == route);
+        match row.get("brutor_token") {
+            Some(status) if (*status == workload) != differs => {}
+            other => apart.push(format!(
+                "{route} with brutor_token: {other:?}, the workload token answers {workload}"
+            )),
+        }
+        for kind in [
+            "brutor_token_expired",
+            "brutor_token_other_tenant",
+            "brutor_token_other_gateway",
+        ] {
+            match row.get(kind) {
+                Some(status) if *status == nothing => {}
+                other => apart.push(format!(
+                    "{route} with {kind}: {other:?}, a bearer that is nothing answers {nothing}"
+                )),
+            }
+        }
+    }
+    apart
 }
 
 pub(crate) fn keys_of_fallen_agents_served(recording: &Matrix) -> Vec<String> {
@@ -2306,9 +3164,11 @@ fn the_recording_accepts_an_api_key_on_the_media_routes_and_only_one_that_stands
 
 /// Routes that answer every credential of the matrix alike, and why.
 pub(crate) const OPEN_WITHOUT_A_CREDENTIAL: &[(&str, &str)] = &[
-    ("GET /health", "liveness"),
-    ("GET /healthz", "liveness"),
-    ("GET /v1/version", "the build's version"),
+    ("GET /ready", "readiness"),
+    (
+        "GET /v1/auth/info",
+        "the edition, before a credential: the same for everyone",
+    ),
     ("GET /v1/proxy/llm/health", "liveness"),
     ("GET /v1/proxy/mcp/health", "liveness"),
     ("GET /v1/proxy/vmcp/health", "liveness"),
@@ -2325,8 +3185,31 @@ pub(crate) const OPEN_WITHOUT_A_CREDENTIAL: &[(&str, &str)] = &[
         "A2A discovery (404: no keys)",
     ),
     (
+        "GET /.well-known/brutor-token-keys/{tenant_id}",
+        "the tenant's public token key set",
+    ),
+    (
+        "GET /.well-known/brutor-session-keys.json",
+        "the session issuers' public key set",
+    ),
+    (
+        "GET /.well-known/brutor-forwarded-certificate-canary/{c}",
+        "the forwarded-certificate self-test's canary (404: not a challenge)",
+    ),
+    ("GET /api-docs/openapi.json", "the API document"),
+    ("GET /docs", "the API document's viewer (303 to /docs/)"),
+    ("GET /docs/", "the API document's viewer"),
+    (
+        "GET /docs/{*rest}",
+        "the viewer's files (404: no such file)",
+    ),
+    (
         "GET /v1/public/tenants/{tenant_id}/theme",
         "the sign-in page's theme",
+    ),
+    (
+        "GET /v1/public/mcp-app-views/{token}",
+        "an MCP App view: its signed link is the credential (404: no such view)",
     ),
     (
         "GET /v1/assets/mcp-servers/{server_id}/icon",
@@ -2349,12 +3232,21 @@ pub(crate) const OPEN_WITHOUT_A_CREDENTIAL: &[(&str, &str)] = &[
         "a signed media download link: the link is the credential (404: not a valid link)",
     ),
     (
-        "GET /v1/portal/kb-identities/connectors",
-        "a constant catalogue of connector kinds",
+        "POST /v1/auth/token",
+        "the token exchange: the subject token in the body is the credential, and a request \
+         that carries an Authorization header at all is refused (400 request_invalid)",
+    ),
+    (
+        "GET /v1/portal/auth/registration",
+        "the tenant's self-registration setting, read by the sign-in screen; takes no session",
     ),
     (
         "POST /v1/portal/auth/register",
-        "sign-up; takes no session (422: the body is refused)",
+        "sign-up, first step: mails a link and creates no account; takes no session (422: the body is refused)",
+    ),
+    (
+        "POST /v1/portal/auth/register/complete",
+        "sign-up, last step: the mailed link or the invitation in the body is the credential (422: the body is refused)",
     ),
     (
         "POST /v1/portal/auth/login",
@@ -2363,10 +3255,6 @@ pub(crate) const OPEN_WITHOUT_A_CREDENTIAL: &[(&str, &str)] = &[
     (
         "POST /v1/portal/auth/login/2fa",
         "sign-in, second factor; takes its own token in the body",
-    ),
-    (
-        "POST /v1/portal/auth/login/2fa/enroll/setup",
-        "sign-in, enrolment; takes its own token in the body",
     ),
     (
         "POST /v1/portal/auth/login/2fa/enroll/verify",
@@ -2393,10 +3281,68 @@ pub(crate) const OPEN_WITHOUT_A_CREDENTIAL: &[(&str, &str)] = &[
         "OAuth dynamic client registration, open by the protocol",
     ),
     (
+        "GET /.well-known/oauth-protected-resource/v1/proxy/mcp/{server_id}",
+        "RFC 9728 protected-resource metadata, read before a credential (404: no such server)",
+    ),
+    (
+        "GET /.well-known/oauth-protected-resource/v1/proxy/vmcp/{virtual_server_id}",
+        "RFC 9728 protected-resource metadata, read before a credential (404: no such virtual server)",
+    ),
+    (
+        "GET /v1/proxy/vmcp/{virtual_server_id}/.well-known/oauth-protected-resource",
+        "RFC 9728 protected-resource metadata, read before a credential (404: no such virtual server)",
+    ),
+    (
+        "POST /v1/portal/csp-reports/",
+        "a browser's Content-Security-Policy violation report: a browser sends it without a credential",
+    ),
+    (
         "GET /v1/evidence/records/{record_id}/aac",
         "404 for everyone unless BRUTOR_EVIDENCE_PROFILE_AAC_ENABLED=1 (then a service principal)",
     ),
 ];
+
+/// The rows of `mounted` (the `METHOD /path` rows of an assembly's route
+/// table, `mounted_routes::mounted_routes`) the table has no row for. `ANY`
+/// is asked as GET and POST, as the table asks it.
+pub(crate) fn mounted_without_a_row(mounted: &[String]) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> =
+        ROUTES.iter().map(Route::mounted_name).collect();
+    mounted
+        .iter()
+        .filter(|row| {
+            let (method, path) = row.split_once(' ').expect("a row is METHOD /path");
+            let asked: &[&str] = if method == "ANY" {
+                &["GET", "POST"]
+            } else {
+                &[method]
+            };
+            !asked.iter().all(|m| names.contains(&format!("{m} {path}")))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every route the Community assembly mounts has a row, whichever router
+/// declares it: a route module, a service's own router or a library's. The
+/// source scan below finds what the files declare; this finds what is
+/// served.
+#[tokio::test]
+async fn every_route_the_community_assembly_mounts_has_a_row() {
+    use super::mounted_routes::{mounted_routes, unconnected_pool};
+    let mounted = mounted_routes(&common::community_app(unconnected_pool()));
+    assert!(
+        mounted.len() >= 90,
+        "the reader found {} routes",
+        mounted.len()
+    );
+    let missing = mounted_without_a_row(&mounted);
+    assert!(
+        missing.is_empty(),
+        "routes the Community assembly mounts with no row in the credential matrix:\n{}",
+        missing.join("\n")
+    );
+}
 
 #[test]
 fn the_matrix_lists_every_route() {
@@ -2408,11 +3354,7 @@ fn the_matrix_lists_every_route() {
             continue;
         }
         let text = std::fs::read_to_string(file).expect("read");
-        let text = match text.find("#[cfg(test)]\nmod ") {
-            Some(at) => &text[..at],
-            None => &text[..],
-        };
-        for (path, methods) in declared_routes(text) {
+        for (path, methods) in declared_routes(without_tests(&text)) {
             for method in methods {
                 declared += 1;
                 let asked: &[&str] = if method == "ANY" {
@@ -2446,6 +3388,23 @@ fn the_matrix_lists_every_route() {
         if !enterprise && mounted_by_an_extension(&route.name()) {
             continue;
         }
+        if let Some((_, library)) = LIBRARY_ROUTERS.iter().find(|(m, _)| *m == route.module) {
+            // A library's router: the file builds it, and names the row's
+            // path (its first segments: the library adds the rest).
+            let text = std::fs::read_to_string(
+                crate::common::community_root()
+                    .join("src")
+                    .join(route.module),
+            )
+            .expect("the file that builds a library's router");
+            let named = route.path.trim_end_matches("{*rest}").trim_end_matches('/');
+            assert!(
+                text.contains(library) && text.contains(&format!("\"{named}\"")),
+                "{} does not build {library} at {named}",
+                route.module
+            );
+            continue;
+        }
         let (_, file) = modules
             .iter()
             .find(|(name, _)| name == route.module)
@@ -2462,46 +3421,120 @@ fn the_matrix_lists_every_route() {
     }
 }
 
-/// The route modules of the Enterprise extensions, under the names the
-/// matrix rows carry (the file names they had in `src/routes/`), where this
-/// repository carries the Enterprise workspace. The recording is of the full
-/// composition, so its rows name these too (the Community suite derives
-/// what a Community assembly answers from the same record).
-const ENTERPRISE_ROUTE_MODULES: &[(&str, &str)] = &[("batch.rs", "src/batch/routes.rs")];
+/// Routers a library builds, with no `.route("…")` of this source: the file
+/// under `src/` that builds and mounts one, and what it builds. Their rows
+/// are held to what is mounted by the live check
+/// (`every_route_the_community_assembly_mounts_has_a_row`).
+const LIBRARY_ROUTERS: &[(&str, &str)] = &[("openapi.rs", "utoipa_swagger_ui::SwaggerUi")];
 
-/// `(row name, file)` of every route module: the Community crate's
-/// `src/routes/*.rs`, then the Enterprise ones that exist.
+/// `(row name, file)` of every source file that declares a route, in the
+/// Community crate's `src/` and, where this run has it, the Enterprise
+/// workspace's: a route module (`src/routes/<name>.rs`, named by its file
+/// name) or any other file with a router of its own (named by its path under
+/// `src/`, e.g. `services/token_service/jwks.rs`). A file's test module is
+/// not read: what it declares is not mounted.
 fn route_modules() -> Vec<(String, std::path::PathBuf)> {
-    let root = crate::common::community_root();
-    let mut modules = Vec::new();
-    for entry in std::fs::read_dir(root.join("src/routes"))
-        .expect("src/routes")
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".rs") {
-            modules.push((name, entry.path()));
-        }
-    }
-    // The Enterprise ones, where this run has the Enterprise workspace
-    // (`tests/support/roots.rs`): batch jobs' module, and the route modules
-    // of the Portal's and the knowledge base's pages, which are not
-    // in `src/routes`.
+    let mut modules = route_files(&crate::common::community_root().join("src"));
     if let Some(enterprise) = crate::common::enterprise_root() {
-        for (name, file) in ENTERPRISE_ROUTE_MODULES {
-            modules.push((name.to_string(), enterprise.join(file)));
-        }
-        for entry in std::fs::read_dir(enterprise.join("src/routes"))
-            .expect("the Enterprise route modules")
+        modules.extend(route_files(&enterprise.join("src")));
+    }
+    modules
+}
+
+/// The files under `src` whose code outside the test module declares a
+/// route, each with its row name (see [`route_modules`]).
+fn route_files(src: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    let mut sources = Vec::new();
+    let mut todo = vec![src.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .expect("a source directory")
             .flatten()
         {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".rs") {
-                modules.push((name, entry.path()));
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                sources.push(path);
             }
         }
     }
-    modules
+    // The files a `#[cfg(test)] #[path = "…"]` module names: test modules
+    // kept in a file of their own, never mounted.
+    let test_modules: std::collections::HashSet<std::path::PathBuf> = sources
+        .iter()
+        .flat_map(|path| {
+            let text = std::fs::read_to_string(path).expect("read");
+            let dir = path.parent().expect("a file").to_path_buf();
+            test_module_files(&text)
+                .into_iter()
+                .filter_map(move |p| std::fs::canonicalize(dir.join(p)).ok())
+        })
+        .collect();
+    let mut todo = vec![src.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .expect("a source directory")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            if std::fs::canonicalize(&path).is_ok_and(|p| test_modules.contains(&p)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read");
+            if declared_routes(without_tests(&text)).is_empty() {
+                continue;
+            }
+            let relative = path.strip_prefix(src).expect("under src");
+            let name = if relative.parent() == Some(std::path::Path::new("routes")) {
+                relative
+                    .file_name()
+                    .expect("a file")
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                relative.to_string_lossy().replace('\\', "/")
+            };
+            out.push((name, path));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The paths of the test modules `text` keeps in files of their own: every
+/// `#[path = "…"]` that directly follows a `#[cfg(test)]`.
+fn test_module_files(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find("#[cfg(test)]") {
+        let after = from + i + "#[cfg(test)]".len();
+        let rest = text[after..].trim_start();
+        if let Some(rest) = rest.strip_prefix("#[path = \"")
+            && let Some(end) = rest.find("\"]")
+        {
+            out.push(rest[..end].to_string());
+        }
+        from = after;
+    }
+    out
+}
+
+/// `text` without its test module: what a test router declares is not
+/// mounted.
+fn without_tests(text: &str) -> &str {
+    match text.find("#[cfg(test)]\nmod ") {
+        Some(at) => &text[..at],
+        None => text,
+    }
 }
 
 /// `(path, methods)` of every `.route("path", get(..).post(..))` in `text`.
@@ -2512,14 +3545,28 @@ pub(crate) fn declared_routes(text: &str) -> Vec<(String, Vec<&'static str>)> {
         let at = from + i + ".route(".len();
         from = at;
         let rest = text[at..].trim_start();
-        if !rest.starts_with('"') {
-            continue; // prose, or a route built from a variable (there is none)
-        }
-        let end = rest[1..].find('"').expect("closing quote") + 1;
-        let path = rest[1..end].to_string();
+        let (path, tail) = if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"').expect("closing quote");
+            (quoted[..end].to_string(), &quoted[end..])
+        } else {
+            // A path named by a constant of the same file
+            // (`.route(TEST_PATH, post(test))`), or prose.
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            if name.is_empty() || !rest[name.len()..].trim_start().starts_with(',') {
+                continue;
+            }
+            // A constant of another file is not read here: the route is
+            // named by it, so no row can match it and the check that every
+            // route has a row names it.
+            let path = const_path(text, &name)
+                .unwrap_or_else(|| format!("{name} (a constant this file does not declare)"));
+            (path, &rest[name.len()..])
+        };
         // The handler expression runs to the parenthesis that closes
         // `.route(`.
-        let tail = &rest[end..];
         let mut depth = 1;
         let mut stop = tail.len();
         for (i, c) in tail.char_indices() {
@@ -2561,6 +3608,14 @@ pub(crate) fn declared_routes(text: &str) -> Vec<(String, Vec<&'static str>)> {
     out
 }
 
+/// The value of `const NAME: &str = "..."` in `text`.
+fn const_path(text: &str, name: &str) -> Option<String> {
+    let decl = format!("const {name}: &str = \"");
+    let at = text.find(&decl)? + decl.len();
+    let end = text[at..].find('"')?;
+    Some(text[at..at + end].to_string())
+}
+
 #[test]
 fn the_route_scan_reads_methods() {
     let text = r#"
@@ -2572,6 +3627,9 @@ fn the_route_scan_reads_methods() {
                 post(create).layer(axum::middleware::from_fn(mark)),
             )
             .route("/{server_id}/{*path}", any(proxy))
+            .route(TEST_PATH, post(test))
+    // prose: .route(this, that)
+    pub const TEST_PATH: &str = "/v1/internal/c";
     "#;
     assert_eq!(
         declared_routes(text),
@@ -2580,7 +3638,51 @@ fn the_route_scan_reads_methods() {
             ("/{id}".to_string(), vec!["GET", "DELETE"]),
             ("/b".to_string(), vec!["POST"]),
             ("/{server_id}/{*path}".to_string(), vec!["ANY"]),
+            ("/v1/internal/c".to_string(), vec!["POST"]),
         ]
+    );
+}
+
+/// A test module kept in a file of its own (`#[cfg(test)] #[path = "…"]
+/// mod tests;`) is a test module: its routers are not mounted. Only a
+/// `#[path]` under `#[cfg(test)]` names one; a `#[path]` module compiled
+/// into the binary is read like any other file.
+#[test]
+fn the_route_scan_knows_a_test_module_in_a_file_of_its_own() {
+    let text = r#"
+        pub fn served() {}
+
+        #[path = "compiled.rs"]
+        mod compiled;
+
+        #[cfg(test)]
+        #[path = "served_tests.rs"]
+        mod tests;
+
+        #[cfg(test)]
+        #[path = "../../tests/support/keys.rs"]
+        mod keys;
+    "#;
+    assert_eq!(
+        test_module_files(text),
+        vec![
+            "served_tests.rs".to_string(),
+            "../../tests/support/keys.rs".to_string()
+        ]
+    );
+    assert!(test_module_files("#[path = \"x.rs\"]\nmod x;").is_empty());
+}
+
+/// A route whose path is a constant the file does not declare is not
+/// skipped: it is read under the constant's name, which no row matches.
+#[test]
+fn the_route_scan_names_a_path_it_cannot_read() {
+    assert_eq!(
+        declared_routes(".route(ELSEWHERE, get(read))"),
+        vec![(
+            "ELSEWHERE (a constant this file does not declare)".to_string(),
+            vec!["GET"]
+        )]
     );
 }
 
@@ -2696,12 +3798,18 @@ async fn seed_foreign_shared_key(pool: &PgPool) -> String {
 /// administrator, and answers every tenant's key 403.
 const SYSTEM_SCOPED_MOUNTS: &[&str] = &["/v1/audit/", "/v1/evidence/", "/v1/internal/approvals/"];
 
+/// And the health probes: without a credential they answer the status; a
+/// credential asks for the detail, which the platform service key or a
+/// system administrator gets (`routes::gateway::health`), every tenant's
+/// key 403.
+const SYSTEM_SCOPED_PATHS: &[&str] = &["/health", "/healthz"];
+
 fn system_scoped(route: &str) -> bool {
-    SYSTEM_SCOPED_MOUNTS.iter().any(|mount| {
-        route
-            .split(' ')
-            .nth(1)
-            .is_some_and(|p| p.starts_with(mount))
+    route.split(' ').nth(1).is_some_and(|p| {
+        SYSTEM_SCOPED_MOUNTS
+            .iter()
+            .any(|mount| p.starts_with(mount))
+            || SYSTEM_SCOPED_PATHS.contains(&p)
     })
 }
 
@@ -2844,10 +3952,9 @@ pub(crate) async fn a_listed_tenant_accepts_the_foreign_shared_key(pool: PgPool,
     let ctx = authenticate_request(
         &headers,
         TENANT,
-        &state.config.jwt_secret,
         &pool,
         &state.credential_verifiers,
-        None,
+        &crate::common::caller(None),
         true,
     )
     .await
@@ -2861,10 +3968,9 @@ pub(crate) async fn a_listed_tenant_accepts_the_foreign_shared_key(pool: PgPool,
         authenticate_request(
             &headers,
             "tenant-matrix-unlisted",
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             true,
         )
         .await
@@ -2929,10 +4035,9 @@ async fn the_platform_service_key_acts_for_any_tenant_with_no_list(pool: PgPool)
     let ctx = authenticate_request(
         &headers,
         TENANT,
-        &state.config.jwt_secret,
         &pool,
         &state.credential_verifiers,
-        None,
+        &crate::common::caller(None),
         true,
     )
     .await
@@ -2958,10 +4063,9 @@ async fn a_configured_list_bounds_the_platform_service_key_too(pool: PgPool) {
         let got = authenticate_request(
             &headers,
             tenant,
-            &state.config.jwt_secret,
             &pool,
             &state.credential_verifiers,
-            None,
+            &crate::common::caller(None),
             true,
         )
         .await;

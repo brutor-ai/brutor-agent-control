@@ -43,10 +43,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
+from app.core.model_base import BrutorModel
 from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
+from app.core import validation_errors
 from app.database.models.agent_card import AgentCard
 from app.database.models.ai_system_contract import AISystemContract, CONTRACT_ACTIVE
 from app.database.models.ai_system_dependency import (
@@ -335,7 +337,7 @@ ASSUMPTION_EVIDENCE_KINDS = (
 )
 
 
-class DependencyAssumptions(BaseModel):
+class DependencyAssumptions(BrutorModel):
     """The root's side of an assume-guarantee contract: what
     it ASSUMES about a dependency it cannot test. Strict — an unknown key is
     a 422, never silently stored, because an assumption nobody can read back
@@ -383,10 +385,11 @@ def validate_assumptions(value: Any) -> Dict[str, Any]:
     try:
         parsed = DependencyAssumptions.model_validate(data)
     except ValidationError as exc:
-        err = exc.errors()[0]
-        loc = ".".join(str(p) for p in err.get("loc", ()))
+        # The refusal names where and what, never what was sent.
+        err = validation_errors.problems(exc, data, DependencyAssumptions)[0]
+        loc = validation_errors.dotted(err["loc"])
         raise DependencyValidationError(
-            f"assumptions{'.' + loc if loc else ''}: {err.get('msg')}"
+            f"assumptions{'.' + loc if loc else ''}: {err['msg']}"
         ) from exc
     return parsed.model_dump(exclude_none=True)
 
@@ -878,7 +881,6 @@ class CompositionIndex:
         own_runs_q = db.query(AISystemRun.ai_system_id, func.count(AISystemRun.id)).filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.ai_system_id.isnot(None),
-            AISystemRun.is_replay.is_(False),
             AISystemRun.started_at >= window_start,
         )
         if scoped is not None:
@@ -1670,6 +1672,8 @@ def build_composition(
     """The Composition tab payload — see the contract in the endpoint."""
     from app.services.ai_system_closure import inheritance_chain, resolve_closure
     from app.services.ai_system_human_approval import declared_human_approval
+    from app.services.ai_system_composite_compliance import edge_outcome_basis, with_consumed_ages
+    from app.services.ai_system_service_signals import consumption_figures
 
     tenant_id = system.tenant_id
     index = index or CompositionIndex(db, tenant_id, window_hours=window_hours)
@@ -1696,6 +1700,12 @@ def build_composition(
     edges = index.edges_by_system.get(system.id, [])
     edge_by_card = {e.agent_card_id: e for e in edges if e.agent_card_id}
 
+    # How old the delegate's data was when this system's commits relied on it, per
+    # edge: the report's figure, one function.
+    consumed_ages = consumption_figures(
+        db, tenant_id, system.id, index.now - timedelta(hours=index.window_hours)
+    )["edges"]
+
     dependencies: List[Dict[str, Any]] = []
     #: edge id → (health, failing signal): THE dependency status,
     #: computed once and read by both the node's health and its connection.
@@ -1712,7 +1722,16 @@ def build_composition(
             "target_contract": (
                 _target_contract(db, tenant_id, e) if e.role == ROLE_SHARED_SERVICE else None
             ),
+            # How the delegate's outcome basis stood on the calls it served
+            # this system in the window: the report's figure, one function.
+            "outcome_basis": edge_outcome_basis(
+                db, tenant_id, system.id,
+                {"role": e.role, "depends_on_system_id": e.depends_on_system_id},
+                now=index.now, window_hours=index.window_hours,
+            ),
         })
+        (node,) = with_consumed_ages([{"edge_id": e.id, "outcome_basis": node["outcome_basis"], **node}], consumed_ages)
+        node.pop("edge_id", None)
         dependencies.append(node)
     for card_id in sorted(granted_cards - set(edge_by_card)):
         resolved = index.card_system.get(card_id)
@@ -1743,6 +1762,7 @@ def build_composition(
             "health": HEALTH_UNKNOWN,
             "observed": (stats or _EMPTY).observed(),
             "target_contract": None,
+            "outcome_basis": None,
         })
 
     declared_targets = {

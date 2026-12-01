@@ -147,6 +147,8 @@ class LlmCatalogService:
         "supported_input_formats",
         "supported_response_formats",
         "max_audio_duration_seconds",
+        "batch_cost_per_input_token",
+        "batch_cost_per_output_token",
         "cost_per_video_second",
         "supported_video_resolutions",
         "supported_video_durations",
@@ -307,6 +309,7 @@ class LlmCatalogService:
         catalog_id: str,
         *,
         overrides: Optional[Dict[str, Any]] = None,
+        model_id: Optional[str] = None,
     ) -> LLModel:
         """Import a catalog entry into the tenant as a configured
         `llm_model` instance.
@@ -320,7 +323,9 @@ class LlmCatalogService:
         `llm-{ULID}` convention.
 
         `overrides` may carry any LLModel column (e.g. `name`, `enabled`,
-        `api_key`) — applied last, after the catalog defaults.
+        `api_key`) — applied last, after the catalog defaults. A secret
+        among them is sealed for the new row: the caller chooses its id
+        (`model_id`) first and seals for it.
         """
         if not tenant_id:
             raise LlmCatalogError("invalid_tenant", "tenant_id is required")
@@ -443,7 +448,7 @@ class LlmCatalogService:
             config["api_url_auto_discovered"] = False
 
         model = LLModel(
-            id=f"llm-{ULID()}",
+            id=model_id or f"llm-{ULID()}",
             tenant_id=tenant_id,
             provider_id=provider_id,
             catalog_id=entry.id,

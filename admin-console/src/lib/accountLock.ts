@@ -4,48 +4,41 @@
  */
 
 /**
- * What the console says when the control plane answers 423: the account
- * cannot be used.
+ * What the console says when the control plane refuses a sign-in (or a step
+ * of one) for the account rather than for the answer.
  *
- * The body (`AccountLockedResponse` in the generated types) says which case
- * it is:
+ * 423: the account cannot be used. A coded refusal whose code says why:
  *
- *     {"detail": <text>, "reason": "timed_lock" | "lock_without_end" | "deactivated",
- *      "locked_until": <ISO 8601, UTC> | null, "lockout_minutes": 15}
+ *     {"detail": {"code": "deactivated", "message": <text>}}
  *
- * The text here follows `reason`, and a timed lock names its end in the
- * reader's own time: the control plane's `detail` writes it in UTC. A reason
- * this console does not know (or none) is answered with that `detail`.
+ * Deactivation is the one state that stops an account. Wrong answers never
+ * lock one: they cost a wait from the address that sent them and, after a
+ * few, a proof of work (`proofOfWork.ts`), which an administrator lifts by
+ * clearing the account's failed sign-ins.
  *
- * The API client throws the 423 with the body as the error's `details`; it
- * is read through `narrow.ts`, as every caught value is.
+ * 429: too many requests. `rate_limited` (from this address) or
+ * `sign_in_backoff` (wrong passwords from this address for this account),
+ * with `retry_after_seconds`.
+ *
+ * A code this console does not know (or none) is answered with the control
+ * plane's message. The API client throws the refusal with the body as the
+ * error's `details`; it is read by the one reader of refusals,
+ * `serverRefusal`.
  */
 
-import { errorMessage, getNumber, getRecord, getString } from './narrow';
+import { errorMessage, getNumber } from './narrow';
+import { serverRefusal } from './serverRefusal';
 
 const LOCKED = 423;
 
 /**
- * The permission the control plane asks of whoever unlocks a tenant
- * administrator (`POST /v1/admin/users/tenant/{admin_id}/unlock`). The
- * console offers the action to a viewer who holds it and to nobody else.
+ * The permission the control plane asks of whoever clears a tenant
+ * administrator's failed sign-ins
+ * (`DELETE /v1/admin/users/tenant/{admin_id}/failed-sign-ins`) or
+ * reactivates one. The console offers those actions to a viewer who holds it
+ * and to nobody else.
  */
 export const ADMIN_USER_UPDATE = 'admin:user:update';
-
-/**
- * The moment `iso` names, written for a reader: in their locale and time
- * zone unless others are named. `undefined` when `iso` is no moment.
- */
-export function lockEnd(iso: string, locale?: string, timeZone?: string): string | undefined {
-    const moment = new Date(iso);
-    if (Number.isNaN(moment.getTime())) return undefined;
-    return moment.toLocaleString(locale, {
-        dateStyle: 'medium',
-        // To the second: a lock that ends at 10:15:40 has not ended at 10:15.
-        timeStyle: 'medium',
-        ...(timeZone ? { timeZone } : {}),
-    });
-}
 
 /**
  * The text for a caught 423, or `undefined` for anything else (the caller
@@ -53,19 +46,44 @@ export function lockEnd(iso: string, locale?: string, timeZone?: string): string
  */
 export function accountLockMessage(error: unknown): string | undefined {
     if (getNumber(error, 'status') !== LOCKED) return undefined;
-    const body = getRecord(error, 'details');
-    const said = getString(body, 'detail') ?? errorMessage(error, 'This account cannot be used right now.');
+    const refusal = serverRefusal(error);
+    const said = refusal?.message ?? errorMessage(error, 'This account cannot be used right now.');
 
-    switch (getString(body, 'reason')) {
-        case 'timed_lock': {
-            const until = lockEnd(getString(body, 'locked_until') ?? '');
-            return until ? `This account is locked until ${until}. An administrator can unlock it sooner.` : said;
-        }
-        case 'lock_without_end':
-            return 'This account is locked. An administrator must unlock it.';
+    switch (refusal?.code) {
         case 'deactivated':
             return 'This account is deactivated. An administrator must reactivate it.';
         default:
             return said;
     }
+}
+
+const TOO_MANY = 429;
+
+/** "45 seconds", "1 second", "2 minutes". */
+function wait(seconds: number): string {
+    if (seconds >= 120) {
+        const minutes = Math.ceil(seconds / 60);
+        return `${minutes} minutes`;
+    }
+    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+}
+
+/**
+ * The text for a sign-in refused for the account or the address (423, 429),
+ * or `undefined` for anything else (a wrong password, say: the caller then
+ * says what the control plane said).
+ */
+export function signInRefusalMessage(error: unknown): string | undefined {
+    const locked = accountLockMessage(error);
+    if (locked !== undefined) return locked;
+    if (getNumber(error, 'status') !== TOO_MANY) return undefined;
+    const refusal = serverRefusal(error);
+    const seconds = Math.max(1, Math.ceil(getNumber(refusal?.context, 'retry_after_seconds') ?? 0));
+    if (refusal?.code === 'sign_in_backoff') {
+        return `Too many failed sign-ins for this account. Try again in ${wait(seconds)}.`;
+    }
+    if (refusal?.code === 'rate_limited') {
+        return `Too many sign-in attempts from this address. Try again in ${wait(seconds)}.`;
+    }
+    return refusal?.message ?? errorMessage(error, 'Too many requests. Try again later.');
 }

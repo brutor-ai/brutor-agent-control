@@ -23,23 +23,26 @@
 //! keys) unless the request passes `trusted_kids`.
 
 use crate::services::SharedState;
+use crate::services::err_response::ErrResponse;
 use crate::services::evidence::bundle::{self as bundle_svc, BundleApiError, BundleRequest};
 use crate::services::evidence::store::{self, SealError};
 use crate::services::evidence::{backfill, key, seal_api, witness};
+use crate::services::json_body::JsonBody;
 use crate::services::service_auth::require_service_principal;
+use crate::services::url_params::Path;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::Engine as _;
 use brutor_cose::cbor::as_text;
+use brutor_cose::key::PublicKey;
 use brutor_cose::sign1::{CoseSign1, cwt, label};
 use brutor_ctlog::TreeHead;
 use brutor_evidence::statement::RECORD_CONTENT_TYPE;
-use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -67,8 +70,9 @@ pub fn well_known_router() -> Router<SharedState> {
 pub(crate) async fn require_system_caller(
     state: &SharedState,
     headers: &HeaderMap,
-) -> Result<(), Response> {
-    let (_ctx, principal) = require_service_principal(state, headers, "n/a", None).await?;
+    caller: &crate::routes::request::Caller,
+) -> Result<(), ErrResponse> {
+    let (_ctx, principal) = require_service_principal(state, headers, "n/a", caller).await?;
     principal.require_system_scope()
 }
 
@@ -132,19 +136,27 @@ fn b64e(b: &[u8]) -> String {
 async fn trust(
     state: &SharedState,
     requested: &Option<Vec<String>>,
-) -> Result<HashSet<String>, Response> {
+) -> Result<HashSet<String>, ErrResponse> {
     match requested {
         Some(k) => Ok(k.iter().map(|x| x.trim().to_ascii_lowercase()).collect()),
-        None => key::trusted_kids(&state.db)
-            .await
-            .map_err(|e| crate::services::db_errors::unavailable("the evidence key set", &e)),
+        None => key::trusted_kids(&state.db).await.map_err(|e| {
+            crate::services::db_errors::unavailable("the evidence key set", &e).into()
+        }),
     }
 }
 
-fn key_from_kid(kid: &[u8]) -> Option<VerifyingKey> {
-    <[u8; 32]>::try_from(kid)
-        .ok()
-        .and_then(|a| VerifyingKey::from_bytes(&a).ok())
+/// The key a statement's `kid` names under the algorithm its protected
+/// header declares: EdDSA a raw Ed25519 key, ES256 a P-256
+/// SubjectPublicKeyInfo. Anything else is refused.
+fn key_of(s: &CoseSign1) -> Result<PublicKey, String> {
+    s.kid_key().map_err(|e| match e {
+        brutor_cose::CoseError::UnsupportedAlg(a) => {
+            format!("algorithm {a} is not an evidence algorithm (EdDSA or ES256)")
+        }
+        _ => "kid is not the public key of the declared algorithm (EdDSA: an Ed25519 key; \
+              ES256: a P-256 SubjectPublicKeyInfo)"
+            .to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -154,10 +166,11 @@ fn key_from_kid(kid: &[u8]) -> Option<VerifyingKey> {
 async fn seal(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     if !key::is_enabled() {
         return disabled();
@@ -175,6 +188,7 @@ async fn seal(
                     "seq": s.seq,
                     "statement_b64": b64e(&s.statement),
                     "record": s.record,
+                    "already_sealed": s.already_sealed,
                 });
                 if let Some(d) = digest {
                     v["payload_digest"] = json!(d);
@@ -197,10 +211,11 @@ async fn seal(
 async fn force_tree_head(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Path(tenant_id): Path<String>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     match store::force_head(&state.db, &tenant_id).await {
         Ok(Some(h)) => Json(json!({
@@ -237,10 +252,11 @@ struct VerifyRecordBody {
 async fn verify_record(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<VerifyRecordBody>,
+    caller: crate::routes::request::UnaddressedCaller,
+    JsonBody(body): JsonBody<VerifyRecordBody>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let result = brutor_evidence::verify(&body.record, body.store.as_deref());
     let statement = match body.statement_b64.as_deref() {
@@ -255,24 +271,21 @@ async fn verify_record(
             match brutor_evidence::statement::parse_statement(&raw) {
                 Err(e) => json!({"verified": false, "error": e.to_string()}),
                 Ok((info, _)) => {
-                    let kid = hex::encode(info.kid);
+                    let kid = hex::encode(&info.kid);
                     let trusted = match trust(&state, &body.trusted_kids).await {
                         Ok(t) => t,
-                        Err(r) => return r,
+                        Err(r) => return r.into(),
                     };
                     let verified = if !trusted.contains(&kid) {
                         Err("statement kid is not a key this deployment trusts".to_string())
                     } else {
-                        match key_from_kid(&info.kid) {
-                            Some(k) => brutor_evidence::statement::verify_record_statement(
-                                &raw,
-                                &body.record,
-                                &k,
-                            )
-                            .map(|_| true)
-                            .map_err(|e| e.to_string()),
-                            None => Err("kid is not an Ed25519 key".to_string()),
-                        }
+                        brutor_evidence::statement::verify_record_statement(
+                            &raw,
+                            &body.record,
+                            &info.key,
+                        )
+                        .map(|_| true)
+                        .map_err(|e| e.to_string())
                     };
                     let statuses = match key::kid_statuses(&state.db).await {
                         Ok(s) => s,
@@ -326,14 +339,15 @@ struct VerifyStatementBody {
 async fn verify_statement(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<VerifyStatementBody>,
+    caller: crate::routes::request::UnaddressedCaller,
+    JsonBody(body): JsonBody<VerifyStatementBody>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let trusted = match trust(&state, &body.trusted_kids).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     Json(statement_result(
         &body.statement_b64,
@@ -372,9 +386,9 @@ fn statement_result(b64: &str, record: Option<&Value>, trusted: &HashSet<String>
     let outcome: Result<(), String> = if !trusted.contains(&kid) {
         Err("statement kid is not a trusted key".into())
     } else {
-        match key_from_kid(s.kid().unwrap_or_default()) {
-            None => Err("kid is not an Ed25519 key".into()),
-            Some(k) => match (is_record, record) {
+        match key_of(&s) {
+            Err(e) => Err(e),
+            Ok(k) => match (is_record, record) {
                 (true, Some(rec)) => {
                     brutor_evidence::statement::verify_record_statement(&raw, rec, &k)
                         .map(|_| ())
@@ -382,8 +396,8 @@ fn statement_result(b64: &str, record: Option<&Value>, trusted: &HashSet<String>
                 }
                 (true, None) => brutor_evidence::statement::parse_statement(&raw)
                     .map_err(|e| e.to_string())
-                    .and_then(|_| s.verify_ed25519(&k, None).map_err(|e| e.to_string())),
-                (false, _) => s.verify_ed25519(&k, None).map_err(|e| e.to_string()),
+                    .and_then(|_| s.verify(&k, None).map_err(|e| e.to_string())),
+                (false, _) => s.verify(&k, None).map_err(|e| e.to_string()),
             },
         }
     };
@@ -417,7 +431,7 @@ fn verify_head_raw(raw: &[u8], trusted: &HashSet<String>) -> Result<TreeHead, St
     if !trusted.contains(&hex::encode(kid)) {
         return Err("tree head kid is not a trusted key".into());
     }
-    let k = key_from_kid(kid).ok_or("kid is not an Ed25519 key")?;
+    let k = key_of(&s)?;
     TreeHead::verify(raw, &k)
         .map(|(h, _)| h)
         .map_err(|e| e.to_string())
@@ -426,14 +440,15 @@ fn verify_head_raw(raw: &[u8], trusted: &HashSet<String>) -> Result<TreeHead, St
 async fn verify_tree_head(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<VerifyTreeHeadBody>,
+    caller: crate::routes::request::UnaddressedCaller,
+    JsonBody(body): JsonBody<VerifyTreeHeadBody>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let trusted = match trust(&state, &body.trusted_kids).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     Json(tree_head_result(&body, &trusted)).into_response()
 }
@@ -518,10 +533,11 @@ struct VerifyReceiptBody {
 async fn verify_receipt(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<VerifyReceiptBody>,
+    caller: crate::routes::request::UnaddressedCaller,
+    JsonBody(body): JsonBody<VerifyReceiptBody>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let (receipt, statement) = match (b64d(&body.receipt_b64), b64d(&body.statement_b64)) {
         (Ok(r), Ok(s)) => (r, s),
@@ -598,14 +614,15 @@ struct VerifyBundleBody {
 async fn verify_bundle(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<VerifyBundleBody>,
+    caller: crate::routes::request::UnaddressedCaller,
+    JsonBody(body): JsonBody<VerifyBundleBody>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let trusted = match trust(&state, &body.trusted_kids).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     let v = brutor_evidence::bundle::verify(
         &body.bundle,
@@ -624,10 +641,11 @@ async fn verify_bundle(
 async fn build_bundle(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let req: BundleRequest = match serde_path_to_error::deserialize(body) {
         Ok(r) => r,
@@ -678,10 +696,11 @@ async fn build_bundle(
 async fn run_backfill(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
     let req: backfill::BackfillRequest = match serde_path_to_error::deserialize(body) {
         Ok(r) => r,
@@ -711,13 +730,31 @@ async fn run_backfill(
 async fn rotate_key(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Path(tenant_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
-    if let Err(r) = require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) = require_system_caller(&state, &headers, &caller.0).await {
+        return r.into();
     }
+    // An empty body asks for a key of the configured custody.
+    let req: key::RotateRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        key::RotateRequest::default()
+    } else {
+        let mut de = serde_json::Deserializer::from_slice(&body);
+        match serde_path_to_error::deserialize(&mut de) {
+            Ok(r) => r,
+            Err(e) => {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_request",
+                    format!("{}: {}", e.path(), e.inner()),
+                );
+            }
+        }
+    };
     key::install_encryption(state.encryption.clone());
-    match key::rotate(&state.db, &tenant_id).await {
+    match key::rotate(&state.db, &tenant_id, &req).await {
         Ok(r) => Json(json!(r)).into_response(),
         Err(key::RotateError::Disabled) => disabled(),
         Err(key::RotateError::NotEnabled) => err(
@@ -727,6 +764,16 @@ async fn rotate_key(
         ),
         Err(key::RotateError::Seal(e)) => seal_error(e),
         Err(key::RotateError::TenantKey(e)) => tenant_key_unavailable(e),
+        Err(e @ key::RotateError::KeyInUse(_)) => {
+            err(StatusCode::CONFLICT, "evidence_key_in_use", e.to_string())
+        }
+        Err(key::RotateError::Invalid(m)) => {
+            err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request", m)
+        }
+        Err(key::RotateError::Backend(m)) => {
+            tracing::error!(target = "brutor::evidence", tenant_id = %tenant_id, error = %m, "tenant evidence key rotation: the key backend");
+            err(StatusCode::BAD_GATEWAY, "key_backend_error", m)
+        }
         Err(e) => db_error(e),
     }
 }
@@ -749,13 +796,12 @@ async fn well_known_keys(State(state): State<SharedState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brutor_cose::LocalKey;
+    use brutor_cose::key::ready;
     use brutor_ctlog::TreeHead;
-    use ed25519_dalek::SigningKey;
 
-    fn trusted(k: &SigningKey) -> HashSet<String> {
-        [hex::encode(k.verifying_key().to_bytes())]
-            .into_iter()
-            .collect()
+    fn trusted(k: &LocalKey) -> HashSet<String> {
+        [k.public_key().kid_hex()].into_iter().collect()
     }
 
     fn head(
@@ -778,7 +824,7 @@ mod tests {
     #[test]
     fn tree_head_verification_and_consistency() {
         use brutor_cose::merkle::{consistency_proof, leaf_hash, tree_hash};
-        let k = SigningKey::from_bytes(&[3u8; 32]);
+        let k = LocalKey::ed25519(&[3u8; 32]);
         let leaves: Vec<[u8; 32]> = (0..9u8).map(|i| leaf_hash(&[i])).collect();
         let h3 = head(3, None, vec![], tree_hash(&leaves[..3]));
         let h5 = head(
@@ -793,7 +839,7 @@ mod tests {
             consistency_proof(5, &leaves),
             tree_hash(&leaves),
         );
-        let s = |h: &TreeHead| b64e(&h.sign(&k).unwrap());
+        let s = |h: &TreeHead| b64e(&ready(h.sign(&k)).unwrap().unwrap());
         let body = |cur: &TreeHead, prev: Option<&TreeHead>, proof: Option<Vec<String>>| {
             VerifyTreeHeadBody {
                 statement_b64: s(cur),
@@ -831,7 +877,7 @@ mod tests {
     #[test]
     fn statement_verification_reports_kind_and_identity() {
         use brutor_evidence::record::{Disposition, RecordBuilder};
-        let k = SigningKey::from_bytes(&[4u8; 32]);
+        let k = LocalKey::ed25519(&[4u8; 32]);
         let mut b = RecordBuilder::new("x/1", "t", "2026-09-19T00:00:00.000Z");
         b.verdict = "recorded".into();
         b.kind = "fyi".into();
@@ -843,7 +889,11 @@ mod tests {
             reason_digest: None,
         });
         let (rec, id) = b.seal().unwrap();
-        let st = brutor_evidence::statement::seal_record(&rec, "urn:x", "tenant:t", &k).unwrap();
+        let st = ready(brutor_evidence::statement::seal_record(
+            &rec, "urn:x", "tenant:t", &k,
+        ))
+        .unwrap()
+        .unwrap();
         let r = statement_result(&b64e(&st), Some(&rec), &trusted(&k));
         assert_eq!(r["verified"], true, "{r}");
         assert_eq!(r["record_id"], id);
@@ -858,10 +908,33 @@ mod tests {
             statement_result(&b64e(&st), None, &HashSet::new())["verified"],
             false
         );
-        let th = head(1, None, vec![], [1u8; 32]).sign(&k).unwrap();
+        let th = ready(head(1, None, vec![], [1u8; 32]).sign(&k))
+            .unwrap()
+            .unwrap();
         let r = statement_result(&b64e(&th), None, &trusted(&k));
         assert_eq!(r["verified"], true);
         assert_eq!(r["content_type"], brutor_ctlog::TREE_HEAD_CONTENT_TYPE);
         assert!(r["record_id"].is_null());
+
+        // ES256: a P-256 key's statement and head verify under its SPKI kid.
+        let p = LocalKey::p256(&[4u8; 32]).unwrap();
+        let st = ready(brutor_evidence::statement::seal_record(
+            &rec, "urn:x", "tenant:t", &p,
+        ))
+        .unwrap()
+        .unwrap();
+        let r = statement_result(&b64e(&st), Some(&rec), &trusted(&p));
+        assert_eq!(r["verified"], true, "{r}");
+        assert_eq!(r["kid"], p.public_key().kid_hex());
+        // Trusting the Ed25519 key does not admit the P-256 one.
+        assert_eq!(
+            statement_result(&b64e(&st), Some(&rec), &trusted(&k))["verified"],
+            false
+        );
+        let th = ready(head(1, None, vec![], [1u8; 32]).sign(&p))
+            .unwrap()
+            .unwrap();
+        assert!(verify_head_raw(&th, &trusted(&p)).is_ok());
+        assert!(verify_head_raw(&th, &trusted(&k)).is_err());
     }
 }

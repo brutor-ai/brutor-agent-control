@@ -1,0 +1,423 @@
+{
+  "cases": [
+    {
+      "name": "tenant ES256",
+      "card": {
+        "name": "billing-agent",
+        "description": "Zahlungen — 返金 ✓",
+        "version": "1.0.0",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "x",
+            "tags": [
+              "€"
+            ],
+            "examples": [
+              "1.5",
+              "1e21"
+            ]
+          }
+        ],
+        "x-ratio": 0.1,
+        "x-big": 1e+21,
+        "x-tiny": 1e-07,
+        "supportedInterfaces": [
+          {
+            "url": "https://agents.example/billing",
+            "protocolBinding": "JSONRPC",
+            "protocolVersion": "0.3"
+          }
+        ],
+        "capabilities": {
+          "extensions": [
+            {
+              "uri": "https://brutor.ai/a2a/extensions/delegation-chain/v1",
+              "description": "Brutor HMAC-signed delegation chain — anti-spoofing primitive across gateways.",
+              "required": false
+            }
+          ]
+        },
+        "defaultInputModes": [],
+        "defaultOutputModes": [],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtJdHNpaE9TU0QtbC1xR012eDFPdkMzdU1hX0pzenBHclJ1RjZzbzRYZlkiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "0dV_0nt61AcV-sJWNHd8hA1HxR5KoXS865WJ4h0WR5Uo4m7xhUrAGqCWqT9n7xcG30hmqLCcKOhKakf_WN__qQ"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "W0LCerRMpbfP54zBnvBAtJPFpa7l61p0Iv39VtwAemg",
+          "y": "tdAs8ob2CHFj71aswM4fQGfwEZ8MwMlmPrPY-tRUuPU",
+          "kid": "kItsihOSSD-l-qGMvx1OvC3uMa_JszpGrRuF6so4XfY",
+          "alg": "ES256",
+          "use": "sig"
+        }
+      ],
+      "verifies": true
+    },
+    {
+      "name": "partner EdDSA",
+      "card": {
+        "name": "partner-EdDSA",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6InAtRWREU0EiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "J89Xx3LCLpDZmIfz-RdD5CxQEFfUKEilv-PFnctIgXyvPVpNVbGsm2z25zpLjW3OTtZcFIAVNBuInqYRp72ADw"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "x": "V60glTfrjZp1rj4Og4lzKAOmuwNg7GcGsr5NhfXKakA",
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "kid": "p-EdDSA"
+        }
+      ],
+      "verifies": true
+    },
+    {
+      "name": "partner EdDSA tampered",
+      "card": {
+        "name": "partner-EdDSA",
+        "description": "tampered",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6InAtRWREU0EiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "J89Xx3LCLpDZmIfz-RdD5CxQEFfUKEilv-PFnctIgXyvPVpNVbGsm2z25zpLjW3OTtZcFIAVNBuInqYRp72ADw"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "x": "V60glTfrjZp1rj4Og4lzKAOmuwNg7GcGsr5NhfXKakA",
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "kid": "p-EdDSA"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "partner ES384",
+      "card": {
+        "name": "partner-ES384",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFUzM4NCIsImtpZCI6InAtRVMzODQiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "n3X00g-1ZhW_kEvqJp-QFyh_cAYzAmXNk2MAtCo1272ucxMpnCtw_q6_0udhgQtZgBLWH036VscWdqzprgqREw7APcBFwCKsCAhuKTtWMYYj61LkzQuF5y1dixQONbNz"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-384",
+          "x": "44_ZoKgJJ0rPiYnuqkSvi0RUrrBhG3OH75rFox_H9vPUrNYWDYxUR6ipLp3ltZPg",
+          "y": "Mxq8bRF50yivfgwKa1e5Ohol9yOnK-1qYaH9Cfec1mUcmOksbc-7THSNQgQSRsT0",
+          "kid": "p-ES384"
+        }
+      ],
+      "verifies": true
+    },
+    {
+      "name": "partner ES384 tampered",
+      "card": {
+        "name": "partner-ES384",
+        "description": "tampered",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFUzM4NCIsImtpZCI6InAtRVMzODQiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "n3X00g-1ZhW_kEvqJp-QFyh_cAYzAmXNk2MAtCo1272ucxMpnCtw_q6_0udhgQtZgBLWH036VscWdqzprgqREw7APcBFwCKsCAhuKTtWMYYj61LkzQuF5y1dixQONbNz"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-384",
+          "x": "44_ZoKgJJ0rPiYnuqkSvi0RUrrBhG3OH75rFox_H9vPUrNYWDYxUR6ipLp3ltZPg",
+          "y": "Mxq8bRF50yivfgwKa1e5Ohol9yOnK-1qYaH9Cfec1mUcmOksbc-7THSNQgQSRsT0",
+          "kid": "p-ES384"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "partner RS256",
+      "card": {
+        "name": "partner-RS256",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJSUzI1NiIsImtpZCI6InAtUlMyNTYiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "RoWcbFMc6fHFhaP5h-NmVqbMoy12yYGx5mGDl-FEK6Pyu7ghqQfg2JkxGyFjY6LiB27PE7gnQ6YT_M_ahp8bvsCVJ4FaHUNaW3rIHZE_lB70dy6T2jA0KoVmh2rBAgMWJ92z8KYnnpA77JmKA32V-rcad_FhywpSUS95boigiIHJf1TBM2IB6QP_92YOToYWvevF9NpWUzTJ-7y4-v5EbcM59_KvrYb-sjExc0ExrXm0S9el8cxYX_DpydniB3VeeJqSDCuM-MJEdE0OplxspIy4yLKvxe6W2tEvnPn07eZHrlnJWDOx7OcXQlGNtPgODNvIdHbXZ9TtMEHDPbaNVg"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "RSA",
+          "key_ops": [
+            "verify"
+          ],
+          "n": "2mDz18Ptaybz-Ije5Tfv3XZTujrsClvcO_4NcJ2lm5RHk6BryfKWi66lVoW-VsFzT-VWy21JAQtMHCWvPlz2ZhkxWUokoWhlt8FBzBfEq7Sta32atp6L5ZQPb0LXzpNCpqOhjHv7WThxJ4IEX0u4eoF5AC-S6dkVMjSVUf-MElCuRXpVyEggFokyEVqtd3hSTv-3vSucZJH8Xahjidsi2M50iKqpFvWGaO562QVC16Jpt5bgHNyrYBfmDkqxv_3d8beRBcNz03IBriv4qI87_vnJZbCPy45k8Jg5GSjBvRYU1fz_013QhoGYDOgo6D-i_ceNKZUc6FmxgU-Zrl_w0Q",
+          "e": "AQAB",
+          "kid": "p-RS256"
+        }
+      ],
+      "verifies": true
+    },
+    {
+      "name": "partner RS256 tampered",
+      "card": {
+        "name": "partner-RS256",
+        "description": "tampered",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJSUzI1NiIsImtpZCI6InAtUlMyNTYiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "RoWcbFMc6fHFhaP5h-NmVqbMoy12yYGx5mGDl-FEK6Pyu7ghqQfg2JkxGyFjY6LiB27PE7gnQ6YT_M_ahp8bvsCVJ4FaHUNaW3rIHZE_lB70dy6T2jA0KoVmh2rBAgMWJ92z8KYnnpA77JmKA32V-rcad_FhywpSUS95boigiIHJf1TBM2IB6QP_92YOToYWvevF9NpWUzTJ-7y4-v5EbcM59_KvrYb-sjExc0ExrXm0S9el8cxYX_DpydniB3VeeJqSDCuM-MJEdE0OplxspIy4yLKvxe6W2tEvnPn07eZHrlnJWDOx7OcXQlGNtPgODNvIdHbXZ9TtMEHDPbaNVg"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "RSA",
+          "key_ops": [
+            "verify"
+          ],
+          "n": "2mDz18Ptaybz-Ije5Tfv3XZTujrsClvcO_4NcJ2lm5RHk6BryfKWi66lVoW-VsFzT-VWy21JAQtMHCWvPlz2ZhkxWUokoWhlt8FBzBfEq7Sta32atp6L5ZQPb0LXzpNCpqOhjHv7WThxJ4IEX0u4eoF5AC-S6dkVMjSVUf-MElCuRXpVyEggFokyEVqtd3hSTv-3vSucZJH8Xahjidsi2M50iKqpFvWGaO562QVC16Jpt5bgHNyrYBfmDkqxv_3d8beRBcNz03IBriv4qI87_vnJZbCPy45k8Jg5GSjBvRYU1fz_013QhoGYDOgo6D-i_ceNKZUc6FmxgU-Zrl_w0Q",
+          "e": "AQAB",
+          "kid": "p-RS256"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "partner PS256",
+      "card": {
+        "name": "partner-PS256",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJQUzI1NiIsImtpZCI6InAtUFMyNTYiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "p_qOIaNhZZMy4h9YX--iBL6VoiZARmniSl_dDK0NhVawkWeuYNg55hUWoLK7O-PBB4wXu5almJPyP8S7OonLiXlMgcHbANoq6_pl5fStmg4LjGgh7oBssMeH6QMMTeVbH9bcyc3WE7xCd6zgzkyR0pXppdHB7H2YKydhzwSmM9Qb6mbNqm1_O6gi-qlVcfOo6Fca1R3IYQceCZ7oFj-c5fRn46hK0Urx8BvKxZYAYpAzVMagXm-q2he7T7EQ-7fzhYQRtBDL7f9pgMC05b5YIVgpxL1QN4bl05JU89k-EsM1ezo2vFAeEXZ-aEZOeORx-HDwkHrIcswBLvrLOERSLQ"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "RSA",
+          "key_ops": [
+            "verify"
+          ],
+          "n": "yxRmWNdbsKwa8IktQ0Wy3q08LFefsu8G4Q5ipmCLsT24lpt3HIE70iPQ5r_FuKhe_bzOVbsEnMhLa7kKssZF1cNeCgZ392RZbLgGyG8Ow628mj1MNtEdCUPJp2keW4NNe-P85yLXtEPJi7A_K42w8wf-a_ueD2JHDPbb-Dz7NK65yMejc5S6z58YK6qjDoMfJD1VpKTllQvBAdk7Wjc7i2-0cy4jzJUjFvx_znZCLLQeU4cXkxySDXWFc9-iUoEAh0KJ6vZ-SDmv1r_GilUDUzrK28i7FA1xLC9I9Q5ySnN_TXiCWvlX15Ad6jBQEzub7ZwMNAItr2u3o1Ol3DrEBw",
+          "e": "AQAB",
+          "kid": "p-PS256"
+        }
+      ],
+      "verifies": true
+    },
+    {
+      "name": "partner PS256 tampered",
+      "card": {
+        "name": "partner-PS256",
+        "description": "tampered",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJQUzI1NiIsImtpZCI6InAtUFMyNTYiLCJ0eXAiOiJKT1NFIn0",
+            "signature": "p_qOIaNhZZMy4h9YX--iBL6VoiZARmniSl_dDK0NhVawkWeuYNg55hUWoLK7O-PBB4wXu5almJPyP8S7OonLiXlMgcHbANoq6_pl5fStmg4LjGgh7oBssMeH6QMMTeVbH9bcyc3WE7xCd6zgzkyR0pXppdHB7H2YKydhzwSmM9Qb6mbNqm1_O6gi-qlVcfOo6Fca1R3IYQceCZ7oFj-c5fRn46hK0Urx8BvKxZYAYpAzVMagXm-q2he7T7EQ-7fzhYQRtBDL7f9pgMC05b5YIVgpxL1QN4bl05JU89k-EsM1ezo2vFAeEXZ-aEZOeORx-HDwkHrIcswBLvrLOERSLQ"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "RSA",
+          "key_ops": [
+            "verify"
+          ],
+          "n": "yxRmWNdbsKwa8IktQ0Wy3q08LFefsu8G4Q5ipmCLsT24lpt3HIE70iPQ5r_FuKhe_bzOVbsEnMhLa7kKssZF1cNeCgZ392RZbLgGyG8Ow628mj1MNtEdCUPJp2keW4NNe-P85yLXtEPJi7A_K42w8wf-a_ueD2JHDPbb-Dz7NK65yMejc5S6z58YK6qjDoMfJD1VpKTllQvBAdk7Wjc7i2-0cy4jzJUjFvx_znZCLLQeU4cXkxySDXWFc9-iUoEAh0KJ6vZ-SDmv1r_GilUDUzrK28i7FA1xLC9I9Q5ySnN_TXiCWvlX15Ad6jBQEzub7ZwMNAItr2u3o1Ol3DrEBw",
+          "e": "AQAB",
+          "kid": "p-PS256"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "alg none",
+      "card": {
+        "name": "confused",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiAibm9uZSIsICJraWQiOiAicC0xIn0",
+            "signature": "Qo-HotQqt7d_ugxBTOWZJC9TiOSeIK2pl1j8r39LH-122GOubh3KATSMo-U1LcTF4hlDXWKRJyuR--cmMn4uiA"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "EGzwuMpbrVlgP60DOZDBxj2y-wGIFiQN4XhM1UtNU1A",
+          "y": "WnDFilAf77niBpuq-u5ZPSiu109PFn2ESpGpiCE6kvY",
+          "kid": "p-1"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "wrong key",
+      "card": {
+        "name": "confused",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InAtMSIsInR5cCI6IkpPU0UifQ",
+            "signature": "Qo-HotQqt7d_ugxBTOWZJC9TiOSeIK2pl1j8r39LH-122GOubh3KATSMo-U1LcTF4hlDXWKRJyuR--cmMn4uiA"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "xIxryGqIDL_0JciOcnpYzPaMqW_zMidpPtX2RCSc-0w",
+          "y": "cdprB3f3bkPtvcLRMQ_vEqLmwFHsXP32v36MJuDfb3s",
+          "kid": "p-1"
+        }
+      ],
+      "verifies": false
+    },
+    {
+      "name": "RS256 header on an EC key",
+      "card": {
+        "name": "c",
+        "description": "Test agent",
+        "version": "1.0.0",
+        "url": "https://agents.example/billing",
+        "skills": [
+          {
+            "id": "refund",
+            "name": "billing.refund",
+            "description": "Issue refunds"
+          }
+        ],
+        "signatures": [
+          {
+            "protected": "eyJhbGciOiJSUzI1NiIsImtpZCI6InAtMSIsInR5cCI6IkpPU0UifQ",
+            "signature": "gWExisPXaS8kgoh3EE1u7AAn3e0TOoPfk3a9E8HgiwOX3QNyJdyotcA046AtXSVlVRJyGK4mr2FdmKNtz7NYTVD5mYJPer7t33lf-GOEX05KEbwF9znc99rPFvj9XQB4oP0Bm6xWuBk1gqAgUH7xqxKPaALl8y-ufKCwgYheqn_Kyn7q33nQxcmxR_BWC6OXW5v25dIidPbXKt4jH-RdNBq7tDWbUgQ2qv6tu-S9vQN6_dpkBY-HT2LPbhe54jOcLeYszSHErXxvwnHyRWTIOuynRYZqa3ermd5PhKFZEYmAQVTGw2SOWToQEJwFOBkWkfadSEFrRqcAY77xXNpijQ"
+          }
+        ]
+      },
+      "keys": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "EGzwuMpbrVlgP60DOZDBxj2y-wGIFiQN4XhM1UtNU1A",
+          "y": "WnDFilAf77niBpuq-u5ZPSiu109PFn2ESpGpiCE6kvY",
+          "kid": "p-1"
+        }
+      ],
+      "verifies": false
+    }
+  ]
+}

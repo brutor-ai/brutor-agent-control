@@ -24,6 +24,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use brutor_gateway_core::config::AppConfig;
 use brutor_gateway_core::services::cimd::{self, BridgeState, CodeState};
+use brutor_gateway_core::services::mcp_access_token as mat;
 use brutor_gateway_core::services::oauth_token_manager::OAuthTokenManager;
 use brutor_gateway_core::services::telemetry::TelemetryState;
 use brutor_gateway_core::services::{AppState, SharedState};
@@ -39,7 +40,7 @@ pub(crate) const UPSTREAM_ACCESS: &str = "upstream-access-token-never-for-the-cl
 pub(crate) const UPSTREAM_REFRESH: &str = "upstream-refresh-token-never-for-the-client";
 
 pub(crate) fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    common::test_redis_url()
 }
 
 pub(crate) async fn redis() -> redis::aio::ConnectionManager {
@@ -52,7 +53,7 @@ pub(crate) async fn redis() -> redis::aio::ConnectionManager {
 
 pub(crate) fn state_with_redis(pool: &PgPool, redis: redis::aio::ConnectionManager) -> SharedState {
     let config = AppConfig::for_test("postgresql://placeholder/replaced".to_string());
-    Arc::new(AppState::new(
+    let state = AppState::new(
         config,
         pool.clone(),
         Some(redis),
@@ -60,7 +61,12 @@ pub(crate) fn state_with_redis(pool: &PgPool, redis: redis::aio::ConnectionManag
         TelemetryState {
             prometheus_handle: None,
         },
-    ))
+    );
+    // The test session issuer keys, as `common::new_state` installs them:
+    // the sessions the tests mint verify here as the database's keys do in
+    // a running gateway.
+    common::session_keys::install(state.credential_verifiers.session_keys());
+    Arc::new(state)
 }
 
 /// One tenant, one MCP server and one IdP, both pointing at mock servers.
@@ -71,8 +77,18 @@ pub(crate) struct World {
     pub(crate) app: Router,
 }
 
+/// `tenant` with its active token signing key, test key `n`, as the control
+/// plane provisions one for every tenant: the key the facade signs that
+/// tenant's MCP access and refresh tokens with.
+pub(crate) async fn seed_tenant_with_token_key(pool: &PgPool, tenant: &str, n: usize) {
+    common::seed_tenant(pool, tenant).await;
+    brutor_gateway_core::services::token_service::signing_keys::clear_cache();
+    let state = common::new_state(pool.clone());
+    super::brutor_token_use::seed_token_key(pool, &state, tenant, n, "active", None).await;
+}
+
 pub(crate) async fn seed_world(pool: &PgPool, idp: &MockServer, mcp: &MockServer) {
-    common::seed_tenant(pool, T).await;
+    seed_tenant_with_token_key(pool, T, 0).await;
     common::seed_mcp_server_with_base_url(pool, SRV, T, "oauth", &mcp.uri()).await;
     common::seed_idp(pool, IDP, T, Some("https://idp.test.local/authorize"), None).await;
     sqlx::query("UPDATE idp_servers SET token_endpoint = $1, userinfo_endpoint = $2 WHERE id = $3")
@@ -84,7 +100,7 @@ pub(crate) async fn seed_world(pool: &PgPool, idp: &MockServer, mcp: &MockServer
         .unwrap();
     // The server's IdP: a code is exchanged only for
     // a server and IdP the tenant paired.
-    sqlx::query("UPDATE mcp_servers SET idp_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE mcp_servers SET idp_id = $1, auth_type = 'oauth' WHERE id = $2")
         .bind(IDP)
         .bind(SRV)
         .execute(pool)
@@ -92,14 +108,42 @@ pub(crate) async fn seed_world(pool: &PgPool, idp: &MockServer, mcp: &MockServer
         .unwrap();
 }
 
+/// The person the IdP's subject `idp-user-1` is ([`PERSON`]): a token of the
+/// facade speaks for a person who stands, on every use and every refresh.
+/// The worlds of the facade's tests ([`world_on`], [`redis_world`]) have
+/// them; [`seed_world`] alone leaves the subject unlinked, for the tests of
+/// how a link is made.
+pub(crate) async fn seed_person(pool: &PgPool) {
+    common::seed_end_user(pool, PERSON, T).await;
+    common::seed_idp_link(pool, T, PERSON, IDP, "idp-user-1").await;
+}
+
+/// The end user the IdP's subject `idp-user-1` is linked to by [`seed_person`].
+pub(crate) const PERSON: i32 = 9811;
+
+/// The edition's gateway over a state with the shared test Redis: the
+/// authorization bridge keeps its legs there.
 pub(crate) async fn world(pool: &PgPool) -> World {
-    world_on(pool, common::build_test_state(pool.clone())).await
+    let state = AppState::new(
+        AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
+        pool.clone(),
+        Some(redis().await),
+        reqwest::Client::new(),
+        TelemetryState {
+            prometheus_handle: None,
+        },
+    );
+    // The test session issuer keys, as `common::new_state` installs them.
+    common::session_keys::install(state.credential_verifiers.session_keys());
+    let state = common::compose(state, crate::composition::extensions()).state;
+    world_on(pool, state).await
 }
 
 /// [`world`] over a state the test composed.
 pub(crate) async fn world_on(pool: &PgPool, state: SharedState) -> World {
     let (idp, mcp) = (MockServer::start().await, MockServer::start().await);
     seed_world(pool, &idp, &mcp).await;
+    seed_person(pool).await;
     let app = common::build_oauth_app(state.clone());
     World {
         idp,
@@ -112,6 +156,7 @@ pub(crate) async fn world_on(pool: &PgPool, state: SharedState) -> World {
 pub(crate) async fn redis_world(pool: &PgPool) -> World {
     let (idp, mcp) = (MockServer::start().await, MockServer::start().await);
     seed_world(pool, &idp, &mcp).await;
+    seed_person(pool).await;
     let state = state_with_redis(pool, redis().await);
     let app = common::build_oauth_app(state.clone());
     World {
@@ -180,8 +225,66 @@ pub(crate) fn token_req(pairs: &[(&str, &str)]) -> Request<Body> {
     token_req_at(SRV, IDP, pairs)
 }
 
-pub(crate) fn unique_code() -> String {
-    format!("code-{}", uuid::Uuid::new_v4())
+/// What the facade's callback stored for a bridged flow of `client-1`.
+pub(crate) fn registered_code_state() -> CodeState {
+    CodeState {
+        bridge: BridgeState {
+            tenant_id: T.into(),
+            mcp_server_id: SRV.into(),
+            idp_server_id: IDP.into(),
+            client_id: "client-1".into(),
+            client: cimd::BridgedClient::Registered,
+            client_redirect_uri: "https://app.example/cb".into(),
+            client_state: Some("client-state".into()),
+            client_code_challenge: Some(cimd::s256_challenge("verifier-1")),
+            client_confidential: false,
+            gateway_verifier: GATEWAY_VERIFIER.into(),
+            gateway_callback: GATEWAY_CALLBACK.into(),
+            idp_client_id: "client-1".into(),
+            resource: None,
+        },
+        upstream_code: format!("code-{}", uuid::Uuid::new_v4()),
+        expires_at: crate::common::db_now().unix_seconds() + 120,
+    }
+}
+
+/// The gateway's PKCE verifier and callback on the upstream leg of a bridged flow.
+pub(crate) const GATEWAY_VERIFIER: &str = "gateway-verifier-1";
+pub(crate) const GATEWAY_CALLBACK: &str =
+    "https://gw.example/v1/proxy/oauth/srv-oauth/idp-oauth/callback";
+
+/// A code the facade minted for a bridged flow of `client-1`, as its
+/// callback hands it to the client: what the token endpoint redeems.
+pub(crate) async fn unique_code() -> String {
+    put_code(&registered_code_state()).await
+}
+
+/// A code whose authorization used no PKCE: the authorize step no longer
+/// lets one be made, and the token endpoint refuses one.
+pub(crate) async fn no_pkce_code() -> String {
+    let mut cs = registered_code_state();
+    cs.bridge.client_code_challenge = None;
+    put_code(&cs).await
+}
+
+/// [`unique_code`] of a flow the facade of server `srv` and IdP `idp` bridged.
+pub(crate) async fn code_at(srv: &str, idp: &str) -> String {
+    code_for(srv, idp, "client-1").await
+}
+
+/// [`code_at`] for the client `client`.
+pub(crate) async fn code_for(srv: &str, idp: &str, client: &str) -> String {
+    let mut cs = registered_code_state();
+    cs.bridge.mcp_server_id = srv.into();
+    cs.bridge.idp_server_id = idp.into();
+    cs.bridge.client_id = client.into();
+    cs.bridge.idp_client_id = client.into();
+    put_code(&cs).await
+}
+
+/// The edition's gateway with no Redis: what the bridge refuses to run on.
+pub(crate) async fn world_without_redis(pool: &PgPool) -> World {
+    world_on(pool, common::build_test_state(pool.clone())).await
 }
 
 pub(crate) fn code_form(code: &str) -> Vec<(&str, &str)> {
@@ -234,27 +337,141 @@ pub(crate) async fn seed_stored_token(
         .expect("store token");
 }
 
-pub(crate) fn mcp_jwt(state: &SharedState, tenant: &str, user: &str, srv: &str) -> String {
-    mcp_jwt_of(state, tenant, user, srv, IDP)
+/// The facade's access and refresh tokens for `user`'s credential on `srv`
+/// at `idp`, for the server's own route, carrying the credential's current
+/// generation (a fresh one when nothing is stored).
+pub(crate) async fn issued_of(
+    state: &SharedState,
+    tenant: &str,
+    user: &str,
+    srv: &str,
+    idp: &str,
+) -> mat::Issued {
+    let generation = mat::current_generation(&state.db, tenant, user, srv, idp)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let public = &state.config.public_url;
+    let (family, jti) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let expires_at = crate::common::db_now().unix_seconds() + 30 * 24 * 3600;
+    let issued = mat::issue(
+        state.oauth_token_manager.mcp_token_keys(),
+        public,
+        &mat::Grant {
+            tenant_id: tenant,
+            subject: user,
+            mcp_server_id: srv,
+            idp_id: idp,
+            audience: &mat::resource(public, "mcp", srv),
+            credential_generation: &generation,
+            client_id: Some("client-1"),
+            username: Some("alice"),
+            email: None,
+            name: None,
+            refresh: Some(mat::RefreshGrant {
+                family: &family,
+                jti: &jti,
+                expires_at,
+            }),
+        },
+        crate::common::db_now().unix_seconds(),
+        3600,
+    )
+    .await
+    .unwrap();
+    // The grant the refresh token names, as a code's redemption opens it.
+    let mut redis = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        redis().await,
+    );
+    brutor_gateway_core::services::facade_grants::open(
+        &mut redis,
+        &brutor_gateway_core::services::facade_grants::Grant {
+            id: family.clone(),
+            client_id: "client-1".into(),
+            client_secret_sha256: None,
+            tenant_id: tenant.into(),
+            subject: user.into(),
+            mcp_server_id: srv.into(),
+            idp_id: idp.into(),
+            expires_at,
+        },
+        &jti,
+    )
+    .await
+    .unwrap();
+    issued
 }
 
-/// An MCP JWT for a subject of the IdP `idp`.
-pub(crate) fn mcp_jwt_of(
+/// A refresh request of the client the refresh tokens of [`issued_of`] are
+/// bound to.
+pub(crate) fn refresh_form(refresh_token: &str) -> Vec<(&'static str, &str)> {
+    vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", "client-1"),
+    ]
+}
+
+/// The facade's access token for `user` on `srv` (see [`issued_of`]).
+pub(crate) async fn mcp_jwt(state: &SharedState, tenant: &str, user: &str, srv: &str) -> String {
+    mcp_jwt_of(state, tenant, user, srv, IDP).await
+}
+
+/// [`mcp_jwt`] for a subject of the IdP `idp`.
+pub(crate) async fn mcp_jwt_of(
     state: &SharedState,
     tenant: &str,
     user: &str,
     srv: &str,
     idp: &str,
 ) -> String {
-    state
-        .oauth_token_manager
-        .create_mcp_jwt(tenant, user, srv, idp, Some("alice"), None, None)
-        .unwrap()
+    issued_of(state, tenant, user, srv, idp).await.access_token
+}
+
+/// The facade's refresh token for `user` on `srv` (see [`issued_of`]).
+pub(crate) async fn mcp_refresh(
+    state: &SharedState,
+    tenant: &str,
+    user: &str,
+    srv: &str,
+) -> String {
+    mcp_refresh_of(state, tenant, user, srv, IDP).await
+}
+
+/// [`mcp_refresh`] for a subject of the IdP `idp`.
+pub(crate) async fn mcp_refresh_of(
+    state: &SharedState,
+    tenant: &str,
+    user: &str,
+    srv: &str,
+    idp: &str,
+) -> String {
+    issued_of(state, tenant, user, srv, idp)
+        .await
+        .refresh_token
+        .expect("a refresh token")
+}
+
+/// The claims of an access token of tenant [`T`], verified now.
+pub(crate) async fn access_claims(state: &SharedState, token: &str) -> mat::McpTokenClaims {
+    mat::verify(
+        state.oauth_token_manager.mcp_token_keys(),
+        &state.config.public_url,
+        T,
+        token,
+        mat::Use::Access,
+        crate::common::db_now().unix_seconds(),
+    )
+    .await
+    .expect("a valid access token")
 }
 
 /// An MCP JWT with arbitrary issuer, type, expiry or signing key.
 pub(crate) fn forged_jwt(secret: &str, iss: &str, typ: &str, exp_offset: i64) -> String {
-    let now = common::db_now().timestamp();
+    let now = common::db_now().unix_seconds();
     encode(
         &Header::default(),
         &json!({
@@ -335,7 +552,7 @@ async fn an_exchange_without_code_or_client_never_reaches_the_idp(pool: PgPool) 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_unknown_server_has_no_tenant_context(pool: PgPool) {
     let w = world(&pool).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, _, _) = send(&w.app, token_req_at("srv-none", IDP, &code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
@@ -343,7 +560,7 @@ async fn an_unknown_server_has_no_tenant_context(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_disabled_server_or_idp_is_not_found(pool: PgPool) {
     let w = world(&pool).await;
-    let code = unique_code();
+    let code = unique_code().await;
 
     sqlx::query("UPDATE idp_servers SET enabled = false WHERE id = $1")
         .bind(IDP)
@@ -373,7 +590,7 @@ async fn a_saml_identity_provider_is_not_found(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let (s, _, _) = send(&w.app, token_req(&code_form(&unique_code()))).await;
+    let (s, _, _) = send(&w.app, token_req(&code_form(&unique_code().await))).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "a SAML identity provider");
 }
 
@@ -382,7 +599,7 @@ async fn a_saml_identity_provider_is_not_found(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_destination_the_outbound_policy_denies_is_refused(pool: PgPool) {
     let w = world(&pool).await;
-    let code = unique_code();
+    let code = unique_code().await;
     sqlx::query("UPDATE idp_servers SET token_endpoint = 'http://169.254.169.254/t' WHERE id = $1")
         .bind(IDP)
         .execute(&pool)
@@ -405,14 +622,14 @@ async fn a_destination_the_outbound_policy_denies_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_idp_of_another_tenant_is_not_reachable_through_this_server(pool: PgPool) {
     let w = world(&pool).await;
-    common::seed_tenant(&pool, OTHER_T).await;
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
     common::seed_idp(&pool, "idp-other", OTHER_T, None, None).await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, _, _) = send(&w.app, token_req_at(SRV, "idp-other", &code_form(&code))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(stored_tokens(&pool).await, 0);
@@ -425,7 +642,7 @@ async fn an_idp_of_another_tenant_is_not_reachable_through_this_server(pool: PgP
 async fn the_client_gets_a_gateway_jwt_and_never_the_upstream_tokens(pool: PgPool) {
     let w = world(&pool).await;
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
@@ -437,27 +654,31 @@ async fn the_client_gets_a_gateway_jwt_and_never_the_upstream_tokens(pool: PgPoo
     );
 
     let jwt = b["access_token"].as_str().unwrap();
-    let claims = w.state.oauth_token_manager.verify_mcp_jwt(jwt).unwrap();
-    assert_eq!(claims.user_id, "idp-user-1");
+    let claims = access_claims(&w.state, jwt).await;
+    assert_eq!(claims.sub, "idp-user-1");
     assert_eq!(claims.tenant_id, T);
     assert_eq!(claims.mcp_server_id, SRV);
     assert_eq!(b["user"]["email"], "alice@example.com");
     assert_eq!(b["token_info"]["auto_refresh"], true);
 
     // A standard client sends back what it was given as `refresh_token`, and
-    // the refresh grant accepts exactly that: the gateway JWT.
+    // the refresh grant accepts exactly that: the facade's refresh token,
+    // which is not the access token.
     let handle = b["refresh_token"].as_str().unwrap();
+    assert_ne!(handle, jwt);
     assert!(
-        w.state
-            .oauth_token_manager
-            .verify_mcp_jwt_allow_expired(handle)
-            .is_ok()
+        mat::verify(
+            w.state.oauth_token_manager.mcp_token_keys(),
+            &w.state.config.public_url,
+            T,
+            handle,
+            mat::Use::Refresh,
+            crate::common::db_now().unix_seconds(),
+        )
+        .await
+        .is_ok()
     );
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", handle)]),
-    )
-    .await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(handle))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
@@ -477,7 +698,7 @@ async fn no_refresh_handle_is_issued_without_an_upstream_refresh_token(pool: PgP
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 4711})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b["refresh_token"].is_null(), "{b}");
@@ -489,20 +710,21 @@ async fn no_refresh_handle_is_issued_without_an_upstream_refresh_token(pool: PgP
 async fn stored_credentials_are_encrypted_and_bound_to_the_issuer(pool: PgPool) {
     let w = world(&pool).await;
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let mut pairs = code_form(&code);
     pairs.push(("client_secret", "form-secret"));
     let (s, b, _) = send(&w.app, token_req(&pairs)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
-    let (access, refresh, secret, issuer, idp_id): (
+    let (id, access, refresh, secret, issuer, idp_id): (
+        i32,
         String,
         Option<String>,
         Option<String>,
         Option<String>,
         String,
     ) = sqlx::query_as(
-        "SELECT encrypted_access_token, encrypted_refresh_token, encrypted_client_secret, \
+        "SELECT id, encrypted_access_token, encrypted_refresh_token, encrypted_client_secret, \
          issuer, idp_id FROM oauth_tokens WHERE tenant_id = $1 AND idp_user_id = 'idp-user-1' \
          AND mcp_server_id = $2",
     )
@@ -513,15 +735,15 @@ async fn stored_credentials_are_encrypted_and_bound_to_the_issuer(pool: PgPool) 
     .unwrap();
     assert!(!access.contains(UPSTREAM_ACCESS));
     assert_eq!(
-        w.state.encryption.decrypt(&access).unwrap(),
+        open_token(&w.state, id, "encrypted_access_token", &access),
         UPSTREAM_ACCESS
     );
     assert_eq!(
-        w.state.encryption.decrypt(&refresh.unwrap()).unwrap(),
+        open_token(&w.state, id, "encrypted_refresh_token", &refresh.unwrap()),
         UPSTREAM_REFRESH
     );
     assert_eq!(
-        w.state.encryption.decrypt(&secret.unwrap()).unwrap(),
+        open_token(&w.state, id, "encrypted_client_secret", &secret.unwrap()),
         "form-secret"
     );
     assert_eq!(issuer.as_deref(), Some("https://idp.test.local"));
@@ -529,15 +751,17 @@ async fn stored_credentials_are_encrypted_and_bound_to_the_issuer(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn the_exchange_forwards_the_clients_pkce_and_redirect_to_the_idp(pool: PgPool) {
+async fn the_exchange_sends_the_idp_the_gateways_leg_not_the_clients(pool: PgPool) {
     let w = world(&pool).await;
+    // The client proved its PKCE to the facade; the IdP is answered with
+    // what the facade sent it: its callback and the gateway's verifier.
     Mock::given(method("POST"))
         .and(path("/token"))
         .and(body_string_contains("grant_type=authorization_code"))
-        .and(body_string_contains("code_verifier=verifier-1"))
+        .and(body_string_contains("code_verifier=gateway-verifier-1"))
         .and(body_string_contains("client_id=client-1"))
         .and(body_string_contains(
-            "redirect_uri=https%3A%2F%2Fapp.example%2Fcb",
+            "redirect_uri=https%3A%2F%2Fgw.example%2Fv1%2Fproxy%2Foauth%2Fsrv-oauth%2Fidp-oauth%2Fcallback",
         ))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({"access_token": UPSTREAM_ACCESS})),
@@ -550,7 +774,7 @@ async fn the_exchange_forwards_the_clients_pkce_and_redirect_to_the_idp(pool: Pg
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": "u"})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
@@ -565,7 +789,7 @@ async fn a_code_the_idp_refuses_stores_nothing(pool: PgPool) {
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     assert!(b.to_string().contains("invalid_grant"), "{b}");
@@ -581,7 +805,7 @@ async fn an_idp_answer_without_an_access_token_is_a_failure(pool: PgPool) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token_type": "Bearer"})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, _, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
     assert_eq!(stored_tokens(&pool).await, 0);
@@ -606,7 +830,7 @@ async fn a_form_encoded_token_answer_is_understood(pool: PgPool) {
         )
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["user"]["username"], "octocat");
@@ -630,7 +854,7 @@ async fn a_token_with_no_subject_is_refused_and_not_stored(pool: PgPool) {
         .respond_with(ResponseTemplate::new(401))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.to_string().contains("oauth_subject_unavailable"), "{b}");
@@ -642,7 +866,7 @@ async fn a_token_with_no_subject_is_refused_and_not_stored(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert_eq!(stored_tokens(&pool).await, 0);
@@ -665,7 +889,7 @@ async fn an_empty_subject_from_userinfo_is_no_subject(pool: PgPool) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": ""})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert_eq!(stored_tokens(&pool).await, 0, "no token under an empty key");
@@ -683,7 +907,7 @@ async fn a_gateway_session_of_another_tenant_lends_no_identity(pool: PgPool) {
         .await
         .unwrap();
     let jwt = common::make_portal_jwt(8802, "user-8802", OTHER_T);
-    let code = unique_code();
+    let code = unique_code().await;
     let mut req = token_req(&code_form(&code));
     req.headers_mut().insert(
         "x-gateway-authorization",
@@ -692,6 +916,64 @@ async fn a_gateway_session_of_another_tenant_lends_no_identity(pool: PgPool) {
     let (s, b, _) = send(&w.app, req).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert_eq!(stored_tokens(&pool).await, 0);
+}
+
+/// An authenticated person's own id is no subject at the identity provider:
+/// without a subject the provider stated (no userinfo endpoint, or its call
+/// failed), nothing is stored and no row of the provider's user with that
+/// subject is taken over.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_authenticated_callers_own_id_is_never_the_subject(pool: PgPool) {
+    let w = world(&pool).await;
+    common::seed_resource_group(&pool, "rg-m6", T).await;
+    common::seed_end_user(&pool, 8803, T).await;
+    let key = common::seed_api_key(&pool, T, "rg-m6", Some(8803), "m6-key").await;
+    // The provider's own user "8803" authorized earlier: their row.
+    seed_stored_token(&w.state, T, "8803", SRV, 3600, None, None).await;
+    let before: (Option<String>, String) = sqlx::query_as(
+        "SELECT gateway_user_id, credential_generation::text FROM oauth_tokens \
+          WHERE idp_user_id = '8803'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": UPSTREAM_ACCESS})),
+        )
+        .mount(&w.idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&w.idp)
+        .await;
+    for no_userinfo_endpoint in [false, true] {
+        if no_userinfo_endpoint {
+            sqlx::query("UPDATE idp_servers SET userinfo_endpoint = NULL WHERE id = $1")
+                .bind(IDP)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let code = unique_code().await;
+        let mut req = token_req(&code_form(&code));
+        req.headers_mut().insert("x-api-key", key.parse().unwrap());
+        let (s, b, _) = send(&w.app, req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{no_userinfo_endpoint}: {b}");
+        assert!(b.to_string().contains("oauth_subject_unavailable"), "{b}");
+        assert!(b.get("access_token").is_none(), "{b}");
+    }
+    let after: (Option<String>, String) = sqlx::query_as(
+        "SELECT gateway_user_id, credential_generation::text FROM oauth_tokens \
+          WHERE idp_user_id = '8803'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after, "the provider's user's row is untouched");
+    assert_eq!(stored_tokens(&pool).await, 1);
 }
 
 // ── Client secret resolution ───────────────────────────────────────────
@@ -712,7 +994,20 @@ pub(crate) async fn seed_client(
     )
     .bind(T)
     .bind(IDP)
-    .bind(secret.map(|s| state.encryption.encrypt(s).unwrap()))
+    .bind(secret.map(|s| {
+        state
+            .encryption
+            .encrypt_row(
+                brutor_gateway_core::services::encryption::Row::new(
+                    "oauth_app_clients",
+                    "encrypted_client_secret",
+                    "oac-1",
+                    Some(T),
+                ),
+                s,
+            )
+            .unwrap()
+    }))
     .bind(client_type)
     .bind(active)
     .execute(pool)
@@ -751,8 +1046,13 @@ async fn a_confidential_clients_stored_secret_goes_to_the_idp_not_the_client(poo
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": "u1"})))
         .mount(&w.idp)
         .await;
-    let code = unique_code();
-    let (s, b, _) = send(&w.app, token_req(&no_pkce_form(&code))).await;
+    // The client authenticates with its secret; the gateway verifies it and
+    // sends the IdP the one it holds (the client presenting none is refused:
+    // `facade_grants`).
+    let code = unique_code().await;
+    let mut form = code_form(&code);
+    form.push(("client_secret", "stored-s3cret"));
+    let (s, b, _) = send(&w.app, token_req(&form)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(!b.to_string().contains("stored-s3cret"));
 }
@@ -762,7 +1062,7 @@ async fn a_public_pkce_client_sends_no_secret(pool: PgPool) {
     let w = world(&pool).await;
     seed_client(&w.state, &pool, "public", None, true).await;
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let sent = w.idp.received_requests().await.unwrap();
@@ -779,8 +1079,10 @@ async fn a_confidential_client_with_no_usable_secret_fails_before_the_idp(pool: 
         .expect(0)
         .mount(&w.idp)
         .await;
-    let code = unique_code();
-    let (s, b, _) = send(&w.app, token_req(&no_pkce_form(&code))).await;
+    let code = unique_code().await;
+    let mut form = code_form(&code);
+    form.push(("client_secret", "presented"));
+    let (s, b, _) = send(&w.app, token_req(&form)).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{b}");
     assert!(b.to_string().contains("no stored secret"), "{b}");
 
@@ -789,14 +1091,17 @@ async fn a_confidential_client_with_no_usable_secret_fails_before_the_idp(pool: 
         .execute(&pool)
         .await
         .unwrap();
-    let code = unique_code();
-    let (s, b, _) = send(&w.app, token_req(&no_pkce_form(&code))).await;
+    let code = unique_code().await;
+    let mut form = code_form(&code);
+    form.push(("client_secret", "presented"));
+    let (s, b, _) = send(&w.app, token_req(&form)).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{b}");
     assert!(b.to_string().contains("decrypt"), "{b}");
 }
 
-/// Each reason a registered client does not match is named, and none of them
-/// gets as far as the IdP.
+/// A code whose authorization used no PKCE is refused before any client
+/// lookup (PKCE is required of every client), and so is a code presented with
+/// another client id than its authorization's; neither reaches the IdP.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_unmatched_client_is_refused_with_its_reason(pool: PgPool) {
     let w = world(&pool).await;
@@ -805,52 +1110,42 @@ async fn an_unmatched_client_is_refused_with_its_reason(pool: PgPool) {
         .expect(0)
         .mount(&w.idp)
         .await;
-    let code = unique_code();
+    for client_type in [None, Some("confidential"), Some("public")] {
+        if let Some(t) = client_type {
+            sqlx::query("DELETE FROM server_configs")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM oauth_app_clients")
+                .execute(&pool)
+                .await
+                .unwrap();
+            seed_client(&w.state, &pool, t, Some("s"), true).await;
+        }
+        let code = no_pkce_code().await;
+        let mut form = no_pkce_form(&code);
+        form.push(("client_secret", "s"));
+        let (s, b, _) = send(&w.app, token_req(&form)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{client_type:?}: {b}");
+        assert_eq!(b["error"], "invalid_grant", "{b}");
+        assert!(b.to_string().contains("PKCE"), "{b}");
+    }
 
-    // No server config at all.
-    let (s, b, _) = send(&w.app, token_req(&no_pkce_form(&code))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    assert!(b.to_string().contains("no server_config"), "{b}");
-
-    seed_client(&w.state, &pool, "confidential", Some("s"), false).await;
-    let (s, b, _) = send(&w.app, token_req(&no_pkce_form(&code))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    assert!(b.to_string().contains("is_active=false"), "{b}");
-
-    // A client id the record does not carry.
+    // A code presented with another client id than its authorization's is
+    // refused by the bridge before any client lookup.
+    let code = unique_code().await;
     let (s, b, _) = send(
         &w.app,
         token_req(&[
             ("grant_type", "authorization_code"),
             ("code", &code),
             ("client_id", "client-other"),
+            ("code_verifier", "verifier-1"),
         ]),
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    assert!(b.to_string().contains("client_id mismatch"), "{b}");
-
-    // An IdP the record does not carry.
-    common::seed_idp_with_issuer(&pool, "idp-2", T, "https://idp-2.test.local", None, None).await;
-    let (s, b, _) = send(&w.app, token_req_at(SRV, "idp-2", &no_pkce_form(&code))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    assert!(b.to_string().contains("idp_id mismatch"), "{b}");
-
-    // Everything matches but the client is off: the join is what refused it.
-    sqlx::query("UPDATE oauth_app_clients SET is_active = true, client_id = 'client-x'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("client_id", "client-1"),
-        ]),
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.to_string().contains("client_id does not match"), "{b}");
 }
 
 // ── Capability discovery on the first exchange ─────────────────────────
@@ -910,7 +1205,7 @@ async fn the_first_exchange_discovers_a_stateless_server(pool: PgPool) {
     )
     .await;
 
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
@@ -977,7 +1272,7 @@ async fn the_first_exchange_falls_back_to_the_legacy_handshake(pool: PgPool) {
         .mount(&w.mcp)
         .await;
 
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
@@ -999,7 +1294,7 @@ async fn a_server_that_cannot_be_discovered_does_not_fail_the_exchange(pool: PgP
         .respond_with(ResponseTemplate::new(200).set_body_string("this is not json"))
         .mount(&w.mcp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(stored_tokens(&pool).await, 1);
@@ -1022,7 +1317,7 @@ async fn a_server_with_capabilities_is_not_discovered_again(pool: PgPool) {
         .expect(0)
         .mount(&w.mcp)
         .await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
@@ -1032,9 +1327,9 @@ async fn a_server_with_capabilities_is_not_discovered_again(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_refresh_token_that_is_not_our_jwt_is_refused(pool: PgPool) {
     let w = world(&pool).await;
-    let secret = common::TEST_JWT_SECRET;
+    let secret = common::TEST_KEYRING_MASTER;
     let cases = [
-        ("garbage", "not-a-jwt".to_string(), StatusCode::UNAUTHORIZED),
+        ("garbage", "not-a-jwt".to_string(), StatusCode::BAD_REQUEST),
         (
             "another signing key",
             forged_jwt(
@@ -1043,30 +1338,26 @@ async fn a_refresh_token_that_is_not_our_jwt_is_refused(pool: PgPool) {
                 "mcp_auth",
                 3600,
             ),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "another issuer",
             forged_jwt(secret, "someone-else", "mcp_auth", 3600),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "another token type",
             forged_jwt(secret, "brutor-agent-control", "portal", 3600),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "a portal session",
             common::make_portal_jwt(1, "u", T),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
         ),
     ];
     for (what, token, expected) in cases {
-        let (s, b, _) = send(
-            &w.app,
-            token_req(&[("grant_type", "refresh_token"), ("refresh_token", &token)]),
-        )
-        .await;
+        let (s, b, _) = send(&w.app, token_req(&refresh_form(&token))).await;
         assert_eq!(s, expected, "{what}: {b}");
         assert!(b.get("access_token").is_none(), "{what}: {b}");
     }
@@ -1078,65 +1369,56 @@ async fn a_refresh_token_that_is_not_our_jwt_is_refused(pool: PgPool) {
 async fn a_jwt_for_another_server_cannot_refresh_here(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "idp-user-1", "srv-2", 3600, None, None).await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", "srv-2");
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", "srv-2").await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-    assert!(b.to_string().contains("does not match"), "{b}");
+    assert!(
+        b.to_string()
+            .contains("not issued by this authorization server"),
+        "{b}"
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn an_expired_jwt_refreshes_while_the_stored_token_holds(pool: PgPool) {
+async fn the_refresh_token_refreshes_while_the_stored_token_holds(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "idp-user-1", SRV, 3600, None, None).await;
+    // An expired access token is no refresh token, however it was signed.
     let expired = forged_jwt(
-        common::TEST_JWT_SECRET,
+        common::TEST_KEYRING_MASTER,
         "brutor-agent-control",
         "mcp_auth",
         -3600,
     );
-    assert!(
-        w.state
-            .oauth_token_manager
-            .verify_mcp_jwt(&expired)
-            .is_err(),
-        "expired for normal use"
-    );
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&expired))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"], "invalid_grant", "{b}");
+    let access = mcp_jwt(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&access))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an access token: {b}");
     // No call to the IdP: the stored token is still good.
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&w.idp)
         .await;
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &expired)]),
-    )
-    .await;
+    let refresh = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&refresh))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["token_info"]["auto_refresh"], false);
-    let claims = w
-        .state
-        .oauth_token_manager
-        .verify_mcp_jwt(b["access_token"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(claims.user_id, "idp-user-1");
+    let claims = access_claims(&w.state, b["access_token"].as_str().unwrap()).await;
+    assert_eq!(claims.sub, "idp-user-1");
     assert!(!b.to_string().contains("stored-access"));
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn no_stored_token_means_no_new_jwt(pool: PgPool) {
     let w = world(&pool).await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
+    // A refresh token of no stored credential stands for nothing.
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"], "invalid_grant", "{b}");
     assert!(b.get("access_token").is_none());
 }
 
@@ -1144,12 +1426,8 @@ async fn no_stored_token_means_no_new_jwt(pool: PgPool) {
 async fn an_expired_stored_token_without_refresh_needs_reauthentication(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "idp-user-1", SRV, -60, None, None).await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     assert!(b.to_string().contains("re-authenticate"), "{b}");
 }
@@ -1179,12 +1457,8 @@ async fn an_expired_stored_token_is_refreshed_upstream_with_its_stored_credentia
         .expect(1)
         .mount(&w.idp)
         .await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["token_info"]["auto_refresh"], true);
 
@@ -1195,13 +1469,13 @@ async fn an_expired_stored_token_is_refreshed_upstream_with_its_stored_credentia
         .await;
     assert_eq!(got.as_deref(), Some("new-access"));
     // The IdP sent no new refresh token: the old one stays usable.
-    let enc: Option<String> =
-        sqlx::query_scalar("SELECT encrypted_refresh_token FROM oauth_tokens")
+    let (id, enc): (i32, Option<String>) =
+        sqlx::query_as("SELECT id, encrypted_refresh_token FROM oauth_tokens")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(
-        w.state.encryption.decrypt(&enc.unwrap()).unwrap(),
+        open_token(&w.state, id, "encrypted_refresh_token", &enc.unwrap()),
         "old-refresh"
     );
 }
@@ -1216,12 +1490,8 @@ async fn a_401_from_the_idp_revokes_the_stored_token(pool: PgPool) {
         .respond_with(ResponseTemplate::new(401))
         .mount(&w.idp)
         .await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, _, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, _, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let revoked: bool = sqlx::query_scalar("SELECT revoked FROM oauth_tokens")
         .fetch_one(&pool)
@@ -1229,13 +1499,11 @@ async fn a_401_from_the_idp_revokes_the_stored_token(pool: PgPool) {
         .unwrap();
     assert!(revoked);
 
-    // And the same JWT now finds nothing to refresh.
-    let (s, _, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    // And the same refresh token is refused for good: its credential was
+    // revoked after it was issued.
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"], "invalid_grant", "{b}");
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -1247,12 +1515,8 @@ async fn an_idp_outage_on_refresh_keeps_the_token_and_fails(pool: PgPool) {
         .respond_with(ResponseTemplate::new(503).set_body_string("maintenance"))
         .mount(&w.idp)
         .await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     let revoked: bool = sqlx::query_scalar("SELECT revoked FROM oauth_tokens")
         .fetch_one(&pool)
@@ -1281,12 +1545,8 @@ async fn a_token_minted_under_another_issuer_is_revoked_not_refreshed(pool: PgPo
         .expect(0)
         .mount(&w.idp)
         .await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
-    let (s, b, _) = send(
-        &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt)]),
-    )
-    .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
     assert!(b.to_string().contains("issuer changed"), "{b}");
     let revoked: bool = sqlx::query_scalar("SELECT revoked FROM oauth_tokens")
@@ -1313,7 +1573,7 @@ pub(crate) fn revoke_req(srv: &str, bearer: Option<&str>, form_body: &str) -> Re
 async fn revoking_needs_a_valid_token_and_works_once(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "idp-user-1", SRV, 3600, None, None).await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
+    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV).await;
 
     let (s, _, _) = send(&w.app, revoke_req(SRV, None, "")).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "no token at all");
@@ -1349,7 +1609,7 @@ async fn revoking_needs_a_valid_token_and_works_once(pool: PgPool) {
 async fn revoking_through_the_form_field_works(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "idp-user-1", SRV, 3600, None, None).await;
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
+    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV).await;
     let (s, b, _) = send(
         &w.app,
         revoke_req(SRV, None, &form(&[("token", jwt.as_str())])),
@@ -1366,11 +1626,14 @@ async fn a_jwt_cannot_revoke_in_another_tenant_or_on_another_server(pool: PgPool
     seed_stored_token(&w.state, T, "shared-subject", SRV, 3600, None, None).await;
     seed_stored_token(&w.state, T, "shared-subject", "srv-2", 3600, None, None).await;
 
-    let foreign = mcp_jwt(&w.state, OTHER_T, "shared-subject", SRV);
+    // The other tenant, with its own token signing key.
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
+    let foreign = mcp_jwt(&w.state, OTHER_T, "shared-subject", SRV).await;
+    // Signed under the other tenant's key: no token of this tenant at all.
     let (s, b, _) = send(&w.app, revoke_req(SRV, Some(&foreign), "")).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "other tenant: {b}");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "other tenant: {b}");
 
-    let other_server = mcp_jwt(&w.state, T, "shared-subject", "srv-2");
+    let other_server = mcp_jwt(&w.state, T, "shared-subject", "srv-2").await;
     let (s, b, _) = send(&w.app, revoke_req(SRV, Some(&other_server), "")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "other server: {b}");
 
@@ -1402,7 +1665,7 @@ async fn listing_needs_authentication_and_shows_metadata_only(pool: PgPool) {
     let (s, _, _) = send(&w.app, list_req(Some("garbage"))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV);
+    let jwt = mcp_jwt(&w.state, T, "idp-user-1", SRV).await;
     let (s, b, _) = send(&w.app, list_req(Some(&jwt))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let tokens = b["tokens"].as_array().unwrap();
@@ -1416,7 +1679,7 @@ async fn listing_needs_authentication_and_shows_metadata_only(pool: PgPool) {
 
     // An expired JWT is not a credential for this route (only for a refresh).
     let expired = forged_jwt(
-        common::TEST_JWT_SECRET,
+        common::TEST_KEYRING_MASTER,
         "brutor-agent-control",
         "mcp_auth",
         -3600,
@@ -1445,7 +1708,9 @@ async fn listing_needs_authentication_and_shows_metadata_only(pool: PgPool) {
 async fn a_jwt_of_another_tenant_lists_nothing_here(pool: PgPool) {
     let w = world(&pool).await;
     seed_stored_token(&w.state, T, "shared-subject", SRV, 3600, None, None).await;
-    let foreign = mcp_jwt(&w.state, OTHER_T, "shared-subject", SRV);
+    // The other tenant, with its own token signing key.
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
+    let foreign = mcp_jwt(&w.state, OTHER_T, "shared-subject", SRV).await;
     let (s, b, _) = send(&w.app, list_req(Some(&foreign))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
     assert!(b.get("tokens").is_none());
@@ -1487,7 +1752,16 @@ async fn protected_resource_metadata_points_through_the_gateway(pool: PgPool) {
             w.state.config.public_url.trim_end_matches('/')
         )
     );
-    assert_eq!(b["resource"], w.mcp.uri());
+    // The resource is the governed route the client calls, never the
+    // upstream: the facade's tokens are issued for that route (RFC 8707).
+    assert_eq!(
+        b["resource"],
+        format!(
+            "{}/v1/proxy/mcp/{SRV}",
+            w.state.config.public_url.trim_end_matches('/')
+        )
+    );
+    assert_ne!(b["resource"], w.mcp.uri());
     assert_eq!(b["bearer_methods_supported"], json!(["header"]));
 }
 
@@ -1529,7 +1803,8 @@ async fn the_openid_document_rewrites_what_the_gateway_fronts_and_keeps_the_rest
     let w = world(&pool).await;
     sqlx::query(
         "UPDATE idp_servers SET cached_config = $1, jwks_uri = 'https://idp.test.local/jwks', \
-         scopes_supported = $2, registration_endpoint = 'https://idp.test.local/reg' WHERE id = $3",
+         scopes_supported = $2, registration_endpoint = 'https://idp.test.local/reg', \
+         dcr_mode = 'open' WHERE id = $3",
     )
     .bind(json!({
         "issuer": "https://idp.test.local",
@@ -1553,10 +1828,16 @@ async fn the_openid_document_rewrites_what_the_gateway_fronts_and_keeps_the_rest
     assert_eq!(b["registration_endpoint"], format!("{gw}/register"));
     assert_eq!(b["custom_field"], "kept");
     assert_eq!(b["response_types_supported"], json!(["code", "id_token"]));
-    assert_eq!(b["jwks_uri"], "https://idp.test.local/jwks");
+    // The keys this issuer's tokens are signed with: the tenant's token
+    // signing keys, never the identity provider's.
+    assert_eq!(
+        b["jwks_uri"],
+        format!("http://localhost:8100/.well-known/brutor-token-keys/{T}")
+    );
     assert_eq!(b["scopes_supported"], json!(["openid", "tasks"]));
     assert_eq!(b["code_challenge_methods_supported"], json!(["S256"]));
-    assert_eq!(b["authorization_response_iss_parameter_supported"], false);
+    // Every authorization response is the facade's, naming it.
+    assert_eq!(b["authorization_response_iss_parameter_supported"], true);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -1629,10 +1910,20 @@ async fn authorize_keeps_a_query_already_on_the_idp_endpoint(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO oauth_facade_clients (id, tenant_id, idp_id, client_id, redirect_uris, \
+         token_endpoint_auth_method) VALUES ('fc-q', $1, $2, 'c1', '[\"https://app.example/cb\"]', 'none')",
+    )
+    .bind(T)
+    .bind(IDP)
+    .execute(&pool)
+    .await
+    .unwrap();
     let (s, _, h) = send(
         &w.app,
         get_req(&format!(
-            "/v1/proxy/oauth/{SRV}/{IDP}/authorize?client_id=c1&state=s1"
+            "/v1/proxy/oauth/{SRV}/{IDP}/authorize?response_type=code&client_id=c1\
+             &redirect_uri=https%3A%2F%2Fapp.example%2Fcb&code_challenge=abc&code_challenge_method=S256&state=s1"
         )),
     )
     .await;
@@ -1642,11 +1933,15 @@ async fn authorize_keeps_a_query_already_on_the_idp_endpoint(pool: PgPool) {
         loc.starts_with("https://idp.test.local/a?tenant=x&"),
         "{loc}"
     );
-    assert!(loc.contains("state=s1"), "{loc}");
+    // The state upstream is the bridge's own; the client's stays at the gateway.
+    assert!(loc.contains("state="), "{loc}");
+    assert!(!loc.contains("state=s1"), "{loc}");
 }
 
 /// SSRF: a CIMD document on a private or loopback address is never fetched,
-/// and no redirect to the IdP is issued.
+/// and no redirect to the IdP is issued. The answer is a fixed text: why the
+/// fetch failed (here, the policy's reason) is logged, never told to an
+/// unauthenticated caller (R2-rv1-3).
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_cimd_document_on_a_blocked_address_is_refused(pool: PgPool) {
     let w = redis_world(&pool).await;
@@ -1663,7 +1958,12 @@ async fn a_cimd_document_on_a_blocked_address_is_refused(pool: PgPool) {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-    assert!(b.to_string().contains("blocked"), "{b}");
+    let text = b.to_string();
+    assert!(text.contains("could not be fetched"), "{b}");
+    assert!(
+        !text.contains("loopback") && !text.contains("refused") && !text.contains("127.0.0.1"),
+        "no reason is answered: {b}"
+    );
     assert!(!h.contains_key("location"));
 }
 
@@ -1674,20 +1974,47 @@ pub(crate) fn bridge(idp_secret_enc: Option<String>, verifier_challenge: &str) -
         tenant_id: T.into(),
         mcp_server_id: SRV.into(),
         idp_server_id: IDP.into(),
-        cimd_url: CIMD_URL.into(),
+        client_id: CIMD_URL.into(),
+        client: cimd::BridgedClient::Cimd {
+            cimd_url: CIMD_URL.into(),
+            cimd_client_row: CIMD_ROW.into(),
+            idp_client_secret_enc: idp_secret_enc,
+        },
         client_redirect_uri: "https://cli.example.com/cb".into(),
         client_state: Some("client-state".into()),
-        client_code_challenge: verifier_challenge.into(),
+        client_code_challenge: Some(verifier_challenge.into()),
+        client_confidential: false,
         gateway_verifier: "gateway-verifier".into(),
         gateway_callback: "https://gw.example/callback".into(),
         idp_client_id: "gateway-owned-client".into(),
-        idp_client_secret_enc: idp_secret_enc,
+        resource: None,
     }
+}
+
+/// The `oauth_cimd_clients` row the bridge's secret is sealed for.
+pub(crate) const CIMD_ROW: &str = "cimd-test-row";
+
+/// `secret` sealed for [`CIMD_ROW`].
+pub(crate) fn sealed_cimd_secret(state: &SharedState, secret: &str) -> String {
+    state
+        .encryption
+        .encrypt_row(
+            brutor_gateway_core::services::encryption::Row::new(
+                "oauth_cimd_clients",
+                "idp_client_secret_encrypted",
+                CIMD_ROW,
+                Some(T),
+            ),
+            secret,
+        )
+        .unwrap()
 }
 
 pub(crate) async fn put_bridge(b: &BridgeState) -> String {
     let id = cimd::random_token(24);
-    let mut r = redis().await;
+    let mut r = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        redis().await,
+    );
     cimd::redis_put_json(
         &mut r,
         &format!("{}{id}", cimd::BRIDGE_KEY_PREFIX),
@@ -1701,7 +2028,9 @@ pub(crate) async fn put_bridge(b: &BridgeState) -> String {
 
 pub(crate) async fn put_code(cs: &CodeState) -> String {
     let code = format!("{}{}", cimd::GW_CODE_PREFIX, cimd::random_token(32));
-    let mut r = redis().await;
+    let mut r = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        redis().await,
+    );
     cimd::redis_put_json(
         &mut r,
         &format!("{}{code}", cimd::CODE_KEY_PREFIX),
@@ -1719,7 +2048,7 @@ pub(crate) fn callback_uri(q: &str) -> String {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_callback_fails_closed_without_redis(pool: PgPool) {
-    let w = world(&pool).await;
+    let w = world_without_redis(&pool).await;
     let (s, _, _) = send(&w.app, get_req(&callback_uri("state=x&code=y"))).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
 }
@@ -1868,12 +2197,13 @@ pub(crate) fn code_state(secret_enc: Option<String>) -> CodeState {
     CodeState {
         bridge: bridge(secret_enc, &cimd::s256_challenge(CLIENT_VERIFIER)),
         upstream_code: "the-idp-code".into(),
+        expires_at: crate::common::db_now().unix_seconds() + 120,
     }
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_bridged_code_without_redis_fails_closed(pool: PgPool) {
-    let w = world(&pool).await;
+    let w = world_without_redis(&pool).await;
     let (s, _, _) = send(
         &w.app,
         token_req(&cimd_form("gwc_x", Some(CLIENT_VERIFIER))),
@@ -1885,7 +2215,7 @@ async fn a_bridged_code_without_redis_fails_closed(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_bridged_exchange_uses_the_gateway_leg_upstream(pool: PgPool) {
     let w = redis_world(&pool).await;
-    let enc = w.state.encryption.encrypt("gateway-client-secret").unwrap();
+    let enc = sealed_cimd_secret(&w.state, "gateway-client-secret");
     let code = put_code(&code_state(Some(enc))).await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -2004,7 +2334,7 @@ async fn a_bridged_code_cannot_be_redeemed_at_another_server_or_tenant(pool: PgP
         .expect(0)
         .mount(&w.idp)
         .await;
-    common::seed_tenant(&pool, OTHER_T).await;
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
     common::seed_mcp_server_with_base_url(&pool, "srv-other", OTHER_T, "other", &w.mcp.uri()).await;
     common::seed_idp(&pool, "idp-other", OTHER_T, None, None).await;
     sqlx::query("UPDATE idp_servers SET token_endpoint = $1 WHERE id = 'idp-other'")
@@ -2047,16 +2377,20 @@ async fn a_bridge_secret_that_cannot_be_decrypted_fails_closed(pool: PgPool) {
 
 // ── Idempotency ────────────────────────────────────────────────────────
 
+/// A code works once (RFC 6749 §4.1.2): the same request again, a retry or
+/// a copy of it, gets no token and reaches no IdP (what it issued is revoked:
+/// `facade_grants`).
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn a_retried_exchange_gets_the_same_answer_without_a_second_idp_call(pool: PgPool) {
+async fn a_retried_exchange_gets_no_token_and_no_second_idp_call(pool: PgPool) {
     let w = redis_world(&pool).await;
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, first, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{first}");
     let (s, second, _) = send(&w.app, token_req(&code_form(&code))).await;
-    assert_eq!(s, StatusCode::OK, "{second}");
-    assert_eq!(first, second, "the cached result");
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{second}");
+    assert_eq!(second["error"], "invalid_grant", "{second}");
+    assert!(second.get("access_token").is_none(), "{second}");
     let token_calls = w
         .idp
         .received_requests()
@@ -2068,13 +2402,12 @@ async fn a_retried_exchange_gets_the_same_answer_without_a_second_idp_call(pool:
     assert_eq!(token_calls, 1);
 }
 
-/// The cached answer is a live JWT. An intercepted code alone must not fetch
-/// it: only the caller that holds the same proof is "retrying".
+/// An intercepted code alone gets nothing either, whatever proof it carries.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_replayed_code_with_another_proof_does_not_get_the_cached_token(pool: PgPool) {
     let w = redis_world(&pool).await;
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let (s, first, _) = send(&w.app, token_req(&code_form(&code))).await;
     assert_eq!(s, StatusCode::OK, "{first}");
 
@@ -2091,17 +2424,21 @@ async fn a_replayed_code_with_another_proof_does_not_get_the_cached_token(pool: 
         .mount(&w.idp)
         .await;
     let (s, b, _) = send(&w.app, token_req(&stolen)).await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    // The facade's code is single-use: a replay reaches no IdP.
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(w.idp.received_requests().await.unwrap().len(), 0);
     assert!(b.get("access_token").is_none(), "{b}");
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_duplicate_in_flight_exchange_is_a_conflict(pool: PgPool) {
     let w = redis_world(&pool).await;
-    let code = unique_code();
+    let code = unique_code().await;
     let key =
         OAuthTokenManager::create_idempotency_key(IDP, &code, SRV, "client-1", Some("verifier-1"));
-    let mut r = redis().await;
+    let mut r = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        redis().await,
+    );
     assert!(
         OAuthTokenManager::check_idempotency(&mut r, &key)
             .await
@@ -2119,7 +2456,7 @@ async fn a_duplicate_in_flight_exchange_is_a_conflict(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_failed_exchange_can_be_retried(pool: PgPool) {
     let w = redis_world(&pool).await;
-    let code = unique_code();
+    let code = unique_code().await;
     Mock::given(method("POST"))
         .and(path("/token"))
         .respond_with(ResponseTemplate::new(500))
@@ -2134,6 +2471,46 @@ async fn a_failed_exchange_can_be_retried(pool: PgPool) {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
+/// A code put back after a failure keeps its first deadline: one at its
+/// deadline stays spent.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_failed_exchange_puts_the_code_back_only_until_its_deadline(pool: PgPool) {
+    let w = redis_world(&pool).await;
+    let mut cs = registered_code_state();
+    cs.expires_at = crate::common::db_now().unix_seconds();
+    let code = put_code(&cs).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&w.idp)
+        .await;
+    let (s, _, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.to_string().contains("already-used"), "{b}");
+}
+
+/// A wrong verifier never puts the code back: only the client that proved
+/// its PKCE may retry.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_wrong_verifier_spends_the_code(pool: PgPool) {
+    let w = redis_world(&pool).await;
+    let code = unique_code().await;
+    let wrong = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "client-1"),
+        ("code_verifier", "attacker-guess"),
+    ];
+    let (s, _, _) = send(&w.app, token_req(&wrong)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    idp_answers(&w.idp).await;
+    let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(w.idp.received_requests().await.unwrap().len(), 0);
+}
+
 /// The subject refusal too: it is a definite answer, repeated, not a 409.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_refused_subject_releases_the_code(pool: PgPool) {
@@ -2144,7 +2521,7 @@ async fn a_refused_subject_releases_the_code(pool: PgPool) {
         .await
         .unwrap();
     idp_answers(&w.idp).await;
-    let code = unique_code();
+    let code = unique_code().await;
     for _ in 0..2 {
         let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
@@ -2164,13 +2541,194 @@ pub(crate) fn register_req(tenant: Option<&str>, body: &str) -> Request<Body> {
     b.body(Body::from(body.to_string())).unwrap()
 }
 
+/// The IdP registers clients (`registration_endpoint`), and the operator
+/// opened registration for it (`dcr_mode` `open`); the registration rate
+/// limit's windows of the tenant are cleared (they live in the shared test
+/// Redis).
 pub(crate) async fn with_registration(w: &World, pool: &PgPool) {
-    sqlx::query("UPDATE idp_servers SET registration_endpoint = $1 WHERE id = $2")
-        .bind(format!("{}/register", w.idp.uri()))
+    sqlx::query(
+        "UPDATE idp_servers SET registration_endpoint = $1, dcr_mode = 'open' WHERE id = $2",
+    )
+    .bind(format!("{}/register", w.idp.uri()))
+    .bind(IDP)
+    .execute(pool)
+    .await
+    .unwrap();
+    clear_registration_limits().await;
+}
+
+/// Forget the registration rate limit's counts for tenant [`T`] and the test
+/// peer address.
+pub(crate) async fn clear_registration_limits() {
+    let mut r = redis().await;
+    let now = crate::common::db_now().unix_seconds();
+    for key in brutor_gateway_core::routes::oauth::registration_limit_keys(T, Some(&peer_ip()), now)
+    {
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+    }
+}
+
+/// The address [`with_peer`] gives a request: one of this test process's
+/// own (from the benchmarking range, by process id). The per-address count
+/// lives in the shared test Redis, and every test that opens registration
+/// clears this process's count only: a test of another process clearing its
+/// own cannot reset the count a test here is filling.
+pub(crate) fn peer_ip() -> String {
+    let pid = std::process::id();
+    format!("198.18.{}.{}", (pid >> 8) & 0xff, pid & 0xff)
+}
+
+/// `req` arriving from [`peer_ip`].
+pub(crate) fn with_peer(mut req: Request<Body>) -> Request<Body> {
+    let peer: std::net::SocketAddr = format!("{}:40000", peer_ip()).parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    req
+}
+
+/// Registration through the facade is off until the operator turns it on
+/// for the IdP (`dcr_mode`, the Control Plane's setting for its own
+/// registration endpoint too): `disabled` answers as for an unknown provider
+/// and reaches no IdP, and the discovery document advertises no
+/// `registration_endpoint`; `initial_access_token` needs a live token
+/// (one use each); `open` is rate limited per address and per tenant.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn registration_is_off_unless_the_operator_turns_it_on(pool: PgPool) {
+    let w = world(&pool).await;
+    with_registration(&w, &pool).await;
+    sqlx::query("UPDATE idp_servers SET dcr_mode = 'disabled' WHERE id = $1")
         .bind(IDP)
-        .execute(pool)
+        .execute(&pool)
         .await
         .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "nope"})))
+        .mount(&w.idp)
+        .await;
+    let body = r#"{"redirect_uris":["https://app.example/cb"]}"#;
+    let (s, b, _) = send(&w.app, register_req(Some(T), body)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["error"], "invalid_client_metadata", "{b}");
+    assert_eq!(
+        w.idp.received_requests().await.unwrap().len(),
+        0,
+        "no IdP call"
+    );
+    let (_, discovery, _) = send(
+        &w.app,
+        get_req(&format!(
+            "/v1/proxy/oauth/{SRV}/{IDP}/.well-known/openid-configuration"
+        )),
+    )
+    .await;
+    assert!(
+        discovery.get("registration_endpoint").is_none(),
+        "{discovery}"
+    );
+
+    // An initial access token, one use.
+    sqlx::query("UPDATE idp_servers SET dcr_mode = 'initial_access_token' WHERE id = $1")
+        .bind(IDP)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (s, b, h) = send(&w.app, register_req(Some(T), body)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert_eq!(b["error"], "invalid_token", "{b}");
+    assert!(h.get("www-authenticate").is_some());
+    use sha2::Digest as _;
+    sqlx::query(
+        "INSERT INTO dcr_initial_access_tokens (id, tenant_id, idp_id, label, token_sha256, \
+         max_uses, uses, created_by, created_at, expires_at) \
+         VALUES ('iat-1', $1, $2, 'rollout', $3, 1, 0, 'admin', now(), now() + interval '1 hour')",
+    )
+    .bind(T)
+    .bind(IDP)
+    .bind(hex::encode(sha2::Sha256::digest(b"bdcr_live")))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (n, expected) in [(0, StatusCode::BAD_REQUEST), (1, StatusCode::UNAUTHORIZED)] {
+        let mut req = register_req(Some(T), body);
+        req.headers_mut()
+            .insert("authorization", "Bearer bdcr_live".parse().unwrap());
+        let (s, b, _) = send(&w.app, req).await;
+        // The first use reaches the IdP (which refuses here); the second
+        // finds the token used up.
+        assert_eq!(s, expected, "use {n}: {b}");
+    }
+    let uses: i32 =
+        sqlx::query_scalar("SELECT uses FROM dcr_initial_access_tokens WHERE id = 'iat-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(uses, 1);
+
+    // Open: ten an hour from one address.
+    sqlx::query("UPDATE idp_servers SET dcr_mode = 'open' WHERE id = $1")
+        .bind(IDP)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The eleven registrations fall in one window of the limit's (an hour
+    // on the gateway's clock), not across its edge.
+    let into_window = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+        % 3600;
+    if into_window > 3600 - 30 {
+        tokio::time::sleep(std::time::Duration::from_secs(3601 - into_window)).await;
+    }
+    clear_registration_limits().await;
+    for n in 0..10 {
+        let (s, b, _) = send(&w.app, with_peer(register_req(Some(T), body))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "attempt {n}: {b}");
+    }
+    let (s, b, h) = send(&w.app, with_peer(register_req(Some(T), body))).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert!(h.get("retry-after").is_some());
+    clear_registration_limits().await;
+}
+
+/// A client id the IdP issues again never rewrites the redirect URIs the
+/// gateway keeps for it (pre-review L10).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_reissued_client_id_does_not_rewrite_its_redirect_uris(pool: PgPool) {
+    let w = world(&pool).await;
+    with_registration(&w, &pool).await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"client_id": "same"})))
+        .mount(&w.idp)
+        .await;
+    let (s, b, _) = send(
+        &w.app,
+        register_req(Some(T), r#"{"redirect_uris":["https://app.example/cb"]}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b, _) = send(
+        &w.app,
+        register_req(
+            Some(T),
+            r#"{"redirect_uris":["https://attacker.example/cb"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    let uris: Value = sqlx::query_scalar(
+        "SELECT redirect_uris::jsonb FROM oauth_facade_clients WHERE client_id = 'same'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(uris, json!(["https://app.example/cb"]));
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -2211,13 +2769,18 @@ async fn registration_infers_the_application_type_only_when_absent(pool: PgPool)
         (r#"{"redirect_uris":["http://127.0.0.1:9/cb"]}"#, "native"),
         (r#"{"redirect_uris":["com.app:/cb"]}"#, "native"),
         (r#"{"redirect_uris":["https://app.example/cb"]}"#, "web"),
-        (r#"{"client_name":"none"}"#, "web"),
         (
             r#"{"application_type":"web","redirect_uris":["http://localhost:9/cb"]}"#,
             "web",
         ),
     ];
     for (i, (body, expected)) in cases.iter().enumerate() {
+        // The mock IdP issues the same client id each time, which the facade
+        // keeps once: forget it between cases.
+        sqlx::query("DELETE FROM oauth_facade_clients")
+            .execute(&pool)
+            .await
+            .unwrap();
         let (s, b, _) = send(&w.app, register_req(Some(T), body)).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         let got = &w.idp.received_requests().await.unwrap()[i];
@@ -2225,11 +2788,13 @@ async fn registration_infers_the_application_type_only_when_absent(pool: PgPool)
         assert_eq!(sent["application_type"], *expected, "{body}");
     }
 
-    // Not JSON: forwarded as it came, for the IdP to refuse.
-    let (s, _, _) = send(&w.app, register_req(Some(T), "not-json")).await;
-    assert_eq!(s, StatusCode::CREATED);
-    let got = w.idp.received_requests().await.unwrap();
-    assert_eq!(got.last().unwrap().body, b"not-json");
+    // Not JSON, or no redirect URI: refused here, never forwarded.
+    let before = w.idp.received_requests().await.unwrap().len();
+    for body in ["not-json", r#"{"client_name":"none"}"#] {
+        let (s, b, _) = send(&w.app, register_req(Some(T), body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+    }
+    assert_eq!(w.idp.received_requests().await.unwrap().len(), before);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -2243,7 +2808,11 @@ async fn a_registration_error_passes_through_and_an_outage_is_a_502(pool: PgPool
         )
         .mount(&w.idp)
         .await;
-    let (s, b, _) = send(&w.app, register_req(Some(T), "{}")).await;
+    let (s, b, _) = send(
+        &w.app,
+        register_req(Some(T), r#"{"redirect_uris":["https://app.example/cb"]}"#),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(b["error"], "invalid_redirect_uri");
 
@@ -2251,22 +2820,32 @@ async fn a_registration_error_passes_through_and_an_outage_is_a_502(pool: PgPool
         .execute(&pool)
         .await
         .unwrap();
-    let (s, _, _) = send(&w.app, register_req(Some(T), "{}")).await;
+    let (s, _, _) = send(
+        &w.app,
+        register_req(Some(T), r#"{"redirect_uris":["https://app.example/cb"]}"#),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
 }
 
 // ── The token manager on its own ───────────────────────────────────────
 
+/// The facade's tokens verify as what they are and nothing else: an access
+/// token expires, a refresh token does not; a token of the old shape, of
+/// another issuer or signed with the installation's secret itself verifies
+/// as neither.
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn an_expired_mcp_jwt_fails_verify_and_passes_only_the_refresh_verify(pool: PgPool) {
+async fn the_facades_tokens_verify_as_themselves_only(pool: PgPool) {
+    seed_tenant_with_token_key(&pool, T, 0).await;
     let state = common::build_test_state(pool);
-    let m = &state.oauth_token_manager;
-    let secret = common::TEST_JWT_SECRET;
-    let expired = forged_jwt(secret, "brutor-agent-control", "mcp_auth", -3600);
-    assert!(m.verify_mcp_jwt(&expired).is_err());
-    assert!(m.verify_mcp_jwt_allow_expired(&expired).is_ok());
-
+    let keys = state.oauth_token_manager.mcp_token_keys();
+    let public = state.config.public_url.clone();
+    let now = crate::common::db_now().unix_seconds();
+    let verify = async |token: &str, usage| mat::verify(keys, &public, T, token, usage, now).await;
+    let secret = common::TEST_KEYRING_MASTER;
     for token in [
+        forged_jwt(secret, "brutor-agent-control", "mcp_auth", -3600),
+        forged_jwt(secret, "brutor-agent-control", "mcp_auth", 3600),
         forged_jwt(secret, "brutor-agent-control", "portal", 3600),
         forged_jwt(secret, "other", "mcp_auth", 3600),
         forged_jwt(
@@ -2276,11 +2855,46 @@ async fn an_expired_mcp_jwt_fails_verify_and_passes_only_the_refresh_verify(pool
             3600,
         ),
     ] {
-        assert!(m.verify_mcp_jwt(&token).is_err(), "{token}");
-        assert!(m.verify_mcp_jwt_allow_expired(&token).is_err(), "{token}");
+        assert!(verify(&token, mat::Use::Access).await.is_err(), "{token}");
+        assert!(verify(&token, mat::Use::Refresh).await.is_err(), "{token}");
     }
-    let good = mcp_jwt(&state, T, "u", SRV);
-    assert_eq!(m.verify_mcp_jwt(&good).unwrap().user_id, "u");
+    let issued = issued_of(&state, T, "u", SRV, IDP).await;
+    assert_eq!(
+        verify(&issued.access_token, mat::Use::Access)
+            .await
+            .unwrap()
+            .sub,
+        "u"
+    );
+    assert!(
+        verify(&issued.access_token, mat::Use::Refresh)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        verify(issued.refresh_token.as_deref().unwrap(), mat::Use::Refresh)
+            .await
+            .unwrap()
+            .sub,
+        "u"
+    );
+    assert!(
+        verify(issued.refresh_token.as_deref().unwrap(), mat::Use::Access)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        mat::verify(
+            keys,
+            &public,
+            T,
+            &issued.access_token,
+            mat::Use::Access,
+            now + 7200
+        )
+        .await,
+        Err(mat::Invalid::Expired)
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -2454,26 +3068,35 @@ async fn storing_again_updates_the_one_row_and_keeps_what_the_idp_did_not_resend
         .await
         .unwrap();
     seed_stored_token(&w.state, T, "u", SRV, 3600, None, None).await;
-    let (n, revoked, count, issuer, refresh): (i64, bool, i32, Option<String>, Option<String>) =
-        sqlx::query_as(
-            "SELECT count(*) OVER (), revoked, refresh_count, issuer, encrypted_refresh_token \
+    let (id, n, revoked, count, issuer, refresh): (
+        i32,
+        i64,
+        bool,
+        i32,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT id, count(*) OVER (), revoked, refresh_count, issuer, encrypted_refresh_token \
              FROM oauth_tokens",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(n, 1);
     assert!(!revoked, "a new grant reinstates the row");
     assert_eq!(count, 1);
     assert_eq!(issuer.as_deref(), Some("iss-1"));
-    assert_eq!(w.state.encryption.decrypt(&refresh.unwrap()).unwrap(), "r1");
+    assert_eq!(
+        open_token(&w.state, id, "encrypted_refresh_token", &refresh.unwrap()),
+        "r1"
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn cleanup_respects_the_tenant(pool: PgPool) {
     let w = world(&pool).await;
     let m = &w.state.oauth_token_manager;
-    common::seed_tenant(&pool, OTHER_T).await;
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
     seed_stored_token(&w.state, T, "live", SRV, 3600, Some("r"), None).await;
     seed_stored_token(&w.state, T, "old", SRV, -40 * 86_400, None, None).await;
     seed_stored_token(&w.state, OTHER_T, "old", SRV, -40 * 86_400, None, None).await;
@@ -2656,7 +3279,9 @@ fn idempotency_keys_differ_by_every_part() {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn idempotency_state_machine(_pool: PgPool) {
-    let mut r = redis().await;
+    let mut r = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        redis().await,
+    );
     let key = format!("token_exchange:test-{}", uuid::Uuid::new_v4());
     assert!(
         OAuthTokenManager::check_idempotency(&mut r, &key)
@@ -2671,12 +3296,14 @@ async fn idempotency_state_machine(_pool: PgPool) {
             .status_code(),
         StatusCode::CONFLICT
     );
-    OAuthTokenManager::mark_exchange_completed(&mut r, &key, &json!({"access_token": "j"})).await;
+    OAuthTokenManager::mark_exchange_completed(&mut r, &key).await;
+    // A completed exchange holds no token: a later claim reads the marker
+    // the token endpoint answers as a code used again.
     assert_eq!(
         OAuthTokenManager::check_idempotency(&mut r, &key)
             .await
             .unwrap(),
-        Some(json!({"access_token": "j"}))
+        Some(json!({"redeemed": true}))
     );
     OAuthTokenManager::cleanup_idempotency(&mut r, &key).await;
     assert!(
@@ -2768,6 +3395,19 @@ pub(crate) async fn proxy_list(
     (s, b)
 }
 
+/// `tools/list` on `srv`'s route with the facade token `jwt` as the call's
+/// only credential (beside another it is refused, `mcp_token_not_alone`).
+pub(crate) async fn proxy_list_token(app: &Router, srv: &str, jwt: &str) -> (StatusCode, Value) {
+    let req = common::build_post_request(
+        &format!("/v1/proxy/mcp/{srv}"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        Some(jwt),
+        Some(T),
+    );
+    let (s, b, _) = send(app, req).await;
+    (s, b)
+}
+
 /// The distinct `Authorization` values `upstream` received (the proxied call
 /// and, when a credential was injected, the background capability discovery
 /// that follows it). Empty when nothing reached it.
@@ -2811,12 +3451,18 @@ pub(crate) async fn audited_idp_users(pool: &PgPool, srv: &str) -> Vec<Option<St
 /// that server's stored credential and names its IdP user in the audit row.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_mcp_jwt_injects_its_own_servers_credential_on_its_own_route(pool: PgPool) {
-    let (w, y, app, key) = proxy_world(&pool).await;
+    let (w, y, app, _key) = proxy_world(&pool).await;
     store_access(&w.state, "idp-user-1", SRV, "x-access").await;
     store_access(&w.state, "idp-user-1", SRV_Y, "y-access").await;
-    let jwt_y = mcp_jwt(&w.state, T, "idp-user-1", SRV_Y);
+    sqlx::query("UPDATE mcp_servers SET auth_type = 'oauth', idp_id = $1 WHERE id = $2")
+        .bind(IDP)
+        .bind(SRV_Y)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let jwt_y = mcp_jwt(&w.state, T, "idp-user-1", SRV_Y).await;
 
-    let (s, b) = proxy_list(&app, &key, SRV_Y, Some(&jwt_y)).await;
+    let (s, b) = proxy_list_token(&app, SRV_Y, &jwt_y).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
         upstream_authorizations(&y).await,
@@ -2830,43 +3476,49 @@ async fn an_mcp_jwt_injects_its_own_servers_credential_on_its_own_route(pool: Pg
 }
 
 /// An MCP JWT speaks for the server it was minted
-/// for. Sent on another server's route it is no credential there: the user's
-/// upstream token for X is not handed to Y's upstream (nor is the user's own
-/// token for Y, which this JWT does not name), and the audit row of Y carries
-/// no IdP user taken from it.
+/// for. Sent on another server's route it is no credential there (401): the
+/// user's upstream token for X is not handed to Y's upstream, nor is the
+/// user's own token for Y, which this JWT does not name. Beside another
+/// credential it is refused outright (`mcp_token_not_alone`).
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_mcp_jwt_for_another_server_injects_nothing_on_this_route(pool: PgPool) {
     let (w, y, app, key) = proxy_world(&pool).await;
     store_access(&w.state, "idp-user-1", SRV, "x-access").await;
     store_access(&w.state, "idp-user-1", SRV_Y, "y-access").await;
-    let jwt_x = mcp_jwt(&w.state, T, "idp-user-1", SRV);
+    let jwt_x = mcp_jwt(&w.state, T, "idp-user-1", SRV).await;
 
+    let (s, b) = proxy_list_token(&app, SRV_Y, &jwt_x).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b.to_string().contains("not issued for this route"), "{b}");
     let (s, b) = proxy_list(&app, &key, SRV_Y, Some(&jwt_x)).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        upstream_authorizations(&y).await,
-        vec![None],
-        "Y's upstream must receive no Authorization header"
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.to_string().contains("mcp_token_not_alone"), "{b}");
+    assert!(
+        upstream_authorizations(&y).await.is_empty(),
+        "Y's upstream is never called"
     );
-    assert_eq!(audited_idp_users(&pool, SRV_Y).await, vec![None]);
+    assert!(upstream_authorizations(&w.mcp).await.is_empty());
 }
 
 /// The same for the tenant: a JWT minted in another tenant names a subject of
-/// that tenant's IdP. The same subject string here is another person.
+/// that tenant's IdP, and names that tenant: on a request naming this tenant
+/// it is a credential of another tenant than the request's, refused before
+/// any route runs, and nothing is sent.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_mcp_jwt_of_another_tenant_injects_nothing_on_this_route(pool: PgPool) {
-    let (w, _y, app, key) = proxy_world(&pool).await;
+    let (w, _y, app, _key) = proxy_world(&pool).await;
     store_access(&w.state, "idp-user-1", SRV, "x-access").await;
-    let foreign = mcp_jwt(&w.state, OTHER_T, "idp-user-1", SRV);
+    // The other tenant, with its own token signing key.
+    seed_tenant_with_token_key(&pool, OTHER_T, 1).await;
+    let foreign = mcp_jwt(&w.state, OTHER_T, "idp-user-1", SRV).await;
 
-    let (s, b) = proxy_list(&app, &key, SRV, Some(&foreign)).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        upstream_authorizations(&w.mcp).await,
-        vec![None],
-        "the upstream must receive no Authorization header"
+    let (s, b) = proxy_list_token(&app, SRV, &foreign).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["code"], "tenant_mismatch", "{b}");
+    assert!(
+        upstream_authorizations(&w.mcp).await.is_empty(),
+        "the upstream must not be called"
     );
-    assert_eq!(audited_idp_users(&pool, SRV).await, vec![None]);
 }
 
 // ── Server and IdP pairing; the IdP in the store ─
@@ -2934,7 +3586,7 @@ async fn a_pkce_exchange_for_an_unpaired_server_and_idp_is_refused(pool: PgPool)
     let w = world(&pool).await;
     let b = second_idp(&pool).await;
     idp_b_is_never_called(&b).await;
-    let code = unique_code();
+    let code = code_at(SRV, IDP_B).await;
     let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &code_form(&code))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert!(
@@ -2952,8 +3604,12 @@ async fn a_client_secret_in_the_form_does_not_pair_a_server_with_an_idp(pool: Pg
     let w = world(&pool).await;
     let b = second_idp(&pool).await;
     idp_b_is_never_called(&b).await;
-    let code = unique_code();
-    let mut pairs = no_pkce_form(&code);
+    let code = {
+        let mut cs = registered_code_state();
+        cs.bridge.idp_server_id = IDP_B.into();
+        put_code(&cs).await
+    };
+    let mut pairs = code_form(&code);
     pairs.push(("client_secret", "its-own-secret"));
     let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &pairs)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
@@ -2987,14 +3643,14 @@ async fn a_dynamic_pkce_client_works_on_a_server_paired_either_way(pool: PgPool)
     let w = world(&pool).await;
     let b = second_idp(&pool).await;
     idp_b_answers(&b).await;
-    let dynamic = |code: &'static str| {
+    fn dynamic(code: &str) -> Vec<(&str, &str)> {
         vec![
             ("grant_type", "authorization_code"),
             ("code", code),
             ("client_id", "dcr-client-the-idp-issued"),
             ("code_verifier", "verifier-1"),
         ]
-    };
+    }
 
     // Paired by the server's `idp_id`.
     sqlx::query("UPDATE mcp_servers SET idp_id = $1 WHERE id = $2")
@@ -3003,7 +3659,15 @@ async fn a_dynamic_pkce_client_works_on_a_server_paired_either_way(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &dynamic("code-pair-1"))).await;
+    let (s, body, _) = send(
+        &w.app,
+        token_req_at(
+            SRV,
+            IDP_B,
+            &dynamic(&code_for(SRV, IDP_B, "dcr-client-the-idp-issued").await),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{body}");
 
     // Paired by an active client of IdP B on the server, and by nothing else.
@@ -3018,7 +3682,15 @@ async fn a_dynamic_pkce_client_works_on_a_server_paired_either_way(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &dynamic("code-pair-2"))).await;
+    let (s, body, _) = send(
+        &w.app,
+        token_req_at(
+            SRV,
+            IDP_B,
+            &dynamic(&code_for(SRV, IDP_B, "dcr-client-the-idp-issued").await),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{body}");
 
     // An inactive client pairs nothing.
@@ -3026,7 +3698,15 @@ async fn a_dynamic_pkce_client_works_on_a_server_paired_either_way(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &dynamic("code-pair-3"))).await;
+    let (s, body, _) = send(
+        &w.app,
+        token_req_at(
+            SRV,
+            IDP_B,
+            &dynamic(&code_for(SRV, IDP_B, "dcr-client-the-idp-issued").await),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 
     // Nor does an active client of ANOTHER IdP on the same server.
@@ -3035,7 +3715,15 @@ async fn a_dynamic_pkce_client_works_on_a_server_paired_either_way(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    let (s, body, _) = send(&w.app, token_req_at(SRV, IDP_B, &dynamic("code-pair-4"))).await;
+    let (s, body, _) = send(
+        &w.app,
+        token_req_at(
+            SRV,
+            IDP_B,
+            &dynamic(&code_for(SRV, IDP_B, "dcr-client-the-idp-issued").await),
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 }
 
@@ -3103,24 +3791,60 @@ pub(crate) async fn the_stored_row_of(state: &SharedState, idp: &str) -> StoredR
     rows.into_iter().next().unwrap()
 }
 
+/// A secret of the `oauth_tokens` row `id` (of `T`), opened for its row.
+pub(crate) fn open_token(state: &SharedState, id: i32, column: &str, stored: &str) -> String {
+    let id = id.to_string();
+    state
+        .encryption
+        .decrypt_row(
+            brutor_gateway_core::services::encryption::Row::new(
+                "oauth_tokens",
+                column,
+                &id,
+                Some(T),
+            ),
+            stored,
+        )
+        .unwrap_or_else(|e| {
+            panic!("oauth_tokens.{column} of row {id} does not open for its row: {e}")
+        })
+}
+
+/// A stored row as read: id, idp_id, issuer, the three sealed secrets,
+/// client_id, refresh_count, revoked.
+type StoredRawRow = (
+    i32,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i32,
+    bool,
+);
+
 async fn stored_rows(state: &SharedState, idp: Option<&str>) -> Vec<StoredRow> {
-    let rows: Vec<StoredRow> = sqlx::query_as(
-        "SELECT idp_id, issuer, encrypted_access_token, encrypted_refresh_token,          encrypted_client_secret, client_id, refresh_count, revoked FROM oauth_tokens          WHERE $1::text IS NULL OR idp_id = $1 ORDER BY id",
+    let rows: Vec<StoredRawRow> = sqlx::query_as(
+        "SELECT id, idp_id, issuer, encrypted_access_token, encrypted_refresh_token,          encrypted_client_secret, client_id, refresh_count, revoked FROM oauth_tokens          WHERE $1::text IS NULL OR idp_id = $1 ORDER BY id",
     )
     .bind(idp)
     .fetch_all(&state.db)
     .await
     .unwrap();
-    let dec = |v: String| state.encryption.decrypt(&v).unwrap();
     rows.into_iter()
         .map(
-            |(idp_id, issuer, access, refresh, secret, client_id, count, revoked)| {
+            |(id, idp_id, issuer, access, refresh, secret, client_id, count, revoked)| {
+                let dec = |column: &str, v: String| open_token(state, id, column, &v);
                 (
                     idp_id,
                     issuer,
-                    dec(access),
-                    refresh.map(dec),
-                    secret.map(dec),
+                    dec(
+                        "encrypted_access_token",
+                        access.expect("a live row's access token"),
+                    ),
+                    refresh.map(|v| dec("encrypted_refresh_token", v)),
+                    secret.map(|v| dec("encrypted_client_secret", v)),
                     client_id,
                     count,
                     revoked,
@@ -3206,17 +3930,9 @@ async fn an_expired_credential_is_not_refreshed_for_another_idps_subject(pool: P
             .await
             .is_none()
     );
-    // Nor through the refresh grant with a JWT that names the other IdP.
-    let jwt_b = mcp_jwt_of(&w.state, T, "u", SRV, IDP_B);
-    let (s, b, _) = send(
-        &w.app,
-        token_req_at(
-            SRV,
-            IDP_B,
-            &[("grant_type", "refresh_token"), ("refresh_token", &jwt_b)],
-        ),
-    )
-    .await;
+    // Nor through the refresh grant with a token that names the other IdP.
+    let jwt_b = mcp_refresh_of(&w.state, T, "u", SRV, IDP_B).await;
+    let (s, b, _) = send(&w.app, token_req_at(SRV, IDP_B, &refresh_form(&jwt_b))).await;
     assert_ne!(s, StatusCode::OK, "{b}");
     assert!(b.get("access_token").is_none(), "{b}");
 }
@@ -3390,22 +4106,20 @@ async fn settled_request_count(upstream: &MockServer) -> usize {
 /// upstream: neither replaced or reaches the other's.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_exchange_at_a_second_idp_stores_its_own_credential_beside_the_first(pool: PgPool) {
-    let (w, _y, app, key) = proxy_world(&pool).await;
+    let (w, _y, app, _key) = proxy_world(&pool).await;
     let b = second_idp(&pool).await;
+    // The same person at both IdPs: each token speaks for a person who stands.
+    common::seed_idp_link(&pool, T, PERSON, IDP_B, "idp-user-1").await;
     idp_b_answers(&b).await;
     idp_answers(&w.idp).await;
     let oauth = common::build_oauth_app(w.state.clone());
 
-    let (s, body, _) = send(&oauth, token_req(&code_form(&unique_code()))).await;
+    let (s, body, _) = send(&oauth, token_req(&code_form(&unique_code().await))).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     let first_jwt = body["access_token"].as_str().unwrap().to_string();
-    let claims = w
-        .state
-        .oauth_token_manager
-        .verify_mcp_jwt(&first_jwt)
-        .unwrap();
+    let claims = access_claims(&w.state, &first_jwt).await;
     assert_eq!(claims.idp_id, IDP, "the JWT names the IdP of its subject");
-    let first_subject = claims.user_id;
+    let first_subject = claims.sub;
 
     // The tenant pairs the server with the second IdP as well.
     seed_client(&w.state, &pool, "public", None, true).await;
@@ -3414,18 +4128,18 @@ async fn an_exchange_at_a_second_idp_stores_its_own_credential_beside_the_first(
         .execute(&pool)
         .await
         .unwrap();
-    let (s, body, _) = send(&oauth, token_req_at(SRV, IDP_B, &code_form(&unique_code()))).await;
+    let (s, body, _) = send(
+        &oauth,
+        token_req_at(SRV, IDP_B, &code_form(&code_at(SRV, IDP_B).await)),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(!body.to_string().contains(B_ACCESS), "{body}");
     let second_jwt = body["access_token"].as_str().unwrap().to_string();
-    let claims = w
-        .state
-        .oauth_token_manager
-        .verify_mcp_jwt(&second_jwt)
-        .unwrap();
+    let claims = access_claims(&w.state, &second_jwt).await;
     assert_eq!(claims.idp_id, IDP_B);
     assert_eq!(
-        claims.user_id, first_subject,
+        claims.sub, first_subject,
         "the test is about one subject string at two IdPs"
     );
 
@@ -3441,7 +4155,7 @@ async fn an_exchange_at_a_second_idp_stores_its_own_credential_beside_the_first(
     // that follows it), all with that JWT's own IdP's credential.
     for (jwt, access) in [(&first_jwt, UPSTREAM_ACCESS), (&second_jwt, B_ACCESS)] {
         let before = settled_request_count(&w.mcp).await;
-        let (s, body) = proxy_list(&app, &key, SRV, Some(jwt)).await;
+        let (s, body) = proxy_list_token(&app, SRV, jwt).await;
         assert_eq!(s, StatusCode::OK, "{body}");
         settled_request_count(&w.mcp).await;
         let carried: Vec<Option<String>> = w.mcp.received_requests().await.unwrap()[before..]
@@ -3466,35 +4180,41 @@ async fn an_exchange_at_a_second_idp_stores_its_own_credential_beside_the_first(
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(the_stored_row_of(&w.state, IDP).await.7);
     assert!(!the_stored_row_of(&w.state, IDP_B).await.7);
-    let (s, body) = proxy_list(&app, &key, SRV, Some(&first_jwt)).await;
+    let (s, body) = proxy_list_token(&app, SRV, &first_jwt).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
-    let (s, body) = proxy_list(&app, &key, SRV, Some(&second_jwt)).await;
+    let (s, body) = proxy_list_token(&app, SRV, &second_jwt).await;
     assert_eq!(s, StatusCode::OK, "{body}");
 }
 
 /// On the proxy, a JWT that names another IdP than the stored credential's
-/// finds no credential: the caller is told to re-authorise and the upstream
-/// is not called with the first IdP's token.
+/// stands for no stored credential: refused (401), and the upstream is not
+/// called with the first IdP's token.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_jwt_naming_another_idp_finds_no_credential_on_the_proxy(pool: PgPool) {
-    let (w, _y, app, key) = proxy_world(&pool).await;
+    let (w, _y, app, _key) = proxy_world(&pool).await;
     let _b = second_idp(&pool).await;
+    // The person stands at the second IdP too; only the credential is missing.
+    common::seed_idp_link(&pool, T, PERSON, IDP_B, "idp-user-1").await;
     store_access(&w.state, "idp-user-1", SRV, "x-access").await;
-    let jwt_b = mcp_jwt_of(&w.state, T, "idp-user-1", SRV, IDP_B);
-    let (s, body) = proxy_list(&app, &key, SRV, Some(&jwt_b)).await;
+    let jwt_b = mcp_jwt_of(&w.state, T, "idp-user-1", SRV, IDP_B).await;
+    let (s, body) = proxy_list_token(&app, SRV, &jwt_b).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["error"], "oauth_reauth_required", "{body}");
+    assert!(
+        body.to_string().contains("credential was revoked"),
+        "{body}"
+    );
     assert!(upstream_authorizations(&w.mcp).await.is_empty());
 }
 
 /// No backwards compatibility: a JWT minted before the `idp_id` claim existed
 /// names no IdP, so it stands for no credential. It is refused everywhere a
-/// JWT is verified, live or expired.
+/// JWT is verified, live or expired, and the proxy call it came with is the
+/// consent refusal, never sent upstream.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn an_mcp_jwt_without_an_idp_is_refused(pool: PgPool) {
     let (w, _y, app, key) = proxy_world(&pool).await;
     store_access(&w.state, "idp-user-1", SRV, "x-access").await;
-    let now = common::db_now().timestamp();
+    let now = common::db_now().unix_seconds();
     let old = encode(
         &Header::default(),
         &json!({
@@ -3502,24 +4222,27 @@ async fn an_mcp_jwt_without_an_idp_is_refused(pool: PgPool) {
             "iss": "brutor-agent-control", "jti": "j", "tenant_id": T,
             "user_id": "idp-user-1", "mcp_server_id": SRV, "type": "mcp_auth",
         }),
-        &EncodingKey::from_secret(common::TEST_JWT_SECRET.as_bytes()),
+        &EncodingKey::from_secret(common::TEST_KEYRING_MASTER.as_bytes()),
     )
     .unwrap();
-    let m = &w.state.oauth_token_manager;
-    assert!(m.verify_mcp_jwt(&old).is_err());
-    assert!(m.verify_mcp_jwt_allow_expired(&old).is_err());
+    let keys = w.state.oauth_token_manager.mcp_token_keys();
+    let now = crate::common::db_now().unix_seconds();
+    for usage in [mat::Use::Access, mat::Use::Refresh] {
+        assert!(
+            mat::verify(keys, &w.state.config.public_url, T, &old, usage, now)
+                .await
+                .is_err()
+        );
+    }
 
     let (s, body) = proxy_list(&app, &key, SRV, Some(&old)).await;
-    assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(upstream_authorizations(&w.mcp).await, vec![None]);
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "oauth_consent_required", "{body}");
+    assert!(upstream_authorizations(&w.mcp).await.is_empty());
 
     let oauth = common::build_oauth_app(w.state.clone());
-    let (s, _, _) = send(
-        &oauth,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &old)]),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = send(&oauth, token_req(&refresh_form(&old))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "invalid_grant");
     let (s, _, _) = send(&oauth, revoke_req(SRV, Some(&old), "")).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert!(!the_stored_row(&w.state).await.7, "nothing was revoked");
@@ -3531,15 +4254,23 @@ async fn an_mcp_jwt_without_an_idp_is_refused(pool: PgPool) {
 async fn a_jwt_of_another_idp_cannot_refresh_revoke_or_list_here(pool: PgPool) {
     let w = world(&pool).await;
     let _b = second_idp(&pool).await;
+    // The subject is a person at the first IdP (a token lists only while its
+    // person stands); at the second it is nobody.
+    common::seed_end_user(&pool, 9817, T).await;
+    common::seed_idp_link(&pool, T, 9817, IDP, "u").await;
     store_for_idp(&w.state, "u", IDP, "a-access", Some("r-a"), 3600)
         .await
         .unwrap();
-    let jwt_b = mcp_jwt_of(&w.state, T, "u", SRV, IDP_B);
+    let jwt_b = mcp_jwt_of(&w.state, T, "u", SRV, IDP_B).await;
+    let refresh_b = mcp_refresh_of(&w.state, T, "u", SRV, IDP_B).await;
 
     // On the first IdP's routes.
     let (s, b, _) = send(
         &w.app,
-        token_req(&[("grant_type", "refresh_token"), ("refresh_token", &jwt_b)]),
+        token_req(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_b),
+        ]),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
@@ -3548,10 +4279,10 @@ async fn a_jwt_of_another_idp_cannot_refresh_revoke_or_list_here(pool: PgPool) {
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert!(!the_stored_row(&w.state).await.7, "nothing was revoked");
 
+    // Another facade's token is no credential at this facade's token list.
     let (s, b, _) = send(&w.app, list_req(Some(&jwt_b))).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["tokens"], json!([]), "another IdP's subject: {b}");
-    let jwt_a = mcp_jwt(&w.state, T, "u", SRV);
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "another IdP's token: {b}");
+    let jwt_a = mcp_jwt(&w.state, T, "u", SRV).await;
     let (_, b, _) = send(&w.app, list_req(Some(&jwt_a))).await;
     assert_eq!(b["tokens"].as_array().unwrap().len(), 1, "{b}");
 }
@@ -3756,4 +4487,379 @@ async fn a_granted_refresh_does_not_write_a_row_another_idp_holds_by_then(pool: 
         })),
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// A grant's audit row names its grant
+// ---------------------------------------------------------------------------
+
+/// The `oauth` rows of tenant [`T`] (proxy type, subtype, flow, success),
+/// oldest first, once the background writer has written `n` of them.
+async fn grant_rows(
+    pool: &PgPool,
+    n: usize,
+) -> Vec<(String, Option<String>, Option<String>, bool)> {
+    for _ in 0..100 {
+        let rows: Vec<(String, Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT proxy_type, proxy_subtype, oauth_flow_type, success FROM proxy_logs \
+              WHERE tenant_id = $1 AND proxy_type = 'oauth' ORDER BY timestamp, created_at",
+        )
+        .bind(T)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        if rows.len() >= n {
+            return rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("fewer than {n} oauth rows for {T}");
+}
+
+/// A grant of the MCP OAuth proxy mints a credential: its row is typed by
+/// the grant (`proxy_subtype` = `oauth_flow_type`), which is how the
+/// control plane's identity views tell it from a call, never by its path.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_issued_grant_row_names_its_grant(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    idp_answers(&w.idp).await;
+    let code = unique_code().await;
+    let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b, _) = send(
+        &w.app,
+        token_req(&refresh_form(b["refresh_token"].as_str().unwrap())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let rows = grant_rows(&pool, 2).await;
+    let ac = proxy_subtype::AUTHORIZATION_CODE.to_string();
+    let rt = proxy_subtype::REFRESH_TOKEN.to_string();
+    assert_eq!(
+        rows,
+        vec![
+            ("oauth".into(), Some(ac.clone()), Some(ac), true),
+            ("oauth".into(), Some(rt.clone()), Some(rt), true),
+        ]
+    );
+}
+
+/// A grant the IdP refuses writes its row with the same subtype.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_refused_code_grant_row_names_its_grant(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
+        .mount(&w.idp)
+        .await;
+    let code = unique_code().await;
+    let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    let ac = proxy_subtype::AUTHORIZATION_CODE.to_string();
+    assert_eq!(
+        grant_rows(&pool, 1).await,
+        vec![("oauth".into(), Some(ac.clone()), Some(ac), false)]
+    );
+}
+
+/// A refresh the IdP cannot serve writes its row with the same subtype.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_refused_refresh_grant_row_names_its_grant(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    seed_stored_token(&w.state, T, "idp-user-1", SRV, -60, Some("old"), None).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("maintenance"))
+        .mount(&w.idp)
+        .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let (s, b, _) = send(&w.app, token_req(&refresh_form(&jwt))).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{b}");
+    let rt = proxy_subtype::REFRESH_TOKEN.to_string();
+    assert_eq!(
+        grant_rows(&pool, 1).await,
+        vec![("oauth".into(), Some(rt.clone()), Some(rt), false)]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An interrupted grant is still a credential exchange
+// ---------------------------------------------------------------------------
+
+/// The rows of `tenant` recorded as interrupted:
+/// `(proxy type, subtype, flow, success, custom_metadata.interrupted)`,
+/// once `n` are there (or after five seconds, whatever is there).
+pub(crate) async fn interrupted_rows(
+    pool: &PgPool,
+    tenant: &str,
+    n: usize,
+) -> Vec<(String, Option<String>, Option<String>, bool, Option<bool>)> {
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = sqlx::query_as(
+            "SELECT proxy_type, proxy_subtype, oauth_flow_type, success, \
+                    (custom_metadata->>'interrupted')::boolean \
+               FROM proxy_logs WHERE tenant_id = $1 AND error_type = 'interrupted' \
+              ORDER BY timestamp, id",
+        )
+        .bind(tenant)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        if rows.len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    rows
+}
+
+/// Every row of `tenant`.
+async fn all_rows(pool: &PgPool, tenant: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM proxy_logs WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Send `req` and drop it after `after`, as a client that disconnects (or a
+/// timeout) drops the handler's future. It must not have finished by then.
+pub(crate) async fn drop_after(app: &Router, req: Request<Body>, after: std::time::Duration) {
+    let finished = tokio::time::timeout(after, app.clone().oneshot(req)).await;
+    assert!(
+        finished.is_err(),
+        "the request finished before it was dropped"
+    );
+}
+
+/// A token request whose body never arrives: the handler waits for its form.
+fn hanging_token_req() -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/v1/proxy/oauth/{SRV}/{IDP}/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from_stream(futures::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >()))
+        .unwrap()
+}
+
+/// Was: a token request dropped mid-exchange (the client disconnected) wrote
+/// no row with its grant, so the identity views counted whatever was written
+/// for it as a call. Now the exchange is typed when its grant is read, and
+/// dropped while the IdP holds the code it writes its row as interrupted,
+/// with the grant as its subtype.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_code_grant_dropped_mid_exchange_is_recorded_with_its_grant(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&w.idp)
+        .await;
+    let code = unique_code().await;
+    drop_after(
+        &w.app,
+        token_req(&code_form(&code)),
+        std::time::Duration::from_millis(1500),
+    )
+    .await;
+    assert!(
+        !w.idp.received_requests().await.unwrap().is_empty(),
+        "dropped while the IdP held the code"
+    );
+    let ac = proxy_subtype::AUTHORIZATION_CODE.to_string();
+    assert_eq!(
+        interrupted_rows(&pool, T, 1).await,
+        vec![(
+            "oauth".into(),
+            Some(ac.clone()),
+            Some(ac),
+            false,
+            Some(true)
+        )]
+    );
+}
+
+/// A refresh dropped while the IdP refreshes: interrupted, typed by its grant.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_refresh_dropped_mid_exchange_is_recorded_with_its_grant(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    seed_stored_token(&w.state, T, "idp-user-1", SRV, -60, Some("old"), None).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&w.idp)
+        .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    drop_after(
+        &w.app,
+        token_req(&refresh_form(&jwt)),
+        std::time::Duration::from_millis(1500),
+    )
+    .await;
+    assert!(!w.idp.received_requests().await.unwrap().is_empty());
+    let rt = proxy_subtype::REFRESH_TOKEN.to_string();
+    assert_eq!(
+        interrupted_rows(&pool, T, 1).await,
+        vec![(
+            "oauth".into(),
+            Some(rt.clone()),
+            Some(rt),
+            false,
+            Some(true)
+        )]
+    );
+}
+
+/// Dropped before its grant was read (the body never came): every request
+/// to the token endpoint asks for a credential, so the row is a credential
+/// exchange, `token_request`, with no flow.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_token_request_dropped_before_its_grant_is_read_is_still_an_exchange(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    let w = world(&pool).await;
+    drop_after(
+        &w.app,
+        hanging_token_req(),
+        std::time::Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(
+        interrupted_rows(&pool, T, 1).await,
+        vec![(
+            "oauth".into(),
+            Some(proxy_subtype::TOKEN_REQUEST.to_string()),
+            None,
+            false,
+            Some(true)
+        )]
+    );
+    assert!(proxy_subtype::CREDENTIAL_EXCHANGES.contains(&proxy_subtype::TOKEN_REQUEST));
+}
+
+/// A request that completes writes no interrupted row, whether or not the
+/// exchange wrote one of its own: an unsupported grant is refused with no
+/// row at all, a completed grant with its own.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_completed_token_request_writes_no_interrupted_row(pool: PgPool) {
+    let w = world(&pool).await;
+    idp_answers(&w.idp).await;
+    let (s, b, _) = send(&w.app, token_req(&[("grant_type", "password")])).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b, _) = send(&w.app, token_req(&[("grant_type", "client_credentials")])).await;
+    assert!(s.is_client_error(), "{b}");
+    let code = unique_code().await;
+    let (s, b, _) = send(&w.app, token_req(&code_form(&code))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    grant_rows(&pool, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(all_rows(&pool, T).await, 1, "the issued grant's row only");
+    assert!(interrupted_rows(&pool, T, 0).await.is_empty());
+}
+
+/// A caller that drops token requests at any rate grows the audit chain by
+/// a bounded number of rows: past the bound they are counted, not written.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn interrupted_token_requests_are_bounded_per_caller(pool: PgPool) {
+    use brutor_gateway_core::services::proxy_logger::INTERRUPTED_EXCHANGE_ROWS_PER_CALLER as BOUND;
+    let w = world(&pool).await;
+    for _ in 0..BOUND + 5 {
+        drop_after(
+            &w.app,
+            hanging_token_req(),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+    }
+    let rows = interrupted_rows(&pool, T, BOUND).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(rows.len(), BOUND);
+    assert_eq!(interrupted_rows(&pool, T, BOUND).await.len(), BOUND);
+}
+
+/// Where the grant is only known from the body, the call is classified by it
+/// as soon as it is parsed, its intent included: a gateway that stops now
+/// leaves an intent the next process records as an interrupted
+/// `refresh_token` exchange (until then it was a `token_request`). Dropped
+/// instead, the guard writes the same row.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_grant_read_from_the_body_classifies_the_calls_intent(pool: PgPool) {
+    use brutor_gateway_core::constants::proxy_subtype;
+    use brutor_gateway_core::services::audit_admission::AuditAdmissionLayer;
+    use brutor_gateway_core::services::background_writer::BackgroundWriter;
+    let _serial = crate::audit_durable::SERIAL.lock().await;
+    let root = crate::audit_durable::spill_root();
+    let mut state = AppState::new(
+        AppConfig::for_test("postgresql://placeholder/replaced".to_string()),
+        pool.clone(),
+        Some(redis().await),
+        reqwest::Client::new(),
+        TelemetryState {
+            prometheus_handle: None,
+        },
+    );
+    common::session_keys::install(state.credential_verifiers.session_keys());
+    state.background_writer = BackgroundWriter::new().with_wal(Some(
+        crate::audit_durable::open_spill(&root, 64 * 1024 * 1024),
+    ));
+    let state = common::compose(state, crate::composition::extensions()).state;
+    let w = world_on(&pool, state.clone()).await;
+    let app = w.app.clone().layer(AuditAdmissionLayer::new(state.clone()));
+    seed_stored_token(&w.state, T, "idp-user-1", SRV, -60, Some("old"), None).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&w.idp)
+        .await;
+    let jwt = mcp_refresh(&w.state, T, "idp-user-1", SRV).await;
+    let call = tokio::spawn(app.oneshot(token_req(&refresh_form(&jwt))));
+    crate::audit_durable::until("the IdP holds the refresh", 30, async || {
+        !w.idp.received_requests().await.unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        state.background_writer.custody().intent_log().is_some(),
+        "a spill brings an intent log"
+    );
+    let token_path = format!("/v1/proxy/oauth/{SRV}/{IDP}/token");
+    let subtype_on_disk = || {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|d| brutor_gateway_core::services::audit_wal::open_intents(&d.path()).ok())
+            .flat_map(|(intents, _)| intents)
+            .find(|i| i.path == token_path)
+            .and_then(|i| i.proxy_subtype)
+    };
+    crate::audit_durable::until("the intent names the grant", 30, async || {
+        subtype_on_disk().as_deref() == Some(proxy_subtype::REFRESH_TOKEN)
+    })
+    .await;
+    // Dropped (the client disconnected): the guard's row, with the grant.
+    call.abort();
+    let _ = call.await;
+    let rt = proxy_subtype::REFRESH_TOKEN.to_string();
+    assert_eq!(
+        interrupted_rows(&pool, T, 1).await,
+        vec![(
+            "oauth".into(),
+            Some(rt.clone()),
+            Some(rt),
+            false,
+            Some(true)
+        )]
+    );
+    state
+        .background_writer
+        .drain(std::time::Duration::from_secs(10))
+        .await;
+    let _ = std::fs::remove_dir_all(root);
 }

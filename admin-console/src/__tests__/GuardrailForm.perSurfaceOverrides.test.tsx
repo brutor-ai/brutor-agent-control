@@ -26,6 +26,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import GuardrailForm from '../components/guardrails/GuardrailForm';
+import { COMMUNITY_CHECK_SURFACES } from '../test/guardrails/checkSurfaces';
 
 const mockCreate = vi.fn().mockResolvedValue({ config: { id: 'gr-new' } });
 const mockUpdate = vi.fn().mockResolvedValue({ config: { id: 'gr-existing' } });
@@ -53,6 +54,7 @@ function buildExistingConfig(overrides: Partial<Record<string, unknown>> = {}) {
     return {
         id: 'gr-existing',
         tenant_id: 't1',
+        revision: 3,
         name: 'PII per-surface fixture',
         description: '',
         is_default: false,
@@ -107,6 +109,7 @@ function renderForm(config: unknown = null) {
         <GuardrailForm
             config={config as never}
             providers={[]}
+            checkSurfaces={COMMUNITY_CHECK_SURFACES}
             onClose={vi.fn()}
             onSave={vi.fn().mockResolvedValue(undefined)}
         />,
@@ -165,6 +168,8 @@ describe('GuardrailForm — per-surface override editor', () => {
         expect(payload.builtin.pii_per_surface).toEqual({
             chat_output: { action: 'block', provider: 'presidio' },
         });
+        // The save states the revision the form was opened at.
+        expect(payload.revision).toBe(3);
     });
 
     it('sends null on submit when no overrides are configured', async () => {

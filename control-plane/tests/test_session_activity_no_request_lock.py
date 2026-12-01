@@ -28,7 +28,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import jwt
@@ -54,13 +53,14 @@ from app.services.session_activity import (
 )
 from tests.admin_endpoint_harness import throwaway_pg_database
 from tests.test_unified_auth_service import _mk_tenant, _mk_tenant_admin_role
+from app.database.models.issuer_signing_key import IssuerSigningKey
 from tests.source_trees import python_sources, source_label
 
-JWT_SECRET = "test-jwt-secret-not-for-production"
 TABLES = [
     Tenant.__table__, TenantRole.__table__, TenantRolePermission.__table__,
     SystemAdmin.__table__, TenantAdmin.__table__,
     SystemAdminSession.__table__, TenantAdminSession.__table__,
+    IssuerSigningKey.__table__,
 ]
 STALE = timedelta(seconds=ACTIVITY_TOUCH_INTERVAL_SECONDS * 2)
 
@@ -87,7 +87,7 @@ def _aware(dt):
 
 @pytest.fixture()
 def svc():
-    return UnifiedAuthService(jwt_secret=JWT_SECRET, jwt_expiry_hours=8)
+    return UnifiedAuthService()
 
 
 @pytest.fixture()
@@ -96,12 +96,22 @@ def factory(tmp_path):
     # write the request's session did not commit is visible as such.
     engine = create_engine(f"sqlite:///{tmp_path / 'auth.db'}", future=True)
     Base.metadata.create_all(bind=engine, tables=TABLES)
-    yield sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    # The `admin-session` issuer's key, as the start makes it.
+    from app.services.issuer_keys import ensure_active_keys
+
+    s = factory()
+    try:
+        ensure_active_keys(s)
+    finally:
+        s.close()
+    yield factory
     engine.dispose()
 
 
 def _jti(token):
-    return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])["jti"]
+    # The session's own id, from a token this test's sign-in just issued.
+    return jwt.decode(token, options={"verify_signature": False})["jti"]
 
 
 def _set_last_activity(Factory, model, sid, when):

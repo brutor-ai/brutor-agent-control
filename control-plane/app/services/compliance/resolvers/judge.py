@@ -13,7 +13,9 @@ states the human agreement of the CURRENT evaluator fingerprint over the
 last 30 days of graded blind reviews beside it — never folded into n / m.
 
 Unsealed check results are not evidence: when a check produced results but
-no assessment record, the statement is `not_evaluable` and says so.
+no assessment record, the statement is `not_evaluable` and says so. Under
+the `fail_closed` seal policy the agreement beside it counts only grades
+whose adjudication is sealed.
 """
 
 from __future__ import annotations
@@ -59,13 +61,18 @@ def bound_checks(ctx: ResolverContext, template: str) -> List[str]:
 
 
 def agreement_for(ctx: ResolverContext, check_id: str, fingerprint: str) -> Dict[str, Any]:
+    from app.services.compliance import judged_seal
+
     since = ctx.window_end - timedelta(days=agreement.AGREEMENT_WINDOW_DAYS)
+    # Under the fail_closed seal policy a grade counts once its
+    # adjudication is sealed.
+    sealed_only = " AND adjudication_record_id IS NOT NULL" if judged_seal.fail_closed() else ""
     rows = ctx.db.execute(
         text(
             "SELECT judged_result, human_result, judged_score, human_score, blind "
             "FROM assurance_check_reviews WHERE tenant_id = :t AND check_id = :c "
             "AND evaluator_fingerprint = :fp AND status = 'graded' "
-            "AND reviewed_at >= :since AND reviewed_at < :we"
+            "AND reviewed_at >= :since AND reviewed_at < :we" + sealed_only
         ),
         {"t": ctx.tenant_id, "c": check_id, "fp": fingerprint, "since": since, "we": ctx.window_end},
     ).fetchall()

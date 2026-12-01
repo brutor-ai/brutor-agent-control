@@ -243,7 +243,7 @@
   [
    "fetchAssuranceHistory",
    "fetchAssuranceHistory",
-   1
+   2
   ],
   [
    "fetchResponsePolicies",
@@ -273,7 +273,7 @@
   [
    "fetchResponseHistory",
    "fetchResponseHistory",
-   1
+   2
   ],
   [
    "restoreAutonomy",
@@ -333,6 +333,56 @@
   [
    "requestReplayRun",
    "requestReplayRun",
+   2
+  ],
+  [
+   "listReplayCases",
+   "listReplayCases",
+   2
+  ],
+  [
+   "updateReplayCase",
+   "updateReplayCase",
+   4
+  ],
+  [
+   "acceptRemovedReplayCases",
+   "acceptRemovedReplayCases",
+   2
+  ],
+  [
+   "getChangeOptions",
+   "getChangeOptions",
+   1
+  ],
+  [
+   "createChangePreview",
+   "createChangePreview",
+   3
+  ],
+  [
+   "listChangePreviews",
+   "listChangePreviews",
+   1
+  ],
+  [
+   "getChangePreview",
+   "getChangePreview",
+   2
+  ],
+  [
+   "replayChangePreview",
+   "replayChangePreview",
+   3
+  ],
+  [
+   "applyChangePreview",
+   "applyChangePreview",
+   2
+  ],
+  [
+   "discardChangePreview",
+   "discardChangePreview",
    2
   ],
   [
@@ -908,7 +958,7 @@
   [
    "setArgumentPolicyGroups",
    "setArgumentPolicyGroups",
-   2
+   3
   ],
   [
    "exportArgumentPoliciesYaml",
@@ -1189,10 +1239,13 @@
   [
    "createServer",
    "createServer",
-   1,
+   2,
    "CREATE_SERVER_ERROR",
    "server",
-   false
+   false,
+   {
+    "1": true
+   }
   ],
   [
    "updateServer",
@@ -1205,7 +1258,7 @@
   [
    "refreshServerCapabilities",
    "refreshServerCapabilities",
-   1,
+   2,
    "REFRESH_CAPABILITIES_ERROR",
    "server",
    false
@@ -1381,7 +1434,7 @@
   [
    "updateAuditExportDestination",
    "updateAuditExportDestination",
-   2,
+   3,
    "UPDATE_AUDIT_EXPORT_DESTINATION_ERROR",
    null,
    false
@@ -1485,7 +1538,7 @@
   [
    "listKbConnectorRuns",
    "listKbConnectorRuns",
-   2,
+   1,
    "LIST_KB_CONNECTOR_RUNS_ERROR",
    null,
    false

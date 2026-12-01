@@ -8,15 +8,15 @@ the Rust implementation of the same rule agree — the secrets detector, the
 residency check, the compliance tag catalogue. Those tests read Rust source
 directly, so they need to know where the core is.
 
-**Only `BRUTOR_CORE_REPO` says where it is.** There is no default: the core
-is not assumed to sit beside this repository (in the public layout it does
-not, and its directory has another name), and no other file of this
-repository spells its path (`tests/test_core_repo.py` holds that).
+**The core is `core-gateway/` beside this directory** (`tests/siblings.py`),
+in the public repository and the Enterprise one alike. `BRUTOR_CORE_REPO`
+overrides it, and no other file of this repository spells its path
+(`tests/test_core_repo.py` holds that).
 
-* Not set (or empty): a test that reads the core is **skipped**, and the
-  reason names the variable. A Community checkout on its own runs everything
-  else. A read at import time is an error, not a skipped module: read the
-  core inside a test or a fixture.
+* Not there: a test that reads the core is skipped, and the reason names the
+  place; where the run says every sibling is required
+  (`BRUTOR_TEST_SIBLINGS=required`), it fails. A read at import time is an
+  error, not a skipped module: read the core inside a test or a fixture.
 * Set to something that is not a directory: the test **fails**. A parity
   guard pointed at nothing must not pass by skipping.
 
@@ -26,9 +26,9 @@ the core is a git checkout, the paths the tests read are exported from
 into that export. The working tree of a repository somebody is editing is
 half of a change: a guard that reads it goes red and green with their
 keystrokes, and compares this repository with a core that does not exist
-yet. The commit is the core's own repository's, or, in the public
-repository, the commit of the checkout this repository is a directory of
-(`core-gateway/` beside `control-plane/`, `.git` at their root). Where the
+yet. The commit is the one of the checkout both directories are in
+(`core-gateway/` beside `control-plane/`, `.git` at their root), or the
+core's own where the variable names a checkout of its own. Where the
 core is not a git checkout (an unpacked source archive, also one unpacked
 into some other repository) the tree is what there is and it is read as it
 is. `core_revision()` says which
@@ -47,15 +47,20 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from tests import siblings
+
 # The parts of the core the tests read. Exported from HEAD where they exist.
-EXPORTED_PATHS = ("src", "enterprise/src", "tests/fixtures", "tests/migrations", "enterprise/tests/fixtures", "vectors")
+EXPORTED_PATHS = (
+    "src", "enterprise/src", "tests/fixtures", "tests/migrations", "enterprise/tests/fixtures", "vectors",
+    "crates/brutor-keyring/vectors", "crates/brutor-keyring/src",
+)
 
 # checkout -> (the directory to read, a description of what it is)
 _resolved: Dict[Path, Tuple[Path, str]] = {}
 
-# This repository's directory: the core is read at a commit of the checkout
-# that holds both when it is a directory of the same repository (the public
-# layout). A test points it at a temporary layout.
+# This directory: the core is read at a commit of the checkout that holds
+# both when it is a directory of the same repository. A test points it at a
+# temporary layout.
 THIS_CHECKOUT = Path(__file__).resolve().parents[1]
 
 
@@ -63,26 +68,26 @@ CORE_REPO_ENV = "BRUTOR_CORE_REPO"
 
 
 def core_checkout_or_none() -> Optional[Path]:
-    """The directory `BRUTOR_CORE_REPO` names, or None when it is not set. A
-    value that is not a directory fails the calling test."""
+    """Where the core is: the directory `BRUTOR_CORE_REPO` names, else
+    `core-gateway/` beside this directory; None when the default is not
+    there. A value of the variable that is not a directory fails the
+    calling test."""
     value = os.environ.get(CORE_REPO_ENV, "").strip()
     if not value:
-        return None
+        return siblings.sibling("core-gateway", THIS_CHECKOUT)
     path = Path(value)
     assert path.is_dir(), f"{CORE_REPO_ENV}={value} is not a directory: the core is not there"
     return path
 
 
 def core_checkout_path() -> Path:
-    """Where the core repository is: the directory `BRUTOR_CORE_REPO` names.
-    Skips the calling test when the variable is not set."""
+    """Where the core is (`core_checkout_or_none`). Not there: the calling
+    test is skipped, or fails where every sibling is required."""
     path = core_checkout_or_none()
     if path is None:
-        import pytest
-
-        pytest.skip(
-            f"{CORE_REPO_ENV} is not set: the core's source is not available, so this comparison "
-            "with it is not made (set it to the core's checkout to make it)"
+        siblings.absent(
+            f"the core is not at {siblings.place('core-gateway', THIS_CHECKOUT)}: its source is not available, "
+            f"so this comparison with it is not made (set {CORE_REPO_ENV} to where it is)"
         )
     return path
 
@@ -113,7 +118,7 @@ def _toplevel(directory: Path) -> Optional[Path]:
 def _head_of(checkout: Path) -> Optional[Tuple[str, str, Path]]:
     """(the commit, the core's path inside it, the repository's top) when
     `checkout` is the top of a git work tree, or a directory of the work
-    tree this repository is in (the public layout); `None` otherwise (not
+    tree this directory is in; `None` otherwise (not
     a repository, no commit yet, no git, or a plain directory inside some
     other repository)."""
     if not checkout.is_dir():

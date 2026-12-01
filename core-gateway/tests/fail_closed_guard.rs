@@ -557,3 +557,312 @@ fn the_configured_duration_rule_catches_the_shapes_that_shipped() {
                  let d = Duration::try_from_secs_f64(secs);";
     assert!(panicking_durations(fixed).is_empty());
 }
+
+/// How far after a parse of a grant's stored constraints its refusal must
+/// appear.
+const CONSTRAINT_WINDOW: usize = 6;
+
+/// `line` of each parse of an agent grant's stored `constraints` whose next
+/// [`CONSTRAINT_WINDOW`] lines do not make the grant unreadable (a grant
+/// that denies) on a parse failure, or that default the parse. A constraint
+/// the gateway cannot read is no constraint at all otherwise: a depth of
+/// `"2"` or a `rate.max` of 0 left the grant unbounded.
+fn defaulted_constraint_parses(code: &str) -> Vec<usize> {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if !(l.contains("GrantConstraints::parse(") || l.contains("GrantConstraints::from_json(")) {
+            continue;
+        }
+        if l.trim_start().starts_with("pub fn") || l.trim_start().starts_with("fn") {
+            continue;
+        }
+        let end = (i + CONSTRAINT_WINDOW).min(lines.len());
+        let window = lines[i..end].join("\n");
+        let defaults = [
+            ".unwrap_or_default()",
+            ".unwrap_or(",
+            ".unwrap_or_else(",
+            ".ok()",
+            "Err(_) =>",
+        ]
+        .iter()
+        .any(|d| window.contains(d));
+        if defaults || !window.contains("Grant::unreadable(") {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
+/// Every parse of a grant's stored constraints refuses the grant when it
+/// fails, in both editions' sources.
+#[test]
+fn every_grant_constraint_parse_fails_closed() {
+    let mut files = Vec::new();
+    rust_files(Path::new("src"), &mut files);
+    if let Some(enterprise) = roots::tree("enterprise") {
+        rust_files(&enterprise.join("src"), &mut files);
+    }
+    let mut offenders = Vec::new();
+    let mut parses = 0;
+    for f in &files {
+        let rel = f.to_string_lossy().replace('\\', "/");
+        let code = production_code(&fs::read_to_string(f).unwrap());
+        parses += code.matches("GrantConstraints::parse(").count();
+        for line in defaulted_constraint_parses(&code) {
+            offenders.push(format!("{rel}:{line}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a grant constraint parse that does not refuse the grant (`Grant::unreadable`): \
+         {offenders:?}"
+    );
+    assert!(
+        parses >= 1,
+        "the grant constraint parse is gone: this rule reads nothing"
+    );
+}
+
+#[test]
+fn the_constraint_rule_catches_the_shapes_that_shipped() {
+    // The tolerant parse: a malformed field was "no constraint".
+    let tolerant = "                constraints: GrantConstraints::from_json(cons.as_ref()),";
+    assert_eq!(defaulted_constraint_parses(tolerant), vec![1]);
+    // A strict parse, defaulted.
+    let defaulted = "let c = GrantConstraints::parse(&at, cons.as_ref()).unwrap_or_default();\n\
+                     Grant::unreadable(id, at, tgt, problems)";
+    assert_eq!(defaulted_constraint_parses(defaulted), vec![1]);
+    let ignored = "let c = match GrantConstraints::parse(&at, cons.as_ref()) {\n\
+                   Ok(c) => c,\n\
+                   Err(_) => GrantConstraints::default(),\n\
+                   };";
+    assert_eq!(defaulted_constraint_parses(ignored), vec![1]);
+    let fixed = "let constraints = match GrantConstraints::parse(&action_type, stored) {\n\
+                 Ok(c) => c,\n\
+                 Err(problems) => return Grant::unreadable(row, &problems),\n\
+                 };";
+    assert!(defaulted_constraint_parses(fixed).is_empty());
+}
+
+const CONSUMES: &str = "src/services/run_policy/consumes.rs";
+
+/// What makes a `consumes` policy whose dependency no longer resolves into
+/// "no rule" instead of a rule that refuses every step it applies to: the
+/// dependency's card looked up and the policy dropped when it is missing
+/// (`cards.get(..)?`, an `ok_or` or `else { return None }` on it), the
+/// judgement passing or skipping without a card, or the compiled form
+/// without its refuse-all shape.
+fn unresolved_dependency_dropped(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let squeezed: Vec<String> = code
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for (i, line) in squeezed.iter().enumerate() {
+        if !line.contains("cards.get(") {
+            continue;
+        }
+        // The statement the lookup is in, to its end.
+        let stmt: String = squeezed[i..]
+            .iter()
+            .take_while(|l| !l.ends_with(';') && !l.ends_with(','))
+            .chain(
+                squeezed[i..]
+                    .iter()
+                    .find(|l| l.ends_with(';') || l.ends_with(',')),
+            )
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if stmt.contains(")?") || stmt.contains(".ok_or") || stmt.contains("return None") {
+            found.push(format!(
+                "line {}: an unresolved dependency drops the policy",
+                i + 1
+            ));
+        }
+    }
+    let judge_at = squeezed.iter().position(|l| l.starts_with("pub fn judge("));
+    match judge_at {
+        None => found.push("no judge".into()),
+        Some(at) => {
+            let body = squeezed[at..].join("\n");
+            let guard = body.find("let Some(action) = c.action() else {");
+            let refuse = body.find("refusal: Some((reasons::NO_OUTCOME, UNRESOLVED_CLAUSE");
+            let ok = matches!((guard, refuse), (Some(g), Some(r)) if r > g && r - g < 200);
+            if !ok {
+                found.push("judge: a policy without its delegate's card does not refuse".into());
+            }
+        }
+    }
+    if !code.contains("\"refuse_all\"") || !code.contains("UNRESOLVED_CLAUSE") {
+        found.push("compile_form: no refuse-all form".into());
+    }
+    found
+}
+
+/// A `consumes` policy whose dependency does not resolve refuses every step
+/// it applies to (`no_outcome`): it is never compiled to no rule.
+#[test]
+fn an_unresolved_consumes_dependency_refuses() {
+    let src = fs::read_to_string(CONSUMES).expect("the consumes module");
+    let found = unresolved_dependency_dropped(&production_code(&src));
+    assert!(
+        found.is_empty(),
+        "a consumes dependency that does not resolve compiled to no rule: {found:?}"
+    );
+}
+
+#[test]
+fn the_unresolved_dependency_rule_catches_the_shapes() {
+    let good = "pub fn compile_form() { kind = \"refuse_all\"; UNRESOLVED_CLAUSE }\n\
+                card: def[\"outcome\"][\"dependency\"]\n    .as_str()\n    .and_then(|d| cards.get(d))\n    .cloned(),\n\
+                pub fn judge(\n    let Some(action) = c.action() else {\n        return Judged {\n            refusal: Some((reasons::NO_OUTCOME, UNRESOLVED_CLAUSE.to_owned())),";
+    assert!(
+        unresolved_dependency_dropped(good).is_empty(),
+        "{:?}",
+        unresolved_dependency_dropped(good)
+    );
+    let dropped = good.replace(
+        ".and_then(|d| cards.get(d))",
+        ".and_then(|d| cards.get(d))?",
+    );
+    assert_eq!(unresolved_dependency_dropped(&dropped).len(), 1);
+    let ok_or = good.replace(".cloned(),", ".cloned().ok_or(Unresolved)?,");
+    assert_eq!(unresolved_dependency_dropped(&ok_or).len(), 1);
+    let passes = good.replace(
+        "refusal: Some((reasons::NO_OUTCOME, UNRESOLVED_CLAUSE.to_owned())),",
+        "refusal: None,",
+    );
+    assert_eq!(unresolved_dependency_dropped(&passes).len(), 1);
+    let no_form = good.replace("\"refuse_all\"", "\"requires\"");
+    assert_eq!(unresolved_dependency_dropped(&no_form).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Run policies: a set or a history that cannot be read is never "nothing"
+// ---------------------------------------------------------------------------
+
+/// The run controls' readers of a policy set, and what their error arm must
+/// do: refuse the step `policy_unreadable` (`unreadable_refusal`), never
+/// "no policies" (`Ok(None)`, an empty set).
+const POLICY_SET_READS: [&str; 3] = ["facts_keys(", "policy_set(", ".applicable("];
+/// How many lines after a reader its refusal must be.
+const POLICY_WINDOW: usize = 8;
+
+/// Lines (1-based) of `code` reading a policy set whose error arm does not
+/// refuse the step.
+fn policy_reads_without_refusal(code: &str) -> Vec<usize> {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("//") || line.contains("fn ") {
+            continue;
+        }
+        if !POLICY_SET_READS.iter().any(|r| line.contains(r)) {
+            continue;
+        }
+        let window = &lines[i..lines.len().min(i + POLICY_WINDOW)];
+        let refuses = window.iter().any(|l| l.contains("unreadable_refusal("));
+        let empties = window
+            .iter()
+            .any(|l| l.contains("Ok(None)") || l.contains("unwrap_or_default()"));
+        if !refuses || empties {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
+/// Lines of `code` where a history read's error is judged as a readable
+/// (empty) history: the read's error arm must name a `HistoryState` that is
+/// not `Ok`.
+fn history_reads_read_as_empty(code: &str) -> Vec<usize> {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("match read_history(") {
+            continue;
+        }
+        let window = &lines[i..lines.len().min(i + 24)];
+        let err_at = window.iter().position(|l| l.contains("Err(e) =>"));
+        let fails_closed = err_at.is_some_and(|at| {
+            window[at..].iter().any(|l| {
+                l.contains("HistoryState::Unavailable") || l.contains("HistoryState::Incomplete")
+            }) && !window[at..]
+                .iter()
+                .take(4)
+                .any(|l| l.contains("HistoryState::Ok"))
+        });
+        if !fails_closed {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
+fn run_controls_code() -> String {
+    let community = roots::tree("community").expect("the Community tree");
+    let src = fs::read_to_string(community.join("src/services/run_controls.rs")).unwrap();
+    production_code(&src)
+}
+
+#[test]
+fn a_policy_set_that_cannot_be_read_refuses_its_steps() {
+    let code = run_controls_code();
+    let offenders = policy_reads_without_refusal(&code);
+    assert!(
+        offenders.is_empty(),
+        "a run-policy set read whose error is not `policy_unreadable` (lines {offenders:?})"
+    );
+    assert!(
+        POLICY_SET_READS
+            .iter()
+            .all(|r| code.lines().any(|l| l.contains(r) && !l.contains("fn "))),
+        "a policy-set reader is gone: this rule reads nothing"
+    );
+}
+
+#[test]
+fn a_history_that_cannot_be_read_is_never_an_empty_one() {
+    let code = run_controls_code();
+    assert!(
+        code.contains("match read_history("),
+        "the history read is gone: this rule reads nothing"
+    );
+    let offenders = history_reads_read_as_empty(&code);
+    assert!(
+        offenders.is_empty(),
+        "a run-history read error judged as an empty history (lines {offenders:?})"
+    );
+}
+
+/// The two shapes, planted in the real file: a policy load error read as
+/// "no policies", and a history read error read as an empty history.
+#[test]
+fn the_run_policy_rules_catch_the_planted_shapes() {
+    let code = run_controls_code();
+    let no_policies = code.replacen(
+        "return Err(unreadable_refusal(ai_system_id));\n        }\n    };\n    if !set.keeps_history()",
+        "return Ok(None);\n        }\n    };\n    if !set.keeps_history()",
+        1,
+    );
+    assert_ne!(no_policies, code, "the plant applies");
+    assert!(!policy_reads_without_refusal(&no_policies).is_empty());
+
+    let empty_history = code.replacen(
+        "                    other => {\n                        stop_reason = Some(other.clone());\n                        HistoryState::Unavailable",
+        "                    other => {\n                        stop_reason = Some(other.clone());\n                        HistoryState::Ok",
+        1,
+    );
+    assert_ne!(empty_history, code, "the plant applies");
+    let empty_history = empty_history
+        .replace("HistoryState::Incomplete", "HistoryState::Ok")
+        .replacen(
+            "Err(e) => {\n                judged.history = Default::default();\n                judged.state = match",
+            "Err(e) => {\n                judged.history = Default::default();\n                judged.state = HistoryState::Ok; let _ = match",
+            1,
+        );
+    assert!(!history_reads_read_as_empty(&empty_history).is_empty());
+}

@@ -46,10 +46,13 @@ class AgentMetricsService:
         if period_hours and period_hours > 0:
             start = datetime.now(timezone.utc) - timedelta(hours=period_hours)
 
-        # Only rows an agent principal drove.
+        # Only calls an agent principal drove (the opening of a run is none).
+        from app.services.governed_calls import is_call
+
         base = [
             ProxyLog.tenant_id == tenant_id,
             ProxyLog.actor_agent_id.isnot(None),
+            is_call(ProxyLog.proxy_type),
         ]
         if start is not None:
             base.append(ProxyLog.timestamp >= start)

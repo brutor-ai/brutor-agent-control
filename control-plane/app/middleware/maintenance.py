@@ -40,14 +40,22 @@ Cache discipline:
 
   * Per-tenant TTL cache (1s). The proxy reads on every request; we
     cannot pay a DB hit per request just to learn the mode. 1s is short
-    enough that a maintenance toggle propagates within the same second
-    even without NOTIFY, and the NOTIFY consumer invalidates
-    the entry immediately on receipt.
-  * Negative cache: a missing tenant row caches as ``off`` for the same
-    1s window — we don't want a broken DB to suddenly start blocking
-    every request. If the row genuinely doesn't exist, TenantMiddleware
-    would have already 404'd; reaching this middleware implies the
-    tenant existed at lookup time.
+    enough that a maintenance toggle propagates within the same second.
+  * A missing tenant row caches as ``off``: TenantMiddleware answers 404
+    for a tenant that does not exist, so reaching this middleware implies
+    the tenant existed at lookup time.
+
+When the mode cannot be read:
+
+  * The gate never fails open. A read that fails answers with the last
+    mode read for the tenant, however old (an expired entry stays as the
+    last known mode; ``invalidate`` drops it, because a dropped entry is
+    known to be out of date).
+  * With no last known mode the mode is ``unknown``: reads pass, writes
+    are refused with 503 ``maintenance_mode_unknown`` and a short
+    ``Retry-After``, until a read succeeds. A stored value outside the
+    four modes is ``unknown`` in the same way.
+  * Health probes and the maintenance endpoints stay reachable throughout.
 
 Tests pass a synthesised ``Request`` with the right ``state.tenant_id``
 already populated and a stub DB session; the cache TTL is overridden via
@@ -57,7 +65,7 @@ miss without sleeping.
 
 import time
 from threading import RLock
-from typing import Callable, Dict, NamedTuple, Optional
+from typing import Callable, Dict, NamedTuple, Optional, Set
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -65,6 +73,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import refusal_body
 from app.database import get_db
 from app.database.models.tenant import Tenant
 
@@ -88,6 +97,16 @@ MODE_READ_ONLY = "read_only"
 MODE_DRAIN = "drain"
 MODE_PAUSED = "paused"
 VALID_MODES = (MODE_OFF, MODE_READ_ONLY, MODE_DRAIN, MODE_PAUSED)
+#: Not a mode an operator sets: the gate could not read the tenant's mode and
+#: has no earlier reading, or read a value outside `VALID_MODES`.
+MODE_UNKNOWN = "unknown"
+
+#: The code of the 503 a tenant in maintenance answers; its `mode` says which.
+MAINTENANCE_CODE = "maintenance_mode"
+#: The code of the 503 a write gets while the tenant's mode is unknown.
+MAINTENANCE_UNKNOWN_CODE = "maintenance_mode_unknown"
+#: `Retry-After` on that refusal: about how long a read takes to be retried.
+UNKNOWN_RETRY_AFTER_SECS = 5
 
 
 # Path prefixes the middleware always allows through, regardless of
@@ -141,6 +160,8 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         # cold cache miss anyway.
         self._cache_lock = RLock()
         self._cache: Dict[str, _CachedMode] = {}
+        # Tenants whose last read failed (one warning per failure streak).
+        self._failing: Set[str] = set()
         # `db_factory` exists for tests that want to inject a stub
         # session without touching the real connection pool. Prod
         # always falls back to the normal `get_db()` generator —
@@ -148,17 +169,13 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         # try/finally close discipline.
         self._db_factory = db_factory
 
-    # The NOTIFY consumer calls this to drop the cached
-    # row for a tenant; the next request re-reads from DB.
     def invalidate(self, tenant_id: Optional[str]) -> None:
-        """Drop the cached maintenance entry for one tenant (or all).
+        """Drop the cached maintenance entry for one tenant (or all, for
+        ``None``); the next request re-reads the row. Without a call the
+        entry expires after the TTL.
 
-        Called from the ``brutor:maintenance`` NOTIFY consumer so a
-        toggle on another replica propagates within milliseconds
-        instead of waiting up to a full TTL. ``tenant_id=None`` clears
-        every cached entry — used when the NOTIFY payload's
-        ``tenant_id`` field is null (global change) or when the
-        operator hits the "flush cache" debug endpoint.
+        A dropped entry is known to be out of date, so it does not answer
+        as the last known mode if the next read fails.
         """
         with self._cache_lock:
             if tenant_id is None:
@@ -186,6 +203,24 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         # the same `get_db()` generator TenantMiddleware uses so the
         # connection pool sizing is consistent.
         mode, drain_grace_secs = self._lookup(tenant_id)
+
+        # Unknown — the mode could not be read and none was read before (or
+        # the stored value is not a mode). Reads pass; a write could undo
+        # what a maintenance window protects, so it is refused until a read
+        # succeeds.
+        if mode == MODE_UNKNOWN:
+            if request.method in WRITE_METHODS:
+                return self._maintenance_response(
+                    mode=MODE_UNKNOWN,
+                    code=MAINTENANCE_UNKNOWN_CODE,
+                    detail=(
+                        "The tenant's maintenance mode cannot be read right now. "
+                        f"{request.method} is rejected until it can; reads remain available."
+                    ),
+                    attach_close=False,
+                    retry_after_secs=UNKNOWN_RETRY_AFTER_SECS,
+                )
+            return await call_next(request)
 
         # Off — passthrough. This is the dominant case in production;
         # the lookup above (plus the cached re-read below) is the entire
@@ -233,15 +268,8 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
                 self._close_if_drain_started(tenant_id, response)
             return response
 
-        # Unknown mode — log loudly and fail open. A misconfigured
-        # mode string (set out-of-band on the DB) shouldn't take the
-        # whole tenant offline; operators get a chance to fix the row
-        # with the request surface still alive.
-        logger.warning(
-            "Unknown maintenance_mode value; treating as off",
-            context={"tenant_id": tenant_id, "mode": mode},
-        )
-        return await call_next(request)
+        # `_lookup` answers only the four modes and MODE_UNKNOWN.
+        raise AssertionError(f"maintenance lookup answered {mode!r}")  # pragma: no cover
 
     def _maintenance_response(
         self,
@@ -249,6 +277,7 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         detail: str,
         attach_close: bool,
         retry_after_secs: Optional[int] = None,
+        code: str = MAINTENANCE_CODE,
     ) -> Response:
         """Build the canonical 503 response.
 
@@ -272,7 +301,7 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
             headers["Retry-After"] = str(retry_after_secs)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"detail": detail, "maintenance_mode": mode},
+            content=refusal_body(code, detail, mode=mode),
             headers=headers,
         )
 
@@ -288,8 +317,7 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         replica, and the client's next write there was refused (503) where
         a fresh connection would have reached a healthy one
         (`tests/test_maintenance_drain_in_flight.py`). The re-read goes
-        through the same TTL cache as the arrival lookup, which the
-        maintenance NOTIFY consumer drops on a toggle.
+        through the same TTL cache as the arrival lookup.
         """
         mode, _ = self._lookup(tenant_id)
         if mode == MODE_DRAIN:
@@ -298,12 +326,11 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
     def _lookup(self, tenant_id: str) -> tuple[str, Optional[int]]:
         """Return (mode, drain_grace_secs) for the tenant, behind a TTL cache.
 
-        DB error path: log and return MODE_OFF. Failing open is
-        deliberate — taking the whole tenant offline because the DB
-        had a transient blip is strictly worse than letting requests
-        through. A real DB outage would also bring down the rest of
-        the request anyway, so this branch can't actually mask a
-        meaningful failure mode.
+        A fresh entry answers without a read. Otherwise the row is read; a
+        value outside `VALID_MODES` is `MODE_UNKNOWN`. When the read fails,
+        the last mode read for the tenant answers (an expired entry is kept
+        for exactly this), and with none the mode is `MODE_UNKNOWN`. The
+        gate never answers `MODE_OFF` for a mode it could not read.
         """
         now = time.monotonic()
         with self._cache_lock:
@@ -326,14 +353,16 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
                 .first()
             )
             if row is None:
-                # No row — fail open. The Tenant middleware would
-                # already have 404'd if the tenant didn't exist, so
-                # we shouldn't usually hit this branch.
-                mode = MODE_OFF
-                drain = None
+                mode, drain = MODE_OFF, None
             else:
                 mode = row[0] or MODE_OFF
                 drain = row[1]
+                if mode not in VALID_MODES:
+                    logger.error(
+                        "Stored maintenance_mode is not a mode; writes are refused until it is",
+                        context={"tenant_id": tenant_id, "mode": str(mode)[:64]},
+                    )
+                    mode = MODE_UNKNOWN
             entry = _CachedMode(
                 mode=mode,
                 drain_grace_secs=drain,
@@ -341,13 +370,29 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
             )
             with self._cache_lock:
                 self._cache[tenant_id] = entry
+                self._failing.discard(tenant_id)
             return mode, drain
         except Exception as exc:
-            logger.warning(
-                "Maintenance lookup failed; failing open",
-                context={"tenant_id": tenant_id, "error": str(exc)},
-            )
-            return MODE_OFF, None
+            with self._cache_lock:
+                last = self._cache.get(tenant_id)
+                first_failure = tenant_id not in self._failing
+                self._failing.add(tenant_id)
+            if first_failure:
+                # Once per failure streak: a database outage must not turn
+                # into one warning per request.
+                logger.warning(
+                    "Maintenance lookup failed; answering with the last known mode"
+                    if last else
+                    "Maintenance lookup failed and no mode was read before; writes are refused",
+                    context={
+                        "tenant_id": tenant_id,
+                        "error": type(exc).__name__,
+                        "last_known_mode": last.mode if last else None,
+                    },
+                )
+            if last is not None:
+                return last.mode, last.drain_grace_secs
+            return MODE_UNKNOWN, None
         finally:
             if db_iter is not None:
                 # Drain the generator so `get_db()`'s finally clause

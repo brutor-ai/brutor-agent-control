@@ -17,18 +17,40 @@ import {
     Search,
     Filter,
     Edit,
-    X
+    ShieldCheck,
+    KeyRound,
+    X,
+    Fingerprint,
+    FileBadge
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
 import { useToast } from '../common/Toast';
 import IdPServerForm from './IdPServerForm';
+import VerifyTokenPanel from './VerifyTokenPanel';
+import DcrPanel from './DcrPanel';
+import TrustBundlePanel from './TrustBundlePanel';
+import VerifyCertificatePanel from './VerifyCertificatePanel';
+import BundleStateBadge from './BundleStateBadge';
+import { staleAtOf, statusDetailText, trustBundleRefusalSentence, type TrustBundleStatus } from '../../lib/trustBundles';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import { IdPConfig } from '../../lib/types';
 import { errorKind, errorMessage } from '../../lib/narrow';
 import { inUseRefusalOf, type InUseRefusal } from '../../lib/inUseRefusal';
-import { refusalMessage } from '../../lib/serverRefusal';
+import { refusalMessage, serverRefusal } from '../../lib/serverRefusal';
 import { unavailableProtocol, unavailableProtocolReason } from './protocolAvailability';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { WORKLOAD_PRESETS, workloadKindOf } from '../../lib/workloadPresets';
+
+/** Why a provider has no "Verify a token", or null when it has one. */
+const whyNoVerify = (idp: IdPConfig): string | null =>
+    workloadKindOf(idp) === null ? 'It is not a workload issuer: no agent authenticates with it.' : null;
+
+/** Why a provider has no trust bundle (and no "Verify a certificate"), or null when it has one. */
+const whyNoTrustBundle = (idp: IdPConfig): string | null =>
+    workloadKindOf(idp) === 'spiffe' ? null : 'Only a SPIFFE provider has a trust bundle: its agents present X.509-SVIDs.';
+
+/** Why an AWS IAM issuer has no connection test: it has no endpoints. */
+const AWS_NO_ENDPOINTS = 'An AWS IAM issuer has no endpoints to test: verify a signed request instead.';
 
 const IdPServersTab: React.FC = () => {
     const {
@@ -36,7 +58,8 @@ const IdPServersTab: React.FC = () => {
         fetchIdPConfig,
         deleteIdPConfig,
         discoverIdPEndpoints,
-        testExistingIdP
+        testExistingIdP,
+        gatewayClient
     } = useGateway();
 
     const toast = useToast();
@@ -62,6 +85,15 @@ const IdPServersTab: React.FC = () => {
     const [loadingDetails, setLoadingDetails] = useState(false);
     const [testingConnection, setTestingConnection] = useState(false);
     const [discovering, setDiscovering] = useState(false);
+    // The provider whose "Verify a token" panel is open.
+    const [verifying, setVerifying] = useState<IdPConfig | null>(null);
+    // The provider whose "Dynamic client registration" panel is open.
+    const [dcrOf, setDcrOf] = useState<IdPConfig | null>(null);
+    // The SPIFFE provider whose trust bundle panel is open, and the one whose "Verify a certificate" is.
+    const [trustOf, setTrustOf] = useState<IdPConfig | null>(null);
+    const [verifyingCertificate, setVerifyingCertificate] = useState<IdPConfig | null>(null);
+    // The trust bundle state of each SPIFFE provider as the gateway reports it, or why it could not be read.
+    const [bundleStates, setBundleStates] = useState<Record<string, TrustBundleStatus | { unread: string }>>({});
 
     // Delete confirmation modal state
     const [deleteConfirmation, setDeleteConfirmation] = useState<{
@@ -84,6 +116,7 @@ const IdPServersTab: React.FC = () => {
             const response = await fetchIdPConfigs();
             const idpList = Object.values(response.idps) as IdPConfig[];
             setIdps(idpList);
+            runBackground(loadBundleStates(idpList), 'trust bundle states');
         } catch (err) {
             console.error('Failed to fetch IdPs:', errorKind(err));
             setError(errorMessage(err, 'Failed to load Identity Providers'));
@@ -91,6 +124,23 @@ const IdPServersTab: React.FC = () => {
         } finally {
             setLoading(false);
         }
+    };
+
+    /** The trust bundle state of every SPIFFE provider; one that cannot be read is shown as unknown. */
+    const loadBundleStates = async (list: IdPConfig[]) => {
+        if (!gatewayClient) return;
+        const spiffe = list.filter((idp) => workloadKindOf(idp) === 'spiffe');
+        const read = await Promise.all(
+            spiffe.map(async (idp): Promise<[string, TrustBundleStatus | { unread: string }]> => {
+                try {
+                    return [idp.id, await gatewayClient.fetchTrustBundleStatus(idp.id)];
+                } catch (error) {
+                    const refusal = serverRefusal(error);
+                    return [idp.id, { unread: refusal ? trustBundleRefusalSentence(refusal) : refusalMessage(error, 'The trust bundle status could not be read.') }];
+                }
+            }),
+        );
+        setBundleStates(Object.fromEntries(read));
     };
 
     const loadIdPDetails = async (idpId: string) => {
@@ -402,6 +452,11 @@ const IdPServersTab: React.FC = () => {
                             <tbody className="bg-surface divide-y divide-default">
                             {filteredIdPs.map((idp) => {
                                 const unavailable = whyUnavailable(idp);
+                                const kind = workloadKindOf(idp);
+                                const noTest = unavailable ?? (kind === 'aws_iam' ? AWS_NO_ENDPOINTS : null);
+                                const noVerify = unavailable ?? whyNoVerify(idp);
+                                const noTrust = unavailable ?? whyNoTrustBundle(idp);
+                                const bundle = kind === 'spiffe' ? bundleStates[idp.id] : undefined;
                                 return (
                                 <tr key={idp.id} className="hover:bg-surface-alt">
                                     {/* Server Column */}
@@ -413,6 +468,17 @@ const IdPServersTab: React.FC = () => {
                                                 <div className="text-xs text-muted mt-0.5">
                                                     <code className="bg-surface-raised px-1 py-0.5 rounded">{idp.id}</code>
                                                 </div>
+                                                {kind && (
+                                                    <div className="mt-1">
+                                                        <span
+                                                            className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800"
+                                                            data-testid="idp-workload-kind"
+                                                            title="Agents authenticate with this provider"
+                                                        >
+                                                            {WORKLOAD_PRESETS[kind].label}
+                                                        </span>
+                                                    </div>
+                                                )}
                                                 {idp.supports_pkce && (
                                                     <div className="mt-1">
                                                             <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">
@@ -437,7 +503,7 @@ const IdPServersTab: React.FC = () => {
                                     <td className="px-4 py-4">
                                         {idp.authorization_endpoint ? (
                                             <div className="text-xs text-muted break-all font-mono">
-                                                {shortenEndpoint(idp.authorization_endpoint, idp.issuer)}
+                                                {shortenEndpoint(idp.authorization_endpoint, idp.issuer ?? undefined)}
                                             </div>
                                         ) : (
                                             <span className="text-sm text-muted">—</span>
@@ -448,7 +514,7 @@ const IdPServersTab: React.FC = () => {
                                     <td className="px-4 py-4">
                                         {idp.token_endpoint ? (
                                             <div className="text-xs text-muted break-all font-mono">
-                                                {shortenEndpoint(idp.token_endpoint, idp.issuer)}
+                                                {shortenEndpoint(idp.token_endpoint, idp.issuer ?? undefined)}
                                             </div>
                                         ) : (
                                             <span className="text-sm text-muted">—</span>
@@ -459,7 +525,7 @@ const IdPServersTab: React.FC = () => {
                                     <td className="px-4 py-4">
                                         {idp.userinfo_endpoint ? (
                                             <div className="text-xs text-muted break-all font-mono">
-                                                {shortenEndpoint(idp.userinfo_endpoint, idp.issuer)}
+                                                {shortenEndpoint(idp.userinfo_endpoint, idp.issuer ?? undefined)}
                                             </div>
                                         ) : (
                                             <span className="text-sm text-muted">—</span>
@@ -475,7 +541,7 @@ const IdPServersTab: React.FC = () => {
                                             </span>
                                         ) : (
                                             <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-800">
-                                                OIDC
+                                                {idp.protocol === 'aws_iam' ? 'AWS IAM' : 'OIDC'}
                                             </span>
                                         )}
                                         {unavailable && (
@@ -509,6 +575,17 @@ const IdPServersTab: React.FC = () => {
                                             >
                                                 {idp.enabled ? 'Enabled' : 'Disabled'}
                                             </span>
+                                            {bundle !== undefined && (
+                                                <div className="mt-1">
+                                                    {!('unread' in bundle) ? (
+                                                        <BundleStateBadge state={bundle.state} rawState={bundle.raw_state} staleAt={staleAtOf(bundle)} distrust={bundle.distrust} detail={statusDetailText(bundle.detail)} testId="idp-bundle-state" />
+                                                    ) : (
+                                                        <span className="text-xs text-muted" data-testid="idp-bundle-state" title={bundle.unread}>
+                                                            Trust bundle: unknown
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            )}
                                     </td>
 
                                     {/* Actions Column */}
@@ -516,11 +593,43 @@ const IdPServersTab: React.FC = () => {
                                         <div className="flex items-center justify-end space-x-2">
                                             <button
                                                 onClick={asyncHandler(() => handleTestConnection(idp.id), 'click')}
-                                                disabled={testingConnection || !!unavailable}
-                                                className={`p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50${unavailable ? ' disabled:cursor-not-allowed' : ''}`}
-                                                title={unavailable ? `Test Connection is not available. ${unavailable}` : 'Test Connection'}
+                                                disabled={testingConnection || !!noTest}
+                                                className={`p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50${noTest ? ' disabled:cursor-not-allowed' : ''}`}
+                                                title={noTest ? `Test Connection is not available. ${noTest}` : 'Test Connection'}
                                             >
                                                 <TestTube className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                                onClick={() => setVerifying(idp)}
+                                                disabled={!!noVerify}
+                                                className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                title={noVerify ? `Verify a token is not available. ${noVerify}` : 'Verify a token'}
+                                            >
+                                                <ShieldCheck className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                                onClick={() => setTrustOf(idp)}
+                                                disabled={!!noTrust}
+                                                className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                title={noTrust ? `Trust bundle is not available. ${noTrust}` : 'Trust bundle'}
+                                            >
+                                                <Fingerprint className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                                onClick={() => setVerifyingCertificate(idp)}
+                                                disabled={!!noTrust}
+                                                className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                title={noTrust ? `Verify a certificate is not available. ${noTrust}` : 'Verify a certificate'}
+                                            >
+                                                <FileBadge className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                                onClick={() => setDcrOf(idp)}
+                                                disabled={!!unavailable}
+                                                className="p-2 text-secondary hover:text-primary-600 hover:bg-surface-raised rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                title={unavailable ? `Dynamic client registration is not available. ${unavailable}` : 'Dynamic client registration'}
+                                            >
+                                                <KeyRound className="w-4 h-4" />
                                             </button>
                                             <button
                                                 onClick={asyncHandler(() => loadIdPDetails(idp.id), 'click')}
@@ -566,6 +675,26 @@ const IdPServersTab: React.FC = () => {
                     onCancel={handleIdPCancelled}
                 />
             )}
+
+            {/* Verify a token: the panel is unmounted on close, and the token with it */}
+            {verifying && <VerifyTokenPanel idp={verifying} onClose={() => setVerifying(null)} />}
+
+            {/* Who may register OAuth clients against the provider (RFC 7591) */}
+            {dcrOf && <DcrPanel idp={dcrOf} onClose={() => setDcrOf(null)} />}
+
+            {/* The trust bundle of a SPIFFE provider: its sources, state, settings, Distrust now and Re-trust */}
+            {trustOf && (
+                <TrustBundlePanel
+                    idp={trustOf}
+                    onClose={() => {
+                        setTrustOf(null);
+                        runBackground(loadBundleStates(idps), 'trust bundle states');
+                    }}
+                />
+            )}
+
+            {/* Verify a certificate: the panel is unmounted on close, and the chain with it */}
+            {verifyingCertificate && <VerifyCertificatePanel idp={verifyingCertificate} onClose={() => setVerifyingCertificate(null)} />}
 
             {/* Delete Confirmation Modal */}
             <GenericDeleteConfirmationModal
@@ -622,6 +751,15 @@ const IdPServersTab: React.FC = () => {
                                     <label className="block text-sm font-medium text-secondary mb-1">Issuer</label>
                                     <code className="text-xs bg-surface-raised px-2 py-1 rounded break-all">{selectedIdP.issuer}</code>
                                 </div>
+                                {workloadKindOf(selectedIdP) && (
+                                    <div className="col-span-2" data-testid="idp-details-workload">
+                                        <label className="block text-sm font-medium text-secondary mb-1">Workload issuer</label>
+                                        <span className="text-sm text-default">{WORKLOAD_PRESETS[workloadKindOf(selectedIdP) ?? 'generic_oidc'].label}</span>
+                                        {selectedIdP.spiffe_trust_domain && <span className="text-sm text-secondary"> · trust domain <code>{selectedIdP.spiffe_trust_domain}</code></span>}
+                                        {selectedIdP.aws_server_id && <span className="text-sm text-secondary"> · server id <code>{selectedIdP.aws_server_id}</code></span>}
+                                        {typeof selectedIdP.max_token_lifetime_s === 'number' && <span className="text-sm text-secondary"> · tokens up to {selectedIdP.max_token_lifetime_s} s</span>}
+                                    </div>
+                                )}
                                 {selectedIdP.authorization_endpoint && (
                                     <div className="col-span-2">
                                         <label className="block text-sm font-medium text-secondary mb-1">Authorization Endpoint</label>
@@ -649,7 +787,7 @@ const IdPServersTab: React.FC = () => {
                             <div className="flex items-center justify-between pt-4 border-t">
                                 <button
                                     onClick={asyncHandler(() => handleDiscover(selectedIdP.id), 'click')}
-                                    disabled={discovering || !!whyUnavailable(selectedIdP)}
+                                    disabled={discovering || !!whyUnavailable(selectedIdP) || selectedIdP.protocol === 'aws_iam'}
                                     className="px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-md hover:bg-primary-100 flex items-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                     {discovering ? (

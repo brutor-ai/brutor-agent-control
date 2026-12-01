@@ -7,7 +7,8 @@ Pydantic models for the Agent Identity admin API.
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from app.api.v1.models.admin.resource_fields import ResourceAuthorshipFields
 
 
@@ -28,9 +29,20 @@ from app.api.v1.models.admin.resource_fields import ResourceAuthorshipFields
 # ENFORCEMENT_MODES / AGENT_STATUSES.
 AgentSource = Literal["manual", "idp", "discovered"]
 AgentEnforcementMode = Literal["enforce", "dry_run"]
+#: What an update may set; `deleted` is set only by the delete route.
 AgentStatus = Literal["active", "suspended"]
+#: What an identity can be: a tombstone is `deleted`.
+AgentStoredStatus = Literal["active", "suspended", "deleted"]
 #: Mirrors app.constants.agent_implementation.AgentImplTrust.
 AgentReleaseTrust = Literal["verified", "declared"]
+#: Mirrors app/database/models/agent_identity.py::CREDENTIAL_BINDINGS.
+CredentialBinding = Literal["any", "token", "mtls", "pop"]
+_BINDING_DESC = (
+    "Which credential forms authenticate this agent: any (default); token (bearer tokens only: its "
+    "certificates do not authenticate alone); mtls (only a verified certificate, alone or under a "
+    "bearer token: a SPIFFE issuer with trust bundle sources, and no pinned claims); pop (only proof of "
+    "possession: a DPoP-bound Brutor token or a certificate; the binding for a high-risk system's agents)."
+)
 
 _IMPL_NAME_DESC = (
     "The implementation name this identity's software must declare "
@@ -44,10 +56,19 @@ _APPROVED_DESC = (
     "the identity is a member of."
 )
 _REQUIRE_DESC = "A run that carries no implementation name/version is a finding."
+_CLAIMS_DESC = (
+    "Claims a workload token must carry at its top level, each exactly equal "
+    "(same JSON value and type), to authenticate as this agent: an object of "
+    "1 to 20 members whose values are strings (at most 1024 characters), "
+    "numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. "
+    "null = no claim constraint."
+)
 
 
 # ── Agent identities ────────────────────────────────────────────────────
-class AgentIdentityCreateRequest(BaseModel):
+class AgentIdentityCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     description: Optional[str] = None
     owner_user_id: Optional[int] = None
@@ -61,9 +82,11 @@ class AgentIdentityCreateRequest(BaseModel):
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: List[str] = Field(default_factory=list, description=_APPROVED_DESC)
     require_release: bool = Field(False, description=_REQUIRE_DESC)
+    required_claims: Optional[Dict[str, Any]] = Field(None, description=_CLAIMS_DESC)
+    credential_binding: CredentialBinding = Field("any", description=_BINDING_DESC)
 
 
-class AgentIdentityUpdateRequest(BaseModel):
+class AgentIdentityUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     name: Optional[str] = None
@@ -80,6 +103,10 @@ class AgentIdentityUpdateRequest(BaseModel):
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: Optional[List[str]] = Field(None, description=_APPROVED_DESC)
     require_release: Optional[bool] = Field(None, description=_REQUIRE_DESC)
+    required_claims: Optional[Dict[str, Any]] = Field(
+        None, description=_CLAIMS_DESC + " An explicit null clears it."
+    )
+    credential_binding: Optional[CredentialBinding] = Field(None, description=_BINDING_DESC)
 
 
 class AgentIdentityResponse(ResourceAuthorshipFields):
@@ -95,24 +122,40 @@ class AgentIdentityResponse(ResourceAuthorshipFields):
     enabled: bool
     revoked_at: Optional[str] = None
     expires_at: Optional[str] = None
-    status: AgentStatus
+    status: AgentStoredStatus
+    deleted_at: Optional[str] = Field(None, description="When the identity was deleted (a tombstone); null while it is not")
+    deleted_by: Optional[str] = Field(None, description="The administrator who deleted it")
     default_deny: bool
     enforcement_mode: AgentEnforcementMode = "enforce"
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: List[str] = Field(default_factory=list, description=_APPROVED_DESC)
     require_release: bool = Field(False, description=_REQUIRE_DESC)
+    required_claims: Optional[Dict[str, Any]] = Field(None, description=_CLAIMS_DESC)
+    credential_binding: CredentialBinding = Field("any", description=_BINDING_DESC)
+    certificate_denial_count: int = Field(
+        0, description="The identity's live certificate denials (those whose certificate has not expired)"
+    )
     created_by: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
 
-class AgentIdentityListResponse(BaseModel):
+class AgentIdentityListResponse(BrutorModel):
     agents: List[AgentIdentityResponse]
     total: int
 
 
+class AgentIdentityDeletionResponse(BrutorModel):
+    """What a delete did: the tombstone, and what went with the identity."""
+
+    agent: AgentIdentityResponse
+    grants_removed: int = Field(..., description="Grants removed (the audit entry keeps them)")
+    memberships_removed: int = Field(..., description="Resource-group memberships removed (the audit entry keeps them)")
+    api_keys_revoked: List[str] = Field(..., description="The ids of the identity's API keys this delete revoked")
+
+
 # ── Releases ───────────────────────────────────────────────────────────
-class AgentReleaseResponse(BaseModel):
+class AgentReleaseResponse(BrutorModel):
     """One observed release of the identity's software. Written by the core's
     run finaliser; `approved` and `name_matches` are derived at read time."""
 
@@ -141,7 +184,7 @@ class AgentReleaseResponse(BaseModel):
     current: bool = Field(False, description="The release seen last")
 
 
-class AgentReleaseListResponse(BaseModel):
+class AgentReleaseListResponse(BrutorModel):
     agent_id: str
     implementation_name: Optional[str] = None
     approved_versions: List[str] = Field(default_factory=list)
@@ -152,15 +195,24 @@ class AgentReleaseListResponse(BaseModel):
 
 
 # ── Grants ──────────────────────────────────────────────────────────────
-class AgentGrantCreateRequest(BaseModel):
+class AgentGrantCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     action_type: str = Field(..., description="llm_call | mcp_tool | a2a_call | skill_exec")
-    target: str = "*"
+    target: str = Field(
+        "*",
+        description=(
+            "A glob over the action's target: the model, the agent card id, the skill id. An "
+            "mcp_tool grant names the server and its tool, '<server id>/<tool>', each part a glob "
+            "('mcp-01/read_*', 'mcp-01/*', '*/*'); one that names no server is refused (422)."
+        ),
+    )
     effect: str = Field(..., description="allow | deny | approval_required")
     constraints: Optional[Dict[str, Any]] = None
     expires_at: Optional[str] = None
 
 
-class AgentGrantResponse(BaseModel):
+class AgentGrantResponse(BrutorModel):
     id: str
     tenant_id: str
     agent_id: str
@@ -173,20 +225,85 @@ class AgentGrantResponse(BaseModel):
     created_by: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    revision: int = Field(..., description="1 when created, one more on every change")
 
 
-class AgentGrantListResponse(BaseModel):
+def _grant_action_types() -> List[str]:
+    from app.composition.hooks import GRANT_ACTION_TYPES, community_values
+
+    return list(community_values(GRANT_ACTION_TYPES))
+
+
+def _grant_constraint_keys() -> Dict[str, List[str]]:
+    # The validator's own table: a key it accepts for an action type is
+    # answered here with no second edit.
+    from app.services.grant_constraints import keys_for
+
+    return {action_type: list(keys_for(action_type)) for action_type in _grant_action_types()}
+
+
+def _risk_classes() -> List[str]:
+    from app.services.grant_constraints import RISK_CLASSES
+
+    return list(RISK_CLASSES)
+
+
+class McpToolChoice(BrutorModel):
+    """A tool an `mcp_tool` grant can name, as its server reports it."""
+
+    name: str
+    description: str = ""
+
+
+class McpToolServer(BrutorModel):
+    """An MCP server of the tenant, with the tools an `mcp_tool` grant on it
+    can name: the target is `<server_id>/<tool>`."""
+
+    server_id: str = Field(description="The server part of an mcp_tool grant's target.")
+    server_name: str
+    system: bool = Field(description="A built-in system server (Agent Skills, Web Search).")
+    tools: List[McpToolChoice] = Field(
+        description="The tools the server reports (its discovered capabilities); empty when not discovered yet."
+    )
+
+
+class AgentGrantListResponse(BrutorModel):
     grants: List[AgentGrantResponse]
     total: int
+    grant_action_types: List[str] = Field(
+        default_factory=_grant_action_types,
+        description="The action types a new grant may have.",
+    )
+    grant_constraint_keys: Dict[str, List[str]] = Field(
+        default_factory=_grant_constraint_keys,
+        description=(
+            "For each action type a new grant may have, the constraint keys a grant of it "
+            "accepts (any other key is refused)."
+        ),
+    )
+    risk_classes: List[str] = Field(
+        default_factory=_risk_classes,
+        description="The tool-risk classes the deny_tool_risk constraint takes.",
+    )
+    mcp_tool_servers: List[McpToolServer] = Field(
+        default_factory=list,
+        description=(
+            "The tenant's MCP servers (its own, shared and built-in system servers), each with the "
+            "tools it reports. An mcp_tool grant names one server's tool: '<server_id>/<tool>', each "
+            "part a name or a glob of one; a tool of the same name on another server is another target."
+        ),
+    )
 
 
 # ── Memberships ─────────────────────────────────────────────────────────
-class AgentMembershipCreateRequest(BaseModel):
+class AgentMembershipCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     group_id: str
     role: Optional[str] = "member"
 
 
-class AgentMembershipResponse(BaseModel):
+class AgentMembershipResponse(BrutorModel):
     id: int
     tenant_id: str
     agent_id: str
@@ -196,6 +313,68 @@ class AgentMembershipResponse(BaseModel):
     joined_at: Optional[str] = None
 
 
-class AgentMembershipListResponse(BaseModel):
+class AgentMembershipListResponse(BrutorModel):
     memberships: List[AgentMembershipResponse]
+    total: int
+
+
+# ── Pinned claims: the check a save makes ──────────────────────────────
+class RequiredClaimsCheckRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+    required_claims: Optional[Dict[str, Any]] = Field(None, description=_CLAIMS_DESC)
+    idp_server_id: Optional[str] = Field(
+        None, description="The identity's issuer, to check what its workload preset needs pinned; null for none"
+    )
+
+
+class RequiredClaimProblem(BrutorModel):
+    member: Optional[str] = Field(None, description="The claim's name; null for a problem of the whole set")
+    problem: str
+
+
+class RequiredClaimsCheckResponse(BrutorModel):
+    valid: bool = Field(..., description="Whether a create or update would accept these claims")
+    problems: List[RequiredClaimProblem] = Field(
+        default_factory=list,
+        description="What a save would refuse the claim set for (422 required_claims_invalid, the same list)",
+    )
+    preset_problem: Optional[str] = Field(
+        None,
+        description=(
+            "What the issuer's workload preset needs pinned and the claims do not "
+            "(422 required_claims_missing_for_preset at save); judged once `problems` is empty"
+        ),
+    )
+
+
+# ── Certificate denials ─────────────────────────────────────────────────
+class CertificateDenialCreateRequest(BrutorModel):
+    """Deny one certificate of the agent before it expires: by its leaf
+    (`certificate_pem`: the control plane computes its `x5t#S256`, reads its
+    SPIFFE ID, which must be the agent's subject, and its notAfter) or by its
+    `x5t_s256`; exactly one of the two."""
+
+    model_config = ConfigDict(extra="forbid")
+    certificate_pem: Optional[str] = Field(None, description="The leaf certificate as PEM (one certificate, at most 64 KiB)")
+    x5t_s256: Optional[str] = Field(
+        None, description="RFC 8705 x5t#S256 of the leaf: 43 base64url characters (SHA-256 of the DER), no padding"
+    )
+    reason: str = Field(..., description="Why the certificate is denied, 1 to 500 characters (recorded)")
+
+
+class CertificateDenialResponse(BrutorModel):
+    id: str
+    agent_id: str
+    x5t_s256: str
+    spiffe_id: Optional[str] = Field(None, description="The certificate's SPIFFE ID, when denied from the certificate")
+    not_after: Optional[str] = Field(None, description="The certificate's notAfter, when denied from the certificate")
+    reason: str
+    created_by: str
+    created_at: Optional[str] = None
+
+
+class CertificateDenialListResponse(BrutorModel):
+    """The agent's denials, newest first (a bounded page), and how many it has."""
+
+    denials: List[CertificateDenialResponse]
     total: int

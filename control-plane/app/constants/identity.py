@@ -28,6 +28,7 @@ CREDENTIAL_KINDS: Tuple[str, ...] = (
     "x509_svid",
     "brutor_token",
     "human_session",
+    "mcp_oauth_token",
     "platform_service",
     "anonymous",
 )
@@ -50,13 +51,18 @@ POLICY_FIELDS: Tuple[str, ...] = (
     "allowed_issuers",
     "max_token_lifetime_s",
     "max_key_ttl_days",
+    "network_findings_include_workload",
+    "key_refused_network_classes",
 )
+
+#: The class of a client address's network, as the core stamps it on the
+#: audit row (`proxy_logs.network_class`) and on a credential's network
+#: sightings. `cloud` needs the published cloud IP ranges; the four before
+#: it are decided from the address alone.
+NETWORK_CLASSES: Tuple[str, ...] = ("loopback", "private", "cgnat", "link_local", "cloud", "other")
 
 #: Lifecycle stages in which an AI System is in production.
 PRODUCTION_STAGES: Tuple[str, ...] = ("active", "deprecated", "retired")
-
-#: Risk tiers that carry the high-risk floor.
-HIGH_RISK_TIERS: Tuple[str, ...] = ("high", "unacceptable")
 
 
 def sql_in(column: str, values: Tuple[str, ...]) -> str:

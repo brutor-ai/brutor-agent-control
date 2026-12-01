@@ -22,8 +22,6 @@ What is worth defending at the HTTP boundary:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -36,6 +34,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.ai_system_contracts import (
     create_ai_system_contracts_router,
@@ -78,7 +77,6 @@ from app.database.models.resource_group import (
 from app.database.models.server_config import ServerConfig
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 _BY_NAME = [
     "llm_catalog",
@@ -97,12 +95,18 @@ _BY_NAME = [
     # Part of the closure once set.
     "ai_system_data_scopes",
     "ai_system_reach_rules",
+    # Run policies and fact extractors are part of the closure once set.
+    "run_policies",
+    "run_fact_extractors",
+    "mcp_server_tool_fact_trust",
     "mcp_servers",
     "ai_system_lifecycle_events",  # a170_lifecycle_events — transitions write a record
     # The identity floor of every way into `active` reads the calls and the
     # credentials that made them.
     "proxy_logs",
     "api_keys",
+    # A gate exception lowers the floor it reads.
+    "ai_system_gate_exceptions",
 ]
 
 REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
@@ -208,9 +212,10 @@ def harness():
         cur.close()
 
     # a184_composite_ai_systems — composition, liveness and conformance read these.
-    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections']
+    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_compliance_profiles', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections', 'ai_system_runtime_hooks', 'ai_system_replay_suites', 'ai_system_replay_cases', 'ai_system_replay_runs', 'ai_system_change_previews']
               if Base.metadata.tables[n] not in REQUIRED_TABLES]
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES + _extra)
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -231,7 +236,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -414,6 +419,25 @@ class TestApprovalAndPromotion:
         cid = self._minted(harness)
         harness.act("t1", cid, "reject", reason="no")
         assert harness.act("t1", cid, "promote").status_code == 409
+
+    def test_promoting_into_production_without_a_replay_of_it_is_a_409(self, harness):
+        # A system in production with a suite bound to its gate: a contract
+        # reaches production by promotion only with a passing replay of it.
+        from app.database.models.ai_system_replay import AISystemReplaySuite
+
+        def s(db):
+            add_system(db, "sys", owner="team", intended_use="x",
+                       lifecycle_stage="active", replay_suite_id="suite-1")
+            db.add(AISystemReplaySuite(id="suite-1", tenant_id="t1", ai_system_id="sys", name="prod"))
+
+        seed(harness, s)
+        cid = harness.mint("t1", "sys").json()["contract"]["id"]
+        harness.act("t1", cid, "approve")
+        r = harness.act("t1", cid, "promote")
+        assert r.status_code == 409, r.text
+        assert "never been run against contract v1" in r.text
+        # Nothing was promoted.
+        assert harness.current("t1", "sys").status_code == 404
 
     def test_an_unapproved_contract_cannot_be_promoted(self, harness):
         cid = self._minted(harness)
@@ -816,6 +840,20 @@ class TestSuccession:
         after = harness.lifecycle("t1", "old").json()
         assert after["succession"]["successor_system_id"] == "new"
         assert after["succession"]["successor_name"] == "new"
+
+    def test_the_lifecycle_view_carries_the_profile_and_a_korean_floor(self, harness):
+        """A Korean high-impact system: the console reads the profile blocks with
+        the EU tier, and the gate already asks for a named approver."""
+        from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
+
+        self._seed_pair(harness)
+        assert harness.lifecycle("t1", "old").json()["compliance_frameworks"] == {}
+        korea = {"korea": {"classification": "high_impact"}}
+        seed(harness, lambda s: s.add(AISystemComplianceProfile(ai_system_id="old", tenant_id="t1", frameworks=korea)))
+        body = harness.lifecycle("t1", "old").json()
+        assert body["compliance_frameworks"] == korea
+        (deprecate,) = [t for t in body["transitions"] if t["to_stage"] == "deprecated"]
+        assert "human_approval" in [r["key"] for r in deprecate["requirements"]]
 
     def test_the_gate_accepts_an_already_recorded_answer(self, harness):
         # Having answered once, a system that bounces back to active and is

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-# Encrypted-field migration regression suite
+# The sealed column shapes
 
-`EncryptionService.encrypt` is invoked from a dozen distinct call sites
-that each write to a different DB column shape:
+`EncryptionService.seal_row` is invoked from a dozen call sites that each
+write a different column shape:
 
     llm_model.api_key                         (single-string)
     llm_model.provider_config                 (JSON-string)
@@ -13,29 +13,12 @@ that each write to a different DB column shape:
     oauth_tokens.encrypted_access_token       (single-string)
     oauth_tokens.encrypted_refresh_token      (single-string)
     mcp_servers.auth_token                    (single-string)
-    a2a_signing_keys.private_key_encrypted    (single-string, base64 of raw key)
+    tenant_a2a_keys.private_key_encrypted     (single-string, base64 of raw key)
 
-If the upcoming Fernet refactor (PyCA cryptography → pycryptodome +
-stdlib hmac/hashlib in 0.8.0) silently changes the wire format for any
-of these, the corresponding production column becomes unreadable. The
-column-storage layer rarely surfaces decryption errors loudly — the
-`get_decrypted_*` helpers tend to return the raw ciphertext on failure
-("return as-is if decryption fails"), which then leaks downstream as a
-bogus Bearer token and looks like operator misconfiguration.
-
-This suite locks down the round-trip identity for EVERY column shape
-by exercising the exact call site idioms the production code uses,
-without touching the DB itself. The encrypted bytes don't need to
-land in Postgres to prove the contract — Postgres is just a transparent
-bytes pipe for these columns.
-
-# Forward-compatibility fixtures
-
-The `LEGACY_PRODUCTION_TOKENS` table pins ciphertexts that were minted
-by Brutor v0.7.95 (`pyca/cryptography>=45.0.5`). Any future Python
-implementation MUST decrypt these to the recorded plaintexts. Otherwise
-operators upgrading hit a silent data-loss event the moment they reload
-an old OAuth row.
+This suite holds the round trip of every shape through the idioms the
+production code uses. Every one is a keyring envelope; a value of the
+retired Fernet format, as the control plane wrote before the keyring, is
+refused by name (there is no data of an earlier release to read).
 """
 
 from __future__ import annotations
@@ -53,6 +36,12 @@ from app.services.oauth.encryption_service import EncryptionService
 # ---------------------------------------------------------------------------
 
 TEST_MASTER_KEY = "brutor-fieldmigration-master-key-stable-for-this-suite"
+
+
+from app.services.keyring.context import Row  # noqa: E402
+
+#: The row the values of these tests are sealed for.
+ROW = Row("test_values", "secret", "1", "t1")
 
 
 class _StubConfigManager:
@@ -73,7 +62,7 @@ def service() -> EncryptionService:
 
 # ---------------------------------------------------------------------------
 # Column-shape #1 — llm_model.api_key
-# Pattern: bare encrypt() on POST, get_decrypted_api_key() on read.
+# Pattern: bare encrypt() on POST, decrypt() on read (a failure refuses the row).
 # Used by: every llm_model row with auth_type != 'none'.
 # ---------------------------------------------------------------------------
 
@@ -100,39 +89,22 @@ class TestLlmModelApiKey:
     )
     def test_api_key_round_trip(self, service: EncryptionService, api_key: str):
         # Production write path: `encrypt(value)`
-        ciphertext = service.encrypt(api_key)
+        ciphertext = service.seal_row(ROW, api_key)
         # Production read path simulates `get_decrypted_api_key()`:
         #   if not self.api_key: return None
-        #   try: return encryption_service.decrypt(self.api_key)
+        #   try: return encryption_service.open_row(row, self.api_key)
         #   except Exception: return self.api_key
         # We're under the happy-path branch.
-        assert service.decrypt(ciphertext) == api_key
+        assert service.open_row(ROW, ciphertext) == api_key
 
     def test_get_decrypted_helper_handles_none(self, service: EncryptionService):
         # Direct simulation of the helper's "no key set" guard.
         # Refactor must preserve None passthrough.
         api_key_column: str | None = None
         result = (
-            None if not api_key_column else service.decrypt(api_key_column)
+            None if not api_key_column else service.open_row(ROW, api_key_column)
         )
         assert result is None
-
-    def test_get_decrypted_helper_returns_raw_on_decrypt_failure(
-        self, service: EncryptionService
-    ):
-        # The helper's documented behaviour: on decrypt failure, return
-        # the raw ciphertext (so callers can detect "this looks like
-        # garbage" and surface a clearer error). This is fragile but
-        # matches production — and we must preserve it through the
-        # refactor or every "this api key isn't working" troubleshooting
-        # flow breaks.
-        garbage = "this-is-not-a-fernet-token"
-        try:
-            result = service.decrypt(garbage)
-        except Exception:
-            result = garbage  # ← exactly what get_decrypted_api_key does
-        assert result == "this-is-not-a-fernet-token"
-
 
 # ---------------------------------------------------------------------------
 # Column-shape #2 — llm_model.provider_config
@@ -162,15 +134,15 @@ class TestLlmModelProviderConfig:
         self, service: EncryptionService, config: Dict[str, object]
     ):
         # Production write path: `encrypt(json.dumps(value))`
-        ciphertext = service.encrypt(json.dumps(config))
+        ciphertext = service.seal_row(ROW, json.dumps(config))
         # Production read path: decrypt → json.loads
-        roundtripped = json.loads(service.decrypt(ciphertext))
+        roundtripped = json.loads(service.open_row(ROW, ciphertext))
         assert roundtripped == config
 
 
 # ---------------------------------------------------------------------------
 # Column-shape #3 — oauth_app_clients.encrypted_client_secret
-# Pattern: `encrypted_secret = encryption_service.encrypt(client_secret)`.
+# Pattern: `encrypted_secret = encryption_service.seal_row(row, client_secret)`.
 # Used by: every OAuth-protected MCP server's client credentials.
 # ---------------------------------------------------------------------------
 
@@ -190,11 +162,11 @@ class TestOAuthClientSecret:
     def test_client_secret_round_trip(
         self, service: EncryptionService, client_secret: str
     ):
-        ciphertext = service.encrypt(client_secret)
+        ciphertext = service.seal_row(ROW, client_secret)
         # Read path simulation — the storage layer just stores the
         # ciphertext as-is in the column. `oauth_app_clients` doesn't
         # ship a `get_decrypted_*` helper; callers decrypt inline.
-        assert service.decrypt(ciphertext) == client_secret
+        assert service.open_row(ROW, ciphertext) == client_secret
 
 
 # ---------------------------------------------------------------------------
@@ -214,13 +186,13 @@ class TestOAuthAccessAndRefreshTokens:
     def test_access_token_round_trip(self, service: EncryptionService):
         # Production: oauth_tokens.encrypted_access_token = encrypt(access_token)
         access_token = "ya29.a0AfH6SMB-real-googleapis-com-access-token-shape"
-        ciphertext = service.encrypt(access_token)
-        assert service.decrypt(ciphertext) == access_token
+        ciphertext = service.seal_row(ROW, access_token)
+        assert service.open_row(ROW, ciphertext) == access_token
 
     def test_refresh_token_round_trip(self, service: EncryptionService):
         refresh_token = "1//09bP_refresh-" + "x" * 200
-        ciphertext = service.encrypt(refresh_token)
-        assert service.decrypt(ciphertext) == refresh_token
+        ciphertext = service.seal_row(ROW, refresh_token)
+        assert service.open_row(ROW, ciphertext) == refresh_token
 
     def test_access_and_refresh_use_independent_ciphertexts(
         self, service: EncryptionService
@@ -232,25 +204,25 @@ class TestOAuthAccessAndRefreshTokens:
         access = "access_token_value_with_distinct_payload"
         refresh = "refresh_token_value_with_distinct_payload"
 
-        access_ct = service.encrypt(access)
-        refresh_ct = service.encrypt(refresh)
+        access_ct = service.seal_row(ROW, access)
+        refresh_ct = service.seal_row(ROW, refresh)
 
         assert access_ct != refresh_ct
-        assert service.decrypt(access_ct) == access
-        assert service.decrypt(refresh_ct) == refresh
+        assert service.open_row(ROW, access_ct) == access
+        assert service.open_row(ROW, refresh_ct) == refresh
 
     def test_only_refresh_token_present(self, service: EncryptionService):
         # Some OAuth flows return only an access token without a refresh
         # token. The DB column is nullable. Read path must tolerate the
         # access-token-only shape.
         access = "ya29.A.example"
-        access_ct = service.encrypt(access)
+        access_ct = service.seal_row(ROW, access)
         refresh_ct: str | None = None  # ← column is NULL
 
         # Decrypted view (what oauth_tokens.decrypt_for_use would build):
-        decrypted_access = service.decrypt(access_ct)
+        decrypted_access = service.open_row(ROW, access_ct)
         decrypted_refresh = (
-            service.decrypt(refresh_ct) if refresh_ct else None
+            service.open_row(ROW, refresh_ct) if refresh_ct else None
         )
 
         assert decrypted_access == access
@@ -297,7 +269,7 @@ def mcp_server_token_writers(writers: tuple, packages: tuple) -> int:
                 )
                 sealed += 1
         source = (root / relative).read_text(encoding="utf-8")
-        assert "server_token.seal(" in source or "encryption_service.encrypt(auth_token)" in source, relative
+        assert "server_token.seal(" in source or "encryption_service.seal_row(server_token.row(" in source, relative
     # No other file of the packages writes the column.
     others = []
     for package in packages:
@@ -347,7 +319,10 @@ class TestMcpServerAuthTokenIsStoredEncrypted:
         read = f" [the gateway's source read: {core_revision()}]"
         source = " ".join(core_source("models", "db.rs").read_text(encoding="utf-8").split())
         assert "match self.auth_token.as_deref().filter(|v| !v.is_empty()) {" in source, read
-        assert "Some(stored) => encryption.decrypt(stored).map(Some)," in source, read
+        # Opened for the server's own row, never returned as stored.
+        import re
+
+        assert re.search(r"Some\(stored\) => encryption\s?\.decrypt_row\(", source), read
         # And it reads the token for a bearer server only, the auth type
         # this control plane keeps a token for.
         from app.database.models.mcp_server import BEARER_AUTH_TYPE
@@ -357,7 +332,7 @@ class TestMcpServerAuthTokenIsStoredEncrypted:
 
     def test_a_long_token_round_trips(self, service: EncryptionService):
         token = "t" * 600
-        assert service.decrypt(service.encrypt(token)) == token
+        assert service.open_row(ROW, service.seal_row(ROW, token)) == token
 
 
 # ---------------------------------------------------------------------------
@@ -377,9 +352,9 @@ class TestA2ASigningKey:
 
         raw_private = secrets.token_bytes(32)  # Ed25519 seed
         encoded = base64.urlsafe_b64encode(raw_private).rstrip(b"=").decode()
-        ciphertext = service.encrypt(encoded)
+        ciphertext = service.seal_row(ROW, encoded)
 
-        decrypted = service.decrypt(ciphertext)
+        decrypted = service.open_row(ROW, ciphertext)
         # Pad back for the b64 decode (Fernet doesn't strip our padding
         # — we did, the read path adds it back).
         padding = "=" * (-len(decrypted) % 4)
@@ -388,79 +363,25 @@ class TestA2ASigningKey:
 
 
 # ---------------------------------------------------------------------------
-# Forward compatibility — legacy production-shape ciphertexts MUST decrypt
-#
-# These tokens were minted by Brutor v0.7.95 with the TEST_MASTER_KEY above.
-# Generated using `EncryptionService.encrypt(plaintext)` once and pinned
-# here. Every future implementation MUST decrypt them to the recorded
-# plaintext — otherwise upgrading Brutor strands production data.
-#
-# To extend this list (e.g. when adding a new encrypted column shape),
-# run the generator at the bottom of this file with the new plaintext
-# and paste the output here.
+# A value of the retired Fernet format is refused by name
 # ---------------------------------------------------------------------------
 
-
-# Tokens minted by Brutor v0.7.95 (`pyca/cryptography>=45.0.5`) with the
-# `TEST_MASTER_KEY` above. PINNED — do not regenerate from the current
-# implementation. The whole point is that whatever implementation is
-# CURRENT (post-refactor: pycryptodome + stdlib hmac/hashlib) must still
-# decrypt these bytes that an OLD implementation produced. Regenerating
-# here would defeat the forward-compat test entirely.
-#
-# If you change anything in the Fernet wire format intentionally, you
-# MUST also stage a separate compatibility migration (rotate every
-# stored row); only then update these constants.
-LEGACY_PRODUCTION_TOKENS = {
-    "openai_api_key": {
-        "plaintext": "sk-proj-historical-openai-key-do-not-use",
-        "ciphertext": "gAAAAABqBBrOhBPXVZDqB_VEJRjCHyezWTozxWkjGGGb8p9dtP2NljC3Jrp-gskKGkzgIXxvmtFenf_jgWwo88dhM_BbtgnECQ4IEl3QE1Wk_kcBVyRSoBVtd_AjvVwPK-SPp1i-mv8b",
-    },
-    "anthropic_api_key": {
-        "plaintext": "sk-ant-api03-historical-anthropic-key-do-not-use",
-        "ciphertext": "gAAAAABqBBrOlnhjznVYoomkWNxJVYjGqLRT-ovteBS7FixHQ_etyF8FTUaAfVxkIwUFnYKhF7W5zd7jPuuMVtIoe83kuAws9PqAqN_lSy4Y4FjCPmqqWyvQx9pZXkRmXNXST7jJjSubx3dIPzziWM4nNGHLC_RbCw==",
-    },
-    "google_oauth_access_token": {
-        "plaintext": "ya29.historical-google-access-token-do-not-use",
-        "ciphertext": "gAAAAABqBBrODLlAVq6Gff8WqgPXj5LoqSbbsDlCvBlxq0yXvWlCIfpOAMVMBzgTBWnCHfWbp46l6YYQq1I8oL4n7r3G564meOnOA0DV-SPW2TqqUxdj2CL5WPKqXmyUJpEaCORoddh2",
-    },
-    "okta_oauth_refresh_token": {
-        "plaintext": "0oa-historical-okta-refresh-token-do-not-use",
-        "ciphertext": "gAAAAABqBBrOwaMT5AQ8hduxFx9f_AEyFnnXuXm_GQXSACIETYuV2tRuJ6wpx1HNmDB1vke1hFejxqbmLXUM_X6tTaNfHo2NnNjRwqo8AySmhy54JnlO5p2paMDtKCZL_TqFvTJZh9NE",
-    },
-    "provider_config_json": {
-        "plaintext": '{"region":"us-west-2","model_id":"anthropic.claude-sonnet-4-v1:0"}',
-        "ciphertext": "gAAAAABqBBrOwfsEFPutCGAp5O4qAk8xsr4eEGFDjwbxhLHrQLUROyQpFRyX9Mrzm-OfaCryBY8KHA6Cvdb--V7sZ6exugevSNSLFohDmRKdIFRHEqPTTb_LCKLnITNV-oWuD2oy7n1QcxQ8Ux88PbwhDv9vVDczg0pxCb00OW4PWeKkz95ViSk=",
-    },
-}
+# A Fernet token as the control plane wrote it before the keyring (minted
+# under a test key). Nothing reads it now: there is no data of an earlier
+# release, and a value of the retired format is ciphertext, never a secret.
+RETIRED_FERNET_TOKEN = (
+    "gAAAAABqBBrOhBPXVZDqB_VEJRjCHyezWTozxWkjGGGb8p9dtP2NljC3Jrp-gskKGkzgIXxvmtFenf_jgWwo88dhM_BbtgnECQ4IEl3QE1Wk"
+    "_kcBVyRSoBVtd_AjvVwPK-SPp1i-mv8b"
+)
 
 
-class TestLegacyProductionTokens:
-    """Decrypt pinned pre-refactor ciphertexts with the CURRENT
-    implementation. These bytes were minted by v0.7.95
-    (`pyca/cryptography>=45.0.5`); after the 0.8.0 swap to
-    pycryptodome+stdlib, the same constants must still decrypt —
-    otherwise every production OAuth token / API key written before the
-    upgrade is unreadable post-upgrade.
-    """
+class TestRetiredFormat:
+    def test_a_fernet_token_is_ciphertext_and_refused_by_name(self, service: EncryptionService):
+        from app.services.oauth.encryption_service import has_ciphertext_shape
 
-    @pytest.mark.parametrize(
-        "case_name",
-        list(LEGACY_PRODUCTION_TOKENS.keys()),
-    )
-    def test_legacy_token_decrypts(
-        self, service: EncryptionService, case_name: str,
-    ):
-        entry = LEGACY_PRODUCTION_TOKENS[case_name]
-        assert (
-            service.decrypt(entry["ciphertext"]) == entry["plaintext"]
-        ), (
-            f"Legacy v0.7.95 token '{case_name}' failed to decrypt under "
-            f"the current implementation. This is a forward-compat break — "
-            f"existing production data becomes unreadable after the upgrade. "
-            f"Either revert the Fernet implementation change, or land a "
-            f"separate column-rotation migration before shipping."
-        )
+        assert has_ciphertext_shape(RETIRED_FERNET_TOKEN)
+        with pytest.raises(ValueError, match="retired format"):
+            service.open_row(ROW, RETIRED_FERNET_TOKEN)
 
 
 # ---------------------------------------------------------------------------
@@ -471,43 +392,9 @@ class TestLegacyProductionTokens:
 
 class TestBulkBehaviour:
     def test_thousand_round_trips_complete(self, service: EncryptionService):
-        # Lots of real flows (`encrypt_dict` over an OAuth response,
-        # batch token refreshes, seed-script migrations) hit Fernet
-        # many times in a tight loop. Make sure we don't accidentally
+        # Batch token refreshes and seed passes seal many values in a
+        # tight loop. Make sure we don't accidentally
         # introduce a per-call O(n²) regression.
         for i in range(1000):
             plaintext = f"row-{i}-secret-value-with-distinct-payload"
-            assert service.decrypt(service.encrypt(plaintext)) == plaintext
-
-
-# ---------------------------------------------------------------------------
-# Legacy-token generator — run once per refactor to capture pre-refactor
-# bytes. Pasted output goes into `LEGACY_PRODUCTION_TOKENS` above.
-# ---------------------------------------------------------------------------
-#
-# Usage:
-#   pytest tests/test_encrypted_field_migration.py::test_emit_legacy_fixtures -s
-#
-# (Function is hidden behind a fixture flag so it doesn't run during
-# normal pytest collection — pinning the output is a manual step.)
-
-
-def test_emit_legacy_fixtures(service: EncryptionService, capsys):
-    """One-off helper. Not part of the regression matrix — prints the
-    current-implementation ciphertexts so a developer can paste them
-    into LEGACY_PRODUCTION_TOKENS for the next-version regression.
-
-    To activate manually:
-        pytest tests/test_encrypted_field_migration.py::test_emit_legacy_fixtures -s
-    """
-    # Marked as a smoke output, not an assertion: succeeds always.
-    print("\n--- Paste into LEGACY_PRODUCTION_TOKENS ---")
-    for name, entry in LEGACY_PRODUCTION_TOKENS.items():
-        ct = service.encrypt(entry["plaintext"])
-        print(f'    "{name}": {{')
-        print(f'        "plaintext": {entry["plaintext"]!r},')
-        print(f'        "ciphertext": "{ct}",')
-        print(f"    }},")
-    print("--- end paste ---\n")
-    captured = capsys.readouterr()
-    assert "Paste" in captured.out  # silly assertion to keep pytest happy
+            assert service.open_row(ROW, service.seal_row(ROW, plaintext)) == plaintext

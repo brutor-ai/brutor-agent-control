@@ -65,7 +65,6 @@ def _build_card_json(public_url: str) -> dict:
             "Brutor proxy-log an A2A roundtrip."
         ),
         "version": "1.0.0",
-        "protocolVersion": "1.0",
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
         "capabilities": {
@@ -74,6 +73,7 @@ def _build_card_json(public_url: str) -> dict:
         "supportedInterfaces": [
             {
                 "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
                 "url": public_url,
             }
         ],
@@ -84,24 +84,8 @@ def _build_card_json(public_url: str) -> dict:
                 "description": "Echo a greeting back to the caller.",
                 "tags": ["hello", "demo"],
                 "examples": ["hi", "hello", "say hello"],
-                # Bind the inbound A2A capability to the seeded
-                # `hello-world` Agent Skill. Both the legacy
-                # `/v1/proxy/a2a/inbound` route and the v1.0
-                # `/a2a/{tenant}/{card}/message:send` route read
-                # handler_type + handler_ref to dispatch — single-shot
-                # request/response.
-                "handler_type": "skill",
-                "handler_ref": "hello-world",
             },
             {
-                # Multi-turn demo capability. Bound to the proxy's
-                # built-in `multi_turn_demo` handler (no Agent Skill
-                # row needed) which walks a tiny two-question dialog
-                # via the `input-required` task state. Lets the
-                # trial-bundle inbound sample show task continuation
-                # working end-to-end — the same task_id is sent
-                # across turns until the handler returns `completed`
-                # with a final greeting artifact.
                 "id": SAMPLE_CARD_MULTI_TURN_CAPABILITY,
                 "name": SAMPLE_CARD_MULTI_TURN_CAPABILITY,
                 "description": (
@@ -111,11 +95,26 @@ def _build_card_json(public_url: str) -> dict:
                 ),
                 "tags": ["hello", "demo", "multi-turn"],
                 "examples": ["hi"],
-                "handler_type": "multi_turn_demo",
-                "handler_ref": "multi-turn-hello",
             },
         ],
     }
+
+
+#: The gateway's settings of the sample's skills, keyed by skill id: never
+#: in the card the agent publishes (`card_signing.strict_card`).
+SAMPLE_SKILL_SETTINGS = {
+    # The inbound A2A capability runs the seeded `hello-world` Agent Skill:
+    # the legacy `/v1/proxy/a2a/inbound` route and the v1.0
+    # `/a2a/{tenant}/{card}/message:send` route both dispatch to it,
+    # single-shot request/response.
+    SAMPLE_CARD_CAPABILITY: {"handler_type": "skill", "handler_ref": "hello-world", "enabled": True},
+    # The proxy's built-in `multi_turn_demo` handler (no Agent Skill row)
+    # walks a two-question dialog through the `input-required` task state,
+    # so the trial-bundle inbound sample shows task continuation end to end.
+    SAMPLE_CARD_MULTI_TURN_CAPABILITY: {
+        "handler_type": "multi_turn_demo", "handler_ref": SAMPLE_CARD_MULTI_TURN_CAPABILITY, "enabled": True,
+    },
+}
 
 
 def seed_sample_agent_cards(
@@ -168,6 +167,7 @@ def seed_sample_agent_cards(
             source_url=None,
             icon_url=None,
             card_json=seeded_card_json,
+            skill_settings=SAMPLE_SKILL_SETTINGS,
             protocol_version="1.0",
             supported_interfaces=seeded_card_json["supportedInterfaces"],
             trust_tier=TRUST_TIER_UNSIGNED,
@@ -176,7 +176,8 @@ def seed_sample_agent_cards(
         )
         db.add(card)
         db.flush()
-        # Capability rows are derived from card_json.skills; only
+        # Capability rows are derived from the card's skills and the
+        # gateway's settings of them; only
         # populate on create. Sync on every startup would race with
         # `sync_capabilities()` calls from the admin endpoints when
         # an operator edits the card.

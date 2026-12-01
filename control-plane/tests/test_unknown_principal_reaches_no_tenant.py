@@ -33,7 +33,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from tests.admin_endpoint_harness import JWT_SECRET, build_admin_harness
+from tests.admin_endpoint_harness import build_admin_harness
 from tests.principal_matrix import admin_routes, key, sweep
 from tests.unknown_principal import robot_admin, robot_headers, robot_registered
 
@@ -81,7 +81,7 @@ def swept():
         result = sweep(
             h.app, routes,
             {"anonymous": None, "tenant": None, "tenant_other": None,
-             "system": lambda: robot_headers(JWT_SECRET), "system_named": lambda: robot_headers(JWT_SECRET)},
+             "system": lambda: robot_headers(h.Factory), "system_named": lambda: robot_headers(h.Factory)},
         )
     h.close()
     return routes, result

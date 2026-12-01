@@ -1,0 +1,71 @@
+# CI ONLY (the spire-pop job, deploy/e2e/spire-pop.sh): Envoy in front of the
+# Core Gateway's proxy listener, the authenticated hop that forwarded client
+# certificates need. Never shipped in a download.
+#
+#   * envoy: agents connect to https://envoy:10443 with their X.509-SVID;
+#     Envoy forwards it in X-Forwarded-Client-Cert to core:8445 over TLS with
+#     its own client certificate. BRUTOR_E2E_ENVOY_CONFIG picks the
+#     configuration: ci/envoy.sanitize-set.yaml (strips a client's header) or
+#     ci/envoy.forward-only.yaml (passes it through: the self-test must fail).
+#   * core: the proxy listener on 8445, its server certificate for the name
+#     core, the CA of Envoy's client certificate and the pin dns:envoy, all
+#     minted by the job into ci-proxy-tls (deploy/e2e/proxy_certs.py, under
+#     the installation's CA); forwarded certificates in envoy mode, believed
+#     from Envoy's address only (BRUTOR_E2E_ENVOY_ADDRESS, read by the job
+#     once Envoy runs); the self-test enters through Envoy.
+#   * install-ca: the two volumes the job mints into.
+#   * spire-sample-agent: the installation's CA, to verify Envoy's server
+#     certificate (Envoy's is not an X.509-SVID).
+
+services:
+  envoy:
+    image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+    profiles: ["spire"]
+    restart: unless-stopped
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    # The uid proxy_certs.py writes Envoy's certificates for. Started as root,
+    # the image's entrypoint chowns /dev/stdout and /dev/stderr, which fails
+    # with every capability dropped.
+    user: "101:101"
+    configs:
+      - source: envoy-ci-conf
+        target: /etc/envoy/envoy.yaml
+    volumes:
+      - ci-envoy-tls:/etc/envoy/tls:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - brutor-network
+
+  core:
+    environment:
+      BRUTOR_GATEWAY_PROXY_LISTEN_ADDR: 0.0.0.0:8445
+      BRUTOR_GATEWAY_PROXY_CERT_FILE: /run/brutor/proxy/server.crt
+      BRUTOR_GATEWAY_PROXY_KEY_FILE: /run/brutor/proxy/server.key
+      BRUTOR_GATEWAY_PROXY_CLIENT_CA_FILE: /run/brutor/proxy/ca.crt
+      BRUTOR_GATEWAY_PROXY_CLIENT_IDS_FILE: /run/brutor/proxy/pins
+      BRUTOR_FORWARDED_CLIENT_CERT: envoy
+      BRUTOR_TRUSTED_PROXIES: ${BRUTOR_E2E_ENVOY_ADDRESS:?BRUTOR_E2E_ENVOY_ADDRESS is Envoy's address, set by deploy/e2e/spire-pop.sh}
+      BRUTOR_FORWARDED_CLIENT_CERT_SELF_TEST_URL: https://envoy:10443
+    volumes:
+      - ci-proxy-tls:/run/brutor/proxy:ro
+
+  install-ca:
+    volumes:
+      - ci-proxy-tls:/tls/ci/proxy
+      - ci-envoy-tls:/tls/ci/envoy
+
+  spire-sample-agent:
+    volumes:
+      - ca_trust:/run/brutor/ca:ro
+
+configs:
+  envoy-ci-conf:
+    file: ./spire/ci/${BRUTOR_E2E_ENVOY_CONFIG:-envoy.sanitize-set.yaml}
+
+volumes:
+  ci-proxy-tls:
+  ci-envoy-tls:

@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Test / coverage output
+coverage/
+.vitest/
+
+# Editor & OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.local
+
+# NOTE: src/css/tokens.css is GENERATED but deliberately COMMITTED.
+# The apps import this package's sources directly (it is an npm workspace), so
+# the generated stylesheet has to be present in a fresh checkout — there is
+# no build step on the consumer side. `npm run generate:check` fails the
+# build if the committed copy is stale.

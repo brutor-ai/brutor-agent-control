@@ -1,0 +1,1069 @@
+{
+  "schema": "brutor/outcome-basis-cases/1",
+  "conventions": {
+    "header_values": "the X-Brutor-Outcome-Basis lines of the reply, in order; [] = none",
+    "metadata_value": "brutor.outcome.basis in the metadata object that carries the outcome id; member absent = key absent",
+    "id_carrier": "where the outcome id came from; null with outcome_id null = unreported",
+    "catalogue": "a key of catalogues, or null = no contract",
+    "received_at": "a case's own received_at overrides the top-level one when present",
+    "key": "\"unavailable\" = the seal gets no record-id key; absent = record_id_key",
+    "expect": "outcome_basis is the sealed object, outcome_basis_clear the clear one (or null), caller_basis the caller text (or null); compared as JSON",
+    "record_id_cases.key_hex": "absent = record_id_key.key_hex",
+    "signature_header_values": "the X-Brutor-Outcome-Basis-Signature lines of the reply, in order; absent = none",
+    "signature_metadata_value": "brutor.outcome.basis_signature in the metadata object that carries the outcome id; absent = key absent",
+    "card_jwks": "the delegate card's outcome_signing_jwks for this case; absent = outcome_signing_jwks, null = the card has none",
+    "record_id_cases.differs_from": "cases whose id_hmac this one must not equal (and must not match)",
+    "catalogue_cases.normalised": "the basis normal form; null when valid = no basis member, when invalid = refused",
+    "catalogue_cases.errors": "the control 422 errors expected among the response's; msg null = the module's existing unknown-key text"
+  },
+  "limits": {
+    "max_basis_bytes": 1024,
+    "max_records": 8,
+    "max_record_kind": 64,
+    "max_record_id": 128,
+    "max_record_version": 64,
+    "max_ruleset_name": 64,
+    "max_ruleset_version": 64,
+    "as_of_future_skew_seconds": 60,
+    "max_validity_seconds": 86400,
+    "max_basis_signature_bytes": 2048,
+    "max_outcome_signing_keys": 8
+  },
+  "received_at": "2026-11-18T10:02:12.000000Z",
+  "record_id_key": {
+    "tenant_id": "default",
+    "kid": "kr-000000000001",
+    "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "test_only": true
+  },
+  "outcome_signing_jwks": {
+    "keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "delegate-ed-1", "x": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"}, {"kty": "EC", "crv": "P-256", "kid": "delegate-es-1", "x": "1y3YCb13WevvYwgFKYN7wfdoRbbrC1mR2gDcnwO3bnU", "y": "o80UZcnn4ACiK22l45svzAYe4yMuSXGf19nfnU9uZKc"}]
+  },
+  "catalogues": {
+    "S": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900}}],
+    "E": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset", "expires"], "max_validity_seconds": 900}}],
+    "R": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": 900}}],
+    "RS": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "ruleset"], "max_validity_seconds": 900}}],
+    "N": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}]}],
+    "SG": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": true}}]
+  },
+  "cases": [
+    {
+      "name": "ok_header",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "ok_metadata",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": [],
+      "metadata_value": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:92828102ee0a88748a46eb94b6a209d47520aec14905e13c992cacf7fc5246b1", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z", "expires_effective": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11.000000Z"}
+    },
+    {
+      "name": "capped",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:30:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "capped", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:210c5452003406d00c4e7570ed8e982c54f4c3a845f528e7b4d6a88c7222709b", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:30:11.000000Z", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:30:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "at_the_cap_is_ok",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:e9a4e1d8be9fe85dba155f1a46249851ba1a45ede6d5ea8cb87269c25ac99f50", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:17:11.000000Z", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "within_the_cap",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:92828102ee0a88748a46eb94b6a209d47520aec14905e13c992cacf7fc5246b1", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z", "expires_effective": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11.000000Z"}
+    },
+    {
+      "name": "missing_one_field",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:bfc31a95ef9d21650c858eabb61c89cc15e805edceb3fed5ed062bf365ee8936", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "expires_effective": "2026-11-18T10:17:11.000000Z", "missing": ["ruleset"]}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "required_but_nothing_sent",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": [],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "not_required_nothing_sent",
+      "catalogue": "N",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": [],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "none", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z"}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "not_required_but_sent",
+      "catalogue": "N",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:92828102ee0a88748a46eb94b6a209d47520aec14905e13c992cacf7fc5246b1", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z", "expires_effective": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11.000000Z"}
+    },
+    {
+      "name": "not_required_capped_at_a_day",
+      "catalogue": "N",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-20T00:00:00Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "capped", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:c992d7d8fef479e23de62d6a5221543cad3f6d7aefd20703e1e1c59a5c2bfbc8", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-20T00:00:00.000000Z", "expires_effective": "2026-11-19T10:02:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-20T00:00:00Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-19T10:02:11.000000Z"}
+    },
+    {
+      "name": "blank_is_not_reported",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["  \t "],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "as_of_61s_ahead",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:03:13Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:205cc1d541f9949ca0030b6b603ef6265e23619c58e7b0d3e6b4290aace92705", "problem": "as_of_in_future", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:03:13.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:03:13Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "as_of_60s_ahead",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:03:12Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:2bca7c2ff556e54706d5f984485a895768a00213cce9d7ea18f90a7a5f4f2453", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:03:12.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:18:12.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:03:12Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:03:12.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:18:12.000000Z"}
+    },
+    {
+      "name": "expires_before_as_of",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:02:10Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:fbfc1f2631acde294a04b7c555b93564c58c70ffad89de06d38dec8cf61f46c7", "problem": "expires_before_as_of", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:02:10.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:02:10Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "already_expired_is_ok",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T09:00:00Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T09:05:00Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:fb08128ae73f5ab11b45b9f2c85072ad47c970e21a5f4aa831e7f98c5c11bde4", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T09:00:00.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T09:05:00.000000Z", "expires_effective": "2026-11-18T09:05:00.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T09:00:00Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T09:05:00Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T09:00:00.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T09:05:00.000000Z"}
+    },
+    {
+      "name": "required_expires_absent",
+      "catalogue": "E",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z", "missing": ["expires"]}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "cap_from_receipt_without_as_of",
+      "catalogue": "RS",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; ruleset=fc-rules@2026.11.3; expires=2026-11-18T12:00:00Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "capped", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:a32366b86e8e8e8f86d4fea2773f81eebfe408365903f5051827c21d3f48d289", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T12:00:00.000000Z", "expires_effective": "2026-11-18T10:17:12.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; ruleset=fc-rules@2026.11.3; expires=2026-11-18T12:00:00Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:12.000000Z"}
+    },
+    {
+      "name": "no_as_of_no_expires",
+      "catalogue": "R",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:26a706bd620fbecf05f533c3d37afea07e9083ce79738f50d0a815a0e9946166", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}]}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14"}
+    },
+    {
+      "name": "eight_records",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:rec-001@1; record=application:rec-002@1; record=application:rec-003@1; record=application:rec-004@1; record=application:rec-005@1; record=application:rec-006@1; record=application:rec-007@1; record=application:rec-008@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:c282ac4ffed471c5a3069152c665c3b1a8bee665c9300816048f32449f5bd29e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:44058b3616a3d635c6528fea6277818bcb9dfbe551a7a58cb2b768001412a76d", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:cc0e0836a642373b738c43b87e447253b461c9358c3234b9d7bdd8dd77e07fd0", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:d98f3ecf118601038c46deebcb993b9b9110ddae364f232ec1f88164a5b9efe8", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:d27a61db1cf97d77432ce316c3cf8d60c8669049c1a1770e7ff6395cbce51ec4", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:cde5d1e4d0c90584b5825346caba3cec9a94abb1309b4251dc39359dc9d3dde3", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:ef1ba685f2593948aa5382320a98ac270ab1962216f6ce7b74d0eee0112bc968", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:87c8af1631e871abbbe59fed20ec8f37d82e6cdf2190525406ceadac3a34316e", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:bbb26f49f10c140b78cdd46682350abe9bb20f61df1371e21bd2c05505d8c488", "version": "1"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:rec-001@1; record=application:rec-002@1; record=application:rec-003@1; record=application:rec-004@1; record=application:rec-005@1; record=application:rec-006@1; record=application:rec-007@1; record=application:rec-008@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "rec-001", "version": "1"}, {"kind": "application", "id": "rec-002", "version": "1"}, {"kind": "application", "id": "rec-003", "version": "1"}, {"kind": "application", "id": "rec-004", "version": "1"}, {"kind": "application", "id": "rec-005", "version": "1"}, {"kind": "application", "id": "rec-006", "version": "1"}, {"kind": "application", "id": "rec-007", "version": "1"}, {"kind": "application", "id": "rec-008", "version": "1"}]}, "caller_basis": "record=application:rec-001@1; record=application:rec-002@1; record=application:rec-003@1; record=application:rec-004@1; record=application:rec-005@1; record=application:rec-006@1; record=application:rec-007@1; record=application:rec-008@1; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "nine_records",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:rec-001@1; record=application:rec-002@1; record=application:rec-003@1; record=application:rec-004@1; record=application:rec-005@1; record=application:rec-006@1; record=application:rec-007@1; record=application:rec-008@1; record=application:rec-009@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:422309311df9c33b2a0ee495884b9cd0e302a81a0c3a9bcb4fb879e8eee14251", "problem": "too_many_records"}, "outcome_basis_clear": {"raw": "record=application:rec-001@1; record=application:rec-002@1; record=application:rec-003@1; record=application:rec-004@1; record=application:rec-005@1; record=application:rec-006@1; record=application:rec-007@1; record=application:rec-008@1; record=application:rec-009@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "duplicate_record",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-1@1; record=application:APP-1@2; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:fdd42d857e2a69b025b92cc6e374790a55835235aba4b8452c4e3a3c042a11e3", "problem": "duplicate_record"}, "outcome_basis_clear": {"raw": "record=application:APP-1@1; record=application:APP-1@2; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "two_kinds_keep_their_order",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=case:C0001@v14; record=application:APP-1@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:08ece44bc07d3f4bf86b8e6ff74f884d536cb5ae997d941e8e0bf2203d686479", "records": [{"kind": "case", "id_hmac": "rid1:kr-000000000001:59e392830fa0e9b734f8596a40b755c8f6cef2aed51fcb5a06b915fc246ed075", "version": "v14"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:97e47d3fe7269d7868d4ba915c9895615a3c1ea7a43c2eb84675395b9b795ed2", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=case:C0001@v14; record=application:APP-1@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "case", "id": "C0001", "version": "v14"}, {"kind": "application", "id": "APP-1", "version": "14"}]}, "caller_basis": "record=case:C0001@v14; record=application:APP-1@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "colon_in_id",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=case:emea:C0001@v14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:bc7f120e07d6962d16493d07d30ba8d68764ce3ac95203784eb5e1ff0bb95732", "records": [{"kind": "case", "id_hmac": "rid1:kr-000000000001:50aca3b70cb7e2fc0b62defc0aa375c4c68984400356b441640058e9234c0a13", "version": "v14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=case:emea:C0001@v14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "case", "id": "emea:C0001", "version": "v14"}]}, "caller_basis": "record=case:emea:C0001@v14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "kind_at_64",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:8b94ea2179e64b3c5355587bebe46a1c8b67f77f1b617740027f694b0cefc2f3", "records": [{"kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", "id_hmac": "rid1:kr-000000000001:a077d1ffa070b0aa7ec1875826490cfb2b2ddc278b8f62b8d61931bc0a7241e8", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "kind_at_65",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:b708e451aa6837600f1190ad5dfde91fad548f30e76b7d5a5092c871edbd6479", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "id_at_128",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:ec4141c11097c1c6dbd6ac9440f6071c5935cb93c4622b6c80f01c209a4b2f14", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:ed1a34d842b123f36d9a7878227cae8b46cf1474385b82d1d5c9a7566cf8366f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "version": "14"}]}, "caller_basis": "record=application:APP-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "id_at_129",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901235@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:b0c42368443c4862384242bab20c76cf5a1ae51a38f2678c084cfe70d1b93133", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:APP-01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901235@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "version_at_64",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@v111111111111111111111111111111111111111111111111111111111111111; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:c81f8cd928a22801e6f94df347d2c1dc07ea13b3b851c1f4cf8c1947ee8d2061", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "v111111111111111111111111111111111111111111111111111111111111111"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@v111111111111111111111111111111111111111111111111111111111111111; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "v111111111111111111111111111111111111111111111111111111111111111"}]}, "caller_basis": "record=application:APP-20261118-0001@v111111111111111111111111111111111111111111111111111111111111111; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "version_at_65",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@v1111111111111111111111111111111111111111111111111111111111111111; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:d651d68d512af3fb96a549426daae30cf7d7df114642dd1330651e7aff3804a0", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@v1111111111111111111111111111111111111111111111111111111111111111; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "record_without_version",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:4c84df3e1e90d427aaa3ffcadda2c382c95f712f9af1f3fd4d48220880e7b24f", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:APP-1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "record_empty_version",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-1@; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:560f9c1c597b14022d0fa4fedf8fbb7a785061359dbfa65f97a9652fa320356b", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:APP-1@; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "record_two_ats",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:A@1@2; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:1b2bd17555a5a1fbeb083f390426438a90440e6d8466620b472f6c153c2eb768", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:A@1@2; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "record_slash_in_id",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:A/1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:ac23e4a7dd39431210923deffb1b80741012384d1973295715f2b875a8cf0b73", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=application:A/1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "record_without_kind",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=:APP-1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:dabffd526363d8f1210f9d586ef455cd4f090f8139fd44a7f9efd3ef34f4f0d6", "problem": "bad_record"}, "outcome_basis_clear": {"raw": "record=:APP-1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "exactly_1024_bytes",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14;                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:f388b6c04a808a5c00593e05a7a1685cfac427fc62e86bbdab524b08f4d5871d", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z", "expires_effective": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14;                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11.000000Z"}
+    },
+    {
+      "name": "1025_bytes",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14;                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:9fb11f4d6ebde890c6bf6610712fa120f512b6755f822595ced5c4194429019a", "problem": "too_long"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14;                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11"}, "caller_basis": null}
+    },
+    {
+      "name": "non_ascii_header",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-règles@1"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:5baec501b5394cf9c782b05c323f2579079a005930610ab353b33e32b8fc1a22", "problem": "not_ascii"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-règles@1"}, "caller_basis": null}
+    },
+    {
+      "name": "newline_and_letter_in_metadata",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": [],
+      "metadata_value": "as_of=\"2026-11-18\"\nruleset=fc-règles@1",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:c71510452b1a50ece7519017902f349e9c269e9463e63b1cbcebfc6c2fd191df", "problem": "not_ascii"}, "outcome_basis_clear": {"raw": "as_of=\"2026-11-18\"\nruleset=fc-règles@1"}, "caller_basis": null}
+    },
+    {
+      "name": "unknown_field",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z; foo=bar"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:4990d039e330e6a420485b559aaed2f2fe5157f053d31c4659519b49b59a9d60", "problem": "unknown_field"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z; foo=bar"}, "caller_basis": null}
+    },
+    {
+      "name": "uppercase_key",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; AS_OF=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:8f1e795ce2256aa0abfe001ebf1fc217e96772de1d7b9b11ccc370d21ef982e7", "problem": "unknown_field"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; AS_OF=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "duplicate_field",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:bc20316eab9f7eaf62bac10b2c314456d635e0e345163ea0dd46f592d94090f8", "problem": "duplicate_field"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "entry_without_equals",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:b4518738f871fe3414ac7f068d5458c845a40a07a17cd25ab257a1d0ab07b967", "problem": "malformed_entry"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "empty_value",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:a6bd291f846f20998b62397f40d9d7b6a20fcd98d9bc2ae1652490e985015716", "problem": "malformed_entry"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "empty_key",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; =x; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:d4448a46ca37824d63959f81cc4ae64670587c666abdee7a52dc85b2888fe1c6", "problem": "malformed_entry"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; =x; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "offset",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11+00:00; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:297e85b58a741ff6580155200e096065924559cfaf47bab791694233e363ce62", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11+00:00; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "lowercase_z",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:729448027202c794316fe411c6499230053c5ca824c7bb2a59a51d4595b09c74", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "lowercase_t",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18t10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:e6a68b1534ff717b20a849c6ce77efd44fe0dd2aef3f9e93873856c6985f765c", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18t10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "no_seconds",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:5e9d4345468b4d21231c87c2a14b1667629bf017bb0b7a4fb904ba5e8a8fd078", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "february_30",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-02-30T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:665d6ef740ceea81e8122394a735e645c49168438f2b93938a5e72316ff935c7", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-02-30T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "leap_second",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T23:59:60Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:fe60a9e9eecb202d3774c488d6048246af8ca592b6c6b6d46b92a5606c559669", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T23:59:60Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "ten_fraction_digits",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.1234567890Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:2928d2db77ba858ab7763fa88bbdd59710e1da9cf8a8b9985c4ec264f4af03c8", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.1234567890Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "year_zero",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=0000-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:a71530d313b3c12182daf0b6333d7feed9e6caa88cce9852f42f58389f6b4050", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=0000-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "nine_fraction_digits_truncate",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.123456789Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:9c6a4f35be361dcc049102040d1da92629e4bc48bdbe36d055768859b782b989", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.123456Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.123456Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.123456789Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.123456Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.123456Z"}
+    },
+    {
+      "name": "ruleset_without_version",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:48710577a0105c308bbe3808111e6c3a765f56a4b51defb5ff2c6ca1f01f55de", "problem": "bad_ruleset"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules"}, "caller_basis": null}
+    },
+    {
+      "name": "ruleset_wildcard",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.*"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:6cacf360266a85eb214146bdf9ad2c3d346e6f45474836242505a32665385690", "problem": "bad_ruleset"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.*"}, "caller_basis": null}
+    },
+    {
+      "name": "whitespace_and_empty_entries",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["  record = application:APP-1@14 ;\t; as_of=2026-11-18T10:02:11Z;ruleset=fc-rules@2026.11.3;  "],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:26c62c2b2ecfc08e1629e887ba94e1234be812ea4fdd6ddbd4deda97a9f36590", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:97e47d3fe7269d7868d4ba915c9895615a3c1ea7a43c2eb84675395b9b795ed2", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record = application:APP-1@14 ;\t; as_of=2026-11-18T10:02:11Z;ruleset=fc-rules@2026.11.3;", "records": [{"kind": "application", "id": "APP-1", "version": "14"}]}, "caller_basis": "record=application:APP-1@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "invalid_wins_over_missing",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=yesterday"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:19aec8baeca5db77b2fc2d6195bdaf7189da29f16125f0075863f353b8b6a755", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=yesterday"}, "caller_basis": null}
+    },
+    {
+      "name": "metadata_not_a_string",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": [],
+      "metadata_value": {"record": "x"},
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:8fd39102fb5841383e9cedab53c9409ac421b30500e4ba1eb3bebda35665a140", "problem": "not_a_string"}, "outcome_basis_clear": {"raw": "{\"record\":\"x\"}"}, "caller_basis": null}
+    },
+    {
+      "name": "metadata_null_is_not_reported",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": [],
+      "metadata_value": null,
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "two_header_lines",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:9d5429390d417e64ccbc242397f3b8baf54155160c9c6484094e24768d488dd1", "problem": "multiple_values"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z, record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"}, "caller_basis": null}
+    },
+    {
+      "name": "basis_in_the_other_carrier_is_ignored",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": [],
+      "metadata_value": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "header_basis_ignored_when_id_in_metadata",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "undeclared_outcome_is_not_judged",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.maybe",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "undeclared", "basis_conformance": null, "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:92828102ee0a88748a46eb94b6a209d47520aec14905e13c992cacf7fc5246b1", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "unreported_outcome_reads_no_basis",
+      "catalogue": "S",
+      "outcome_id": null,
+      "id_carrier": null,
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "unreported", "basis_conformance": null, "outcome_basis": null, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "no_contract_is_never_ok",
+      "catalogue": null,
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z"],
+      "expect": {"outcome_conformance": "undeclared", "basis_conformance": null, "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:92828102ee0a88748a46eb94b6a209d47520aec14905e13c992cacf7fc5246b1", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires": "2026-11-18T10:12:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:12:11Z", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "undeclared_with_a_bad_basis_keeps_the_problem",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.maybe",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=bad"],
+      "expect": {"outcome_conformance": "undeclared", "basis_conformance": null, "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:a99ce198cc2a01af5cc6d4a3e6fc5eee05db17d51dfe92ae9ce68bf70618de4b", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=bad"}, "caller_basis": null}
+    },
+    {
+      "name": "key_unavailable_with_a_basis",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "key": "unavailable",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "problem": "record_key_unavailable"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "key_unavailable_nothing_sent",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": [],
+      "key": "unavailable",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "missing", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "missing": ["record", "as_of", "ruleset"]}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "key_unavailable_overrides_a_parse_problem",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=bad"],
+      "key": "unavailable",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "problem": "record_key_unavailable"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=bad"}, "caller_basis": null}
+    },
+    {
+      "name": "same_id_two_kinds_hash_apart",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=case:X1@1; record=application:X1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:f2e3e03507c4d8a04d960cb03f1d4b80eedb1a314f4d2a9d895a4e9bb1316a24", "records": [{"kind": "case", "id_hmac": "rid1:kr-000000000001:09ebb8345f991390ecdd1dd0abe25b05f0e5d3677113a889b2cf41f8c6ab31f8", "version": "1"}, {"kind": "application", "id_hmac": "rid1:kr-000000000001:03b416a64aeb3714542cfb532a6f2ac1a65eedd84431d8cd2ddf37e623544140", "version": "1"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=case:X1@1; record=application:X1@1; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "case", "id": "X1", "version": "1"}, {"kind": "application", "id": "X1", "version": "1"}]}, "caller_basis": "record=case:X1@1; record=application:X1@1; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_verified_eddsa",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_verified_es256",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFUzI1NiIsImtpZCI6ImRlbGVnYXRlLWVzLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..svOHdNL8FzI3-ltBZCkYl5BbkXG2uw4OczAiCJKjOuNlVmq_3yyfE-bkcrjS9XBxfpQBbSVLo88yzlPARaFkjA"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-es-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_verified_in_metadata",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "metadata",
+      "header_values": [],
+      "metadata_value": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3",
+      "signature_metadata_value": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "metadata", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_required_and_verified",
+      "catalogue": "SG",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_tampered_value",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:10Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:53be000f8582aded14e263a2a6eacc4df638d367eb4632e5953b32e39ef5f5f4", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:10.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:10Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_wrong_key",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..CC1xOU0iTTDOfYHbfuzp0upOKs9KDVeuCvcLNWEtHcPaU7LSq85rJ3qtyOgQQllvoQUAe3Qmuy-bRSfkmAMvBQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_unknown_kid",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTkiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..UfdqJg1PG71Oo1bZiqTeKMf57_5vXehG3xt_L9ZPXJti-ADmqbjax73BJWTtK2CJMs76DdrtD1VA3LeFD8mMDg"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_alg_none",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJub25lIiwia2lkIjoiZGVsZWdhdGUtZWQtMSIsInR5cCI6ImJydXRvci1vdXRjb21lLWJhc2lzK2p3cyIsIm9pZCI6InNjcmVlbmluZ19jb21wbGV0ZWQuY2xlYXIifQ.."],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_alg_hs256",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJIUzI1NiIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..0HCll0PzpCMB0MWCCsYtSiehUiVlzDN5eSvZVPcTzIQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_alg_does_not_fit_the_key",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFUzI1NiIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..d4HVcOhmuSZND7oPeC834ly1hjaPCNG20TWuA4b-ZiVDaiThA5kzH6czBuqjbGoDavGOeUyLtsmQoBq16VPzUQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_for_another_outcome",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmhpdCJ9..chbAhvE_jKJ9lVoneWThO8LucGnr97P78WD2G78F3uTp1bTxa-Q5Ki4fM9vs8WCcxT5gUOOgAgtjsOsmw7DiDg"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_not_detached",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0.cmVjb3JkPWFwcGxpY2F0aW9uOkFQUC0yMDI2MTExOC0wMDAxQDE0OyBhc19vZj0yMDI2LTExLTE4VDEwOjAyOjExWjsgcnVsZXNldD1mYy1ydWxlc0AyMDI2LjExLjM.8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_card_has_no_keys",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "card_jwks": null,
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_absent_not_required",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_absent_but_required",
+      "catalogue": "SG",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_required", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_without_a_basis",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": [],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "problem": "signature_invalid"}, "outcome_basis_clear": null, "caller_basis": null}
+    },
+    {
+      "name": "signature_two_header_lines",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ", "eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "problem": "signature_invalid", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_in_the_other_carrier_is_ignored",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_metadata_value": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "ok", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "absent"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3", "expires_effective": "2026-11-18T10:17:11.000000Z"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11.000000Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:17:11.000000Z"}
+    },
+    {
+      "name": "signature_parse_problem_wins",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=bad; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "invalid", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:705a6d82eccfc44534a51d3850ef97096eab962da9b21820e13d1c03b7993d0d", "problem": "bad_timestamp"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=bad; ruleset=fc-rules@2026.11.3"}, "caller_basis": null}
+    },
+    {
+      "name": "signature_undeclared_keeps_the_verdict",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.maybe",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLm1heWJlIn0..AXJxj0khfBwf0cJNPUGYfJXf9kZ7s6y1FRHXILICB6-rhtOTo44THgkipj9A642kRFca9oPeyXjTSdtzFmu_BA"],
+      "expect": {"outcome_conformance": "undeclared", "basis_conformance": null, "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-ed-1"}, "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e", "records": [{"kind": "application", "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f", "version": "14"}], "as_of": "2026-11-18T10:02:11.000000Z", "ruleset": "fc-rules@2026.11.3"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    },
+    {
+      "name": "signature_key_unavailable_keeps_the_verdict",
+      "catalogue": "S",
+      "outcome_id": "screening_completed.clear",
+      "id_carrier": "header",
+      "header_values": ["record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3"],
+      "signature_header_values": ["eyJhbGciOiJFZERTQSIsImtpZCI6ImRlbGVnYXRlLWVkLTEiLCJ0eXAiOiJicnV0b3Itb3V0Y29tZS1iYXNpcytqd3MiLCJvaWQiOiJzY3JlZW5pbmdfY29tcGxldGVkLmNsZWFyIn0..8zQIBs1j-sOT86m6rAjorG1nyGVz51y5t2Zasuj9li6WvhXa10aU5S-F-vU3MaOtu23wDfxsEYMSJz4575iWAQ"],
+      "key": "unavailable",
+      "expect": {"outcome_conformance": "declared", "basis_conformance": "invalid", "outcome_basis": {"carrier": "header", "received_at": "2026-11-18T10:02:12.000000Z", "basis_signature": {"verdict": "verified", "kid": "delegate-ed-1"}, "problem": "record_key_unavailable"}, "outcome_basis_clear": {"raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3", "records": [{"kind": "application", "id": "APP-20261118-0001", "version": "14"}]}, "caller_basis": null}
+    }
+  ],
+  "record_id_cases": [
+    {
+      "name": "basis_ok_record",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "kind": "application",
+      "id": "APP-20261118-0001",
+      "id_hmac": "rid1:kr-000000000001:d9f22b621a734e223eaaccbd19c2a4530084e13991cfba78587f0a0eb38d260f"
+    },
+    {
+      "name": "other_kind",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "kind": "case",
+      "id": "APP-20261118-0001",
+      "id_hmac": "rid1:kr-000000000001:0d0bdc8bb77b9bc687dd84539906f6c059eb49c37b20d435272f31db792a18c5",
+      "differs_from": ["basis_ok_record"]
+    },
+    {
+      "name": "other_tenant",
+      "tenant_id": "t2",
+      "kid": "kr-000000000001",
+      "kind": "application",
+      "id": "APP-20261118-0001",
+      "id_hmac": "rid1:kr-000000000001:9221c9355c99854349830ac19ec7c76bd773a3b11dd552703bfa69aa8ba0baed",
+      "differs_from": ["basis_ok_record"]
+    },
+    {
+      "name": "second_key_version",
+      "tenant_id": "default",
+      "kid": "kr-000000000002",
+      "kind": "application",
+      "id": "APP-20261118-0001",
+      "key_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "id_hmac": "rid1:kr-000000000002:262f273957fde2a604db283b309f9cfb607f7e51385cd78fafb3ee4e99edce9a",
+      "differs_from": ["basis_ok_record"]
+    },
+    {
+      "name": "colon_in_id",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "kind": "case",
+      "id": "emea:C0001",
+      "id_hmac": "rid1:kr-000000000001:50aca3b70cb7e2fc0b62defc0aa375c4c68984400356b441640058e9234c0a13"
+    },
+    {
+      "name": "id_at_128",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "kind": "application",
+      "id": "APP-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123",
+      "id_hmac": "rid1:kr-000000000001:ed1a34d842b123f36d9a7878227cae8b46cf1474385b82d1d5c9a7566cf8366f"
+    },
+    {
+      "name": "id_differs_only_in_case",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "kind": "application",
+      "id": "app-20261118-0001",
+      "id_hmac": "rid1:kr-000000000001:39ff5c44a8c9c6c37e951f4f323c9458306d37531b711495c82f10fa560be0ba",
+      "differs_from": ["basis_ok_record"]
+    }
+  ],
+  "raw_hmac_cases": [
+    {
+      "name": "basis_full_raw",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3; expires=2026-11-18T10:30:11Z",
+      "raw_hmac": "rraw1:kr-000000000001:210c5452003406d00c4e7570ed8e982c54f4c3a845f528e7b4d6a88c7222709b"
+    },
+    {
+      "name": "basis_ok_raw",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "raw": "record=application:APP-20261118-0001@14; as_of=2026-11-18T10:02:11Z; ruleset=fc-rules@2026.11.3",
+      "raw_hmac": "rraw1:kr-000000000001:582a71ab5cc9a80144b9735dffe7660dba7ab413f4af53749bb5485b8a9fb91e"
+    },
+    {
+      "name": "basis_invalid_raw",
+      "tenant_id": "default",
+      "kid": "kr-000000000001",
+      "raw": "as_of=\"2026-11-18\"\nruleset=fc-règles@1",
+      "raw_hmac": "rraw1:kr-000000000001:c71510452b1a50ece7519017902f349e9c269e9463e63b1cbcebfc6c2fd191df"
+    }
+  ],
+  "catalogue_cases": [
+    {
+      "name": "valid",
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900}}],
+      "valid": true,
+      "normalised": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900},
+      "errors": [],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "valid_reordered",
+      "basis": {"require": ["ruleset", "record"], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["ruleset", "record"], "max_validity_seconds": 900}}],
+      "valid": true,
+      "normalised": {"require": ["record", "ruleset"], "max_validity_seconds": 900},
+      "errors": [],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "valid_null",
+      "basis": null,
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": null}],
+      "valid": true,
+      "normalised": null,
+      "errors": [],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_absent",
+      "basis": {"require": ["record"]},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"]}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_zero",
+      "basis": {"require": ["record"], "max_validity_seconds": 0},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": 0}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_86401",
+      "basis": {"require": ["record"], "max_validity_seconds": 86401},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": 86401}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_fraction",
+      "basis": {"require": ["record"], "max_validity_seconds": 900.5},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": 900.5}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_bool",
+      "basis": {"require": ["record"], "max_validity_seconds": true},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": true}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "max_validity_string",
+      "basis": {"require": ["record"], "max_validity_seconds": "900"},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": "900"}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_validity_seconds"], "msg": "max_validity_seconds must be a whole number from 1 to 86400"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_empty",
+      "basis": {"require": [], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": [], "max_validity_seconds": 900}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "require"], "msg": "require must list 1–4 distinct basis fields: record, as_of, ruleset, expires"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_duplicate",
+      "basis": {"require": ["record", "record"], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "record"], "max_validity_seconds": 900}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "require"], "msg": "require must list 1–4 distinct basis fields: record, as_of, ruleset, expires"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_unknown_field",
+      "basis": {"require": ["version"], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["version"], "max_validity_seconds": 900}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "require"], "msg": "require must list 1–4 distinct basis fields: record, as_of, ruleset, expires"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_not_a_list",
+      "basis": {"require": "record", "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": "record", "max_validity_seconds": 900}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "require"], "msg": "require must list 1–4 distinct basis fields: record, as_of, ruleset, expires"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "unknown_key",
+      "basis": {"require": ["record"], "max_validity_seconds": 900, "max_age": 60},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record"], "max_validity_seconds": 900, "max_age": 60}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "max_age"], "msg": null}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "basis_as_a_list",
+      "basis": ["record"],
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": ["record"]}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis"], "msg": "basis must be an object"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_signature_true",
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": true},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": true}}],
+      "valid": true,
+      "normalised": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": true},
+      "errors": [],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_signature_false_is_absent",
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": false},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": false}}],
+      "valid": true,
+      "normalised": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900},
+      "errors": [],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "require_signature_not_a_bool",
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": "yes"},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear"}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}], "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900, "require_signature": "yes"}}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "basis", "require_signature"], "msg": "require_signature must be true or false"}],
+      "planes": ["core", "control"]
+    },
+    {
+      "name": "variant_level_basis",
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900},
+      "catalogue": [{"id": "screening_completed", "label": "Applicant screened", "counts_toward_baseline": true, "variants": [{"id": "clear", "label": "Verdict: clear", "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900}}, {"id": "hit", "label": "Verdict: hit"}, {"id": "review", "label": "Verdict: review"}]}],
+      "valid": false,
+      "normalised": null,
+      "errors": [{"loc": ["outcomes", 0, "variants", 0, "basis"], "msg": "basis applies to the outcome and all its variants"}],
+      "planes": ["control"]
+    }
+  ]
+}

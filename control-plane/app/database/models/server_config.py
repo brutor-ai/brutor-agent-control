@@ -260,26 +260,6 @@ class ServerConfig(ResourceAuthorshipMixin, Base):
         """Get list of group IDs this config is assigned to"""
         return [g.id for g in self.resource_groups]
 
-    def is_accessible_to_resource_groups(self, resource_group_ids: List[str]) -> bool:
-        """Check if config is accessible to given resource groups"""
-        if not resource_group_ids:
-            return False
-
-        config_groups = self.resource_groups
-        if not config_groups:
-            return True  # Global config
-
-        config_group_ids = {g.id for g in config_groups}
-        return bool(set(resource_group_ids) & config_group_ids)
-
-    def is_global(self) -> bool:
-        """Check if this config is globally accessible (no group restrictions)"""
-        return not self.resource_groups or len(self.resource_groups) == 0
-
-    def is_accessible_by_user(self, resource_group_ids: List[str]) -> bool:
-        """Alias for is_accessible_to_resource_groups for consistency"""
-        return self.is_accessible_to_resource_groups(resource_group_ids)
-
     def get_display_name(self) -> str:
         """Display name — config-side override wins; otherwise the
         backend (MCP server or VMCP) name; otherwise the config name.

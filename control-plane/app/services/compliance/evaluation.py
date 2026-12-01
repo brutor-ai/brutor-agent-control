@@ -527,21 +527,24 @@ def _capture_gap_items(db: Session, tenant_id: str) -> Dict[Optional[str], int]:
 
 
 def _latest_reports(db: Session, tenant_id: str, framework_id: str) -> Dict[Optional[str], Dict[str, Any]]:
+    """Each AI System's latest report of the framework (None: estate-wide),
+    one row per system from the database, however many reports there are:
+    never looked for among the newest few, which one busy system could fill."""
     rows = db.execute(
         text(
-            "SELECT ai_system_id, id, cadence, period_start, period_end, status "
-            "FROM compliance_reports WHERE tenant_id = :t AND framework_id = :f "
-            "ORDER BY created_at DESC LIMIT 500"
+            "SELECT ai_system_id, id, cadence, period_start, period_end, status FROM ("
+            " SELECT ai_system_id, id, cadence, period_start, period_end, status,"
+            "  ROW_NUMBER() OVER (PARTITION BY ai_system_id ORDER BY created_at DESC, id DESC) AS n"
+            " FROM compliance_reports WHERE tenant_id = :t AND framework_id = :f"
+            ") latest WHERE n = 1"
         ),
         {"t": tenant_id, "f": framework_id},
     ).fetchall()
-    out: Dict[Optional[str], Dict[str, Any]] = {}
-    for r in rows:
-        if r[0] in out:
-            continue
-        out[r[0]] = {"id": r[1], "cadence": r[2], "period_start": str(r[3]) if r[3] else None,
-                     "period_end": str(r[4]) if r[4] else None, "status": r[5]}
-    return out
+    return {
+        r[0]: {"id": r[1], "cadence": r[2], "period_start": str(r[3]) if r[3] else None,
+               "period_end": str(r[4]) if r[4] else None, "status": r[5]}
+        for r in rows
+    }
 
 
 def _safe(db: Session, fn: Callable[[], Any], default: Any) -> Any:

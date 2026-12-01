@@ -38,8 +38,9 @@ describe('isValidSkillName', () => {
         expect(isValidSkillName('a1')).toBe(true);
     });
 
-    it('requires a letter first and a letter or digit last', () => {
-        expect(isValidSkillName('1skill')).toBe(false);
+    it('allows a digit first, but no leading or trailing hyphen, and no double hyphen', () => {
+        expect(isValidSkillName('1skill')).toBe(true);
+        expect(isValidSkillName('a--b')).toBe(false);
         expect(isValidSkillName('-skill')).toBe(false);
         expect(isValidSkillName('skill-')).toBe(false);
     });
@@ -51,8 +52,8 @@ describe('isValidSkillName', () => {
         expect(isValidSkillName('query.sales')).toBe(false);
     });
 
-    it('rejects a single character and the empty string', () => {
-        expect(isValidSkillName('a')).toBe(false);
+    it('allows a single character, rejects the empty string', () => {
+        expect(isValidSkillName('a')).toBe(true);
         expect(isValidSkillName('')).toBe(false);
     });
 
@@ -89,17 +90,17 @@ describe('formatSkillName', () => {
 });
 
 describe('getSkillIconName', () => {
-    it('reads the icon from metadata', () => {
-        expect(getSkillIconName(skill({ metadata: { icon_name: 'Database' } }))).toBe('Database');
+    it('reads the icon from gateway_config', () => {
+        expect(getSkillIconName(skill({ gateway_config: { icon_name: 'Database' } }))).toBe('Database');
     });
 
-    it('falls back to Sparkles when metadata is absent or empty', () => {
+    it('falls back to Sparkles when gateway_config is absent or empty', () => {
         expect(getSkillIconName(skill())).toBe('Sparkles');
-        expect(getSkillIconName(skill({ metadata: {} }))).toBe('Sparkles');
-        expect(getSkillIconName(skill({ metadata: { icon_name: '' } }))).toBe('Sparkles');
+        expect(getSkillIconName(skill({ gateway_config: {} }))).toBe('Sparkles');
+        expect(getSkillIconName(skill({ gateway_config: { icon_name: '' } }))).toBe('Sparkles');
     });
 
-    it('a catalog entry has no metadata block, so it always falls back', () => {
+    it('a catalog entry has no gateway_config block, so it always falls back', () => {
         expect(getSkillIconName(entry({ icon_name: 'Database' }))).toBe('Sparkles');
     });
 });
@@ -109,8 +110,8 @@ describe('getSkillCategory', () => {
         expect(getSkillCategory(entry({ category: 'Finance' }))).toBe('Finance');
     });
 
-    it('falls back to the metadata category on a full config', () => {
-        expect(getSkillCategory(skill({ metadata: { category: 'Ops' } }))).toBe('Ops');
+    it('falls back to the gateway_config category on a full config', () => {
+        expect(getSkillCategory(skill({ gateway_config: { category: 'Ops' } }))).toBe('Ops');
     });
 
     it('is "Other" when nothing names one', () => {
@@ -125,8 +126,8 @@ describe('getSkillTags', () => {
         expect(getSkillTags(entry({ tags: ['sql', 'read-only'] }))).toEqual(['sql', 'read-only']);
     });
 
-    it('falls back to metadata tags', () => {
-        expect(getSkillTags(skill({ metadata: { tags: ['ops'] } }))).toEqual(['ops']);
+    it('falls back to gateway_config tags', () => {
+        expect(getSkillTags(skill({ gateway_config: { tags: ['ops'] } }))).toEqual(['ops']);
     });
 
     it('returns an empty array rather than undefined when there are none', () => {

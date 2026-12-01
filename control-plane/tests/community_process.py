@@ -73,6 +73,7 @@ def become_community_process() -> list:
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
+    from app.composition.inbox import INBOX_CATEGORY_REGISTRY
     from app.composition.permissions import PERMISSIONS
     from app.composition.principals import PRINCIPALS
 
@@ -86,7 +87,7 @@ def become_community_process() -> list:
         registry._steps = _community_only(registry._steps)
         saved.append((registry, "register", _DELETE))
         keep_enterprise_out(registry)
-    for registry in (PERMISSIONS, PRINCIPALS, HOOKS, IDENTITY_PROTOCOLS):
+    for registry in (PERMISSIONS, PRINCIPALS, HOOKS, IDENTITY_PROTOCOLS, INBOX_CATEGORY_REGISTRY):
         saved.append((registry, "register", _DELETE))
         keep_enterprise_out(registry)
         saved.append((registry, "_specs", registry._specs))
@@ -124,6 +125,7 @@ def fresh_registries():
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
+    from app.composition.inbox import INBOX_CATEGORY_REGISTRY
     from app.composition.permissions import PERMISSIONS
     from app.composition.principals import PRINCIPALS
 
@@ -135,6 +137,7 @@ def fresh_registries():
         (PRINCIPALS, "_specs"),
         (HOOKS, "_specs"),
         (IDENTITY_PROTOCOLS, "_specs"),
+        (INBOX_CATEGORY_REGISTRY, "_specs"),
     ):
         held = getattr(registry, attr)
         saved.append((registry, attr, held))

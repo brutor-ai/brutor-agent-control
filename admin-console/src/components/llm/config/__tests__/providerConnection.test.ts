@@ -6,6 +6,15 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+    batchStagingConfig,
+    batchStagingErrors,
+    entraErrors,
+    entraProviderConfig,
+    initialEntraInput,
+    mergeConfigPatches,
+    storedBedrockBatch,
+    storedEntra,
+    storedVertexBatch,
     BEDROCK_PROVIDERS,
     apiUrlRefusal,
     bedrockCredentialErrors,
@@ -447,5 +456,44 @@ describe('apiUrlRefusal', () => {
         expect(apiUrlRefusal(await thrownByClient(422, { detail: [{ loc: ['body', 'name'], msg: 'too short' }] }))).toBeUndefined();
         expect(apiUrlRefusal(new Error('api_url is required'))).toBeUndefined();
         expect(apiUrlRefusal(undefined)).toBeUndefined();
+    });
+});
+
+describe('Microsoft Entra ID and batch staging', () => {
+    const TENANT = '11111111-2222-3333-4444-555555555555';
+    const CLIENT = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const none = storedEntra(undefined);
+
+    it('checks each method as the gateway does', () => {
+        const input = { ...initialEntraInput(none), method: 'client_secret' as const };
+        expect(Object.keys(entraErrors(input, none)).sort()).toEqual(['clientId', 'clientSecret', 'tenantId']);
+        expect(entraErrors({ ...input, tenantId: TENANT, clientId: 'app', clientSecret: 's' }, none).clientId).toMatch(/GUID/);
+        expect(entraErrors({ ...input, method: 'managed_identity', tenantId: TENANT }, none).tenantId).toMatch(/no tenant/);
+        expect(entraErrors({ ...input, method: 'workload_identity' }, none)).toEqual({});
+        expect(entraErrors({ ...input, method: 'client_certificate', tenantId: TENANT, clientId: CLIENT, certificate: 'x' }, none).certificate).toMatch(/PEM/);
+        expect(entraErrors({ ...input, method: 'workload_identity', scope: 'http://x/.default' }, none).scope).toBeDefined();
+    });
+
+    it('sends what changed and removes the secret of another method', () => {
+        const stored = { ...none, method: 'client_certificate' as const, tenantId: TENANT, clientId: CLIENT, certificate: true };
+        expect(entraProviderConfig(initialEntraInput(stored), stored)).toBeUndefined();
+        expect(entraProviderConfig({ ...initialEntraInput(stored), method: 'managed_identity', tenantId: '' }, stored)).toEqual({
+            azure_auth_method: 'managed_identity',
+            azure_tenant_id: null,
+            azure_client_certificate: null,
+        });
+    });
+
+    it('stages a batch where the model says, and clears a field that was emptied', () => {
+        const stored = storedBedrockBatch({ aws_batch_role_arn: 'arn:aws:iam::123456789012:role/b', aws_batch_input_s3_uri: 's3://in-bucket/x' });
+        const input = { ...stored, inputUri: '', outputUri: 's3://out-bucket' };
+        expect(batchStagingConfig(input, stored, 's3')).toEqual({ aws_batch_input_s3_uri: null, aws_batch_output_s3_uri: 's3://out-bucket' });
+        expect(batchStagingErrors({ ...input, roleArn: 'arn:aws:iam::1:user/x', outputUri: 'gs://b/x' }, 's3')).toEqual({
+            roleArn: expect.stringMatching(/IAM role ARN/) as string,
+            outputUri: expect.stringMatching(/s3:\/\/bucket\/prefix/) as string,
+        });
+        expect(batchStagingErrors({ ...storedVertexBatch(null), inputUri: 'gs://in-bucket/a' }, 'gs')).toEqual({});
+        expect(mergeConfigPatches(undefined, {})).toBeUndefined();
+        expect(mergeConfigPatches({ a: '1' }, { b: null })).toEqual({ a: '1', b: null });
     });
 });

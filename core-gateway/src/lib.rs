@@ -9,20 +9,8 @@
 // ---------------------------------------------------------------------------
 // Project-wide Clippy allowances — style lints that add noise without value
 // ---------------------------------------------------------------------------
-#![allow(clippy::collapsible_if)]
 #![allow(clippy::too_many_arguments)]
-#![allow(clippy::result_large_err)]
-#![allow(clippy::redundant_closure)]
-#![allow(clippy::manual_map)]
-#![allow(clippy::needless_borrow)]
-#![allow(clippy::new_without_default)]
 #![allow(clippy::type_complexity)]
-#![allow(clippy::unnecessary_map_or)]
-#![allow(clippy::unnecessary_filter_map)]
-#![allow(clippy::double_ended_iterator_last)]
-#![allow(clippy::cloned_ref_to_slice_refs)]
-#![allow(clippy::manual_repeat_n)]
-#![allow(clippy::io_other_error)]
 
 //! # Brutor Agent Control Core Gateway — Library Crate
 //!
@@ -88,9 +76,16 @@ pub mod config;
 pub mod constants;
 pub mod env_registry;
 pub mod env_vars;
+#[cfg(test)]
+#[path = "../tests/common/grpc_tls_stub.rs"]
+mod grpc_tls_stub;
 pub mod middleware;
 pub mod models;
+pub mod mtls;
 pub mod openapi;
 pub mod routes;
 pub mod services;
 pub mod tasks;
+#[cfg(test)]
+#[path = "../tests/common/tls_fixture.rs"]
+mod test_tls;

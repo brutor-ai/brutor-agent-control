@@ -110,26 +110,42 @@ fn the_system_server_gates_run_in_one_order() {
     };
     let order = [
         at("jsonrpc_body::read("),
-        at("run_controls::check("),
-        at("data_scope::gate("),
         at("usage::admit_mcp_rate_limits("),
-        at("argument_policy::enforce("),
-        at("agent_approval::require_or_enqueue("),
+        // The run step, the argument policy, the data scope and the hold,
+        // in the gate's order.
+        at("action_gate::decide("),
         at("system_server::handle_request("),
     ];
     assert!(
         order.windows(2).all(|w| w[0] < w[1]),
-        "the system-server gates are out of order (read, run controls, data scope, rate \
-         limits, argument policy, approval hold, tool): {order:?}"
+        "the system-server gates are out of order (read, rate limits, the action gate, \
+         tool): {order:?}"
     );
-    // The run controls are asked for every tools/call, not only when the
-    // caller has a group or the call names a tool: the check sits outside
-    // the `(tool, group)` block the rate limits and the policy share.
-    let gate = &body[order[1]..order[3]];
+    // The action gate is asked for every tools/call, not only when the
+    // caller has a group or the call names a tool: the call sits outside the
+    // `(tool, group)` block the rate limits take.
+    let block = body[..order[2]]
+        .rfind("if let (Some(tool), Some(group))")
+        .expect("the rate limits' `(tool, group)` block");
+    let open = block + body[block..].find('{').unwrap();
+    let mut depth = 0usize;
+    let mut end = open;
+    for (i, c) in body[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = open + i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
     assert!(
-        !body[..order[1]].contains("if let (Some(tool), Some(group))")
-            && gate.contains("if let (Some(tool), Some(group))"),
-        "run_controls::check must sit before the `(tool, group)` block"
+        end < order[2],
+        "action_gate::decide must sit after the `(tool, group)` block, not inside it"
     );
 
     // And the route is the only way in: a caller that reached the system

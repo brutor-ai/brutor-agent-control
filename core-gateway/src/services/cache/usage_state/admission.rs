@@ -137,6 +137,71 @@ pub enum DimKind {
         max: i64,
         ttl_secs: u64,
     },
+    /// A set of open members, each with its own expiry (the runs one
+    /// principal holds open): a sorted set scored by the member's expiry in
+    /// milliseconds. Members whose expiry is at or before now are gone
+    /// first. A member present is admitted, charges nothing and its expiry
+    /// slides to `now + ttl_ms`; an absent one is, with [`OpenMode::Enter`],
+    /// admitted while the set holds fewer than `max` and added in the same
+    /// step, and refused when it is full. With [`OpenMode::Refresh`] an
+    /// absent member is neither added nor refused.
+    ///
+    /// Membership is final, like [`DimKind::Members`]: not part of the
+    /// request's hold. A member leaves when its expiry passes or when it is
+    /// closed (`UsageState::close_open_run`).
+    Open {
+        key: String,
+        member: String,
+        max: i64,
+        ttl_ms: i64,
+        mode: OpenMode,
+    },
+    /// The step's event in its run's history (`run_history`): checked after
+    /// every other dimension passed and before any is committed (the read
+    /// set the judgement read has not moved, the policy-set epoch, the
+    /// published limits, the hard hot bound), and appended when they all
+    /// commit; so "judge, count, then append" is one decision. `spec` is
+    /// the append's spec (`run_history::append_spec`), the same the
+    /// standalone append runs.
+    ///
+    /// Membership-final like [`DimKind::Members`]: the appended event is
+    /// not given back when the hold ends; a step that is not dispatched
+    /// after its admission completes its event `error`. Its refusal and its
+    /// append answer the same shapes the standalone append does
+    /// (`run_history::parse_append_answer`), carried on the verdict.
+    History {
+        meta_key: String,
+        epoch_key: String,
+        spec: serde_json::Value,
+    },
+    /// The step's principal bound to its run at the depth its verified
+    /// chain presented (`depth_floor`): refuses nothing, and is written only
+    /// when every other dimension admits, so a step any of them refuses
+    /// never raises its principal's floor ("admit, then bind" is one
+    /// decision; core rule 9). Final, like [`DimKind::Members`]: not part of
+    /// the request's hold. `key` is the principal's sorted set, `dep_key`
+    /// its hash of depths, `root_key` the run's index of the principals
+    /// bound in it.
+    DepthFloor {
+        key: String,
+        dep_key: String,
+        root_key: String,
+        root: String,
+        principal: String,
+        depth: u32,
+        ttl_ms: i64,
+    },
+}
+
+/// What a [`DimKind::Open`] dimension does with a member that is not in
+/// the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Add it when there is room; refuse when the set is full.
+    Enter,
+    /// Leave it out, refusing nothing: only a member already present is
+    /// touched (its expiry slides).
+    Refresh,
 }
 
 impl DimKind {
@@ -146,7 +211,10 @@ impl DimKind {
             | DimKind::Bucket { key, .. }
             | DimKind::Cooldown { key }
             | DimKind::Slot { key, .. }
-            | DimKind::Members { key, .. } => key,
+            | DimKind::Members { key, .. }
+            | DimKind::Open { key, .. }
+            | DimKind::DepthFloor { key, .. } => key,
+            DimKind::History { meta_key, .. } => meta_key,
         }
     }
 }
@@ -214,6 +282,20 @@ impl Dim {
         }
     }
 
+    pub fn open(key: String, member: String, max: i64, ttl_ms: i64, mode: OpenMode) -> Self {
+        Self {
+            kind: DimKind::Open {
+                key,
+                member,
+                max,
+                ttl_ms,
+                mode,
+            },
+            measure: Measure::One,
+            cooldown_on_refuse: None,
+        }
+    }
+
     pub fn arming(mut self, cooldown: Option<(String, u64)>) -> Self {
         self.cooldown_on_refuse = cooldown.filter(|(_, s)| *s > 0);
         self
@@ -240,6 +322,10 @@ pub struct Shape {
     /// with (`estimate_llm_cost`), so worst case and actual agree.
     pub in_micros_per_token: f64,
     pub out_micros_per_token: f64,
+    /// A flat amount, micro-USD, every cost-measured dimension reserves on
+    /// top of the token price: a declared price of a call that is not a
+    /// model call (`tool_pricing`). 0 for a model call.
+    pub flat_micros: i64,
 }
 
 impl Shape {
@@ -254,20 +340,28 @@ impl Shape {
             choices: 1,
             in_micros_per_token: 0.0,
             out_micros_per_token: 0.0,
+            flat_micros: 0,
         }
+    }
+
+    /// The same shape, whose cost-measured dimensions reserve `micros`
+    /// (a declared price) on top.
+    pub fn priced(mut self, micros: i64) -> Self {
+        self.flat_micros = micros.max(0);
+        self
     }
 
     /// `(base, per_out)`: the reservation for `measure` is
     /// `base + per_out * out_tokens`. `estimate` sizes the input from
     /// [`Self::in_estimate`] instead of the upper bound.
-    fn linear(&self, measure: Measure, estimate: bool) -> (f64, f64) {
+    pub(super) fn linear(&self, measure: Measure, estimate: bool) -> (f64, f64) {
         let in_t = if estimate {
             self.in_estimate.max(0) as f64
         } else {
             self.in_tokens.max(0) as f64
         };
         let n = self.choices.max(1) as f64;
-        let in_cost = in_t * self.in_micros_per_token.max(0.0);
+        let in_cost = in_t * self.in_micros_per_token.max(0.0) + self.flat_micros.max(0) as f64;
         let out_cost = n * self.out_micros_per_token.max(0.0);
         match measure {
             Measure::One => (1.0, 0.0),
@@ -315,7 +409,18 @@ pub struct Admission {
 pub enum Verdict {
     /// Every dimension reserved. `out_tokens` is the most output the call may
     /// produce; it is below `shape.out_tokens` when a cap squeezed it.
-    Admitted { out_tokens: i64 },
+    /// `observed` is what each dimension held before this admission, in the
+    /// order of `dims` (a counter's value, a bucket's balance, the live slots
+    /// or members; 0 for a cooldown): the state the decision was taken
+    /// against, for the audit row.
+    ///
+    /// `history`: the answer of the [`DimKind::History`] dimension's append
+    /// (empty without one).
+    Admitted {
+        out_tokens: i64,
+        observed: Vec<f64>,
+        history: Vec<String>,
+    },
     /// `dim` (index into `dims`) refused; nothing was reserved.
     Refused {
         dim: usize,
@@ -323,6 +428,9 @@ pub enum Verdict {
         /// balance, live slots, cooldown ms left).
         current: f64,
         retry_after_ms: u64,
+        /// A [`DimKind::History`] refusal: the append's answer (the moved
+        /// events, the epoch, the limit, the backlog); empty otherwise.
+        history: Vec<String>,
     },
 }
 
@@ -383,7 +491,41 @@ fn hold_key(id: &str) -> String {
 /// keys to arm, then the hold key and the holds zset.
 ///
 /// Returns `{1, out}` or `{0, dim (1-based), current, retry_ms}`.
-const ADMIT_LUA: &str = r#"
+/// The admission script with the history's Lua functions in front
+/// (`run_history::HISTORY_LUA_FUNCTIONS`, shared with the standalone
+/// append), so the two judge an append identically.
+macro_rules! concat_history {
+    ($($body:expr),+ $(,)?) => {
+        concat!(
+            crate::services::run_history::history_lua_functions!(),
+            super::depth_floor::floor_lua_functions!(),
+            $($body),+
+        )
+    };
+}
+
+/// Shared by the admit and renew scripts: a slot set expires one lease after
+/// its newest member's lease ends (members are scored with their lease's
+/// end, in ms). Nothing in it counts by then; a set whose scope is never
+/// called again does not stay. `now` and `lease` are in ms.
+macro_rules! slot_expiry_lua {
+    () => {
+        r#"
+local function slot_expiry(key, now, lease)
+  local top = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
+  if top[2] then
+    local ms = math.ceil(tonumber(top[2]) - now + lease)
+    if ms < 1 then ms = 1 end
+    redis.call('PEXPIRE', key, ms)
+  end
+end
+"#
+    };
+}
+
+const ADMIT_LUA: &str = concat_history!(
+    slot_expiry_lua!(),
+    r#"
 local s = cjson.decode(ARGV[1])
 local now = tonumber(s.now)
 local out = tonumber(s.out)
@@ -432,6 +574,20 @@ for i, d in ipairs(s.dims) do
     cur[i] = n
     d.add = redis.call('SISMEMBER', key, d.mem) == 0
     if d.add and n + 1 > d.lim then return refuse(i, n, 0) end
+  elseif d.t == 'o' then
+    redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+    local n = redis.call('ZCARD', key)
+    cur[i] = n
+    d.present = redis.call('ZSCORE', key, d.mem) ~= false
+    if (not d.present) and d.enter == 1 and n + 1 > d.lim then
+      local first = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+      local retry = 1000
+      if first[2] then retry = tonumber(first[2]) - now end
+      return refuse(i, n, retry)
+    end
+  elseif d.t == 'h' or d.t == 'f' then
+    -- The history is checked once every other dimension passed; a depth
+    -- binding refuses nothing.
   else
     redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
     local n = redis.call('ZCARD', key)
@@ -453,7 +609,23 @@ for i, d in ipairs(s.dims) do
     end
   end
 end
+-- Pass 3: the run's history, after every other dimension passed and
+-- before any is committed. A published limit refuses a step a policy
+-- applies to; any other step is admitted unrecorded.
+for i, d in ipairs(s.dims) do
+  if d.t == 'h' then
+    local r = hist_check(KEYS[d.ki], KEYS[d.ek], d.hs)
+    if r then
+      if r[1] == 'limit' and not d.hs.policy_applies then
+        d.skip = r
+      else
+        return {0, i, '0', 0, r}
+      end
+    end
+  end
+end
 -- Apply.
+local hist = {}
 local rec = {}
 for i, d in ipairs(s.dims) do
   local key = KEYS[d.ki]
@@ -472,6 +644,7 @@ for i, d in ipairs(s.dims) do
     rec[#rec + 1] = {t = 'b', k = key, a = amt, m = d.m, ttl = d.ttl, cap = d.cap, rf = d.rf}
   elseif d.t == 's' then
     redis.call('ZADD', key, now + s.lease, s.hold)
+    slot_expiry(key, now, s.lease)
     rec[#rec + 1] = {t = 's', k = key, a = 1, m = d.m, ttl = 0, cap = 0, rf = 0}
   elseif d.t == 'n' then
     -- Not in the hold's record: membership is final.
@@ -479,14 +652,31 @@ for i, d in ipairs(s.dims) do
       redis.call('SADD', key, d.mem)
       redis.call('EXPIRE', key, d.ttl)
     end
+  elseif d.t == 'o' then
+    -- Not in the hold's record: an open entry is final.
+    if d.present or d.enter == 1 then
+      redis.call('ZADD', key, now + d.ttl, d.mem)
+      if redis.call('PTTL', key) < d.ttl then redis.call('PEXPIRE', key, d.ttl) end
+    end
+  elseif d.t == 'h' then
+    -- Not in the hold's record: an appended event is final.
+    if d.skip then hist = d.skip else hist = hist_apply(key, d.hs) end
+  elseif d.t == 'f' then
+    -- Not in the hold's record: a depth binding is final.
+    floor_bind(key, KEYS[d.fh], KEYS[d.fi], now, now + d.ttl, d.mem, d.dep, d.prin)
   end
 end
 if s.hold ~= '' then
   redis.call('SET', KEYS[s.hk], cjson.encode({st = 'live', d = rec}), 'PX', s.rec_ms)
   redis.call('ZADD', KEYS[s.hk + 1], now + s.lease, s.hold)
 end
-return {1, out}
-"#;
+-- What each dimension held before this admission (a counter's value, a
+-- bucket's balance, live slots or members; 0 for a cooldown).
+local obs = {}
+for i = 1, #s.dims do obs[i] = tostring(cur[i] or 0) end
+return {1, out, obs, hist}
+"#
+);
 
 /// Shared by the finish and reap scripts: end one hold.
 ///
@@ -615,9 +805,12 @@ return n
 
 /// Extend the lease of live holds (and their in-flight slots). ARGV: now,
 /// lease, rec_ms, ids...
-const RENEW_LUA: &str = r#"
+const RENEW_LUA: &str = concat!(
+    slot_expiry_lua!(),
+    r#"
 local now = tonumber(ARGV[1])
-local exp = now + tonumber(ARGV[2])
+local lease = tonumber(ARGV[2])
+local exp = now + lease
 local n = 0
 for i = 4, #ARGV do
   local id = ARGV[i]
@@ -628,7 +821,10 @@ for i = 4, #ARGV do
     if r.st == 'live' then
       redis.call('ZADD', KEYS[1], 'XX', exp, id)
       for _, d in ipairs(r.d) do
-        if d.t == 's' then redis.call('ZADD', d.k, 'XX', exp, id) end
+        if d.t == 's' then
+          redis.call('ZADD', d.k, 'XX', exp, id)
+          slot_expiry(d.k, now, lease)
+        end
       end
       redis.call('PEXPIRE', hk, tonumber(ARGV[3]))
       n = n + 1
@@ -636,7 +832,8 @@ for i = 4, #ARGV do
   end
 end
 return n
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Spec
@@ -658,9 +855,16 @@ impl Admission {
                 None => (0, 0),
             };
             let member = match &d.kind {
-                DimKind::Members { member, .. } => member.as_str(),
+                DimKind::Members { member, .. } | DimKind::Open { member, .. } => member.as_str(),
                 _ => "",
             };
+            let enter = matches!(
+                d.kind,
+                DimKind::Open {
+                    mode: OpenMode::Enter,
+                    ..
+                }
+            );
             let (t, lim, cap, rf, ttl) = match &d.kind {
                 DimKind::Counter {
                     limit, ttl_secs, ..
@@ -687,12 +891,43 @@ impl Admission {
                 DimKind::Members { max, ttl_secs, .. } => {
                     ("n", *max as f64, 0.0, 0.0, *ttl_secs as i64)
                 }
+                // The ttl of an open entry is in milliseconds (its score is).
+                DimKind::Open { max, ttl_ms, .. } => ("o", *max as f64, 0.0, 0.0, *ttl_ms),
+                DimKind::History { .. } => ("h", 0.0, 0.0, 0.0, 0),
+                // The ttl of a binding is in milliseconds (its score is).
+                DimKind::DepthFloor { ttl_ms, .. } => ("f", 0.0, 0.0, 0.0, *ttl_ms),
             };
-            dims.push(serde_json::json!({
+            let mut dim = serde_json::json!({
                 "t": t, "ki": i + 1, "lim": lim, "cap": cap, "rf": rf,
                 "base": base, "per": per, "ttl": ttl, "m": d.measure.code(),
-                "cd": cd, "cds": cds, "mem": member,
-            }));
+                "cd": cd, "cds": cds, "mem": member, "enter": i32::from(enter),
+            });
+            if let DimKind::History {
+                epoch_key, spec, ..
+            } = &d.kind
+            {
+                keys.push(epoch_key.clone());
+                dim["ek"] = serde_json::json!(keys.len());
+                dim["hs"] = spec.clone();
+            }
+            if let DimKind::DepthFloor {
+                dep_key,
+                root_key,
+                root,
+                principal,
+                depth,
+                ..
+            } = &d.kind
+            {
+                keys.push(dep_key.clone());
+                dim["fh"] = serde_json::json!(keys.len());
+                keys.push(root_key.clone());
+                dim["fi"] = serde_json::json!(keys.len());
+                dim["mem"] = serde_json::json!(root);
+                dim["prin"] = serde_json::json!(principal);
+                dim["dep"] = serde_json::json!(depth);
+            }
+            dims.push(dim);
         }
         let hold = self.hold_id.clone().unwrap_or_default();
         keys.push(hold_key(&hold));
@@ -743,6 +978,14 @@ impl UsageState {
     /// refuses (fail closed). A slot dimension without a hold id is a
     /// programming error and is refused the same way.
     pub async fn admit(&self, adm: &Admission) -> Result<Verdict, redis::RedisError> {
+        self.admit_at(adm, super::now_epoch_ms()).await
+    }
+
+    /// [`Self::admit`] at the clock `now` (Unix ms): what the shared cases
+    /// run, to step a set's expiry exactly. Running code admits at the
+    /// clock ([`Self::admit`]).
+    #[doc(hidden)]
+    pub async fn admit_at(&self, adm: &Admission, now: i64) -> Result<Verdict, redis::RedisError> {
         if adm.hold_id.is_none()
             && adm
                 .dims
@@ -772,9 +1015,10 @@ impl UsageState {
         if adm.dims.is_empty() {
             return Ok(Verdict::Admitted {
                 out_tokens: adm.shape.out_tokens.max(0),
+                observed: Vec::new(),
+                history: Vec::new(),
             });
         }
-        let now = super::now_epoch_ms();
         let verdict = match self.redis.as_ref() {
             Some(redis) => {
                 let (keys, spec) = adm.spec(now);
@@ -790,15 +1034,38 @@ impl UsageState {
                 // nothing here owns: its slots taken until the lease runs
                 // out, its counts kept by the reaper. Until the answer is
                 // read, dropping this future releases the hold.
+                // While the store is known unreachable no call is made (it
+                // would only wait out the deadline), and no hold is made.
+                let short = self.store.known_unreachable();
                 let unowned = adm
                     .hold_id
                     .as_ref()
+                    .filter(|_| short.is_none())
                     .map(|id| ReleaseIfDropped::new(redis.clone(), id.clone()));
-                let v: Vec<redis::Value> = call.invoke_async(&mut conn).await?;
-                if let Some(guard) = unowned {
-                    guard.disarm();
+                let answer = match short {
+                    Some(e) => Err(e),
+                    None => {
+                        super::store::within_deadline(
+                            call.invoke_async::<Vec<redis::Value>>(&mut conn),
+                        )
+                        .await
+                    }
+                };
+                match answer {
+                    Ok(v) => {
+                        if let Some(guard) = unowned {
+                            guard.disarm();
+                        }
+                        self.store.note_reachable();
+                        let verdict = parse_verdict(&v)?;
+                        self.saw_admission(adm, &verdict);
+                        verdict
+                    }
+                    // The installation chose to keep serving without Redis:
+                    // this replica's share of each limit (`degraded`).
+                    Err(e) if self.store_failed(&e) => self.admit_degraded(adm, now)?,
+                    Err(e) => return Err(e),
                 }
-                parse_verdict(&v)?
             }
             None => {
                 let mut tx = self.mem.lock(now);
@@ -850,10 +1117,14 @@ impl UsageState {
             Finish::Abandon => ("abandon", None),
             Finish::Commit => ("commit", None),
         };
-        match self.redis.as_ref() {
+        // A hold admitted on this replica's own store ends there.
+        let degraded = self.store.degraded_holds.remove(hold_id).is_some();
+        match self.redis.as_ref().filter(|_| !degraded) {
             Some(redis) => {
-                let r =
-                    finish_on_redis(redis, hold_id, mode, actual, fallback, redirect, now).await?;
+                let r = super::store::within_deadline(finish_on_redis(
+                    redis, hold_id, mode, actual, fallback, redirect, now,
+                ))
+                .await?;
                 Ok(r == 1)
             }
             None => {
@@ -901,10 +1172,18 @@ impl UsageState {
         for id in stale {
             self.finish_hold_logged(&id, Finish::Release, &[]).await;
         }
-        if ids.is_empty() {
-            return Ok(0);
-        }
         let now = super::now_epoch_ms();
+        // Holds admitted on this replica's own store renew there.
+        let (local, ids): (Vec<String>, Vec<String>) =
+            ids.into_iter().partition(|id| self.is_degraded_hold(id));
+        let renewed_local = if local.is_empty() {
+            0
+        } else {
+            mem_renew(&mut self.mem.lock(now), &local)
+        };
+        if ids.is_empty() {
+            return Ok(renewed_local);
+        }
         match self.redis.as_ref() {
             Some(redis) => {
                 let lua = redis::Script::new(RENEW_LUA);
@@ -915,8 +1194,8 @@ impl UsageState {
                     call.arg(id);
                 }
                 let mut conn = redis.clone();
-                let n: i64 = call.invoke_async(&mut conn).await?;
-                Ok(n as usize)
+                let n: i64 = super::store::within_deadline(call.invoke_async(&mut conn)).await?;
+                Ok(n as usize + renewed_local)
             }
             None => {
                 let mut tx = self.mem.lock(now);
@@ -932,13 +1211,15 @@ impl UsageState {
         match self.redis.as_ref() {
             Some(redis) => {
                 let mut conn = redis.clone();
-                let n: i64 = redis::Script::new(REAP_LUA)
-                    .key(HOLDS_ZSET)
-                    .arg(now)
-                    .arg(HOLD_RECORD_MS)
-                    .arg(200)
-                    .invoke_async(&mut conn)
-                    .await?;
+                let n: i64 = super::store::within_deadline(
+                    redis::Script::new(REAP_LUA)
+                        .key(HOLDS_ZSET)
+                        .arg(now)
+                        .arg(HOLD_RECORD_MS)
+                        .arg(200)
+                        .invoke_async(&mut conn),
+                )
+                .await?;
                 Ok(n as usize)
             }
             None => {
@@ -963,8 +1244,26 @@ impl UsageState {
         match self.redis.as_ref() {
             Some(redis) => {
                 let mut conn = redis.clone();
-                let v: Option<i64> = redis::cmd("GET").arg(key).query_async(&mut conn).await?;
-                Ok(v.unwrap_or(0))
+                let answer = match self.store.known_unreachable() {
+                    Some(e) => Err(e),
+                    None => {
+                        super::store::within_deadline(
+                            redis::cmd("GET")
+                                .arg(key)
+                                .query_async::<Option<i64>>(&mut conn),
+                        )
+                        .await
+                    }
+                };
+                match answer {
+                    Ok(v) => Ok(v.unwrap_or(0)),
+                    // Degraded: what this replica's own store holds (a
+                    // ledger seed, the degraded admissions' own counts).
+                    Err(e) if self.store_failed(&e) => {
+                        Ok(self.mem.lock(super::now_epoch_ms()).get_int(key))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             None => Ok(self.mem.lock(super::now_epoch_ms()).get_int(key)),
         }
@@ -972,10 +1271,10 @@ impl UsageState {
 
     /// Record what a live hold was admitted for (see [`LiveHold`]).
     pub fn set_hold_meta(&self, hold_id: &str, meta: &str) {
-        if let Some(h) = self.live_holds.get(hold_id) {
-            if let Ok(mut m) = h.meta.lock() {
-                *m = Some(meta.to_string());
-            }
+        if let Some(h) = self.live_holds.get(hold_id)
+            && let Ok(mut m) = h.meta.lock()
+        {
+            *m = Some(meta.to_string());
         }
     }
 
@@ -1090,6 +1389,23 @@ impl HoldGuard {
         }
     }
 
+    /// End the hold of a count admission whose cost is known only from its
+    /// answer (a declared price charged on success): every count it reserved
+    /// stays spent, and its cost-measured dimensions keep `cost_micros` (the
+    /// price for a successful answer, 0 for an error).
+    pub async fn settle_cost(mut self, cost_micros: i64) {
+        if let Some(id) = self.hold_id.take() {
+            let actual = Actual {
+                in_tokens: 0,
+                out_tokens: 0,
+                cost_micros: cost_micros.max(0),
+            };
+            self.usage_state
+                .finish_hold_logged(&id, Finish::Settle(actual), &[])
+                .await;
+        }
+    }
+
     /// Give everything back now (a later gate refused the request).
     pub async fn release(mut self) {
         if let Some(id) = self.hold_id.take() {
@@ -1131,7 +1447,7 @@ impl Drop for HoldGuard {
 /// Run [`FINISH_LUA`] for one hold (`mode`: settle | release | abandon |
 /// commit).
 async fn finish_on_redis(
-    redis: &redis::aio::ConnectionManager,
+    redis: &super::store::StoreConn,
     hold_id: &str,
     mode: &str,
     actual: Option<Actual>,
@@ -1172,12 +1488,12 @@ async fn finish_on_redis(
 /// same multiplexed connection, so after the admission if Redis ran it (and
 /// as a no-op if it never arrived).
 struct ReleaseIfDropped {
-    redis: Option<redis::aio::ConnectionManager>,
+    redis: Option<super::store::StoreConn>,
     hold_id: String,
 }
 
 impl ReleaseIfDropped {
-    fn new(redis: redis::aio::ConnectionManager, hold_id: String) -> Self {
+    fn new(redis: super::store::StoreConn, hold_id: String) -> Self {
         Self {
             redis: Some(redis),
             hold_id,
@@ -1214,6 +1530,21 @@ impl Drop for ReleaseIfDropped {
     }
 }
 
+/// A history answer: an array of strings (an empty Lua table arrives as
+/// an empty array).
+fn strings(v: &redis::Value) -> Result<Vec<String>, redis::RedisError> {
+    match v {
+        redis::Value::Array(items) => items
+            .iter()
+            .map(redis::from_redis_value::<String>)
+            .collect(),
+        _ => Err(redis::RedisError::from((
+            redis::ErrorKind::TypeError,
+            "admission script returned a history answer of an unexpected shape",
+        ))),
+    }
+}
+
 fn parse_verdict(v: &[redis::Value]) -> Result<Verdict, redis::RedisError> {
     let int = |x: &redis::Value| -> Option<i64> {
         match x {
@@ -1223,6 +1554,10 @@ fn parse_verdict(v: &[redis::Value]) -> Result<Verdict, redis::RedisError> {
             _ => None,
         }
     };
+    // A fractional state arrives as text. Rust's float parser also reads
+    // `inf`, `nan`, `infinity` (any case) and an out-of-range number as a
+    // non-finite float: no state a dimension holds, and nothing the audit
+    // row (JSON) can carry, so it is not a number.
     let float = |x: &redis::Value| -> Option<f64> {
         match x {
             redis::Value::Int(n) => Some(*n as f64),
@@ -1230,6 +1565,7 @@ fn parse_verdict(v: &[redis::Value]) -> Result<Verdict, redis::RedisError> {
             redis::Value::SimpleString(s) => s.parse().ok(),
             _ => None,
         }
+        .filter(|f: &f64| f.is_finite())
     };
     let bad = || {
         redis::RedisError::from((
@@ -1238,14 +1574,24 @@ fn parse_verdict(v: &[redis::Value]) -> Result<Verdict, redis::RedisError> {
         ))
     };
     match v {
-        [ok, out] if int(ok) == Some(1) => Ok(Verdict::Admitted {
-            out_tokens: int(out).ok_or_else(bad)?,
-        }),
-        [ok, dim, cur, retry] if int(ok) == Some(0) => Ok(Verdict::Refused {
-            dim: (int(dim).ok_or_else(bad)? - 1).max(0) as usize,
-            current: float(cur).unwrap_or(0.0),
-            retry_after_ms: int(retry).unwrap_or(0).max(0) as u64,
-        }),
+        [ok, out, redis::Value::Array(obs), rest @ ..] if int(ok) == Some(1) && rest.len() <= 1 => {
+            Ok(Verdict::Admitted {
+                out_tokens: int(out).ok_or_else(bad)?,
+                observed: obs
+                    .iter()
+                    .map(|o| float(o).ok_or_else(bad))
+                    .collect::<Result<_, _>>()?,
+                history: rest.first().map(strings).transpose()?.unwrap_or_default(),
+            })
+        }
+        [ok, dim, cur, retry, rest @ ..] if int(ok) == Some(0) && rest.len() <= 1 => {
+            Ok(Verdict::Refused {
+                dim: (int(dim).ok_or_else(bad)? - 1).max(0) as usize,
+                current: float(cur).unwrap_or(0.0),
+                retry_after_ms: int(retry).unwrap_or(0).max(0) as u64,
+                history: rest.first().map(strings).transpose()?.unwrap_or_default(),
+            })
+        }
         _ => Err(bad()),
     }
 }
@@ -1272,7 +1618,7 @@ struct Rec {
     d: Vec<RecDim>,
 }
 
-fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
+pub(super) fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
     let now = tx.now_ms;
     let mut out = adm.shape.out_tokens.max(0);
     let mut bind: Option<usize> = None;
@@ -1293,6 +1639,7 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
             dim: i,
             current: c,
             retry_after_ms: retry.max(0.0).ceil() as u64,
+            history: Vec::new(),
         }
     };
     let bucket_amt = |i: usize, out: i64| -> f64 {
@@ -1331,6 +1678,7 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
                         dim: i,
                         current: ttl as f64,
                         retry_after_ms: ttl as u64,
+                        history: Vec::new(),
                     };
                 }
             }
@@ -1351,6 +1699,24 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
                     return refuse(tx, i, cur[i], 0.0);
                 }
             }
+            DimKind::Open {
+                key,
+                member,
+                max,
+                mode,
+                ..
+            } => {
+                tx.zrem_upto(key, now);
+                let n = tx.zcard(key);
+                cur[i] = n as f64;
+                if *mode == OpenMode::Enter && tx.zscore(key, member).is_none() && n + 1 > *max {
+                    let retry = tx.zmin(key).map_or(1000.0, |first| (first - now) as f64);
+                    return refuse(tx, i, cur[i], retry);
+                }
+            }
+            // The history is checked once every other dimension passed; a
+            // depth binding refuses nothing.
+            DimKind::History { .. } | DimKind::DepthFloor { .. } => {}
         }
     }
     if let Some(b) = bind.filter(|_| out < adm.shape.min_out.max(0)) {
@@ -1370,6 +1736,30 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
             }
         }
     }
+    // Pass 3: the run's history (`hist_check`'s twin).
+    let mut skip: Option<Vec<String>> = None;
+    for (i, d) in adm.dims.iter().enumerate() {
+        if let DimKind::History {
+            meta_key,
+            epoch_key,
+            spec,
+        } = &d.kind
+            && let Some(r) = history_twin::check(tx, meta_key, epoch_key, spec)
+        {
+            let audit_only = !spec["policy_applies"].as_bool().unwrap_or(true);
+            if r.first().map(String::as_str) == Some("limit") && audit_only {
+                skip = Some(r);
+            } else {
+                return Verdict::Refused {
+                    dim: i,
+                    current: 0.0,
+                    retry_after_ms: 0,
+                    history: r,
+                };
+            }
+        }
+    }
+    let mut history = Vec::new();
     let hold = adm.hold_id.clone().unwrap_or_default();
     let mut rec = Vec::new();
     for (i, d) in adm.dims.iter().enumerate() {
@@ -1431,7 +1821,48 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
                     tx.set_add(key, member, *ttl_secs as i64 * 1000);
                 }
             }
+            // Not in the hold's record: an open entry is final.
+            DimKind::Open {
+                key,
+                member,
+                ttl_ms,
+                mode,
+                ..
+            } => {
+                if *mode == OpenMode::Enter || tx.zscore(key, member).is_some() {
+                    tx.zadd(key, member, now + ttl_ms);
+                }
+            }
             DimKind::Cooldown { .. } => {}
+            // Not in the hold's record: a depth binding is final.
+            DimKind::DepthFloor {
+                key,
+                dep_key,
+                root_key,
+                root,
+                principal,
+                depth,
+                ttl_ms,
+            } => super::depth_floor::mem_floor_bind(
+                tx,
+                super::depth_floor::FloorKeys {
+                    z: key,
+                    h: dep_key,
+                    idx: root_key,
+                },
+                now,
+                *ttl_ms,
+                root,
+                i64::from(*depth),
+                principal,
+            ),
+            // Not in the hold's record: an appended event is final.
+            DimKind::History { meta_key, spec, .. } => {
+                history = match skip.take() {
+                    Some(r) => r,
+                    None => history_twin::apply(tx, meta_key, spec),
+                };
+            }
         }
     }
     if !hold.is_empty() {
@@ -1446,7 +1877,196 @@ fn mem_admit(tx: &mut MemTx<'_>, adm: &Admission) -> Verdict {
         );
         tx.zadd(HOLDS_ZSET, &hold, now + HOLD_LEASE_MS);
     }
-    Verdict::Admitted { out_tokens: out }
+    Verdict::Admitted {
+        out_tokens: out,
+        observed: cur,
+        history,
+    }
+}
+
+/// The in-process twin of the history's Lua functions
+/// (`run_history::HISTORY_LUA_FUNCTIONS`): the same checks and the same
+/// append over the same keys, answering the same shapes. The property test
+/// in `tests/integration/admission_redis.rs` holds the two equal.
+mod history_twin {
+    use super::MemTx;
+    use serde_json::Value;
+
+    fn num(v: &Value) -> i64 {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .unwrap_or(0)
+    }
+
+    fn touch(tx: &mut MemTx<'_>, prefix: &str, meta: &str, ttl_ms: i64, aks: &[String]) {
+        tx.expire(meta, ttl_ms);
+        for ak in aks {
+            tx.expire(&format!("{prefix}a:{ak}"), ttl_ms);
+        }
+    }
+
+    fn bytes_of(spec: &Value, seq: i64) -> i64 {
+        let events = spec["events"].as_array().map_or(&[][..], Vec::as_slice);
+        let n = events.len() as i64;
+        events
+            .iter()
+            .map(|e| {
+                (e["pre"].as_str().unwrap_or("").len()
+                    + e["post"].as_str().unwrap_or("").len()
+                    + (seq + n).to_string().len()) as i64
+            })
+            .sum()
+    }
+
+    /// `hist_check`: `Some(refusal)` refuses, `None` lets the append go on.
+    pub(super) fn check(
+        tx: &mut MemTx<'_>,
+        meta: &str,
+        epoch_key: &str,
+        spec: &Value,
+    ) -> Option<Vec<String>> {
+        let h = |tx: &mut MemTx<'_>, f: &str| tx.hget(meta, f).unwrap_or(0);
+        if !spec["epoch"].is_null() {
+            let cur = tx.get_int(epoch_key);
+            if cur != num(&spec["epoch"]) {
+                return Some(vec!["epoch".into(), cur.to_string()]);
+            }
+        }
+        let prefix = spec["prefix"].as_str().unwrap_or("");
+        let mut moved: Vec<String> = spec["read"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(ak, v)| h(tx, &format!("k:{ak}")) != num(v))
+            .map(|(ak, _)| ak.clone())
+            .collect();
+        if !moved.is_empty() {
+            moved.sort();
+            let mut out = vec!["moved".into(), h(tx, "compacted_through").to_string()];
+            for ak in moved {
+                let after = num(&spec["read"][&ak]);
+                let items: Vec<Value> = tx
+                    .lrange(&format!("{prefix}a:{ak}"))
+                    .into_iter()
+                    .filter(|i| {
+                        serde_json::from_str::<Value>(i)
+                            .ok()
+                            .is_some_and(|e| num(&e["q"]) > after)
+                    })
+                    .map(Value::from)
+                    .collect();
+                let cur = h(tx, &format!("k:{ak}"));
+                out.push(ak);
+                out.push(cur.to_string());
+                // An empty Lua table encodes as `{}`.
+                out.push(if items.is_empty() {
+                    "{}".into()
+                } else {
+                    Value::Array(items).to_string()
+                });
+            }
+            return Some(out);
+        }
+        let (seq, total, hot, hot_bytes, sum_bytes, level) = (
+            h(tx, "seq"),
+            h(tx, "total_bytes"),
+            h(tx, "hot"),
+            h(tx, "hot_bytes"),
+            h(tx, "sum_bytes"),
+            h(tx, "level"),
+        );
+        let n = spec["events"].as_array().map_or(0, Vec::len) as i64;
+        let bytes = bytes_of(spec, seq);
+        let lim = &spec["max"];
+        let limit = if seq + n > num(&lim["events"]) {
+            Some("events")
+        } else if total + bytes > num(&lim["bytes"]) {
+            Some("bytes")
+        } else if sum_bytes > num(&lim["summary"]) {
+            Some("summary")
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            let mut raise = "0";
+            if level < 100 {
+                raise = "100";
+                tx.hset(meta, "level", 100);
+                touch(tx, prefix, meta, num(&spec["ttl"]) * 1000, &[]);
+            }
+            return Some(vec!["limit".into(), limit.into(), raise.into()]);
+        }
+        if hot + n > num(&lim["hard_events"]) || hot_bytes + bytes > num(&lim["hard_bytes"]) {
+            return Some(vec!["backlog".into()]);
+        }
+        None
+    }
+
+    /// `hist_apply`: append the spec's events, numbered from `seq + 1`.
+    pub(super) fn apply(tx: &mut MemTx<'_>, meta: &str, spec: &Value) -> Vec<String> {
+        let h = |tx: &mut MemTx<'_>, f: &str| tx.hget(meta, f).unwrap_or(0);
+        let prefix = spec["prefix"].as_str().unwrap_or("").to_owned();
+        let (seq0, total0, hot0, hot_bytes0, sum_bytes, level) = (
+            h(tx, "seq"),
+            h(tx, "total_bytes"),
+            h(tx, "hot"),
+            h(tx, "hot_bytes"),
+            h(tx, "sum_bytes"),
+            h(tx, "level"),
+        );
+        let events = spec["events"].as_array().cloned().unwrap_or_default();
+        let mut bytes = 0i64;
+        let mut aks = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
+            let s = seq0 + i as i64 + 1;
+            let ak = ev["ak"].as_str().unwrap_or("").to_owned();
+            let enc = format!(
+                "{}{s}{}",
+                ev["pre"].as_str().unwrap_or(""),
+                ev["post"].as_str().unwrap_or("")
+            );
+            bytes += enc.len() as i64;
+            tx.rpush(&format!("{prefix}a:{ak}"), enc);
+            tx.set_add(&format!("{prefix}ak"), &ak, num(&spec["ttl"]) * 1000);
+            tx.hset(meta, &format!("k:{ak}"), s);
+            let n_ak = h(tx, &format!("n:{ak}"));
+            tx.hset(meta, &format!("n:{ak}"), n_ak + 1);
+            aks.push(ak);
+        }
+        let n = events.len() as i64;
+        let (seq, total, hot, hot_bytes) = (seq0 + n, total0 + bytes, hot0 + n, hot_bytes0 + bytes);
+        let lim = &spec["max"];
+        let alert = num(&lim["alert"]);
+        let mut new_level = level;
+        if (seq * 100 >= num(&lim["events"]) * alert
+            || total * 100 >= num(&lim["bytes"]) * alert
+            || sum_bytes * 100 >= num(&lim["summary"]) * alert)
+            && new_level < 80
+        {
+            new_level = 80;
+        }
+        let raise = if new_level == 80 && level < 80 {
+            "80"
+        } else {
+            "0"
+        };
+        tx.hset(meta, "seq", seq);
+        tx.hset(meta, "total_bytes", total);
+        tx.hset(meta, "hot", hot);
+        tx.hset(meta, "hot_bytes", hot_bytes);
+        tx.hset(meta, "level", new_level);
+        let ver = h(tx, "ver");
+        tx.hset(meta, "ver", ver + 1);
+        touch(tx, &prefix, meta, num(&spec["ttl"]) * 1000, &aks);
+        let due = hot > num(&lim["window_events"]) || hot_bytes > num(&lim["window_bytes"]);
+        vec![
+            "ok".into(),
+            (seq0 + 1).to_string(),
+            if due { "1" } else { "0" }.into(),
+            new_level.to_string(),
+            raise.into(),
+        ]
+    }
 }
 
 /// Mirrors `finish()` in [`finish_fn_lua`]: -1 no record, 0 no-op, 1 acted.
@@ -1571,6 +2191,7 @@ mod tests {
             choices: 1,
             in_micros_per_token: 1.0,
             out_micros_per_token: 4.0,
+            flat_micros: 0,
         }
     }
 
@@ -1602,7 +2223,11 @@ mod tests {
         };
         assert_eq!(
             s.admit(&adm).await.unwrap(),
-            Verdict::Admitted { out_tokens: 600 }
+            Verdict::Admitted {
+                out_tokens: 600,
+                observed: vec![0.0],
+                history: Vec::new(),
+            }
         );
         // The whole worst case is held: nothing is left.
         let again = Admission {
@@ -1627,7 +2252,11 @@ mod tests {
         };
         assert_eq!(
             s.admit(&adm).await.unwrap(),
-            Verdict::Admitted { out_tokens: 2250 }
+            Verdict::Admitted {
+                out_tokens: 2250,
+                observed: vec![0.0],
+                history: Vec::new(),
+            }
         );
     }
 
@@ -1702,6 +2331,68 @@ mod tests {
             s.mem.lock(super::super::now_epoch_ms()).get_int("tok:s"),
             200
         );
+    }
+
+    /// A priced action's admission holds its price on every cost-measured
+    /// dimension (the run's cost, its group's budgets, its conversation's
+    /// ceiling) exactly once each, and its counts once: one flat amount per
+    /// dimension, never one per admission. The first cost dimension that
+    /// cannot take the price refuses the whole admission, reserving nothing.
+    /// Settling at 0 gives the price back to every cost dimension and keeps
+    /// every count.
+    #[tokio::test]
+    async fn a_flat_amount_is_held_once_on_every_cost_dimension() {
+        let s = us();
+        let get = |k: &str| s.mem.lock(super::super::now_epoch_ms()).get_int(k);
+        let adm = |h: &str| Admission {
+            hold_id: Some(h.into()),
+            dims: vec![
+                cap_dim("flat:actions", 100, Measure::One),
+                cap_dim("flat:run-cost", 10_000_000, Measure::CostMicros),
+                Dim::counter(
+                    "flat:grp-cost".into(),
+                    Some(1_000_000),
+                    3600,
+                    Measure::CostMicros,
+                ),
+                Dim::counter("flat:sub-cost".into(), None, 3600, Measure::CostMicros),
+                cap_dim("flat:session-cost", 10_000_000, Measure::CostCents),
+            ],
+            shape: Shape::count().priced(400_000),
+        };
+        for h in ["h-flat-1", "h-flat-2"] {
+            assert!(matches!(
+                s.admit(&adm(h)).await.unwrap(),
+                Verdict::Admitted { .. }
+            ));
+        }
+        assert_eq!(get("flat:actions"), 2);
+        assert_eq!(get("flat:run-cost"), 800_000);
+        assert_eq!(get("flat:grp-cost"), 800_000);
+        assert_eq!(get("flat:sub-cost"), 800_000);
+        assert_eq!(get("flat:session-cost"), 80, "cents: 40 each");
+        // The group's $1.00 budget cannot take a third $0.40.
+        match s.admit(&adm("h-flat-3")).await.unwrap() {
+            Verdict::Refused { dim, current, .. } => {
+                assert_eq!((dim, current), (2, 800_000.0));
+            }
+            v => panic!("the budget admits past itself: {v:?}"),
+        }
+        assert_eq!(get("flat:actions"), 2, "a refusal reserves no count");
+        assert_eq!(get("flat:run-cost"), 800_000, "nor any price");
+        // An error answer of a price charged on success: back on every cost
+        // dimension, the count stays.
+        let zero = Actual::default();
+        assert!(
+            s.finish_hold("h-flat-2", Finish::Settle(zero), &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(get("flat:actions"), 2);
+        assert_eq!(get("flat:run-cost"), 400_000);
+        assert_eq!(get("flat:grp-cost"), 400_000);
+        assert_eq!(get("flat:sub-cost"), 400_000);
+        assert_eq!(get("flat:session-cost"), 40);
     }
 
     #[tokio::test]
@@ -1870,7 +2561,11 @@ mod tests {
         };
         assert_eq!(
             s.admit(&adm).await.unwrap(),
-            Verdict::Admitted { out_tokens: 600 }
+            Verdict::Admitted {
+                out_tokens: 600,
+                observed: vec![1000.0],
+                history: Vec::new(),
+            }
         );
         // 400 left: a bucket never squeezes, it refuses until it refills.
         let adm2 = Admission {
@@ -2108,7 +2803,8 @@ mod tests {
             Verdict::Refused {
                 dim: 0,
                 current: 2.0,
-                retry_after_ms: 0
+                retry_after_ms: 0,
+                history: Vec::new(),
             }
         );
         // ...and the members it holds are still admitted.
@@ -2186,7 +2882,8 @@ mod tests {
             Verdict::Refused {
                 dim: 1,
                 current: 1.0,
-                retry_after_ms: 0
+                retry_after_ms: 0,
+                history: Vec::new(),
             }
         );
         assert_eq!(s.counter_value("c:beside").await.unwrap(), 0);
@@ -2264,5 +2961,60 @@ mod tests {
         assert_eq!(dim["mem"], "run-1");
         assert_eq!(dim["lim"], 4.0);
         assert_eq!(dim["ttl"], 7200);
+    }
+
+    /// The admission script writes a fractional state as text (a bucket's
+    /// balance), which Rust's float parser reads as an infinity or NaN when
+    /// it is `inf`, `nan`, `infinity` (any case) or out of range: no state a
+    /// dimension holds, and not a number the audit row (JSON) can carry. An
+    /// admission answering one is a script answer of an unexpected shape
+    /// (the call is refused as on any other); a refusal's state is unknown.
+    #[test]
+    fn a_non_finite_number_from_the_admission_script_is_not_read() {
+        use redis::Value::{Array, BulkString, Int, SimpleString};
+        let bulk = |t: &str| BulkString(t.as_bytes().to_vec());
+        for text in [
+            "inf",
+            "-inf",
+            "+inf",
+            "INF",
+            "infinity",
+            "-Infinity",
+            "nan",
+            "NaN",
+            "-nan",
+            "1e999",
+            "-1e400",
+        ] {
+            let admitted = [Int(1), Int(5), Array(vec![bulk("1.5"), bulk(text)])];
+            assert!(parse_verdict(&admitted).is_err(), "{text}");
+            let simple = [Int(1), Int(5), Array(vec![SimpleString(text.to_string())])];
+            assert!(parse_verdict(&simple).is_err(), "{text}");
+            let refused = [Int(0), Int(1), bulk(text), Int(10)];
+            match parse_verdict(&refused) {
+                Ok(Verdict::Refused {
+                    current,
+                    dim: 0,
+                    retry_after_ms: 10,
+                    ..
+                }) => {
+                    assert_eq!(current, 0.0, "{text}")
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let finite = [
+            Int(1),
+            Int(5),
+            Array(vec![bulk("1.5"), SimpleString("-2".into()), Int(3)]),
+        ];
+        assert_eq!(
+            parse_verdict(&finite).unwrap(),
+            Verdict::Admitted {
+                out_tokens: 5,
+                observed: vec![1.5, -2.0, 3.0],
+                history: vec![]
+            }
+        );
     }
 }

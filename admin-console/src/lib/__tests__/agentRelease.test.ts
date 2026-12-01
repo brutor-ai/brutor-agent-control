@@ -49,7 +49,7 @@ import {
 } from '../assuranceInboxTypes';
 
 // The sibling Control Plane (scripts/sibling-repositories.mjs): its root, or
-// null where it is not beside this repository, and its two tests are skipped.
+// null where it is not beside the console, and its two tests are skipped.
 const CP = siblingForTest('control-plane', 'approved-version patterns and the agent finding codes mirror the control plane');
 const CP_IMPL = CP === null ? null : resolve(CP, 'app/services/agent_implementation.py');
 const CP_CHECKS = CP === null ? null : resolve(CP, 'app/services/assurance_checks/agent.py');

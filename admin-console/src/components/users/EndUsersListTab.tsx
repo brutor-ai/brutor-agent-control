@@ -30,6 +30,8 @@ import { UserAvatar } from '../ui/UserAvatar';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import { useSlot } from '../../app/slots';
 import { errorKind, errorMessage, failureSentence } from '../../lib/narrow';
+import FederationLinksSection from './FederationLinksSection';
+import { federationLinksOf } from './federationLinks';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 import { PASSWORD_RULE_HINT, passwordMeetsRule } from '../../lib/passwordRule';
 
@@ -79,6 +81,10 @@ const EndUsersListTab: React.FC = () => {
     // the `end-users.actions` slot (Send Message is). The dialog of the one
     // that is open is the only one mounted.
     const listActions = useSlot('end-users.actions');
+    // What other features show about the list and about one user (the
+    // Portal's sign-in security: `end-users.notices`, `end-users.user-sections`).
+    const listNotices = useSlot('end-users.notices');
+    const userSections = useSlot('end-users.user-sections');
     const [openListAction, setOpenListAction] = useState<string | null>(null);
 
     // Create user modal state
@@ -280,6 +286,16 @@ const EndUsersListTab: React.FC = () => {
                         </button>
                     </div>
                 </div>
+
+                {listNotices.length > 0 && (
+                    <div className="space-y-3 mb-6">
+                        {listNotices.map((notice) => (
+                            <React.Fragment key={notice.id}>
+                                {notice.render()}
+                            </React.Fragment>
+                        ))}
+                    </div>
+                )}
 
                 {/* Stats Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
@@ -571,6 +587,16 @@ const EndUsersListTab: React.FC = () => {
                                         </div>
                                     </dl>
                                 </div>
+                                {userSections.map((section) => (
+                                    <React.Fragment key={section.id}>
+                                        {section.render({ user: { id: selectedUser.id, username: selectedUser.username } })}
+                                    </React.Fragment>
+                                ))}
+                                <FederationLinksSection
+                                    userId={selectedUser.id}
+                                    links={federationLinksOf(selectedUser)}
+                                    onChanged={() => loadUserDetails(selectedUser.id)}
+                                />
                             </div>
                         )}
 

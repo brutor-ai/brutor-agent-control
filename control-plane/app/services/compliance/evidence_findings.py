@@ -31,6 +31,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 from sqlalchemy.orm import Session
 
+from app.constants.risk_tier import is_high_risk_tier
 from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
 from app.database.models.evidence_log import (
     GRADE_SELF_WITNESSED,
@@ -60,22 +61,25 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def high_risk_system_ids(db: Session, tenant_id: str) -> Set[str]:
-    """AI Systems classified high-risk in any framework (the legacy EU
-    column or any profile block's `risk_tier`)."""
-    ids = {
-        r[0]
-        for r in db.query(ResourceGroup.id)
-        .filter(
+    """AI Systems classified high-risk in any framework: the EU column, any
+    profile block's `risk_tier`, or a high-risk classification of another
+    framework (Korea's `high_impact`)."""
+    tiers = dict(
+        db.query(ResourceGroup.id, ResourceGroup.eu_ai_act_risk_tier).filter(
             ResourceGroup.tenant_id == tenant_id,
             ResourceGroup.group_type == GroupType.AI_SYSTEM,
-            ResourceGroup.eu_ai_act_risk_tier == "high",
         )
-        .all()
+    )
+    profiles = {
+        p.ai_system_id: (p.frameworks if isinstance(p.frameworks, dict) else {})
+        for p in db.query(AISystemComplianceProfile).filter(AISystemComplianceProfile.tenant_id == tenant_id)
     }
-    for profile in db.query(AISystemComplianceProfile).filter(AISystemComplianceProfile.tenant_id == tenant_id):
-        blocks = profile.frameworks if isinstance(profile.frameworks, dict) else {}
-        if any(isinstance(b, dict) and str(b.get("risk_tier") or "").lower() == "high" for b in blocks.values()):
-            ids.add(profile.ai_system_id)
+    ids = set()
+    for sid in set(tiers) | set(profiles):
+        blocks = profiles.get(sid, {})
+        declared = [tiers.get(sid), *(b.get("risk_tier") for b in blocks.values() if isinstance(b, dict))]
+        if any(is_high_risk_tier(str(t or "").lower(), blocks) for t in declared):
+            ids.add(sid)
     return ids
 
 

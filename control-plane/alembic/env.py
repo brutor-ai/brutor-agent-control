@@ -55,6 +55,7 @@ config = context.config
 # Override sqlalchemy.url with DATABASE_URL from env
 # (driver pinned the same way the app pins it; see normalize_database_url)
 from app.database.database_config import normalize_database_url  # noqa: E402
+from app.database import stored_json  # noqa: E402
 
 database_url = DATABASE_URL.exact()
 if database_url:
@@ -97,6 +98,7 @@ def run_migrations_online() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        **stored_json.ENGINE_OPTIONS,
     )
 
     with connectable.connect() as connection:

@@ -22,8 +22,9 @@ import type { EvidencePointerKind } from './complianceEvidenceTypes';
 import type { AgentReleaseRef } from './agentIdentityTypes';
 import type { BaselineEpoch, ResolutionKind } from './driftResolutionTypes';
 import type { components } from './generated/control-plane-api';
-import type { Answered } from './api/controlPlaneTypes';
+import type { ApiResponse } from './api/controlPlaneTypes';
 import { agentFindingLabel, agentFindingOfMetric } from './agentRelease';
+import type { ComplianceFrameworks } from './aiAssetTypes';
 
 // ============================================================================
 // AI SYSTEM FLEET BOARD
@@ -169,6 +170,10 @@ export interface AISystemSummary {
     lifecycle_stage?: LifecycleStage | null;
     eu_ai_act_risk_tier?: EuAiActRiskTier | null;
     eu_ai_act_role?: string | null;
+    /** The compliance profile's framework blocks (empty without a profile):
+     *  read with the EU tier for the high-risk decision (Korea's
+     *  `classification: high_impact` counts as high risk). */
+    compliance_frameworks?: ComplianceFrameworks;
     /** max(own declared tier, tier of every system that declares a
      *  contributing dependency on this one). Read-only. */
     risk_tier_effective?: EuAiActRiskTier | null;
@@ -364,7 +369,19 @@ export interface RunSummary {
     max_delegation_depth: number;
     distinct_tools: number;
     total_tokens: number;
+    /** What the run cost: model spend plus declared tool spend. */
     total_cost_usd: number;
+    /** Declared tool spend: the declared prices of the run's dispatched
+     *  priced tool calls, resource reads, prompt gets, skill invocations and
+     *  A2A tasks; included in `total_cost_usd`. Absent in an answer from
+     *  before declared prices: the split is then unknown, not zero. */
+    tool_cost_usd?: number;
+    /** Model spend: `total_cost_usd` − `tool_cost_usd` (derived by the Control Plane). */
+    model_cost_usd?: number;
+    /** Dispatched priceable calls of the run with no declared price, all kinds. */
+    unpriced_tool_call_count?: number;
+    /** Those calls per price kind (`tool`, `resource`, `prompt`, `skill`, `a2a_task`); non-zero kinds only. */
+    unpriced_by_kind?: Record<string, number>;
     error_count: number;
     tool_error_count: number;
     guardrail_block_count: number;
@@ -373,7 +390,17 @@ export interface RunSummary {
     /** gateway | otel | mixed — read it before trusting any figure on the row. */
     source?: RunSource;
     reopened_count: number;
-    is_replay: boolean;
+    /** The lowest credential level over the run's steps; null = none on the ladder, or an anonymous step. */
+    credential_assurance_min?: string | null;
+    /** True when several credentials made the run's steps. */
+    credential_mixed?: boolean | null;
+    /** The references of those credentials, first seen first, at most 8. */
+    credential_refs?: string[] | null;
+    /** What the run's weakest credential attributes it to: a key held
+     *  (possession), a network-bound key (network: any process inside the
+     *  allowed ranges holding a copy counts as this system), workload
+     *  identity; null outside the ladder. Derived by the Control Plane. */
+    readonly credential_attribution?: 'possession' | 'network' | 'workload' | null;
     /** The outcome the agent reported (`<outcome>[.<variant>]`),
      *  verbatim; null when it reported none. */
     outcome_id?: string | null;
@@ -400,9 +427,25 @@ export interface RunSummary {
     agent_impl_version?: string | null;
     agent_impl_build?: string | null;
     agent_impl_trust?: 'verified' | 'declared' | null;
-    /** `sha256:` + 64 hex over the first action's User-Agent, MCP clientInfo
-     *  and instruction fingerprint. */
-    implementation_fingerprint?: string | null;
+    /** Delegated segments whose delegate gave no valid basis for its outcome; never part of the run class. */
+    delegate_basis_deviation_count?: number;
+    /** Enforce run-policy denials that refused a step. */
+    run_policy_denial_count?: number;
+    /** Enforce run-policy holds that held a step for approval. */
+    run_policy_hold_count?: number;
+    /** Audit-mode run-policy verdicts other than pass. */
+    run_policy_audit_hit_count?: number;
+    /** Events recorded in the run's history. */
+    run_history_events?: number;
+    /** 0; 80 at 80 % of a published history limit; 100 when the run reached one. */
+    run_history_level?: number;
+    /** Rows of the run's history were lost; steps a run policy applies to are refused. */
+    run_history_incomplete?: boolean;
+    /** Per component of the software surface (`user_agent.<surface>`,
+     *  `mcp_client`, `instructions`), the `sha256:` fingerprints of the
+     *  distinct values the run presented; a component it did not present is
+     *  absent. */
+    implementation_fingerprints?: Record<string, string[]> | null;
     /** Tools the run called or tried to call, sorted; null = finalized
      *  before tool lists were kept. */
     tools_used?: string[] | null;
@@ -418,12 +461,26 @@ export interface RunAction {
     timestamp?: string | null;
     proxy_type: string;
     proxy_subtype?: string | null;
+    /** The opening row of a run (`proxy_type` `run`): who opened it, `api`
+     *  or an extension's name. */
+    opened_by?: string | null;
     capability?: string | null;
     model?: string | null;
     status_code?: number | null;
     success?: boolean | null;
     duration_ms?: number | null;
+    /** Model cost of a model call. */
     cost_usd?: number | null;
+    /** The declared price charged for a dispatched priced call (0 = declared
+     *  free); null = not priced, not dispatched or not priceable. */
+    tool_cost_usd?: number | null;
+    /** True on a dispatched priceable call with no declared price. */
+    tool_unpriced?: boolean | null;
+    /** True on a dispatched priced call that was not charged: its price is
+     *  charged only on success and the answer was an error. */
+    tool_charge_waived?: boolean | null;
+    /** The price kind of a dispatched priceable call: tool, resource, prompt, skill, a2a_task. */
+    priced_kind?: string | null;
     total_tokens?: number | null;
     trace_continuity?: string | null;
     delegation_depth?: number | null;
@@ -474,7 +531,13 @@ export type RunActionOutcome = 'answered' | 'error' | 'blocked' | 'held';
 export type RunActionTargetKind = 'model' | 'mcp' | 'skill' | 'a2a' | 'kb';
 
 export interface RunDetail extends RunSummary {
+    /** The timeline: the first 500 actions when the run has more. */
     actions?: RunAction[];
+    /** Every action of the run's timeline, not only those listed. */
+    actions_total?: number;
+    /** How the run's steps joined it, counted on read (the opening row is
+     *  not a step). Read with `continuityCountsOf`. */
+    continuity?: { handle: number; chain: number; asserted: number; minted: number } | null;
     agent_id?: string | null;
     /** The contract version that governed this run. */
     contract_id?: string | null;
@@ -521,12 +584,6 @@ export interface RunDetail extends RunSummary {
     peak_context_utilization?: number | null;
     /** The peak over the same agent's first measured context. */
     context_growth?: number | null;
-    /** The lowest credential level over the run's steps; null = none on the ladder, or an anonymous step. */
-    credential_assurance_min?: string | null;
-    /** True when several credentials made the run's steps. */
-    credential_mixed?: boolean | null;
-    /** The references of those credentials, first seen first, at most 8. */
-    credential_refs?: string[] | null;
     rag_used: boolean;
     rag_chunks: number;
     feedback_score?: number | null;
@@ -564,7 +621,14 @@ export interface ServedCall {
     total_tokens: number;
     input_tokens: number;
     output_tokens: number;
+    /** The service's slice of the run: model plus declared tool spend. */
     cost_usd: number;
+    /** Declared tool spend of the slice; included in `cost_usd`. Absent from an answer from before declared prices. */
+    tool_cost_usd?: number;
+    /** Model spend of the slice: `cost_usd` − `tool_cost_usd`. */
+    model_cost_usd?: number;
+    unpriced_tool_call_count?: number;
+    unpriced_by_kind?: Record<string, number>;
     models: string[];
     /** answered | rejected | failed | timed_out | blocked (gateway refusal) */
     outcome: string;
@@ -598,7 +662,14 @@ export type OutcomeActionRow = components['schemas']['OutcomeActionRow'];
 export interface CostPerRunSignal {
     /** `success` runs — the population every per-run figure averages. */
     processed_runs: number;
+    /** Spend of the runs: model plus declared tool spend. */
     total_cost_usd: number;
+    /** Declared tool spend of the runs; included in `total_cost_usd`. */
+    tool_cost_usd?: number;
+    /** Model spend of the runs. */
+    model_cost_usd?: number;
+    /** Dispatched priceable calls of the runs with no declared price. */
+    unpriced_tool_call_count?: number;
     cost_per_processed_outcome?: number | null;
     median_cost_per_processed_outcome?: number | null;
     p95_cost_per_processed_outcome?: number | null;
@@ -754,7 +825,10 @@ export interface RunTimeseriesPoint {
     deviation: number;
     failed: number;
     not_decisive: number;
+    /** Spend of the bucket's runs: model plus declared tool spend. */
     cost_usd: number;
+    /** Declared tool spend of the bucket's runs; included in `cost_usd`. */
+    tool_cost_usd?: number;
     /** What the bucket's `success` runs cost. */
     processed_cost_usd: number;
     cost_per_processed_outcome?: number | null;
@@ -791,6 +865,10 @@ export interface UnattributedRunsResponse {
     total_unattributed_runs: number;
     total_cost_usd: number;
     groups: UnattributedRunGroup[];
+    /** Every cluster, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
     period_hours: number;
 }
 
@@ -799,7 +877,6 @@ export interface RunListFilters {
     /** THE run class. */
     run_class?: RunClass | '';
     period_hours?: number;
-    include_replays?: boolean;
     limit?: number;
     offset?: number;
     /** Find a run: substring of its id, root task id, subject, release or client label. */
@@ -1039,9 +1116,14 @@ export interface DriftEvent {
     is_explained: boolean;
 }
 
+/** Drift findings; the counts are over every finding matching. */
 export interface DriftListResponse {
     events: DriftEvent[];
+    /** Every finding matching, not only this page's. */
     total: number;
+    /** The page size; null when the answer is every finding (one system's). */
+    limit?: number | null;
+    offset?: number;
     open_count: number;
     /** A high proportion is a signal about the *detector*, not the systems. */
     unexplained_count: number;
@@ -1313,7 +1395,22 @@ export type AutonomyLevel =
     | 'suspended';
 
 /** One entry in a contract diff. */
+/** The diff entries of a declared price change (an MCP server's, a skill's or an agent card's). */
+export const PRICE_DIFF_KINDS = [
+    'tool_price_lowered',
+    'tool_price_removed',
+    'tool_price_raised',
+    'tool_price_added',
+    'tool_pricing_source_changed',
+    'tool_charge_on_success',
+    'tool_charge_on_dispatch',
+] as const;
+export type PriceDiffKind = (typeof PRICE_DIFF_KINDS)[number];
+
 export interface DiffEntry {
+    /** The entry's kind: a declared price change is one of
+     *  `PRICE_DIFF_KINDS`. Every entry is rendered by its `detail`, so a kind
+     *  the console does not know still reads. */
     kind: string;
     detail: string;
     section?: string;
@@ -1373,7 +1470,6 @@ export interface AISystemContract {
     diff_summary?: DiffSummary | null;
     lifecycle_stage_at_promotion?: string | null;
     dry_run_summary?: Record<string, unknown> | null;
-    replay_run_id?: string | null;
     created_by?: string | null;
     created_at?: string | null;
     approved_by?: string | null;
@@ -1462,6 +1558,9 @@ export interface LifecycleResponse {
     events?: LifecycleEvent[];
     current_stage?: string | null;
     eu_ai_act_risk_tier?: string | null;
+    /** The compliance profile's framework blocks, read with the EU tier for
+     *  the high-risk floor. */
+    compliance_frameworks?: ComplianceFrameworks;
     autonomy_level?: AutonomyLevel | null;
     transitions: TransitionOption[];
     succession?: Succession | null;
@@ -1560,10 +1659,14 @@ export type EnvelopeTermKey =
     | 'max_delegation_depth_per_run'
     | 'max_duration_seconds_per_run'
     | 'max_actions_per_run'
-    // Enforced: how many runs one credential may start in a window, and
+    // Enforced: how many runs one principal may start in a window, and
     // the window's length in seconds.
     | 'max_new_runs_per_window'
     | 'new_runs_window_seconds'
+    // Enforced flags: a call of a covered price kind without a declared
+    // price is refused (403 TOOL_PRICE_REQUIRED).
+    | 'require_tool_prices'
+    | 'require_resource_prices'
     // Graded over the reporting window — never blocks a call.
     | 'max_avg_cost_per_completed_task_usd'
     | 'max_monthly_cost_usd'
@@ -1583,17 +1686,25 @@ export type EnvelopeTermKey =
  * explanation (`help`) and, for a term that applies when another is
  * declared, its default.
  */
-export type EnvelopeTermSpec = Answered<components['schemas']['EnvelopeTerm']>;
+export type EnvelopeTermSpec = components['schemas']['EnvelopeTerm'];
 
-export type EnvelopeResponse = Answered<components['schemas']['EnvelopeResponse']>;
+/** The declared envelope (a flag term is `true`) and every term it can declare. */
+export type EnvelopeResponse = ApiResponse<'/v1/admin/ai-systems/{ai_system_id}/envelope', 'get'>;
 
-export type EnvelopeTermStatus = 'met' | 'breached' | 'insufficient_evidence' | 'not_graded';
+/** A term of `unit: 'flag'` is declared as `true` or not declared. */
+export function isFlagTerm(spec: { unit: string }): boolean {
+    return spec.unit === 'flag';
+}
+
+/** `met_partial`: a cost term met by the measured spend only, because calls in its runs had no declared price. */
+export type EnvelopeTermStatus = 'met' | 'met_partial' | 'breached' | 'insufficient_evidence' | 'not_graded';
 
 /** A term's report status in words. `not_graded` is an enforced term the
  *  report states without grading; a status this table does not hold is
  *  shown as sent. */
 const ENVELOPE_TERM_STATUS_LABELS: Record<string, string> = {
     met: 'met',
+    met_partial: 'met (partial: unpriced calls)',
     breached: 'breached',
     insufficient_evidence: 'insufficient evidence',
     not_graded: 'enforced, not graded',
@@ -1603,16 +1714,77 @@ export function envelopeTermStatusLabel(status: string): string {
     return ENVELOPE_TERM_STATUS_LABELS[status] ?? status;
 }
 
+/** What a cost term's claim rests on, as the report grades it. */
+export type CeilingClaimStatus = 'within' | 'within_partial' | 'withheld' | 'breached';
+
+/** The term status of a cost claim withheld because calls ran unpriced under a requirement. */
+export const REASON_UNPRICED_UNDER_REQUIREMENT = 'unpriced_under_requirement';
+
 export interface EnvelopeTermResult {
     term: string;
     label: string;
-    unit: 'usd' | 'rate';
+    unit: 'usd' | 'rate' | 'count' | 'seconds' | 'flag';
     direction: 'max' | 'min';
-    declared: number;
+    /** A flag term is declared `true`. */
+    declared: number | boolean;
     observed?: number | null;
     status: EnvelopeTermStatus;
     severity?: string | null;
     detail?: string | null;
+    /** The status in words where the report words it itself
+     *  ("Within envelope (partial: 3 unpriced)"). */
+    status_label?: string | null;
+    /** A cost term: what its claim rests on. */
+    claim_status?: CeilingClaimStatus | null;
+    /** A cost term: the unpriced calls, all kinds, in the runs it is graded over. */
+    unpriced_calls?: number | null;
+    unpriced_by_kind?: Record<string, number> | null;
+    unpriced_under_requirement?: number | null;
+    /** `unpriced_under_requirement` on an `insufficient_evidence` cost term whose claim is withheld. */
+    reason?: string | null;
+    /** The requirement terms in force that the unpriced calls ran under. */
+    requirements?: string[] | null;
+    /** The audit rows of those calls (at most 20). */
+    unpriced_row_ids?: string[] | null;
+}
+
+/** One item whose calls ran without a declared price. */
+export interface UnpricedItem {
+    kind: string;
+    target_id: string | null;
+    target_name: string | null;
+    item: string;
+    calls: number;
+}
+
+/** The claim about the per-run cost ceiling, when the contract declares one. */
+export interface CeilingClaim {
+    max_cost_per_run_usd: number;
+    runs: number;
+    runs_within: number;
+    rests_on_unpriced_calls: number;
+    /** One of `CeilingClaimStatus`; a status the console does not know is shown as sent. */
+    status: string;
+    statement: string;
+    requirements?: string[];
+    unpriced_row_ids?: string[];
+}
+
+/** The Assurance Report's `tool_spend` section: model and declared tool spend over the period. */
+export interface ToolSpendSection {
+    period_hours: number;
+    model_cost_usd: number;
+    tool_cost_usd: number;
+    priced_tool_calls: number;
+    priced_by_kind: Record<string, number>;
+    unpriced_tool_calls: number;
+    unpriced_by_kind: Record<string, number>;
+    /** The top items by unpriced calls. */
+    unpriced_by_item: UnpricedItem[];
+    require_tool_prices: boolean;
+    require_resource_prices: boolean;
+    /** Null when the active contract declares no per-run cost ceiling. */
+    ceiling_claim: CeilingClaim | null;
 }
 
 export interface EnvelopeEvaluation {
@@ -1809,39 +1981,62 @@ export interface ResponseLimitation {
     recent_days?: number | null;
 }
 
+/** One page of the findings and responses; the counts are over every finding. */
 export interface ResponseHistory {
     responses: ResponseRecord[];
     total: number;
+    limit: number;
+    offset: number;
     acted_count: number;
     /** Findings the loop has not considered. A number that stays high means it stopped. */
     pending_count: number;
 }
 
+/** What the promotion gate makes of the bound suite, measured against the
+ *  contract being promoted (the Control Plane's `replay_standing`). */
 export type ReplayGateState =
     | 'no_suite'
-    | 'never_run'
     | 'not_replayable'
+    | 'disabled'
+    | 'stale'
+    | 'no_contract'
+    | 'config_drifted'
+    | 'never_run'
     | 'running'
     | 'passing'
     | 'failing';
 
-/** One execution of a suite against a candidate contract.
+/** One execution of a suite against the contract it names (`contract_id`):
+ * every recorded step re-decided under that contract, nothing sent upstream.
  *
- * `matched` / `shape_changed` / `policy_changed` / `outcome_changed` are the
- * per-case verdicts rolled up. They are reported separately rather than as one
- * pass/fail count because they mean different things to a release decision: a
- * changed *shape* is usually a schema edit, while a changed *outcome* is a call
- * that would now be allowed or denied differently — and only the second is a
- * reason to stop a promotion.
+ * `matched` / `policy_changed` / `outcome_changed` /
+ * `failed` / `skipped` are the per-case verdicts rolled up, reported
+ * separately because they mean different things to a release decision; what
+ * each means is the core's definition (`lib/replayVerdicts.ts`).
  *
  * `skipped` is excluded from `pass_rate` entirely: counting skips as passes
  * would let a suite whose every case was skipped report 100%.
  */
+/** One case of a replay run, as the gateway recorded it. */
+export interface ReplayCaseResult {
+    case_id: string;
+    verdict: string;
+    is_critical?: boolean;
+    reasons?: string[];
+    /** The seqs of the steps whose decision turns on a fact their rows do not carry: not judged,
+     *  and the case fails. */
+    unreadable_steps?: number[];
+}
+
 export interface ReplayRun {
     id: string;
     suite_id: string;
     ai_system_id: string;
-    contract_id?: string | null;
+    /** Null exactly when the run evaluates a change preview instead. */
+    contract_id: string | null;
+    preview_id?: string | null;
+    /** `base` (the configuration the preview was built on) or `draft`. */
+    preview_side?: 'base' | 'draft' | null;
     status: string;
     triggered_by?: string | null;
     triggered_by_actor?: string | null;
@@ -1849,7 +2044,6 @@ export interface ReplayRun {
     finished_at?: string | null;
     total_cases: number;
     matched: number;
-    shape_changed: number;
     policy_changed: number;
     outcome_changed: number;
     failed: number;
@@ -1859,6 +2053,7 @@ export interface ReplayRun {
      *  Rendering it with `x && …` puts a literal 0 on the page. */
     critical_outcome_changed: number;
     error_message?: string | null;
+    case_results?: ReplayCaseResult[] | null;
     is_finished: boolean;
 }
 
@@ -1873,7 +2068,22 @@ export interface ReplayStatus {
     case_count: number;
     coverage: Record<string, number>;
     last_run?: ReplayRun | null;
+    /** The version of the contract `last_run` evaluated. */
+    last_run_contract_version?: number | null;
+    /** The contract the gate's replay requirement binds to: the latest, the
+     *  one being promoted. Only a run of it counts. */
+    gate_contract_id?: string | null;
+    gate_contract_version?: number | null;
     gate_state: ReplayGateState;
+    /** Cases removed since the suite was built: their subject was erased or
+     *  their source data reached its retention window. */
+    cases_removed?: number;
+    /** Set while removed cases have not been accepted; a stale suite does not
+     *  gate promotion until it is rebuilt or accepted. */
+    stale_since?: string | null;
+    stale_reason?: string | null;
+    /** When the smaller suite was accepted; only a later run counts. */
+    case_set_accepted_at?: string | null;
 }
 
 export interface BuildSuiteRequest {
@@ -1898,12 +2108,39 @@ export interface BuildSuiteResponse {
      *  only as good as what its evidence covers. */
     coverage_gaps: string[];
     bound_to_gate: boolean;
+    /** Cases the builder marked critical: their run had a step refused or held for approval. */
+    critical_cases: number;
     warnings: string[];
+}
+
+export type ReplayCriticality = 'normal' | 'critical';
+
+/** One frozen case of a suite. A critical case may not end differently under
+ *  the contract being promoted, whatever the pass rate. */
+export interface ReplayCase {
+    id: string;
+    source_run_id?: string | null;
+    source_root_task_id?: string | null;
+    stratum?: string | null;
+    recorded_terminal_state?: string | null;
+    recorded_action_count?: number | null;
+    criticality: ReplayCriticality;
+    side_effect_policy: string;
+    enabled: boolean;
+}
+
+export interface ReplayCaseList {
+    suite_id: string;
+    cases: ReplayCase[];
+    critical_cases: number;
 }
 
 export interface RequestRunResponse {
     replay_run_id: string;
     status: string;
+    /** The contract the run evaluates. */
+    contract_id: string;
+    contract_version: number;
     note: string;
 }
 
@@ -1917,8 +2154,12 @@ export const REFUSAL_LABELS: Record<string, string> = {
 
 export const REPLAY_GATE_LABELS: Record<ReplayGateState, string> = {
     no_suite: 'No replay suite bound',
-    never_run: 'Suite has never been run',
     not_replayable: 'Suite is marked not replayable',
+    disabled: 'Suite is disabled',
+    stale: 'Suite lost cases and does not gate promotion until rebuilt or accepted',
+    no_contract: 'No contract to replay',
+    config_drifted: 'The configuration changed since the contract was minted: mint and replay a new one',
+    never_run: 'Suite has never been run against the contract being promoted',
     running: 'Replay in progress',
     passing: 'Last replay passed',
     failing: 'Last replay did not pass',
@@ -1993,6 +2234,10 @@ export interface SystemHealth {
     /** Human-oversight effectiveness. Null means no approval gate was
      *  exercised in the window, which is NOT a failing score. */
     oversight_score?: number | null;
+    review_score?: number | null;
+    /** The opt-in delegate_basis signal; null when the system has not opted in. */
+    delegate_basis?: components['schemas']['DelegateBasisSignal'] | null;
+    delegate_basis_score?: number | null;
     /** The kind whose signal profile produced this verdict. */
     system_kind?: string | null;
     /** Per-signal {score, level}. `level` is enforced | advisory |
@@ -2043,9 +2288,12 @@ export interface AssuranceSummary {
     verdict_status?: VerdictStatus | null;
 }
 
+/** One page of the captured snapshots, with the `total` captured. */
 export interface AssuranceHistory {
     reports: AssuranceSummary[];
     total: number;
+    limit: number;
+    offset: number;
 }
 
 export interface HealthStyle {
@@ -2149,6 +2397,10 @@ export interface TrajectoryResponse {
     unphased: boolean;
     steps: TrajectoryStep[];
     turns: TrajectoryTurn[];
+    /** Every turn matching (the step filter applied); the route pages them. */
+    total: number;
+    limit: number;
+    offset: number;
 }
 
 export interface ConsequencePair {
@@ -2176,9 +2428,15 @@ export interface ConsequenceResponse {
     run_id: string;
     within: number;
     pairs: ConsequencePair[];
+    /** Every pair within the look-ahead; the route pages them. */
+    total: number;
+    limit: number;
+    offset: number;
 }
 
 export interface ActionHit {
+    /** The proxy-log row: the hit's identity. */
+    proxy_log_id: string;
     root_task_id?: string | null;
     step_id?: string | null;
     step_name?: string | null;
@@ -2198,9 +2456,12 @@ export interface ActionHit {
     terminal_state?: string | null;
 }
 
+/** One page of the actions found, with the `total` of every match. */
 export interface ActionSearchResponse {
     actions: ActionHit[];
     total: number;
+    limit: number;
+    offset: number;
 }
 
 
@@ -2231,25 +2492,69 @@ export interface RunIntervention {
     created_at?: string | null;
     updated_by?: string | null;
     updated_at?: string | null;
+    /** The stop also held the run's principal: its side-effecting steps are
+     *  refused until a person restores it. Read with `principalHoldOf`. */
+    hold_principal?: boolean;
+    held_principal_ref?: string | null;
+    principal_restored_at?: string | null;
+    principal_restored_by?: string | null;
 }
 
+/**
+ * A run in flight (`GET /v1/admin/ai-systems/runs/live`), with the run
+ * detail's field names. Counts and totals are so far: the run is still adding
+ * steps. The credential level is the lowest over its steps, as its finalized
+ * row will say.
+ */
 export interface LiveRun {
     root_task_id: string;
-    first_step_at?: string | null;
+    ai_system_id?: string | null;
+    ai_system_name?: string | null;
+    resource_group_id?: string | null;
+    agent_id?: string | null;
+    subject_id?: string | null;
+    subject_kind?: string | null;
+    client_label?: string | null;
+    agent_impl_name?: string | null;
+    agent_impl_version?: string | null;
+    started_at?: string | null;
     last_step_at?: string | null;
     step_count: number;
-    ai_system_id?: string | null;
+    llm_call_count: number;
+    tool_call_count: number;
+    error_count: number;
+    total_tokens: number;
+    total_cost_usd: number;
+    credential_assurance_min?: string | null;
+    credential_mixed?: boolean | null;
+    credential_refs?: string[] | null;
+    credential_attribution?: 'possession' | 'network' | 'workload' | null;
     intervention?: {
         id: string;
         status: string;
         reason: string;
+        requested_at?: string | null;
     } | null;
 }
 
+/** One page of the runs in flight, with the `total` of every live run matching. */
 export interface LiveRunsResponse {
     runs: LiveRun[];
     total: number;
+    limit: number;
+    offset: number;
     window_seconds: number;
+}
+
+export interface LiveRunsQuery {
+    /** Only the runs of this AI System. */
+    aiSystemId?: string;
+    /** How far back a run's last step may be and still count as live. */
+    windowSeconds?: number;
+    /** Runs to skip (the page's start). */
+    offset?: number;
+    /** Runs per page (1 to 500). */
+    limit?: number;
 }
 
 export interface AbortRunResponse {
@@ -2481,6 +2786,8 @@ export interface CompositionDependency {
     health: DependencyHealth;
     observed: DependencyObserved;
     target_contract: { id: string; version: number; pinned: boolean } | null;
+    /** Shared-service edges: how the delegate's outcome basis was judged on the calls it served this system in the window; null on an external edge or with no such call. Read it through `readEdgeBasis`. */
+    outcome_basis?: components['schemas']['EdgeOutcomeBasis'] | null;
     /** This system's connection to the delegation agent in the window. */
     connection: CompositionConnection;
 }
@@ -2892,6 +3199,10 @@ export interface SupplierInformationBlock {
  *  (the SAME dependency-health entry the report's health block carries). */
 export interface CompositionReportEdge {
     edge_id: string;
+    /** A delegate's outcome basis on this caller's calls (spec 1.14); null on
+     *  external edges. A report's edges are frozen records the contract does
+     *  not type: read it through `readEdgeBasis`. */
+    outcome_basis?: unknown;
     role: DependencyRole;
     depends_on_system_id: string | null;
     depends_on_system_name: string | null;
@@ -3036,6 +3347,8 @@ export interface DataScopeConfig extends DataScopeConfigBody {
     updated_at?: string | null;
     updated_by?: string | null;
     warnings: string[];
+    /** The tenant's MCP servers with their tools (read with `mcpToolServersOf`): a rule names `<server_id>/<tool>`. */
+    mcp_tool_servers?: unknown[];
 }
 
 export type DataScopeVerdict =
@@ -3086,4 +3399,130 @@ export interface ReachPreview {
     p95?: number | null;
     p99?: number | null;
     partial: boolean;
+}
+
+
+// ---------------------------------------------------------------------------
+// Change previews: a drafted configuration change, replayed before it is applied
+// ---------------------------------------------------------------------------
+
+/** One operation of a drafted change: a write an administrator can make
+ *  today, on a term a replay evaluates. Made in order. */
+export type ChangeOp =
+    | { op: 'set_autonomy_level'; level: string | null }
+    | { op: 'bind_llm_model'; llm_model_id: string }
+    | { op: 'unbind_llm_model'; llm_model_id: string }
+    | { op: 'bind_server_config'; server_config_id: string }
+    | { op: 'unbind_server_config'; server_config_id: string }
+    | { op: 'add_agent'; agent_id: string; role?: string }
+    | { op: 'remove_agent'; agent_id: string }
+    | { op: 'set_agent_default_deny'; agent_id: string; default_deny: boolean }
+    | {
+          op: 'add_agent_grant';
+          agent_id: string;
+          action_type: string;
+          target: string;
+          effect: string;
+          constraints?: Record<string, unknown> | null;
+          expires_at?: string | null;
+          /** Assigned by the server when the preview is built. */
+          grant_id?: string | null;
+      }
+    | { op: 'remove_agent_grant'; grant_id: string };
+
+export type ChangeOpKind = ChangeOp['op'];
+
+export type ChangePreviewStatus = 'open' | 'stale' | 'applied' | 'expired';
+
+/** What a case's comparison says about the change, draft against base. */
+export type CaseChangeKind = 'blocked' | 'held' | 'unblocked' | 'released' | 'not_evaluated' | 'unchanged';
+
+export interface StepChange {
+    index: number;
+    target?: string | null;
+    base: 'allowed' | 'approval_required' | 'denied';
+    draft: 'allowed' | 'approval_required' | 'denied';
+    reason?: string | null;
+}
+
+export interface CaseChange {
+    case_id: string;
+    change: CaseChangeKind;
+    base_verdict?: string | null;
+    draft_verdict?: string | null;
+    is_critical: boolean;
+    source_run_id?: string | null;
+    stratum?: string | null;
+    steps: StepChange[];
+}
+
+export interface PreviewReplay {
+    suite_id: string;
+    suite_name?: string | null;
+    base_run: ReplayRun;
+    draft_run: ReplayRun;
+    finished: boolean;
+    counts: Partial<Record<CaseChangeKind, number>>;
+    cases: CaseChange[];
+}
+
+/** A drafted change held as a draft contract: never a contract version,
+ *  never promotable, never read by the gateway's live decisions. */
+export interface ChangePreview {
+    id: string;
+    ai_system_id: string;
+    status: ChangePreviewStatus;
+    note?: string | null;
+    changes: ChangeOp[];
+    base_hash: string;
+    draft_hash: string;
+    diff_summary?: {
+        has_widened_permissions?: boolean;
+        widened?: { detail?: string }[];
+        narrowed?: { detail?: string }[];
+    } | null;
+    agents_also_act_for: Record<string, string[]>;
+    created_by?: string | null;
+    created_at?: string | null;
+    expires_at?: string | null;
+    applied_at?: string | null;
+    applied_by?: string | null;
+    replay?: PreviewReplay | null;
+}
+
+export interface ChangePreviewList {
+    previews: ChangePreview[];
+    total: number;
+}
+
+export interface PreviewReplayRequested {
+    preview_id: string;
+    suite_id: string;
+    base_run_id: string;
+    draft_run_id: string;
+}
+
+export interface ChangeOptionItem {
+    id: string;
+    name?: string | null;
+    detail?: string | null;
+}
+
+/** What the AI System has now, on the terms a replay evaluates, and what a
+ *  drafted change can add. */
+export interface ChangeOptions {
+    autonomy_level?: string | null;
+    autonomy_levels: string[];
+    operations: ChangeOpKind[];
+    bound_models: ChangeOptionItem[];
+    other_models: ChangeOptionItem[];
+    bound_server_configs: ChangeOptionItem[];
+    other_server_configs: ChangeOptionItem[];
+    agents: {
+        id: string;
+        name?: string | null;
+        default_deny: boolean;
+        grants: { id: string; action_type: string; target: string; effect: string }[];
+    }[];
+    other_agents: ChangeOptionItem[];
 }

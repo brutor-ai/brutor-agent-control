@@ -582,7 +582,7 @@ const ServerConfigForm: React.FC<ServerConfigFormProps> = ({
                             />
                             <p className="text-xs text-muted mt-2">
                                 🌳 <strong>Hierarchical Selection:</strong> Selecting a parent group automatically includes all child groups.
-                                Leave empty for global access (all users).
+                                MCP servers are denied by default: only the selected groups can use this server. With no group selected, no one can.
                             </p>
                         </div>
 

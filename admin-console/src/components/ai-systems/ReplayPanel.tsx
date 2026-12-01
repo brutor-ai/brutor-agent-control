@@ -6,9 +6,13 @@
 /**
  * Replay.
  *
- * Recorded production traffic frozen into a suite, and a candidate contract
- * evaluated against it before promotion. Three things shape this panel, all of
- * them about not letting a gate look stronger than its evidence:
+ * Recorded production traffic frozen into a suite, and a contract evaluated
+ * against it before promotion: every recorded step's authorization decision
+ * re-decided under that contract, nothing sent upstream. A run evaluates the
+ * contract it names (by default the latest, the one being promoted), and the
+ * gate counts only a run of the contract being promoted, so the panel names
+ * both. Three things shape this panel, all of them about not letting a gate
+ * look stronger than its evidence:
  *
  * **Coverage and its gaps are the evidence, so they are shown together.**
  * A suite that samples "the last fifty runs" encodes the happy path and gates
@@ -29,11 +33,11 @@
  * polling when the run reports itself finished.
  *
  * The verdict breakdown is reported per-kind rather than as one pass/fail
- * number because the kinds mean different things to a release: a changed
- * *shape* is usually a schema edit, while a changed *outcome* is a call that
- * would now be allowed or denied differently. Only the second is a reason to
- * stop a promotion, and `critical_outcome_changed` is called out separately
- * again because one critical change matters more than a good pass rate.
+ * number because the kinds mean different things to a release. Each tile's
+ * hint is the core's definition of its verdict and whether the gate counts it
+ * as a pass (`lib/replayVerdicts.ts`, held to the core's published table), and
+ * `critical_outcome_changed` is called out separately again because one
+ * critical change matters more than a good pass rate.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -51,12 +55,17 @@ import {
 import { HelpTip } from '../ui/HelpTip';
 
 import { useGateway } from '../../hooks/useGateway';
+import { useKeyedLoad } from '../../hooks/useKeyedLoad';
 import {
     BuildSuiteResponse,
     REPLAY_GATE_LABELS,
+    ReplayCase,
+    ReplayCaseResult,
     ReplayGateState,
+    ReplayRun,
     ReplayStatus,
 } from '../../lib/aiSystemTypes';
+import { REPLAY_VERDICTS, verdictHint } from '../../lib/replayVerdicts';
 
 interface ReplayPanelProps {
     aiSystemId: string;
@@ -79,7 +88,11 @@ const POLL_TIMEOUT_MS = 5 * 60 * 1000;
 const GATE_TONE: Record<ReplayGateState, string> = {
     no_suite: 'border-default bg-surface-subtle text-secondary',
     never_run: 'border-default bg-surface-subtle text-secondary',
+    no_contract: 'border-default bg-surface-subtle text-secondary',
+    disabled: 'border-amber-200 bg-amber-50 text-amber-900',
     not_replayable: 'border-amber-200 bg-amber-50 text-amber-900',
+    stale: 'border-amber-200 bg-amber-50 text-amber-900',
+    config_drifted: 'border-amber-200 bg-amber-50 text-amber-900',
     running: 'border-sky-200 bg-sky-50 text-sky-900',
     passing: 'border-emerald-200 bg-emerald-50 text-emerald-900',
     failing: 'border-red-200 bg-red-50 text-red-900',
@@ -88,9 +101,17 @@ const GATE_TONE: Record<ReplayGateState, string> = {
 function GateIcon({ state }: { state: ReplayGateState }) {
     if (state === 'passing') return <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />;
     if (state === 'failing') return <XCircle className="w-4 h-4 shrink-0 mt-0.5" />;
-    if (state === 'not_replayable') return <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />;
+    if (state === 'not_replayable' || state === 'disabled' || state === 'stale' || state === 'config_drifted')
+        return <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />;
     if (state === 'running') return <Loader2 className="w-4 h-4 shrink-0 mt-0.5 animate-spin" />;
     return <Layers className="w-4 h-4 shrink-0 mt-0.5" />;
+}
+
+/** The verdicts that warn when any case has them: they do not pass. */
+const WARNS = (count: number, passes: boolean | null) => passes === false && count > 0;
+
+function verdictCount(run: ReplayRun, verdict: (typeof REPLAY_VERDICTS)[number]['verdict']): number {
+    return run[verdict];
 }
 
 function pct(v?: number | null): string {
@@ -99,7 +120,14 @@ function pct(v?: number | null): string {
 }
 
 export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) {
-    const { fetchReplayStatus, buildReplaySuite, requestReplayRun } = useGateway();
+    const {
+        fetchReplayStatus,
+        buildReplaySuite,
+        requestReplayRun,
+        listReplayCases,
+        updateReplayCase,
+        acceptRemovedReplayCases,
+    } = useGateway();
 
     const [status, setStatus] = useState<ReplayStatus | null>(null);
     const [loading, setLoading] = useState(true);
@@ -108,6 +136,8 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
     const [showBuild, setShowBuild] = useState(false);
     const [buildResult, setBuildResult] = useState<BuildSuiteResponse | null>(null);
     const [queued, setQueued] = useState(false);
+    /** The version of the contract the requested run evaluates. */
+    const [queuedVersion, setQueuedVersion] = useState<number | null>(null);
     /** The suite being inspected. Null means "whatever is bound to the gate".
      *  Set after building so an unbound suite can be reviewed and run — the
      *  gate keeps reading the bound one either way. */
@@ -121,6 +151,40 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
     const [bindToGate, setBindToGate] = useState(false);
 
     const pollUntil = useRef<number>(0);
+
+    // The suite editor: its cases, and which are critical.
+    // The suite editor's cases, read for the suite under inspection (a switch
+    // of suite never shows another suite's cases: `useKeyedLoad`).
+    const [savingCase, setSavingCase] = useState<string | null>(null);
+    const suiteId = status?.suite_id ?? null;
+    const casesLoader = useCallback(
+        async () => (suiteId ? (await listReplayCases(aiSystemId, suiteId)).cases : null),
+        [aiSystemId, suiteId, listReplayCases]
+    );
+    const {
+        data: suiteCases,
+        error: casesError,
+        reload: reloadCases,
+    } = useKeyedLoad(`replay-cases:${aiSystemId}:${suiteId ?? ''}`, casesLoader, 'Failed to load the suite\u2019s cases');
+
+    const onToggleCritical = async (c: ReplayCase) => {
+        if (!suiteId) return;
+        setSavingCase(c.id);
+        setError('');
+        try {
+            await updateReplayCase(
+                aiSystemId,
+                suiteId,
+                c.id,
+                c.criticality === 'critical' ? 'normal' : 'critical'
+            );
+            reloadCases();
+        } catch (err: unknown) {
+            setError(err instanceof Error ? err.message : 'Failed to update the case');
+        } finally {
+            setSavingCase(null);
+        }
+    };
 
     const load = useCallback(async () => {
         try {
@@ -183,15 +247,32 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
         setBusy(true);
         setError('');
         try {
-            await requestReplayRun(
+            const requested = await requestReplayRun(
                 aiSystemId,
                 (status?.suite_id ?? buildResult?.suite_id) ?? undefined
             );
+            setQueuedVersion(requested.contract_version);
             pollUntil.current = Date.now() + POLL_TIMEOUT_MS;
             setQueued(true);
             await load();
         } catch (err: unknown) {
             setError(err instanceof Error ? err.message : 'Failed to request a replay run');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    /** Accept a stale suite without its removed cases (audited); the gate
+     *  then needs a run that starts after this. */
+    const onAccept = async () => {
+        if (!status?.suite_id) return;
+        setBusy(true);
+        setError('');
+        try {
+            setStatus(await acceptRemovedReplayCases(aiSystemId, status.suite_id));
+            reloadCases();
+        } catch (err: unknown) {
+            setError(err instanceof Error ? err.message : 'Failed to accept the suite');
         } finally {
             setBusy(false);
         }
@@ -213,9 +294,11 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                     <h3 className="text-sm font-semibold text-default">Replay</h3>
                     <HelpTip
                         text={
-                            'Replay re-evaluates every recorded step’s authorization decision ' +
-                            'under a candidate contract. It does not re-run your agent — the loop ' +
-                            'that decides what to call next lives in your process, not ours.'
+                            'Replay re-checks every recorded step’s authorization decision ' +
+                            'against a contract, by default the one being promoted, without ' +
+                            'sending anything: no model, tool or agent is called. It does not run ' +
+                            'your agent; the loop that decides what to call next lives in your ' +
+                            'process, not ours.'
                         }
                     />
                 </div>
@@ -251,10 +334,10 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                 </div>
             </div>
 
-            {error && (
+            {(error || casesError) && (
                 <div className="flex items-start gap-2 p-3 border border-red-200 bg-red-50 rounded">
                     <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                    <span className="text-sm text-red-800">{error}</span>
+                    <span className="text-sm text-red-800">{error || casesError}</span>
                 </div>
             )}
 
@@ -289,8 +372,53 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                         )}
                         {status.gate_state === 'never_run' && (
                             <p className="text-sm mt-1">
-                                The suite exists but has never been executed, so it is not
-                                evidence of anything yet.
+                                No run of this suite has evaluated the contract being promoted,
+                                so it is not evidence about it yet.
+                            </p>
+                        )}
+                        {status.gate_state === 'stale' && (
+                            <div className="text-sm mt-1 space-y-2" data-testid="stale-suite">
+                                <p>
+                                    {status.stale_reason ??
+                                        'Cases were removed from this suite since it was built.'}
+                                </p>
+                                <p>
+                                    A case goes when its subject is erased or its source data
+                                    reaches the retention window, and a suite missing cases is
+                                    not the evidence it was built as. Build a new suite from
+                                    current traffic, or accept this one without them: the gate
+                                    then counts only a run that starts after you accept.
+                                </p>
+                                <button
+                                    type="button"
+                                    onClick={() => void onAccept()}
+                                    disabled={busy}
+                                    data-testid="accept-removed-cases"
+                                    className="px-3 py-1.5 text-sm border border-strong rounded-lg hover:bg-surface-hover disabled:opacity-50"
+                                >
+                                    Accept the suite without them
+                                </button>
+                            </div>
+                        )}
+                        {status.gate_state === 'config_drifted' && (
+                            <p className="text-sm mt-1" data-testid="config-drifted">
+                                The configuration changed after contract v
+                                {status.gate_contract_version} was minted, and a saved change is
+                                live at once, so a replay of v{status.gate_contract_version} is not
+                                evidence about what runs now. Mint a new contract on the Contract
+                                tab and replay it.
+                            </p>
+                        )}
+                        {status.gate_state === 'no_contract' && (
+                            <p className="text-sm mt-1">
+                                A replay evaluates a contract, and this AI System has none yet.
+                                Mint one on the Contract tab, then run the suite against it.
+                            </p>
+                        )}
+                        {status.gate_contract_version != null && status.bound && (
+                            <p className="text-sm mt-1" data-testid="gate-contract">
+                                The gate binds to contract v{status.gate_contract_version}, the
+                                one being promoted. Only a run of it counts.
                             </p>
                         )}
                     </div>
@@ -463,6 +591,13 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                         )}
                     </div>
                     <StratumBars coverage={status.coverage} />
+                    {suiteCases && suiteCases.length > 0 && (
+                        <CaseEditor
+                            cases={suiteCases}
+                            saving={savingCase}
+                            onToggle={(c) => void onToggleCritical(c)}
+                        />
+                    )}
                 </div>
             )}
 
@@ -478,6 +613,11 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                         <span className="text-secondary">
                             pass rate <strong className="text-default">{pct(run.pass_rate)}</strong>
                         </span>
+                        {status?.last_run_contract_version != null && (
+                            <span className="text-secondary" data-testid="last-run-contract">
+                                evaluated contract v{status.last_run_contract_version}
+                            </span>
+                        )}
                         {run.started_at && (
                             <span className="text-muted text-xs">
                                 {new Date(run.started_at).toLocaleString()}
@@ -501,35 +641,22 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                     )}
 
                     <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                        <Verdict label="Matched" value={run.matched} hint="Same decision as recorded" />
-                        <Verdict
-                            label="Outcome changed"
-                            value={run.outcome_changed}
-                            tone={run.outcome_changed > 0 ? 'warn' : undefined}
-                            hint="Would now be allowed or denied differently — the release-relevant one"
-                        />
-                        <Verdict
-                            label="Policy changed"
-                            value={run.policy_changed}
-                            hint="A different rule decided it, same outcome"
-                        />
-                        <Verdict
-                            label="Shape changed"
-                            value={run.shape_changed}
-                            hint="Request or response shape differs; usually a schema edit"
-                        />
-                        <Verdict
-                            label="Failed"
-                            value={run.failed}
-                            tone={run.failed > 0 ? 'warn' : undefined}
-                            hint="The case could not be evaluated"
-                        />
-                        <Verdict
-                            label="Skipped"
-                            value={run.skipped}
-                            hint="Excluded from the pass rate entirely"
-                        />
+                        {REPLAY_VERDICTS.map((d) => {
+                            const count = verdictCount(run, d.verdict);
+                            return (
+                                <Verdict
+                                    key={d.verdict}
+                                    verdict={d.verdict}
+                                    label={d.label}
+                                    value={count}
+                                    hint={verdictHint(d)}
+                                    tone={WARNS(count, d.passes) ? 'warn' : undefined}
+                                />
+                            );
+                        })}
                     </div>
+
+                    <FailedCases run={run} />
 
                     {run.error_message && (
                         <p className="text-sm text-red-700">{run.error_message}</p>
@@ -539,7 +666,9 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
 
             {queued && (
                 <p className="text-sm text-muted" data-testid="run-queued">
-                    Queued. The request is recorded and the gateway runs it; the verdict appears here when it finishes.
+                    Queued{queuedVersion != null ? ` against contract v${queuedVersion}` : ''}. The
+                    request is recorded and the gateway runs it; the verdict appears here when it
+                    finishes.
                 </p>
             )}
 
@@ -549,6 +678,58 @@ export function ReplayPanel({ aiSystemId, pollMs = POLL_MS }: ReplayPanelProps) 
                     because the steps were recorded as a byproduct of enforcing policy on them.
                 </p>
             )}
+        </div>
+    );
+}
+
+/** The most step seqs a case names before it says how many more there are. */
+const UNREADABLE_SEQS_SHOWN = 20;
+
+/** The seqs of a case's unreadable steps; anything but a list of seqs names none. */
+function unreadableSeqs(c: ReplayCaseResult): number[] {
+    const v: unknown = c.unreadable_steps;
+    return Array.isArray(v) ? v.filter((s): s is number => Number.isInteger(s)) : [];
+}
+
+/** The cases that failed, each with the reason the gateway gave, and the steps it could not judge,
+ *  named by their seq in the recorded run (a step whose row lacks a fact its decision turns on is
+ *  not judged, never passed). */
+function FailedCases({ run }: { run: ReplayRun }) {
+    const results = run.case_results ?? [];
+    const failed = results.filter((c) => c.verdict === 'failed');
+    const unreadable = results.reduce((n, c) => n + unreadableSeqs(c).length, 0);
+    if (failed.length === 0 && unreadable === 0) return null;
+    const steps = (n: number) => `${n} step${n === 1 ? '' : 's'}`;
+    const seqList = (seqs: number[]) => {
+        const shown = seqs.slice(0, UNREADABLE_SEQS_SHOWN).join(', ');
+        const more = seqs.length - UNREADABLE_SEQS_SHOWN;
+        return `${seqs.length === 1 ? 'step' : 'steps'} ${shown}${more > 0 ? ` and ${more} more` : ''}`;
+    };
+    return (
+        <div className="space-y-2" data-testid="failed-cases">
+            {unreadable > 0 && (
+                <p className="text-sm text-amber-800" data-testid="unreadable-total">
+                    {steps(unreadable)} could not be judged from what was recorded; a case with one fails rather than passes.
+                </p>
+            )}
+            {failed.map((c) => {
+                const seqs = unreadableSeqs(c);
+                return (
+                    <div key={c.case_id} className="text-sm border border-default rounded p-2" data-testid={`failed-case-${c.case_id}`}>
+                        <span className="font-mono text-xs">{c.case_id}</span>
+                        {c.is_critical && <span className="ml-2 text-xs text-red-700">critical</span>}
+                        {seqs.length > 0 && (
+                            <>
+                                <span className="ml-2 text-xs text-amber-800">{steps(seqs.length)} not judged</span>
+                                <p className="text-xs text-amber-800 font-mono" data-testid={`unreadable-seqs-${c.case_id}`}>{seqList(seqs)}</p>
+                            </>
+                        )}
+                        {(c.reasons ?? []).map((r) => (
+                            <p key={r} className="text-secondary">{r}</p>
+                        ))}
+                    </div>
+                );
+            })}
         </div>
     );
 }
@@ -579,19 +760,73 @@ function StratumBars({ coverage }: { coverage: Record<string, number> }) {
     );
 }
 
+/** The suite's cases, each with a "critical" switch. The gate requires zero
+ *  `outcome_changed` on a critical case whatever the pass rate; the builder
+ *  marks a case critical when its run had a step refused or held for
+ *  approval, and the operator decides the rest. */
+function CaseEditor({
+    cases,
+    saving,
+    onToggle,
+}: {
+    cases: ReplayCase[];
+    saving: string | null;
+    onToggle: (c: ReplayCase) => void;
+}) {
+    const critical = cases.filter((c) => c.criticality === 'critical').length;
+    return (
+        <div className="space-y-2" data-testid="replay-cases">
+            <div className="flex items-start gap-2">
+                <p className="text-sm text-secondary" data-testid="critical-count">
+                    {critical} of {cases.length} cases critical
+                </p>
+                <HelpTip
+                    text={
+                        'A critical case may not end differently under the contract being ' +
+                        'promoted, whatever the pass rate. A case is marked critical when its ' +
+                        'recorded run had a step refused or held for approval; mark any other ' +
+                        'case here.'
+                    }
+                />
+            </div>
+            <ul className="divide-y divide-default border border-default rounded-lg">
+                {cases.map((c) => (
+                    <li key={c.id} className="flex items-center gap-3 px-3 py-1.5 text-sm">
+                        <label className="flex items-center gap-2 min-w-0 flex-1">
+                            <input
+                                type="checkbox"
+                                checked={c.criticality === 'critical'}
+                                disabled={saving === c.id}
+                                onChange={() => onToggle(c)}
+                                data-testid={`case-critical-${c.id}`}
+                                aria-label={`Case ${c.source_run_id ?? c.id} is critical`}
+                            />
+                            <span className="truncate text-default">{c.source_run_id ?? c.id}</span>
+                        </label>
+                        <span className="text-xs text-muted truncate">{c.stratum ?? 'unlabelled'}</span>
+                        <span className="text-xs text-secondary">{c.recorded_terminal_state ?? '\u2014'}</span>
+                    </li>
+                ))}
+            </ul>
+        </div>
+    );
+}
+
 function Verdict({
+    verdict,
     label,
     value,
     hint,
     tone,
 }: {
+    verdict: string;
     label: string;
     value: number;
     hint: string;
     tone?: 'warn';
 }) {
     return (
-        <div className="p-3 border border-default rounded-lg" title={hint}>
+        <div className="p-3 border border-default rounded-lg" title={hint} data-testid={`verdict-${verdict}`}>
             <div className="text-xs text-muted uppercase tracking-wider">{label}</div>
             <div
                 className={`text-lg font-semibold mt-0.5 tabular-nums ${

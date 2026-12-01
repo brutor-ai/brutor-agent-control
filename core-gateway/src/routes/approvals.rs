@@ -30,12 +30,13 @@
 //! Users can only see and act on approval requests belonging to groups
 //! they are a member of. Authentication is via Gateway JWT.
 
+use crate::services::json_body::JsonBody;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -44,6 +45,7 @@ use crate::middleware::tenant::TenantContext;
 use crate::models::auth::{AuthContext, AuthType};
 use crate::routes::request::{self, portal_headers};
 use crate::services::db_errors::DbResultExt;
+use crate::services::url_params::{Path, Query};
 use crate::services::{SharedState, agent_approval, auth, proxy_logger};
 
 // ---------------------------------------------------------------------------
@@ -66,7 +68,7 @@ use crate::services::{SharedState, agent_approval, auth, proxy_logger};
 /// | `rejected` | `rejected` | a person said no                                  |
 /// | `expired`  | `expired`  | nobody decided in time, or the run was aborted     |
 pub mod approval_status {
-    use chrono::{DateTime, Utc};
+    use brutor_time::UtcDateTime;
 
     pub const PENDING: &str = "pending";
     pub const APPROVED: &str = "approved";
@@ -119,8 +121,8 @@ pub mod approval_status {
     /// `unknown` for a status this build does not know.
     pub fn decision(
         status: &str,
-        expires_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        expires_at: Option<UtcDateTime>,
+        now: UtcDateTime,
     ) -> &'static str {
         match status {
             PENDING if expires_at.is_some_and(|e| e < now) => EXPIRED,
@@ -151,6 +153,11 @@ pub fn router() -> Router<SharedState> {
 // ---------------------------------------------------------------------------
 // Query / request / response types
 // ---------------------------------------------------------------------------
+
+/// The page size of `GET /v1/approvals` when the query gives none.
+pub const APPROVALS_PAGE_DEFAULT: i64 = 50;
+/// The largest page size `GET /v1/approvals` serves; a larger one is refused.
+pub const APPROVALS_PAGE_MAX: i64 = 200;
 
 #[derive(Debug, Deserialize)]
 pub struct ListApprovalsQuery {
@@ -184,17 +191,41 @@ struct ApprovalRow {
     pub approval_token: Option<String>,
     pub token_used: String,
     pub timeout_seconds: i32,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
     pub resolved_by: Option<String>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<UtcDateTime>,
     pub resolution_note: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<UtcDateTime>,
     // Chain inherited from the
     // originating mcp.rs request. NULL on an approval row that carries none
     // (chain inheritance silently skipped).
     pub originating_trace_root_id: Option<String>,
     pub originating_parent_task_id: Option<String>,
     pub originating_trace_root_kind: Option<String>,
+    /// The effective delegation depth of the step that raised the hold,
+    /// stored when it was raised: the decision row sits one below it.
+    pub originating_delegation_depth: i32,
+}
+
+impl ApprovalRow {
+    /// The principal the request records as its requester.
+    fn requester(&self) -> agent_approval::Requester {
+        let meta = |key: &str| {
+            self.request_metadata
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        agent_approval::Requester {
+            kind: self.requester_type.clone(),
+            user_id: self.requester_user_id.clone(),
+            api_key_id: self.requester_api_key_id.clone(),
+            agent_id: meta("agent_id"),
+            idp_user_id: meta("requester_idp_user_id"),
+            session_type: meta("requester_session_type"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +303,7 @@ async fn write_approval_decision_log(
     correlation_id: &str,
     decision: &str, // "approved" | "rejected"
     resolution_note: Option<&str>,
+    approver_is_agent_owner: Option<bool>,
     duration_ms: f64,
 ) {
     // The approver: a person's session.
@@ -369,14 +401,19 @@ async fn write_approval_decision_log(
         "note": resolution_note.unwrap_or(""),
     }))
     .unwrap_or_default();
-    let resp_preview = serde_json::to_string(&json!({
+    let mut resp_preview = json!({
         "status": decision,
         "approver_user_id": approver_user_id,
         "approver_username": approver_username,
         "capability": row.capability_name,
         "server": row.server_name.clone().unwrap_or_default(),
-    }))
-    .unwrap_or_default();
+    });
+    // An approval names whether the approver owns the agent that raised the
+    // hold: the owner may approve it, and the record says they did.
+    if let Some(owner) = approver_is_agent_owner {
+        resp_preview["approver_is_agent_owner"] = json!(owner);
+    }
+    let resp_preview = serde_json::to_string(&resp_preview).unwrap_or_default();
 
     let mut log = proxy_logger::build_proxy_log(
         proxy_type,
@@ -401,18 +438,15 @@ async fn write_approval_decision_log(
     log.request_size_bytes = Some(req_preview.len() as i32);
     log.response_size_bytes = Some(resp_preview.len() as i32);
 
-    // Splice this decision row onto the
-    // originating mcp.rs call's chain. We mint a new current_task_id
-    // for *this* node (the decision is its own step — different actor,
-    // different timestamp) and set parent_task_id to the mcp.rs
-    // node's current_task_id we stashed at request creation. Depth =
-    // parent_depth + 1; since we don't persist parent depth, infer it
-    // from the chain shape (the originating row is depth 0 if there
-    // was no inbound chain, otherwise N — best-effort: stamp depth=1
-    // when we have a real parent, leaving the trace UI to walk the
-    // tree via parent_task_id which is the authoritative link). If
-    // the originating columns are NULL (pre-a072 approval), the
-    // decision row is left chain-less and renders as its own root.
+    // Splice this decision row onto the originating call's chain: a new
+    // current_task_id for *this* node (the decision is its own step, by
+    // another actor, at another time), parent_task_id the originating
+    // call's step we stashed at request creation, and the depth one below
+    // that step's: the effective depth the step acted at (a delegate's floor
+    // included), stored on the request when the hold was raised. The request
+    // carries everything the placement needs, so nothing else is read. If
+    // the originating columns are NULL, the decision row is left chain-less
+    // and renders as its own root.
     if let (Some(root), Some(parent)) = (
         row.originating_trace_root_id.as_ref(),
         row.originating_parent_task_id.as_ref(),
@@ -420,7 +454,7 @@ async fn write_approval_decision_log(
         log.root_task_id = Some(root.clone());
         log.parent_task_id = Some(parent.clone());
         log.current_task_id = Some(ulid::Ulid::new().to_string().to_lowercase());
-        log.delegation_depth = Some(1);
+        log.delegation_depth = Some(row.originating_delegation_depth.saturating_add(1));
         log.trace_root_kind = row.originating_trace_root_kind.clone();
         log.trace_continuity = Some("verified".to_string());
     }
@@ -437,19 +471,32 @@ async fn write_approval_decision_log(
 /// GET /v1/approvals — List approval requests for my groups
 async fn list_approvals(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Query(params): Query<ListApprovalsQuery>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, user_id, _username) =
-        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, client_ip)
+        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, &client_addr)
             .await
         {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return r.into(),
         };
+
+    // Refused out of range, never clamped, before anything is read: a
+    // person in no group is answered the page they asked for, or refused
+    // the same way.
+    let window = match crate::routes::page_window::numbered_page(
+        params.page,
+        params.page_size,
+        APPROVALS_PAGE_DEFAULT,
+        APPROVALS_PAGE_MAX,
+    ) {
+        Ok(w) => w,
+        Err(refusal) => return refusal.response(),
+    };
+    let (page, page_size, offset) = (window.page, window.page_size, window.offset);
 
     let group_ids = match request::get_user_group_ids(&state.db, &user_id, &tenant_id).await {
         Ok(v) => v,
@@ -459,8 +506,8 @@ async fn list_approvals(
         return Json(json!({
             "items": [],
             "total": 0,
-            "page": 1,
-            "page_size": 50
+            "page": page,
+            "page_size": page_size
         }))
         .into_response();
     }
@@ -479,10 +526,6 @@ async fn list_approvals(
                 .into_response();
         }
     };
-    let page = params.page.unwrap_or(1).max(1);
-    let page_size = params.page_size.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * page_size;
-
     // `$3` NULL = no filter (`all`, which also shows statuses this build does
     // not know); otherwise the row's effective status must be in the set.
     let predicate = format!(
@@ -492,9 +535,10 @@ async fn list_approvals(
     );
 
     // A failed count is a 503, never "0 approvals".
-    let total: i64 = match sqlx::query_as::<_, (Option<i64>,)>(&format!(
+    // The text is built from constants only; every value is bound.
+    let total: i64 = match sqlx::query_as::<_, (Option<i64>,)>(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM tool_approval_requests WHERE {predicate}"
-    ))
+    )))
     .bind(&tenant_id)
     .bind(&group_ids)
     .bind(&statuses)
@@ -505,21 +549,23 @@ async fn list_approvals(
         Err(e) => return crate::services::db_errors::unavailable("approvals", &e),
     };
 
-    let items: Vec<ApprovalRow> = match sqlx::query_as::<_, ApprovalRow>(&format!(
-        "SELECT * FROM tool_approval_requests WHERE {predicate} \
+    // The text is built from constants only; every value is bound.
+    let items: Vec<ApprovalRow> =
+        match sqlx::query_as::<_, ApprovalRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM tool_approval_requests WHERE {predicate} \
          ORDER BY created_at DESC LIMIT $4 OFFSET $5"
-    ))
-    .bind(&tenant_id)
-    .bind(&group_ids)
-    .bind(&statuses)
-    .bind(page_size)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return crate::services::db_errors::unavailable("the approval", &e),
-    };
+        )))
+        .bind(&tenant_id)
+        .bind(&group_ids)
+        .bind(&statuses)
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return crate::services::db_errors::unavailable("the approval", &e),
+        };
 
     // The list stays free of call arguments (they can carry personal data and
     // most rows are never opened); the card fetches GET /approvals/{id} when
@@ -530,7 +576,7 @@ async fn list_approvals(
         .collect();
     let names = agent_names(&state.db, &tenant_id, &agent_ids).await;
 
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let items_json: Vec<serde_json::Value> = items
         .iter()
         .map(|r| {
@@ -572,17 +618,16 @@ async fn list_approvals(
 /// GET /v1/approvals/pending-count — Badge count
 async fn pending_count(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, user_id, _username) =
-        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, client_ip)
+        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, &client_addr)
             .await
         {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return r.into(),
         };
 
     let group_ids = match request::get_user_group_ids(&state.db, &user_id, &tenant_id).await {
@@ -595,11 +640,12 @@ async fn pending_count(
 
     // Same effective status as the list's Pending view, so the badge never
     // counts a hold whose deadline has already passed.
-    let count: i64 = match sqlx::query_as::<_, (Option<i64>,)>(&format!(
+    // The text is built from constants only; every value is bound.
+    let count: i64 = match sqlx::query_as::<_, (Option<i64>,)>(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM tool_approval_requests \
          WHERE tenant_id = $1 AND requester_group_id = ANY($2) AND {} = $3",
         approval_status::EFFECTIVE_STATUS_SQL
-    ))
+    )))
     .bind(&tenant_id)
     .bind(&group_ids)
     .bind(approval_status::PENDING)
@@ -617,18 +663,17 @@ async fn pending_count(
 /// GET /v1/approvals/{id} — Approval request detail
 async fn get_approval_detail(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(approval_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, user_id, _username) =
-        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, client_ip)
+        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, &client_addr)
             .await
         {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return r.into(),
         };
 
     let group_ids = match request::get_user_group_ids(&state.db, &user_id, &tenant_id).await {
@@ -686,7 +731,7 @@ async fn get_approval_detail(
             "call_arguments": row.call_arguments,
             "request_metadata": row.request_metadata,
             "status": row.status,
-            "decision": approval_status::decision(&row.status, row.expires_at, Utc::now()),
+            "decision": approval_status::decision(&row.status, row.expires_at, UtcDateTime::now()),
             "token_used": approval_status::token_used(&row.status),
             "timeout_seconds": row.timeout_seconds,
             "expires_at": row.expires_at.map(|t| t.to_rfc3339()),
@@ -721,7 +766,7 @@ async fn get_approval_detail(
 /// does not exist, so the route does not say which ids are real.
 async fn poll_approval(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(approval_id): Path<String>,
@@ -733,15 +778,13 @@ async fn poll_approval(
 
     // Agents use API keys; a person polls with the portal session.
     let effective_headers = portal_headers(&headers);
-    let client_ip = client_addr.ip();
 
     let mut auth_ctx = match auth::authenticate_request(
         &effective_headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_ip,
+        &client_addr,
         true, // a credential is required: the answer carries the token
     )
     .await
@@ -760,8 +803,9 @@ async fn poll_approval(
     type PollRow = (
         String,
         Option<String>,
-        Option<DateTime<Utc>>,
+        Option<UtcDateTime>,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -770,7 +814,8 @@ async fn poll_approval(
     let row: Option<PollRow> = match sqlx::query_as(
         "SELECT status, approval_token, expires_at, \
                 requester_type, requester_user_id, requester_api_key_id, \
-                request_metadata->>'agent_id', request_metadata->>'requester_idp_user_id' \
+                request_metadata->>'agent_id', request_metadata->>'requester_idp_user_id', \
+                request_metadata->>'requester_session_type' \
            FROM tool_approval_requests WHERE id = $1 AND tenant_id = $2",
     )
     .bind(&approval_id)
@@ -783,7 +828,17 @@ async fn poll_approval(
     };
     let not_found = || error(StatusCode::NOT_FOUND, "Approval request not found");
 
-    let Some((status, token, expires_at, kind, user_id, api_key_id, agent_id, idp_user_id)) = row
+    let Some((
+        status,
+        token,
+        expires_at,
+        kind,
+        user_id,
+        api_key_id,
+        agent_id,
+        idp_user_id,
+        session_type,
+    )) = row
     else {
         return not_found();
     };
@@ -793,6 +848,7 @@ async fn poll_approval(
         api_key_id,
         agent_id,
         idp_user_id,
+        session_type,
     };
     if !requester.is(&auth_ctx) {
         tracing::warn!(
@@ -808,13 +864,13 @@ async fn poll_approval(
     let mut resp = json!({
         "id": approval_id,
         "status": status,
-        "decision": approval_status::decision(&status, expires_at, Utc::now()),
+        "decision": approval_status::decision(&status, expires_at, UtcDateTime::now()),
         "token_used": approval_status::token_used(&status),
     });
-    if status == approval_status::APPROVED {
-        if let Some(t) = token {
-            resp["approval_token"] = json!(t);
-        }
+    if status == approval_status::APPROVED
+        && let Some(t) = token
+    {
+        resp["approval_token"] = json!(t);
     }
     if let Some(exp) = expires_at {
         resp["expires_at"] = json!(exp.to_rfc3339());
@@ -852,15 +908,21 @@ impl Decision {
 pub struct Approver {
     pub id: String,
     pub username: String,
+    /// The authenticated person, as separation of duties compares them
+    /// with the requester ([`agent_approval::approver_standing`]).
+    pub decider: agent_approval::Decider,
 }
 
 /// A decision that was made.
 #[derive(Debug)]
 pub struct Decided {
     pub status: &'static str,
-    pub resolved_at: DateTime<Utc>,
+    pub resolved_at: UtcDateTime,
     /// The one-time token, for an approval.
     pub approval_token: Option<String>,
+    /// For an approval, whether the approver owns the agent that raised the
+    /// hold (who may approve it, audited as such); `None` for a rejection.
+    pub approver_is_agent_owner: Option<bool>,
 }
 
 /// Why a decision was not made. Nothing was changed, except that `Expired`
@@ -873,6 +935,9 @@ pub enum DecideError {
     Expired,
     /// It stopped being pending between the read and the write.
     NoLongerPending,
+    /// The approver raised the request, or stands behind the principal that
+    /// did ([`agent_approval::approver_standing`]): nothing was changed.
+    SelfApproval,
     /// The write failed. Not a decision.
     Db(sqlx::Error),
 }
@@ -904,24 +969,53 @@ async fn decide(
 
     // An approval past its deadline is refused. Rejecting a call nobody may
     // make any more is harmless and is recorded as the verdict it is.
+    if decision == Decision::Approve
+        && let Some(exp) = row.expires_at
+        && exp < UtcDateTime::now()
+    {
+        // Only the transition this call made is sealed: a sweeper
+        // that got there first already sealed its own `expired`
+        // record. A failed update is not an approval: the request
+        // stays lapsed (refused here either way) and the sweeper
+        // expires and seals it.
+        if let Err(e) = expire_if_lapsed(&state.db, &row.tenant_id, &row.id).await {
+            tracing::warn!(error = %e, approval_id = %row.id, "lazy approval expiry failed");
+        }
+        return Err(DecideError::Expired);
+    }
+
+    // Separation of duties: whoever raised the request never approves it,
+    // by any credential or path. Withdrawing one's own request (a
+    // rejection) is not an approval and stays open to them. The owner of
+    // the agent that raised it is not its requester and may approve it;
+    // the decision records that they own the agent.
+    let mut approver_is_agent_owner = None;
     if decision == Decision::Approve {
-        if let Some(exp) = row.expires_at {
-            if exp < Utc::now() {
-                // Only the transition this call made is sealed: a sweeper
-                // that got there first already sealed its own `expired`
-                // record. A failed update is not an approval: the request
-                // stays lapsed (refused here either way) and the sweeper
-                // expires and seals it.
-                if let Err(e) = expire_if_lapsed(&state.db, &row.tenant_id, &row.id).await {
-                    tracing::warn!(error = %e, approval_id = %row.id, "lazy approval expiry failed");
-                }
-                return Err(DecideError::Expired);
+        let requester = row.requester();
+        match agent_approval::approver_standing(
+            &state.db,
+            &row.tenant_id,
+            &requester,
+            &approver.decider,
+        )
+        .await
+        {
+            Ok(standing) if standing.raised_it => {
+                tracing::warn!(
+                    approval_id = %row.id,
+                    approver = %approver.id,
+                    requester_kind = %requester.kind,
+                    "approval refused: the approver raised the request"
+                );
+                return Err(DecideError::SelfApproval);
             }
+            Ok(standing) => approver_is_agent_owner = Some(standing.owns_the_agent),
+            Err(e) => return Err(DecideError::Db(e)),
         }
     }
 
     let token = (decision == Decision::Approve).then(generate_approval_token);
-    let now = Utc::now();
+    let now = UtcDateTime::now();
 
     // Check the write, and only decide what is still
     // pending. Approve used to be `let _ = …` with `WHERE id = $5` alone: a
@@ -964,28 +1058,29 @@ async fn decide(
     // Notify the requester (if different from the approver). Best-effort: a
     // non-numeric requester id is skipped, never coerced to user 0 (which
     // would deliver another user's notice to whoever holds id 0).
-    if let Some(ref requester_user_id) = row.requester_user_id {
-        if requester_user_id != &approver.id {
-            match requester_user_id.parse::<i32>() {
-                Ok(user_id_int) => {
-                    let title = format!("Tool '{}' {}", row.capability_name, decision.status());
-                    let mut body_text = format!(
-                        "Your request to use {} on {} was {} by {}.",
-                        row.capability_name,
-                        row.server_name.as_deref().unwrap_or("unknown server"),
-                        decision.status(),
-                        approver.username,
-                    );
-                    if let (Decision::Reject, Some(n)) = (decision, note) {
-                        body_text.push_str(&format!(" Reason: {}", n));
-                    }
-                    let metadata = json!({
-                        "approval_request_id": row.id,
-                        "tool_name": row.capability_name,
-                        "status": decision.status(),
-                    });
+    if let Some(ref requester_user_id) = row.requester_user_id
+        && requester_user_id != &approver.id
+    {
+        match requester_user_id.parse::<i32>() {
+            Ok(user_id_int) => {
+                let title = format!("Tool '{}' {}", row.capability_name, decision.status());
+                let mut body_text = format!(
+                    "Your request to use {} on {} was {} by {}.",
+                    row.capability_name,
+                    row.server_name.as_deref().unwrap_or("unknown server"),
+                    decision.status(),
+                    approver.username,
+                );
+                if let (Decision::Reject, Some(n)) = (decision, note) {
+                    body_text.push_str(&format!(" Reason: {}", n));
+                }
+                let metadata = json!({
+                    "approval_request_id": row.id,
+                    "tool_name": row.capability_name,
+                    "status": decision.status(),
+                });
 
-                    let _ = sqlx::query(
+                let _ = sqlx::query(
                         r#"INSERT INTO notifications (id, tenant_id, user_id, notification_type, title, body, metadata, is_read)
                            VALUES ($1, $2, $3, 'tool_approval_resolved', $4, $5, $6, FALSE)"#,
                     )
@@ -997,12 +1092,11 @@ async fn decide(
                     .bind(&metadata)
                     .execute(&state.db)
                     .await;
-                }
-                Err(_) => tracing::warn!(
-                    requester_user_id = %requester_user_id,
-                    "skipping approval decision notification: non-numeric requester id"
-                ),
             }
+            Err(_) => tracing::warn!(
+                requester_user_id = %requester_user_id,
+                "skipping approval decision notification: non-numeric requester id"
+            ),
         }
     }
 
@@ -1024,6 +1118,7 @@ async fn decide(
         &row.id,
         decision.status(),
         note,
+        approver_is_agent_owner,
         started_at.elapsed().as_secs_f64() * 1000.0,
     )
     .await;
@@ -1032,6 +1127,7 @@ async fn decide(
         status: decision.status(),
         resolved_at: now,
         approval_token: token,
+        approver_is_agent_owner,
     })
 }
 
@@ -1050,22 +1146,22 @@ async fn load_row(
 /// The portal routes: a group member decides with their portal session.
 async fn decide_as_portal_user(
     state: SharedState,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     approval_id: String,
-    body: Option<Json<ResolveBody>>,
+    body: Option<JsonBody<ResolveBody>>,
     decision: Decision,
 ) -> Response {
     let started_at = std::time::Instant::now();
     let client_ip = client_addr.ip();
     let client_ip_for_log = client_ip.clone();
     let (tenant_id, user_id, username) =
-        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, client_ip)
+        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, &client_addr)
             .await
         {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return r.into(),
         };
 
     let group_ids = match request::get_user_group_ids(&state.db, &user_id, &tenant_id).await {
@@ -1094,6 +1190,7 @@ async fn decide_as_portal_user(
     let approver = Approver {
         id: user_id.clone(),
         username,
+        decider: agent_approval::Decider::EndUser(user_id.clone()),
     };
     let decided = match decide(
         &state,
@@ -1115,6 +1212,9 @@ async fn decide_as_portal_user(
         }
         Err(DecideError::Expired) => {
             return error(StatusCode::GONE, "Approval request has expired");
+        }
+        Err(DecideError::SelfApproval) => {
+            return error(StatusCode::FORBIDDEN, SELF_APPROVAL_REFUSED);
         }
         Err(DecideError::NoLongerPending) => {
             return error(
@@ -1147,11 +1247,11 @@ async fn decide_as_portal_user(
 /// POST /v1/approvals/{id}/approve — Approve a tool call (group member)
 async fn approve_request(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(approval_id): Path<String>,
-    body: Option<Json<ResolveBody>>,
+    body: Option<JsonBody<ResolveBody>>,
 ) -> Response {
     decide_as_portal_user(
         state,
@@ -1168,11 +1268,11 @@ async fn approve_request(
 /// POST /v1/approvals/{id}/reject — Reject a tool call (group member)
 async fn reject_request(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(approval_id): Path<String>,
-    body: Option<Json<ResolveBody>>,
+    body: Option<JsonBody<ResolveBody>>,
 ) -> Response {
     decide_as_portal_user(
         state,
@@ -1200,7 +1300,13 @@ pub mod decide_outcome {
     pub const ALREADY_RESOLVED: &str = "already_resolved";
     pub const NO_LONGER_PENDING: &str = "no_longer_pending";
     pub const NOT_FOUND: &str = "not_found";
+    /// The approver raised the request (or stands behind the principal that
+    /// did): nothing was changed.
+    pub const SELF_APPROVAL_REFUSED: &str = "self_approval_refused";
 }
+
+/// The refusal of an approval by the person who raised the request.
+pub const SELF_APPROVAL_REFUSED: &str = "You raised this request: another member of the resource group or an administrator must approve it";
 
 /// Mounted at `/v1/internal/approvals`: system callers only.
 pub fn internal_router() -> Router<SharedState> {
@@ -1237,15 +1343,19 @@ struct InternalDecideRequest {
 async fn decide_internal(
     State(state): State<SharedState>,
     headers: HeaderMap,
+    caller: crate::routes::request::UnaddressedCaller,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let started_at = std::time::Instant::now();
-    if let Err(r) = crate::routes::evidence::require_system_caller(&state, &headers).await {
-        return r;
+    if let Err(r) =
+        crate::routes::evidence::require_system_caller(&state, &headers, &caller.0).await
+    {
+        return r.into();
     }
-    let req: InternalDecideRequest = match serde_json::from_value(body) {
+    // The 422 names where the body went wrong, never a value it sent.
+    let req: InternalDecideRequest = match crate::services::json_body::from_value(&body) {
         Ok(r) => r,
-        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+        Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, &message),
     };
     let decision = match req.decision.as_str() {
         "approve" => Decision::Approve,
@@ -1268,6 +1378,7 @@ async fn decide_internal(
     let approver = Approver {
         id: format!("admin:{admin_id}"),
         username: username.to_string(),
+        decider: agent_approval::Decider::Administrator(admin_id.to_string()),
     };
 
     let row = match load_row(&state.db, &req.tenant_id, &req.approval_request_id).await {
@@ -1298,6 +1409,9 @@ async fn decide_internal(
             if let Some(token) = d.approval_token {
                 resp["approval_token"] = json!(token);
             }
+            if let Some(owner) = d.approver_is_agent_owner {
+                resp["approver_is_agent_owner"] = json!(owner);
+            }
             Json(resp).into_response()
         }
         Err(DecideError::AlreadyResolved(status)) => Json(json!({
@@ -1310,6 +1424,9 @@ async fn decide_internal(
         }
         Err(DecideError::NoLongerPending) => {
             Json(json!({"outcome": decide_outcome::NO_LONGER_PENDING})).into_response()
+        }
+        Err(DecideError::SelfApproval) => {
+            Json(json!({"outcome": decide_outcome::SELF_APPROVAL_REFUSED})).into_response()
         }
         Err(DecideError::Db(e)) => crate::services::db_errors::unavailable("the approval", &e),
     }
@@ -1401,7 +1518,7 @@ pub async fn expire_pending_approvals(db: &sqlx::PgPool) -> Result<u64, sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::approval_status::{self, *};
-    use chrono::{Duration, Utc};
+    use brutor_time::{SignedDuration, UtcDateTime};
     use regex_lite::Regex;
     use std::collections::BTreeSet;
     use std::path::Path;
@@ -1422,7 +1539,7 @@ mod tests {
 
     #[test]
     fn every_status_is_reachable_through_a_filter_and_has_a_decision() {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         for s in ALL {
             let reachable = FILTERS
                 .iter()
@@ -1439,9 +1556,9 @@ mod tests {
 
     #[test]
     fn decision_is_derived_from_status() {
-        let now = Utc::now();
-        let past = Some(now - Duration::minutes(1));
-        let future = Some(now + Duration::minutes(1));
+        let now = UtcDateTime::now();
+        let past = Some(now - SignedDuration::from_mins(1));
+        let future = Some(now + SignedDuration::from_mins(1));
         assert_eq!(decision(CONSUMED, past, now), "approved");
         assert_eq!(decision(APPROVED, None, now), "approved");
         assert_eq!(decision(REJECTED, None, now), "rejected");
@@ -1511,6 +1628,78 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The body of `fn name` in `src`: from its signature to the first line
+    /// that closes an item at the left margin.
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no `async fn {name}` in the source"));
+        let len = src[start..].find("\n}\n").expect("the function ends");
+        &src[start..start + len]
+    }
+
+    /// What in a piece of code reads the database.
+    fn database_reads(code: &str) -> Vec<&'static str> {
+        ["sqlx::", ".fetch_", "state.db", "proxy_logs"]
+            .into_iter()
+            .filter(|needle| code.contains(needle))
+            .collect()
+    }
+
+    /// The part of the decision row's writer that places it in its run:
+    /// from the originating chain to the write.
+    fn placement(body: &str) -> &str {
+        let start = body
+            .find("row.originating_trace_root_id.as_ref(),")
+            .expect("the decision row is placed by the originating chain");
+        let len = body[start..]
+            .find("write_proxy_log")
+            .expect("the placement ends at the write");
+        &body[start..start + len]
+    }
+
+    /// The decision row is placed in its run from the request alone: the
+    /// root, the step and the depth the hold stored when it was raised. A
+    /// read of the originating step's audit row here would make the depth
+    /// depend on whether that row exists and what it says.
+    #[test]
+    fn the_decision_row_is_placed_without_a_database_read() {
+        let src = include_str!("approvals.rs");
+        let body = fn_body(src, "write_approval_decision_log");
+        let place = placement(body);
+        assert!(
+            place.contains("row.originating_delegation_depth"),
+            "the decision row takes the depth the request stored"
+        );
+        assert_eq!(
+            database_reads(place),
+            Vec::<&str>::new(),
+            "the decision row's place in its run comes from the request row"
+        );
+        assert!(
+            !body.contains("proxy_logs"),
+            "the decision reads no audit row of the originating step"
+        );
+    }
+
+    /// The scanner sees a read in a planted placement, and finds the function.
+    #[test]
+    fn the_decision_scanner_sees_a_read() {
+        let planted = "async fn write_approval_decision_log(state: &S) {\n    \
+                       if let (Some(root), Some(parent)) = (\n        \
+                       row.originating_trace_root_id.as_ref(), p) {\n        \
+                       let d: Option<i32> = sqlx::query_scalar(\"SELECT delegation_depth FROM proxy_logs\")\n            \
+                       .fetch_optional(&state.db).await?;\n    }\n    \
+                       state.background_writer.write_proxy_log(log);\n}\nfn next() {}\n";
+        let body = fn_body(planted, "write_approval_decision_log");
+        assert!(!body.contains("fn next"), "the body ends with its function");
+        assert_eq!(
+            database_reads(placement(body)),
+            vec!["sqlx::", ".fetch_", "state.db", "proxy_logs"]
+        );
+        assert!(database_reads("let d = row.originating_delegation_depth;").is_empty());
     }
 
     /// Static guard: every status the core can write must be in the shared

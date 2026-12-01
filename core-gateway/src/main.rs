@@ -32,6 +32,12 @@ async fn main() -> anyhow::Result<()> {
     // removed name, a malformed value or a missing required variable stops
     // the gateway there, one line per name and never a value. Started with
     // `--print-env` it prints that registry as JSON and reads no variable.
+    // `--fetch-cloud-ip-ranges <dir>` runs the operator's range fetch
+    // instead of the gateway (`services::source_network::fetch`).
+    if let Some(code) = services::source_network::fetch::main_from_args().await {
+        std::process::exit(code);
+    }
+
     let config = config::Source::environment(config::COMMUNITY);
     let telemetry = services::telemetry::Source::Environment;
 

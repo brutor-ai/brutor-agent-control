@@ -1,0 +1,325 @@
+{
+ "upstream": {
+  "repository": "https://github.com/agentskills/agentskills",
+  "revision": "83021e2be457a9b6679148719c1f6074f0ad975e"
+ },
+ "cases": [
+  {
+   "id": "spec-minimal",
+   "source": "docs/specification.mdx",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-optional-fields",
+   "source": "docs/specification.mdx",
+   "directory": "pdf-processing",
+   "skill_md": "---\nname: pdf-processing\ndescription: Extract PDF text, fill forms, merge files. Use when handling PDFs.\nlicense: Apache-2.0\nmetadata:\n  author: example-org\n  version: \"1.0\"\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-name-valid-pdf-processing",
+   "source": "docs/specification.mdx",
+   "directory": "pdf-processing",
+   "skill_md": "---\nname: pdf-processing\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-name-valid-data-analysis",
+   "source": "docs/specification.mdx",
+   "directory": "data-analysis",
+   "skill_md": "---\nname: data-analysis\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-name-valid-code-review",
+   "source": "docs/specification.mdx",
+   "directory": "code-review",
+   "skill_md": "---\nname: code-review\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-name-invalid-pdf-processing",
+   "source": "docs/specification.mdx",
+   "directory": "PDF-Processing",
+   "skill_md": "---\nname: PDF-Processing  # uppercase not allowed\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.characters"
+   ]
+  },
+  {
+   "id": "spec-name-invalid-pdf",
+   "source": "docs/specification.mdx",
+   "directory": "-pdf",
+   "skill_md": "---\nname: -pdf  # cannot start with hyphen\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.hyphen_edge"
+   ]
+  },
+  {
+   "id": "spec-name-invalid-pdf--processing",
+   "source": "docs/specification.mdx",
+   "directory": "pdf--processing",
+   "skill_md": "---\nname: pdf--processing  # consecutive hyphens not allowed\ndescription: A description of what this skill does and when to use it.\n---\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.consecutive_hyphens"
+   ]
+  },
+  {
+   "id": "spec-description-1",
+   "source": "docs/specification.mdx",
+   "directory": "pdf-processing",
+   "skill_md": "---\nname: pdf-processing\ndescription: Extracts text and tables from PDF files, fills PDF forms, and merges multiple PDFs. Use when working with PDF documents or when the user mentions PDFs, forms, or document extraction.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-description-2",
+   "source": "docs/specification.mdx",
+   "directory": "pdf-processing",
+   "skill_md": "---\nname: pdf-processing\ndescription: Helps with PDFs.\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-1",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\nlicense: Proprietary. LICENSE.txt has complete terms\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-2",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\ncompatibility: Designed for Claude Code (or similar products)\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-3",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\ncompatibility: Requires git, docker, jq, and access to the internet\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-4",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\ncompatibility: Requires Python 3.14+ and uv\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-5",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\nmetadata:\n  author: example-org\n  version: \"1.0\"\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "spec-field-6",
+   "source": "docs/specification.mdx (a field's example, in the minimal SKILL.md)",
+   "directory": "skill-name",
+   "skill_md": "---\nname: skill-name\ndescription: A description of what this skill does and when to use it.\nallowed-tools: Bash(git:*) Bash(jq:*) Read\n---\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "ref-valid-skill",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\n---\n# My Skill\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "ref-invalid-name-uppercase",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "MySkill",
+   "skill_md": "---\nname: MySkill\ndescription: A test skill\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.characters"
+   ]
+  },
+  {
+   "id": "ref-name-leading-hyphen",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "-my-skill",
+   "skill_md": "---\nname: -my-skill\ndescription: A test skill\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.hyphen_edge"
+   ]
+  },
+  {
+   "id": "ref-name-consecutive-hyphens",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my--skill",
+   "skill_md": "---\nname: my--skill\ndescription: A test skill\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.consecutive_hyphens"
+   ]
+  },
+  {
+   "id": "ref-name-invalid-characters",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my_skill",
+   "skill_md": "---\nname: my_skill\ndescription: A test skill\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.characters"
+   ]
+  },
+  {
+   "id": "ref-name-directory-mismatch",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "wrong-name",
+   "skill_md": "---\nname: correct-name\ndescription: A test skill\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.directory_mismatch"
+   ]
+  },
+  {
+   "id": "ref-unexpected-fields",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\nunknown_field: should not be here\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "frontmatter.unknown_field"
+   ]
+  },
+  {
+   "id": "ref-valid-with-all-fields",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\nlicense: MIT\nmetadata:\n  author: Test\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "ref-allowed-tools-accepted",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\nallowed-tools: Bash(jq:*) Bash(git:*)\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "ref-i18n-chinese-name",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "技能",
+   "skill_md": "---\nname: 技能\ndescription: A skill with Chinese name\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": [
+    "name.characters"
+   ],
+   "deviation": "skills-ref accepts any Unicode lower-case letter; the specification's text says a-z, 0-9 and '-', which is what this product holds to"
+  },
+  {
+   "id": "ref-i18n-russian-name-with-hyphens",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "мой-навык",
+   "skill_md": "---\nname: мой-навык\ndescription: A skill with Russian name\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": [
+    "name.characters"
+   ],
+   "deviation": "skills-ref accepts any Unicode lower-case letter; the specification's text says a-z, 0-9 and '-', which is what this product holds to"
+  },
+  {
+   "id": "ref-i18n-russian-lowercase-valid",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "навык",
+   "skill_md": "---\nname: навык\ndescription: A skill with Russian lowercase name\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": [
+    "name.characters"
+   ],
+   "deviation": "skills-ref accepts any Unicode lower-case letter; the specification's text says a-z, 0-9 and '-', which is what this product holds to"
+  },
+  {
+   "id": "ref-i18n-russian-uppercase-rejected",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "НАВЫК",
+   "skill_md": "---\nname: НАВЫК\ndescription: A skill with Russian uppercase name\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "name.characters"
+   ]
+  },
+  {
+   "id": "ref-valid-compatibility",
+   "source": "skills-ref/tests/test_validator.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\ncompatibility: Requires Python 3.11+\n---\nBody\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "parser-valid-frontmatter",
+   "source": "skills-ref/tests/test_parser.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\n---\n# My Skill\n\nInstructions here.\n",
+   "upstream_valid": true,
+   "brutor_rules": []
+  },
+  {
+   "id": "parser-missing-frontmatter",
+   "source": "skills-ref/tests/test_parser.py",
+   "directory": "my-skill",
+   "skill_md": "# No frontmatter here",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "frontmatter.missing"
+   ]
+  },
+  {
+   "id": "parser-unclosed-frontmatter",
+   "source": "skills-ref/tests/test_parser.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: my-skill\ndescription: A test skill\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "frontmatter.unclosed"
+   ]
+  },
+  {
+   "id": "parser-invalid-yaml",
+   "source": "skills-ref/tests/test_parser.py",
+   "directory": "my-skill",
+   "skill_md": "---\nname: [invalid\ndescription: broken\n---\nBody here\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "yaml.syntax"
+   ]
+  },
+  {
+   "id": "parser-non-dict-frontmatter",
+   "source": "skills-ref/tests/test_parser.py",
+   "directory": "my-skill",
+   "skill_md": "---\n- just\n- a\n- list\n---\nBody\n",
+   "upstream_valid": false,
+   "brutor_rules": [
+    "frontmatter.not_mapping"
+   ]
+  }
+ ]
+}

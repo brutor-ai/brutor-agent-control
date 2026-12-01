@@ -39,10 +39,12 @@ import {
     X,
     XCircle,
     FileClock,
+    Coins,
 } from 'lucide-react';
 import AuditInfoTab from '../common/AuditInfoTab';
 
 import { useGateway } from '../../hooks/useGateway';
+import FactSourceTrustToggle from '../common/FactSourceTrustToggle';
 // Tenant-wide per-card Limits/Policies reuse the classic RG A2A forms (DRY).
 import A2ALimitsForm from '../groups/subtabs/A2ALimitsForm';
 import A2AGovernanceForm from '../groups/subtabs/A2AGovernanceForm';
@@ -51,17 +53,39 @@ import type {
     AgentCardCapabilityResponse,
     AgentCardDetailResponse,
     AgentCardTrustTier,
+    RiskClass,
 } from '../../lib/a2aTypes';
+import { RISK_CLASSES } from '../../lib/a2aTypes';
+import {
+    emptySkillDraft,
+    publishedSkills,
+    skillDrafts,
+    skillSettingsOf,
+    withV1Members,
+    type SkillDraft,
+} from '../../lib/agentCardSkills';
 import type { A2AGovernance, GroupHierarchyTree } from '../../lib/groupTypes';
 import type { GuardrailConfigResponse } from '../../lib/guardrailTypes';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
 import { TABLE_THEAD, TABLE_TH_TYPE, TABLE_TBODY } from '../ui/tableStyles';
-import { errorMessage } from '../../lib/narrow';
+import { errorMessage, getArray, getString } from '../../lib/narrow';
+import { serverRefusal } from '../../lib/serverRefusal';
+import {
+    readSigningKeys,
+    signingKeysRowOfRefusal,
+    validateSigningKeySet,
+    type OutcomeSigningJwks,
+} from '../../lib/outcomeSigningKeys';
+import { OutcomeSigningKeysEditor, type SigningKeysRefusal } from './OutcomeSigningKeysEditor';
+import { servingAgentOptions, servingAgentRefusal, type ServingAgentOption } from '../../lib/servingAgent';
 import { asyncHandler } from '../../lib/asyncSafe';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import type { ReadFailure } from '../../hooks/useRead';
 import { governanceApprovalTimeoutProblem } from '../../lib/approvalTimeout';
 import { withoutRefused } from '../../lib/refusedSettings';
+import { TASK_PRICING_INVALID, pricingRefusalOf, type PricingRefusal } from '../../lib/declaredPrices';
+import { buildTaskTable, hasProblems, taskTableModel, withItems, type TaskTableModel } from '../../lib/priceTableModel';
+import TaskPricingEditor from './TaskPricingEditor';
 
 // ─── Types + constants ──────────────────────────────────────────────────────
 
@@ -75,6 +99,7 @@ type TabId =
     | 'access'
     | 'limits'
     | 'policies'
+    | 'pricing'
     | 'guardrails'
     | 'advanced';
 
@@ -88,6 +113,7 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'signing', label: 'Signing', icon: <ShieldCheck className="w-4 h-4" /> },
     { id: 'limits', label: 'Limits', icon: <Gauge className="w-4 h-4" /> },
     { id: 'policies', label: 'Policies', icon: <Shield className="w-4 h-4" /> },
+    { id: 'pricing', label: 'Task pricing', icon: <Coins className="w-4 h-4" /> },
     // Read-only inheritance hint surfacing the policies
     // that will fire on this card's inbound + outbound A2A traffic.
     { id: 'guardrails', label: 'Guardrails', icon: <Shield className="w-4 h-4" /> },
@@ -95,23 +121,16 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
 ];
 
 /** Handler-type dropdown values — kept in lockstep with the Rust
- *  `HANDLER_TYPE_*` constants. Leaving as `''` preserves the current
- *  server-side default (noop) without writing one through. */
+ *  `HANDLER_TYPE_*` constants. No handler: the capability is declared, and
+ *  the gateway refuses an inbound call to it (it never acknowledges a call
+ *  it did not carry out). */
 const HANDLER_TYPES: Array<{ value: AgentCardCapabilityHandlerType | ''; label: string }> = [
-    { value: '', label: '— unchanged —' },
-    { value: 'noop', label: 'noop — acknowledge without executing' },
+    { value: '', label: 'No handler — inbound calls are refused' },
     { value: 'skill', label: 'skill — dispatch to a skill' },
 ];
 
-interface CapabilityDraft {
-    name: string;
-    description: string;
-    handler_type: AgentCardCapabilityHandlerType | '';
-    handler_ref: string;
-    timeout_secs: number | '';
-    rate_limit_per_hour: number | '';
-    data_classification: string[];
-}
+/** A card skill and the gateway's settings of it (`lib/agentCardSkills`). */
+type CapabilityDraft = SkillDraft;
 
 interface InterfaceDraft {
     url: string;
@@ -162,6 +181,20 @@ export const AgentCardEditDialog: React.FC<Props> = ({
     const [description, setDescription] = useState(initial?.description || '');
     const [sourceUrl, setSourceUrl] = useState(initial?.source_url || '');
     const [enabled, setEnabled] = useState<boolean>(initial?.enabled ?? true);
+    // Where the agent is hosted: the gateway's setting, never in the card.
+    const [region, setRegion] = useState(initial?.region || '');
+    // The keys the agent signs its outcome basis with; sent with the save when they changed.
+    const storedSigningKeys = useMemo(() => readSigningKeys(initial), [initial]);
+    const [signingKeys, setSigningKeys] = useState<OutcomeSigningJwks | null>(storedSigningKeys);
+    const [signingRefusal, setSigningRefusal] = useState<SigningKeysRefusal | null>(null);
+    const changeSigningKeys = (next: OutcomeSigningJwks | null) => {
+        setSigningKeys(next);
+        setSigningRefusal(null);
+    };
+    // The card's own rule for an unsigned card: 'inherit' follows the tenant's.
+    const [requireSigned, setRequireSigned] = useState<RequireSignedChoice>(
+        initial?.require_signed_cards == null ? 'inherit' : initial.require_signed_cards ? 'require' : 'allow',
+    );
     // Tenant-wide default Limits / Policies (min-wins with each Resource Group).
     const [tenantLimits, setTenantLimits] = useState<Record<string, any>>(
         (initial?.tenant_limits as Record<string, any>) || {},
@@ -180,7 +213,7 @@ export const AgentCardEditDialog: React.FC<Props> = ({
 
     // Capabilities (denormalised)
     const [capabilities, setCapabilities] = useState<CapabilityDraft[]>(() =>
-        initialCapabilityDrafts(initial),
+        skillDrafts(initial),
     );
 
     // v1.0 interfaces + extensions lifted from card_json
@@ -191,10 +224,44 @@ export const AgentCardEditDialog: React.FC<Props> = ({
         extractExtensions(initial?.card_json),
     );
 
+    // The agent identity that serves this card's agent ('' for none), and
+    // the tenant's identities to pick it from.
+    const storedServingAgent = initial?.serving_agent_id ?? '';
+    const [servingAgentId, setServingAgentId] = useState(storedServingAgent);
+    const [servingAgents, setServingAgents] = useState<ServingAgentOption[] | null>(null);
+    const [servingAgentsError, setServingAgentsError] = useState<string | null>(null);
+    useEffect(() => {
+        let cancelled = false;
+        void Promise.resolve()
+            .then(() => gatewayClient.listAgentIdentities())
+            .then(
+                (answer) => {
+                    if (cancelled) return;
+                    setServingAgents(servingAgentOptions(answer.agents ?? []));
+                    setServingAgentsError(null);
+                },
+                (err: unknown) => {
+                    if (!cancelled) setServingAgentsError(errorMessage(err, 'The agent identities could not be read'));
+                },
+            );
+        return () => {
+            cancelled = true;
+        };
+    }, [gatewayClient]);
+
     // Access-control — resource groups
     const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>(
         initial?.group_ids || [],
     );
+
+    // Declared task prices, as edited on the Task pricing tab: sent only
+    // when touched (the stored table is the Control Plane's normalised
+    // form, not what an operator sends).
+    const [taskPricing, setTaskPricing] = useState<TaskTableModel>(() =>
+        taskTableModel(initial?.task_pricing ?? null, cardSkillIds(initial?.card_json)),
+    );
+    const [taskPricingTouched, setTaskPricingTouched] = useState(false);
+    const [taskPricingRefusal, setTaskPricingRefusal] = useState<PricingRefusal | null>(null);
 
     // Keep name/version in sync with card_json. Admins expect the
     // top-level inputs to drive what's stored on disk; otherwise two
@@ -222,6 +289,17 @@ export const AgentCardEditDialog: React.FC<Props> = ({
         // opening Advanced after editing other tabs see the real payload.
         setRawJsonDraft(JSON.stringify(composedCardJson, null, 2));
     }, [composedCardJson]);
+
+    // The rows follow the card's skills as edited: a skill the card gains
+    // gets a row (on the default); one it loses keeps its row, as not
+    // discovered.
+    const skillIdsKey = cardSkillIds(composedCardJson).join('\n');
+    const shownTaskPricing = useMemo(
+        () => ({ ...taskPricing, skills: withItems(taskPricing.skills, skillIdsKey === '' ? [] : skillIdsKey.split('\n')) }),
+        [taskPricing, skillIdsKey],
+    );
+    const builtTaskPricing = useMemo(() => buildTaskTable(shownTaskPricing), [shownTaskPricing]);
+    const taskPricingValid = !hasProblems(builtTaskPricing);
 
     // An approval timeout the Control Plane refuses is not sent: Save stays off while there is one.
     const timeoutProblem = governanceApprovalTimeoutProblem(tenantGovernance);
@@ -260,12 +338,42 @@ export const AgentCardEditDialog: React.FC<Props> = ({
             }
         }
 
+        if (taskPricingTouched && !taskPricingValid) {
+            setActiveTab('pricing');
+            return;
+        }
+        // Keys the Control Plane would refuse are not sent.
+        const keysProblem = validateSigningKeySet(signingKeys);
+        if (keysProblem) {
+            setSigningRefusal({ row: signingKeysRowOfRefusal(keysProblem.field), message: keysProblem.message });
+            setActiveTab('general');
+            return;
+        }
+
         setSaving(true);
         setError(null);
+        setTaskPricingRefusal(null);
+        setSigningRefusal(null);
         try {
             let cardId: string;
             if (isEdit && initial) {
-                await gatewayClient.updateA2AAgentCard(initial.id, {
+                // The prices first: a refused table saves nothing of the card.
+                if (taskPricingTouched) {
+                    await gatewayClient.setA2AAgentCardTaskPricing(initial.id, builtTaskPricing.table);
+                }
+                if (JSON.stringify(signingKeys) !== JSON.stringify(storedSigningKeys)) {
+                    try {
+                        await gatewayClient.setA2AAgentCardOutcomeSigningKeys(initial.id, signingKeys);
+                    } catch (e) {
+                        const refusal = serverRefusal(e);
+                        if (refusal?.code !== 'outcome_signing_jwks_invalid') throw e;
+                        const field = getString(refusal.context, 'field') ?? '';
+                        setSigningRefusal({ row: signingKeysRowOfRefusal(field), message: refusal.message ?? errorMessage(e, 'The keys were refused.') });
+                        setActiveTab('general');
+                        return;
+                    }
+                }
+                const card = {
                     name,
                     version,
                     description: description || null,
@@ -273,7 +381,17 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                     enabled,
                     tenant_limits: withoutRefused('a2a_limits', tenantLimits),
                     tenant_governance: tenantGovernance,
-                });
+                    ...requireSignedUpdate(requireSigned),
+                    // The gateway's settings, beside the card: the whole map.
+                    skill_settings: skillSettingsOf(capabilities),
+                    region: region.trim() || null,
+                };
+                // The serving agent is sent only when it changed: null unbinds it.
+                if (servingAgentId !== storedServingAgent) {
+                    await gatewayClient.updateA2AAgentCard(initial.id, card, { serving_agent_id: servingAgentId || null });
+                } else {
+                    await gatewayClient.updateA2AAgentCard(initial.id, card);
+                }
                 cardId = initial.id;
             } else {
                 const created = await gatewayClient.createA2AAgentCard({
@@ -285,6 +403,12 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                     // The create names it: a card made with Enabled off
                     // is stored disabled by the one request.
                     enabled,
+                    ...(taskPricingTouched && builtTaskPricing.table ? { task_pricing: builtTaskPricing.table } : {}),
+                    ...(signingKeys ? { outcome_signing_jwks: signingKeys } : {}),
+                    ...(servingAgentId ? { serving_agent_id: servingAgentId } : {}),
+                    require_signed_cards: requireSigned === 'inherit' ? null : requireSigned === 'require',
+                    skill_settings: skillSettingsOf(capabilities),
+                    region: region.trim() || null,
                 });
                 cardId = created.id;
             }
@@ -295,7 +419,26 @@ export const AgentCardEditDialog: React.FC<Props> = ({
             }
             onSaved();
         } catch (e) {
-            setError(errorMessage(e, 'Save failed.'));
+            const refused = pricingRefusalOf(e, TASK_PRICING_INVALID);
+            if (refused) {
+                setTaskPricingRefusal(refused);
+                setActiveTab('pricing');
+            }
+            const refusedServingAgent = servingAgentRefusal(e);
+            if (refusedServingAgent) {
+                setError(refusedServingAgent);
+                setActiveTab('general');
+                return;
+            }
+            // A refusal of the keys at creation is shown with the keys.
+            const refusal = serverRefusal(e);
+            if (!isEdit && refusal?.code === 'outcome_signing_jwks_invalid') {
+                const field = getString(refusal.context, 'field') ?? '';
+                setSigningRefusal({ row: signingKeysRowOfRefusal(field), message: refusal.message ?? errorMessage(e, 'The keys were refused.') });
+                setActiveTab('general');
+            } else {
+                setError(errorMessage(e, 'Save failed.'));
+            }
         } finally {
             setSaving(false);
         }
@@ -309,11 +452,31 @@ export const AgentCardEditDialog: React.FC<Props> = ({
         setActionMessage(null);
         try {
             await gatewayClient.signA2AAgentCard(initial.id, {});
-            setActionMessage('Card signed with the tenant\'s Ed25519 key.');
+            setActionMessage('Card signed with the tenant\'s card signing keys.');
             // Reload callers' view; the parent fetches fresh state on onSaved.
             onSaved();
         } catch (e) {
             setError(errorMessage(e, 'Sign failed.'));
+        } finally {
+            setSigning(false);
+        }
+    };
+
+    const handleVerifyPartner = async () => {
+        if (!gatewayClient || !initial) return;
+        setSigning(true);
+        setError(null);
+        setActionMessage(null);
+        try {
+            const after = await gatewayClient.verifyA2APartnerCard(initial.id);
+            setActionMessage(
+                after.trust_tier === 'partner_signed'
+                    ? `The partner's signature verified with key ${after.signature_kid ?? ''}.`
+                    : 'The partner\'s signature did not verify: the card is unsigned.',
+            );
+            onSaved();
+        } catch (e) {
+            setError(errorMessage(e, 'Verification failed.'));
         } finally {
             setSigning(false);
         }
@@ -367,6 +530,7 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                 );
             case 'general':
                 return (
+                    <div className="space-y-4">
                     <GeneralTab
                         name={name}
                         setName={setName}
@@ -376,10 +540,32 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         setDescription={setDescription}
                         sourceUrl={sourceUrl}
                         setSourceUrl={setSourceUrl}
+                        region={region}
+                        setRegion={setRegion}
                         enabled={enabled}
                         setEnabled={setEnabled}
                         initial={initial}
+                        signingKeys={signingKeys}
+                        setSigningKeys={changeSigningKeys}
+                        signingRefusal={signingRefusal}
+                        servingAgent={
+                            <ServingAgentField
+                                value={servingAgentId}
+                                stored={storedServingAgent}
+                                options={servingAgents}
+                                loadError={servingAgentsError}
+                                onChange={setServingAgentId}
+                            />
+                        }
                     />
+                    {initial && (
+                        <FactSourceTrustToggle
+                            kind="a2a"
+                            trusted={initial.trusted_fact_source ?? false}
+                            onSave={(value) => gatewayClient.setAgentCardFactTrust(initial.id, value)}
+                        />
+                    )}
+                    </div>
                 );
             case 'interfaces':
                 return (
@@ -402,8 +588,11 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         initial={initial}
                         onSign={asyncHandler(handleSign, 'sign')}
                         onRevoke={asyncHandler(handleRevoke, 'revoke')}
+                        onVerifyPartner={asyncHandler(handleVerifyPartner, 'verify partner')}
                         signing={signing}
                         revoking={revoking}
+                        requireSigned={requireSigned}
+                        setRequireSigned={setRequireSigned}
                     />
                 );
             case 'access':
@@ -439,6 +628,22 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         </p>
                         <A2AGovernanceForm value={tenantGovernance} onChange={setTenantGovernance} />
                     </div>
+                );
+            case 'pricing':
+                return (
+                    <TaskPricingEditor
+                        model={shownTaskPricing}
+                        built={builtTaskPricing}
+                        onModelChange={(next) => {
+                            setTaskPricing(next);
+                            setTaskPricingTouched(true);
+                            setTaskPricingRefusal(null);
+                        }}
+                        unknownSkills={initial?.task_pricing_unknown_skills ?? []}
+                        refusal={taskPricingRefusal}
+                        storedRate={initial?.task_pricing?.declared?.rate ?? null}
+                        storedCurrency={initial?.task_pricing?.declared?.currency ?? initial?.task_pricing?.currency}
+                    />
                 );
             case 'guardrails':
                 return <InheritedGuardrailsTab selectedGroupIds={selectedGroupIds} />;
@@ -524,8 +729,8 @@ export const AgentCardEditDialog: React.FC<Props> = ({
                         </button>
                         <button
                             onClick={asyncHandler(save, 'click')}
-                            disabled={saving || timeoutProblem !== null}
-                            title={timeoutProblem ?? undefined}
+                            disabled={saving || timeoutProblem !== null || (taskPricingTouched && !taskPricingValid)}
+                            title={timeoutProblem ?? (taskPricingTouched && !taskPricingValid ? 'A price on the Task pricing tab is not valid' : undefined)}
                             className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-lg text-sm disabled:opacity-50"
                         >
                             {saving && <Loader className="w-3.5 h-3.5 animate-spin" />}
@@ -538,7 +743,71 @@ export const AgentCardEditDialog: React.FC<Props> = ({
     );
 };
 
+/** The ids of the skills a card publishes (`skills[*].id` of its JSON). */
+function cardSkillIds(cardJson: unknown): string[] {
+    return (getArray(cardJson, 'skills') ?? []).flatMap((skill) => {
+        const id = getString(skill, 'id');
+        return id ? [id] : [];
+    });
+}
+
 // ─── Tabs ───────────────────────────────────────────────────────────────────
+
+/**
+ * The agent identity that serves the card's agent. A delegation to the card
+ * is bound to that identity's principal, so the gateway holds the delegate
+ * to the delegation depth it was called at.
+ */
+const ServingAgentField: React.FC<{
+    value: string;
+    /** The identity the card names now ('' for none). */
+    stored: string;
+    /** The identities that may serve; null until read. */
+    options: ServingAgentOption[] | null;
+    loadError: string | null;
+    onChange: (id: string) => void;
+}> = ({ value, stored, options, loadError, onChange }) => {
+    // A stored identity the list does not offer (deleted or revoked since) stays visible.
+    const offered = options ?? [];
+    const missing = [stored, value].filter((id, i, all) => id && all.indexOf(id) === i && !offered.some((o) => o.id === id));
+    return (
+        <FormRow label="Serving agent identity">
+            <select
+                value={value}
+                onChange={(e) => onChange(e.target.value)}
+                className="w-full px-3 py-2 border border-strong rounded-md bg-surface text-sm"
+                data-testid="serving-agent-picker"
+            >
+                <option value="">None</option>
+                {offered.map((o) => (
+                    <option key={o.id} value={o.id}>
+                        {o.label}
+                    </option>
+                ))}
+                {missing.map((id) => (
+                    <option key={id} value={id}>
+                        {options ? `${id} (not a live identity)` : id}
+                    </option>
+                ))}
+            </select>
+            <p className="mt-1 text-xs text-muted" data-testid="serving-agent-help">
+                The agent identity that answers for this card&apos;s agent. A delegation to this card is bound to it, so the
+                gateway holds the delegate to the delegation depth it was called at, and a depth limit stays in force down the
+                chain.
+            </p>
+            {!value && (
+                <p className="mt-1 text-xs text-amber-700" data-testid="serving-agent-none">
+                    With none, a delegation to this card is refused wherever a delegation depth limit applies.
+                </p>
+            )}
+            {loadError && (
+                <p className="mt-1 text-xs text-red-700" data-testid="serving-agent-unreadable">
+                    {loadError}: the identities cannot be offered, and the one named is kept.
+                </p>
+            )}
+        </FormRow>
+    );
+};
 
 const GeneralTab: React.FC<{
     name: string;
@@ -549,9 +818,16 @@ const GeneralTab: React.FC<{
     setDescription: (v: string) => void;
     sourceUrl: string;
     setSourceUrl: (v: string) => void;
+    region: string;
+    setRegion: (v: string) => void;
     enabled: boolean;
     setEnabled: (v: boolean) => void;
     initial: AgentCardDetailResponse | null;
+    signingKeys: OutcomeSigningJwks | null;
+    setSigningKeys: (v: OutcomeSigningJwks | null) => void;
+    signingRefusal: SigningKeysRefusal | null;
+    /** The serving agent identity field. */
+    servingAgent: React.ReactNode;
 }> = ({
     name,
     setName,
@@ -561,11 +837,18 @@ const GeneralTab: React.FC<{
     setDescription,
     sourceUrl,
     setSourceUrl,
+    region,
+    setRegion,
     enabled,
     setEnabled,
     initial,
+    signingKeys,
+    setSigningKeys,
+    signingRefusal,
+    servingAgent,
 }) => (
     <div className="space-y-4">
+        {servingAgent}
         <FormRow label="Name" required>
             <input
                 type="text"
@@ -613,6 +896,22 @@ const GeneralTab: React.FC<{
                 </p>
             )}
         </FormRow>
+        <FormRow label="Region">
+            <input
+                type="text"
+                value={region}
+                onChange={e => setRegion(e.target.value)}
+                maxLength={32}
+                aria-label="Region"
+                className="w-full px-3 py-2 border border-strong rounded-md bg-surface text-sm font-mono"
+                placeholder="eu-west-1, us-east-1, global"
+            />
+            <p className="text-xs text-muted mt-1" data-testid="region-help">
+                Where the agent is hosted. The gateway judges an outbound call to it against the
+                tenant&apos;s data-residency profile with this region. Kept by the gateway, never
+                published in the card. Empty: unspecified.
+            </p>
+        </FormRow>
         <div className="flex items-start justify-between gap-4 p-3 bg-surface-alt rounded-lg">
             <div className="flex-1 min-w-0 min-h-0">
                 <span className="text-sm font-medium text-secondary">Enabled</span>
@@ -623,6 +922,7 @@ const GeneralTab: React.FC<{
             </div>
             <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
         </div>
+        <OutcomeSigningKeysEditor value={signingKeys} onChange={setSigningKeys} refusal={signingRefusal} />
         {initial && (
             <div className="mt-6 pt-4 border-t border-default space-y-2">
                 <h4 className="text-xs font-semibold uppercase text-muted tracking-wider">
@@ -735,29 +1035,22 @@ const CapabilitiesTab: React.FC<{
             capabilities.map((c, j) => (j === idx ? { ...c, ...patch } : c)),
         );
     };
-    const add = () =>
-        setCapabilities([
-            ...capabilities,
-            {
-                name: '',
-                description: '',
-                handler_type: 'noop',
-                handler_ref: '',
-                timeout_secs: '',
-                rate_limit_per_hour: '',
-                data_classification: [],
-            },
-        ]);
+    const add = () => setCapabilities([...capabilities, emptySkillDraft()]);
     const remove = (idx: number) =>
         setCapabilities(capabilities.filter((_, j) => j !== idx));
 
     return (
         <div className="space-y-4">
-            <p className="text-xs text-muted">
-                Each entry becomes a row in <code>agent_card_capabilities</code>.
-                <strong> handler_type</strong> and <strong>handler_ref</strong> control
-                how inbound invocations dispatch — pick <code>noop</code> for an agent
-                card that isn't wired to anything yet.
+            <p className="text-xs text-muted" data-testid="capability-settings-help">
+                Each entry is a skill of the card: its id, name and description are published in
+                the card. The handler, timeout, rate limit, data classification, risk classes and
+                Enabled are the gateway&apos;s settings of the skill, kept beside the card by skill
+                id and never published. A skill bound to no handler is published and the gateway
+                refuses an inbound call to it; it never answers a call it did not carry out.
+            </p>
+            <p className="text-xs text-muted" data-testid="capability-risk-help">
+                Risk classes: what a call of the skill may do. Not declared: the gateway treats
+                the risk as unknown, and a grant that denies risky calls refuses it.
             </p>
             <p className="text-xs text-muted" data-testid="capability-rate-help">
                 Rate limit: the most calls of the capability in one hour. The gateway refuses a
@@ -784,13 +1077,24 @@ const CapabilitiesTab: React.FC<{
                             Remove
                         </button>
                     </div>
-                    <input
-                        type="text"
-                        value={cap.name}
-                        onChange={e => update(idx, { name: e.target.value })}
-                        className="w-full px-3 py-2 border border-strong rounded-md bg-surface text-sm font-mono"
-                        placeholder="Name (e.g. billing.refund)"
-                    />
+                    <div className="grid grid-cols-2 gap-2">
+                        <input
+                            type="text"
+                            value={cap.id}
+                            onChange={e => update(idx, { id: e.target.value })}
+                            aria-label="Skill id"
+                            className="w-full px-3 py-2 border border-strong rounded-md bg-surface text-sm font-mono"
+                            placeholder="Skill id (e.g. billing.refund)"
+                        />
+                        <input
+                            type="text"
+                            value={cap.name}
+                            onChange={e => update(idx, { name: e.target.value })}
+                            aria-label="Skill name"
+                            className="w-full px-3 py-2 border border-strong rounded-md bg-surface text-sm font-mono"
+                            placeholder="Name (e.g. Issue a refund)"
+                        />
+                    </div>
                     <input
                         type="text"
                         value={cap.description}
@@ -824,7 +1128,8 @@ const CapabilitiesTab: React.FC<{
                             }
                             className="px-3 py-2 border border-strong rounded-md bg-surface text-sm font-mono"
                             placeholder="Handler ref (skill name or ULID)"
-                            disabled={cap.handler_type !== 'skill'}
+                            aria-label="Handler ref"
+                            disabled={cap.handler_type === ''}
                         />
                     </div>
                     <div className="grid grid-cols-2 gap-2">
@@ -864,6 +1169,18 @@ const CapabilitiesTab: React.FC<{
                         onChange={next => update(idx, { data_classification: next })}
                         placeholder="Data classification tag (e.g. pii, phi)"
                     />
+                    <RiskClassesEditor
+                        capability={cap}
+                        onChange={next => update(idx, { risk_classes: next })}
+                    />
+                    <label className="inline-flex items-center gap-2 text-xs text-secondary">
+                        <input
+                            type="checkbox"
+                            checked={cap.enabled}
+                            onChange={e => update(idx, { enabled: e.target.checked })}
+                        />
+                        Enabled (off: published, never called)
+                    </label>
                 </div>
             ))}
             <button
@@ -955,14 +1272,38 @@ const SigningTab: React.FC<{
     initial: AgentCardDetailResponse | null;
     onSign: () => void;
     onRevoke: () => void;
+    onVerifyPartner: () => void;
     signing: boolean;
     revoking: boolean;
-}> = ({ initial, onSign, onRevoke, signing, revoking }) => {
+    requireSigned: RequireSignedChoice;
+    setRequireSigned: (next: RequireSignedChoice) => void;
+}> = ({ initial, onSign, onRevoke, onVerifyPartner, signing, revoking, requireSigned, setRequireSigned }) => {
+    const rule = (
+        <label className="block text-sm text-secondary" data-testid="require-signed-rule">
+            <span className="block font-medium mb-1">Unsigned card</span>
+            <select
+                value={requireSigned}
+                onChange={e => setRequireSigned(e.target.value as RequireSignedChoice)}
+                className="px-3 py-2 border border-strong rounded-md bg-surface text-sm"
+            >
+                <option value="inherit">Follow the tenant&apos;s rule (A2A settings)</option>
+                <option value="require">Require a verified signature for this card</option>
+                <option value="allow">Allow this card unsigned</option>
+            </select>
+            <span className="block text-xs text-muted mt-1">
+                With a signature required, the gateway neither publishes nor routes to the card
+                until it carries a verified signature.
+            </span>
+        </label>
+    );
     if (!initial) {
         return (
-            <p className="text-sm text-muted">
-                Signing is available after the card is created.
-            </p>
+            <div className="space-y-4">
+                {rule}
+                <p className="text-sm text-muted">
+                    Signing is available after the card is created.
+                </p>
+            </div>
         );
     }
     const tier = initial.trust_tier;
@@ -970,9 +1311,11 @@ const SigningTab: React.FC<{
     return (
         <div className="space-y-5">
             <p className="text-xs text-muted" data-testid="trust-tier-help">
-                The trust tier is informational: the gateway decides no call by it. A revoked
-                card takes no call.
+                A revoked card takes no call. An unsigned card is published and routed to unless
+                its own rule or the tenant&apos;s requires a verified signature; then it is
+                neither until it is signed.
             </p>
+            {rule}
             <div className="flex items-center gap-3">
                 <TrustTierBadge tier={tier} />
                 {initial.signature_valid === false && (
@@ -989,10 +1332,28 @@ const SigningTab: React.FC<{
                 {initial.signed_at && (
                     <KeyValue label="Signed at" value={formatDate(initial.signed_at)} />
                 )}
-                {initial.signature_algorithm && (
+                {initial.signature_kid && (
                     <KeyValue
-                        label="Algorithm"
-                        value={<code>{initial.signature_algorithm}</code>}
+                        label="Key id"
+                        value={<code className="break-all">{initial.signature_kid}</code>}
+                    />
+                )}
+                {initial.partner_jwks_url && (
+                    <KeyValue
+                        label="Partner key set"
+                        value={<code className="break-all">{initial.partner_jwks_url}</code>}
+                    />
+                )}
+                {initial.published_as_received && (
+                    <KeyValue
+                        label="Published"
+                        value={
+                            <span data-testid="published-as-received">
+                                Exactly as received from the partner, byte for byte: never translated, so the
+                                partner&apos;s signatures cover what is served. Editing the card body publishes it
+                                unsigned in its A2A v1.0 form.
+                            </span>
+                        }
                     />
                 )}
                 {initial.revoked_at && (
@@ -1034,13 +1395,26 @@ const SigningTab: React.FC<{
                     )}
                     Revoke
                 </button>
+                {/* A partner signed only the card as received: any other is
+                    published in its A2A v1.0 form, which nothing vouches for. */}
+                {initial.published_as_received && tier !== 'tenant_signed' && (
+                    <button
+                        onClick={onVerifyPartner}
+                        disabled={signing || revoked}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt disabled:opacity-50"
+                    >
+                        Verify partner signature again
+                    </button>
+                )}
             </div>
             <p className="text-xs text-muted">
-                Signing with this tenant's Ed25519 key moves the card to{' '}
-                <code>tenant_signed</code>. External verifiers check the signature
-                against the public key served at{' '}
-                <code>/.well-known/a2a-jwks/&lt;tenant_id&gt;</code>. Revocation is
-                terminal — create a new card to replace a revoked one.
+                Signing publishes the card as an A2A JWS signed with this tenant&apos;s card keys
+                (<code>tenant_signed</code>); every key rotation re-signs it. Partners verify it
+                with the key set served at{' '}
+                <code>/.well-known/a2a-jwks/&lt;tenant_id&gt;</code>. A partner card is{' '}
+                <code>partner_signed</code> only when its signature verified with the
+                partner&apos;s key set. Editing the card&apos;s body removes its signature.
+                Revocation is terminal — create a new card to replace a revoked one.
             </p>
         </div>
     );
@@ -1451,46 +1825,6 @@ const TagEditor: React.FC<{
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-function initialCapabilityDrafts(
-    card: AgentCardDetailResponse | null,
-): CapabilityDraft[] {
-    if (!card) return [];
-    const dbCaps = card.capabilities || [];
-    // Primary source: denormalised rows on the detail response. Fall
-    // back to parsing card_json.capabilities[] if the server didn't
-    // populate them.
-    if (dbCaps.length > 0) {
-        return dbCaps.map(c => ({
-            name: c.capability_name,
-            description: c.description || '',
-            handler_type: (c.handler_type as AgentCardCapabilityHandlerType) || '',
-            handler_ref: c.handler_ref || '',
-            timeout_secs: c.timeout_secs ?? '',
-            rate_limit_per_hour: c.rate_limit_per_hour ?? '',
-            data_classification: c.data_classification || [],
-        }));
-    }
-    const raw = (card.card_json as any)?.capabilities;
-    if (!Array.isArray(raw)) return [];
-    return raw
-        .filter(c => c && typeof c === 'object')
-        .map((c: any) => ({
-            name: String(c.name ?? ''),
-            description: String(c.description ?? ''),
-            handler_type:
-                c.handler_type === 'skill' || c.handler_type === 'noop'
-                    ? c.handler_type
-                    : '',
-            handler_ref: typeof c.handler_ref === 'string' ? c.handler_ref : '',
-            timeout_secs: typeof c.timeout_secs === 'number' ? c.timeout_secs : '',
-            rate_limit_per_hour:
-                typeof c.rate_limit_per_hour === 'number' ? c.rate_limit_per_hour : '',
-            data_classification: Array.isArray(c.data_classification)
-                ? c.data_classification.filter((t: any) => typeof t === 'string')
-                : [],
-        }));
-}
-
 function extractInterfaces(cardJson: Record<string, unknown> | undefined): InterfaceDraft[] {
     if (!cardJson) return [];
     const v1 = (cardJson as any).supportedInterfaces;
@@ -1565,51 +1899,65 @@ function composeCardJson(
         }));
         out.capabilities = caps;
     }
-    // Capabilities — the proxy re-reads the one-to-many rows from the
-    // denormalised table, but we still mirror into card_json so the
-    // discovery endpoint reflects the full declaration.
+    // The skills as the card publishes them: the A2A members only. The
+    // gateway's settings of each skill are sent beside the card
+    // (`skill_settings`), never in it.
     if (capabilities.length > 0) {
-        const existing =
-            (Array.isArray((out as any).capabilitiesList) && (out as any).capabilitiesList) || [];
-        void existing;
-        // Some v0.3 tenants kept capabilities as an array on the top
-        // level. When we spot that, preserve the array shape; otherwise
-        // attach a structured capability list under
-        // `capabilitiesList` alongside the v1.0 `capabilities` object.
-        const legacyCapsArray = Array.isArray((out as any).capabilities);
-        const mapped = capabilities
-            .filter(c => c.name.trim().length > 0)
-            .map(c => {
-                const entry: Record<string, unknown> = {
-                    name: c.name,
-                    description: c.description || undefined,
-                    handler_type: c.handler_type || undefined,
-                    handler_ref: c.handler_type === 'skill' ? c.handler_ref || undefined : undefined,
-                    timeout_secs:
-                        c.timeout_secs === '' ? undefined : c.timeout_secs,
-                    rate_limit_per_hour:
-                        c.rate_limit_per_hour === ''
-                            ? undefined
-                            : c.rate_limit_per_hour,
-                    data_classification:
-                        c.data_classification.length > 0
-                            ? c.data_classification
-                            : undefined,
-                };
-                // Strip undefined keys so the JSON stays tidy.
-                Object.keys(entry).forEach(k => {
-                    if (entry[k] === undefined) delete entry[k];
-                });
-                return entry;
-            });
-        if (legacyCapsArray) {
-            (out as any).capabilities = mapped;
-        } else {
-            (out as any).capabilitiesList = mapped;
-        }
+        out.skills = publishedSkills(out, capabilities);
     }
-    return out;
+    return withV1Members(out);
 }
+
+type RequireSignedChoice = 'inherit' | 'require' | 'allow';
+
+/** The update fields of the card's own rule for an unsigned card. */
+function requireSignedUpdate(choice: RequireSignedChoice): {
+    require_signed_cards?: boolean;
+    clear_require_signed_cards?: boolean;
+} {
+    if (choice === 'inherit') return { clear_require_signed_cards: true };
+    return { require_signed_cards: choice === 'require' };
+}
+
+const RiskClassesEditor: React.FC<{
+    capability: CapabilityDraft;
+    onChange: (next: RiskClass[] | null) => void;
+}> = ({ capability, onChange }) => {
+    const declared = capability.risk_classes;
+    return (
+        <fieldset className="text-xs text-secondary space-y-1" data-testid="risk-override">
+            <legend className="font-medium">Risk classes</legend>
+            <label className="inline-flex items-center gap-1 mr-3">
+                <input
+                    type="checkbox"
+                    checked={declared !== null}
+                    onChange={e => onChange(e.target.checked ? [] : null)}
+                />
+                Declare
+            </label>
+            {declared !== null &&
+                RISK_CLASSES.map(rc => (
+                    <label key={rc} className="inline-flex items-center gap-1 mr-3">
+                        <input
+                            type="checkbox"
+                            checked={declared.includes(rc)}
+                            onChange={e =>
+                                onChange(
+                                    e.target.checked
+                                        ? [...declared, rc].sort()
+                                        : declared.filter(x => x !== rc),
+                                )
+                            }
+                        />
+                        <code>{rc}</code>
+                    </label>
+                ))}
+            {declared === null && (
+                <span className="text-muted">Not declared: the gateway treats the risk as unknown.</span>
+            )}
+        </fieldset>
+    );
+};
 
 function formatDate(raw?: string | null): string {
     if (!raw) return '';

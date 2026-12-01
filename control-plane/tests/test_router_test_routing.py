@@ -33,7 +33,6 @@ Run: pytest tests/test_router_test_routing.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import asyncio
@@ -401,7 +400,7 @@ def test_history_records_each_test(db, service, monkeypatch):
     asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message="b", routing_group_id=group.id))
     asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message="c", routing_group_id=group.id))
 
-    history = service.get_test_history(tenant_id=TENANT_ID, limit=10)
+    history, _total = service.get_test_history(tenant_id=TENANT_ID, limit=10)
     assert [e["message"] for e in history] == ["c", "b", "a"], (
         "Most-recent-first ordering matters for the UI: operators "
         "expect their last test at the top of the list."
@@ -435,7 +434,7 @@ def test_history_bounded_per_tenant(db, service, monkeypatch):
             )
         )
 
-    history = service.get_test_history(tenant_id=TENANT_ID, limit=cap + 100)
+    history, _total = service.get_test_history(tenant_id=TENANT_ID, limit=cap)
     assert len(history) == cap
     # The five oldest (msg-0..msg-4) must be gone; the newest
     # (msg-{cap+4}) must be at the top.
@@ -513,8 +512,8 @@ def test_history_tenant_isolation(db, service, monkeypatch):
     asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message="from-a", routing_group_id="rg-a"))
     asyncio.run(service.test_routing(db=db, tenant_id=other_tenant_id, message="from-b", routing_group_id="rg-b"))
 
-    a_history = service.get_test_history(tenant_id=TENANT_ID)
-    b_history = service.get_test_history(tenant_id=other_tenant_id)
+    a_history, _ = service.get_test_history(tenant_id=TENANT_ID)
+    b_history, _ = service.get_test_history(tenant_id=other_tenant_id)
 
     assert [e["message"] for e in a_history] == ["from-a"]
     assert [e["message"] for e in b_history] == ["from-b"]
@@ -550,17 +549,16 @@ def test_history_group_filter(db, service, monkeypatch):
     asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message="hit-y", routing_group_id="rg-y"))
     asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message="hit-x-2", routing_group_id="rg-x"))
 
-    x_only = service.get_test_history(tenant_id=TENANT_ID, routing_group_id="rg-x")
-    y_only = service.get_test_history(tenant_id=TENANT_ID, routing_group_id="rg-y")
+    x_only, _ = service.get_test_history(tenant_id=TENANT_ID, routing_group_id="rg-x")
+    y_only, _ = service.get_test_history(tenant_id=TENANT_ID, routing_group_id="rg-y")
 
     assert [e["message"] for e in x_only] == ["hit-x-2", "hit-x"]
     assert [e["message"] for e in y_only] == ["hit-y"]
 
 
 def test_history_limit_argument(db, service, monkeypatch):
-    """`limit` argument trims the returned slice. The Status
-    tab passes ~10 to keep the UI compact; misuse should clamp,
-    not crash."""
+    """`limit` and `offset` page the history with its total; a
+    page out of range is refused."""
     provider = _seed_provider(db)
     group = _seed_group(db)
     _seed_member_model(db, provider, group)
@@ -577,14 +575,19 @@ def test_history_limit_argument(db, service, monkeypatch):
     for i in range(7):
         asyncio.run(service.test_routing(db=db, tenant_id=TENANT_ID, message=f"m-{i}", routing_group_id=group.id))
 
-    assert len(service.get_test_history(tenant_id=TENANT_ID, limit=3)) == 3
-    assert len(service.get_test_history(tenant_id=TENANT_ID, limit=100)) == 7
-    # Negative / zero — clamp to 0, don't blow up.
-    assert service.get_test_history(tenant_id=TENANT_ID, limit=0) == []
-    assert service.get_test_history(tenant_id=TENANT_ID, limit=-5) == []
+    page, total = service.get_test_history(tenant_id=TENANT_ID, limit=3)
+    assert len(page) == 3 and total == 7
+    # Every entry is reachable page by page, newest first, none twice.
+    seen = [e for off in range(0, 7, 3) for e in service.get_test_history(tenant_id=TENANT_ID, limit=3, offset=off)[0]]
+    assert seen == service.get_test_history(tenant_id=TENANT_ID, limit=50)[0] and len(seen) == 7
+    assert service.get_test_history(tenant_id=TENANT_ID, limit=3, offset=50) == ([], 7)
+    # A page out of range is refused, never clamped.
+    for bad in ({"limit": 0}, {"limit": -5}, {"offset": -1}):
+        with pytest.raises(ValueError):
+            service.get_test_history(tenant_id=TENANT_ID, **bad)
 
 
 def test_history_for_unknown_tenant_returns_empty(service):
     """A tenant that never tested anything must return [], not
     raise. Avoids a 500 on the very first GET /test-history."""
-    assert service.get_test_history(tenant_id="t-never-tested") == []
+    assert service.get_test_history(tenant_id="t-never-tested") == ([], 0)

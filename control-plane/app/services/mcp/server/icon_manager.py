@@ -12,6 +12,7 @@ from io import BytesIO
 from typing import Optional, Dict, Any, Tuple
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import UploadFile
 from PIL import Image
 from sqlalchemy.orm import Session
@@ -19,6 +20,8 @@ from sqlalchemy.orm import Session
 from app.constants.endpoints import EndpointUrls
 from app.database.models.mcp_server import MCPServer
 from app.core.logging_system import BrutorLogger
+from app.services.outbound_http import OutboundRefused, outbound_async_client
+from app.services.outbound_policy import refusal_message
 
 
 class IconManager:
@@ -151,49 +154,37 @@ class IconManager:
         Returns:
             Icon metadata dict
         """
-        from app.services.outbound_http import outbound_async_client
-
         try:
-            async with outbound_async_client(timeout=30.0) as client:
-                response = await client.get(url)
-                response.raise_for_status()
+            icon_data, mime_type = await self._download(url)
+            # Process and save
+            if optimize:
+                icon_data, mime_type = self._optimize_image(icon_data, mime_type)
+            else:
+                self._validate_image(icon_data)
 
-                icon_data = response.content
-                mime_type = response.headers.get('content-type', 'image/png')
+            # Calculate hash
+            icon_hash = hashlib.sha256(icon_data).hexdigest()
 
-                # Validate size
-                if len(icon_data) > self.MAX_FILE_SIZE:
-                    raise ValueError("Downloaded icon too large")
+            # Save to database
+            server = db.query(MCPServer).filter(MCPServer.id == server_id).first()
+            if not server:
+                raise ValueError(f"Server {server_id} not found")
 
-                # Process and save
-                if optimize:
-                    icon_data, mime_type = self._optimize_image(icon_data, mime_type)
-                else:
-                    self._validate_image(icon_data)
+            server.icon_data = icon_data
+            server.icon_mime_type = mime_type
+            server.icon_size = len(icon_data)
+            server.icon_hash = icon_hash
+            server.icon_uploaded_at = datetime.now(timezone.utc)
 
-                # Calculate hash
-                icon_hash = hashlib.sha256(icon_data).hexdigest()
+            db.flush()
 
-                # Save to database
-                server = db.query(MCPServer).filter(MCPServer.id == server_id).first()
-                if not server:
-                    raise ValueError(f"Server {server_id} not found")
+            self.logger.debug("Icon downloaded and saved", context={
+                "server_id": server_id,
+                "source_url": url,
+                "size": len(icon_data)
+            })
 
-                server.icon_data = icon_data
-                server.icon_mime_type = mime_type
-                server.icon_size = len(icon_data)
-                server.icon_hash = icon_hash
-                server.icon_uploaded_at = datetime.now(timezone.utc)
-
-                db.flush()
-
-                self.logger.debug("Icon downloaded and saved", context={
-                    "server_id": server_id,
-                    "source_url": url,
-                    "size": len(icon_data)
-                })
-
-                return server.get_icon_info()
+            return server.get_icon_info()
 
         except Exception as e:
             self.logger.error("Failed to download icon", context={
@@ -202,6 +193,25 @@ class IconManager:
                 "error": str(e)
             }, exc_info=True)
             raise
+
+    async def _download(self, url: str) -> Tuple[bytes, str]:
+        """The icon's bytes and declared type, through the outbound policy's
+        client (every address it connects to is judged), read up to
+        MAX_FILE_SIZE and no further."""
+        async with outbound_async_client(timeout=30.0) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                declared = response.headers.get("content-length", "")
+                if declared.isdigit() and int(declared) > self.MAX_FILE_SIZE:
+                    raise ValueError("Downloaded icon too large")
+                chunks = []
+                received = 0
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > self.MAX_FILE_SIZE:
+                        raise ValueError("Downloaded icon too large")
+                    chunks.append(chunk)
+                return b"".join(chunks), response.headers.get("content-type", "image/png")
 
     async def save_icon_from_base64(
         self,
@@ -415,7 +425,9 @@ class IconManager:
         except Exception as e:
             if isinstance(e, ValueError):
                 raise
-            raise ValueError(f"Invalid or corrupted image: {str(e)}")
+            # The decoder's text names objects and addresses of this
+            # process; the class says what failed.
+            raise ValueError(f"Invalid or corrupted image ({type(e).__name__})")
 
     def _optimize_image(
         self,
@@ -486,3 +498,21 @@ class IconManager:
             )
             # Return original if optimization fails
             return data, mime_type
+
+
+def icon_url_failure(error: BaseException, url: str) -> Tuple[int, str]:
+    """The status and answer of an icon fetch from `url` that failed with
+    `error`: the outbound policy's refusal, a status or the failure's class;
+    never the exception's text (it names addresses), which is logged."""
+    if isinstance(error, OutboundRefused):
+        return 400, refusal_message(url, "Icon URL", error.reason)
+    if isinstance(error, httpx.HTTPStatusError):
+        return 502, f"The icon URL answered HTTP {error.response.status_code}."
+    if isinstance(error, httpx.TimeoutException):
+        return 504, "The icon URL timed out."
+    if isinstance(error, httpx.HTTPError):
+        return 502, f"The icon URL could not be fetched ({type(error).__name__})."
+    if isinstance(error, ValueError):
+        # The icon manager's own validation messages.
+        return 400, str(error)
+    return 500, "Failed to upload icon; the Control Plane log has the cause."

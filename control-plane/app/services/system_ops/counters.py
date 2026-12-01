@@ -283,11 +283,34 @@ def _row(
         "used": used,
         "limit": limit,
         # See module docstring: authoritative cooldown lives in the
-        # Rust runtime; the endpoint surfaces False until
-        # the round-trip is wired (tracked separately). Reset always
-        # works regardless — it publishes NOTIFY, the proxy handles
-        # whatever state it has locally.
+        # Rust runtime; the listing surfaces False. A reset or release is
+        # acknowledged by every replica (`replica_ack.py`).
         "cooldown_active": False,
         "cooldown_until": None,
         "last_updated_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def subject_in_tenant(db: Session, tenant_id: str, scope: str, subject_id: str) -> bool:
+    """Whether the subject of a reset or a cooldown release exists in
+    `tenant_id`. An action names only the caller's own tenant's subjects:
+    the gateway confines what it drops to the tenant, and a subject of
+    another tenant (or none) is refused before anything is sent."""
+    from app.database.models.api_key import APIKey
+
+    if scope == "tenant":
+        return subject_id == tenant_id
+    model = {
+        "group": ResourceGroup,
+        "model": LLModel,
+        "mcp_server": MCPServer,
+        "api_key": APIKey,
+    }.get(scope)
+    if model is None:
+        return False
+    return (
+        db.query(model.id)
+        .filter(model.id == subject_id, model.tenant_id == tenant_id)
+        .first()
+        is not None
+    )

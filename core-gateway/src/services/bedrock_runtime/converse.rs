@@ -14,13 +14,15 @@
 //! | `tool` messages | a `user` message with `{toolResult: {toolUseId, content: [{text}]}}` |
 //! | `tools`, `tool_choice` | `toolConfig.tools[].toolSpec`, `toolConfig.toolChoice` (`auto`, `any`, `tool`) |
 //! | `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `stop` | `inferenceConfig` (`maxTokens`, `temperature`, `topP`, `stopSequences`) |
+//! | `top_k`, where the model has it | `additionalModelRequestFields.inferenceConfig.topK` |
+//! | `reasoning_effort` `low` / `medium` / `high`, where the model has it | `additionalModelRequestFields.reasoningConfig` |
 //! | `response_format` JSON schema, where the model has it | `outputConfig.textFormat` |
 //!
-//! Consecutive messages of one role are merged. A parameter with no
-//! Converse field is not sent, the gateway's rule for a parameter a
-//! provider does not take (`llm_adapter/README.md`, "Parameter dropping").
-//! A feature the model does not support ([`super::Features`]) is an error
-//! naming it: the request is refused, not sent without the feature.
+//! Consecutive messages of one role are merged. Every other parameter, and
+//! one of these the model does not have ([`super::Features`]), is refused
+//! `400 unsupported_parameter` naming it ([`converse_parameters`]); it is
+//! left out only where its value has no effect, or where the gateway itself
+//! filled it in from the model's defaults. Nothing is dropped silently.
 //!
 //! Response (`response_to_openai`, [`StreamTranslator`]): `text` blocks are
 //! the content, `toolUse` blocks the tool calls, `stopReason` the finish
@@ -34,10 +36,45 @@ use crate::models::db::LlmModel;
 use crate::services::anthropic_adapter::backend::bedrock::{
     EventStreamStep, next_event_stream_message,
 };
+use crate::services::llm_adapter::UnsupportedParameter;
 
 // ---------------------------------------------------------------------------
 // Request
 // ---------------------------------------------------------------------------
+
+/// Why a chat request is not sent through Converse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConverseError {
+    /// A parameter the model cannot take on Converse: `400
+    /// unsupported_parameter`, naming it.
+    #[error("{0}")]
+    Parameter(UnsupportedParameter),
+    /// Content or a request shape Converse cannot carry.
+    #[error("{0}")]
+    Request(String),
+}
+
+/// The chat parameters the Converse body carries: `(parameter, JSON
+/// pointers in the Converse body any of which carries it)`. Read by the
+/// adapter-parameter guard to tell a translation from a silent drop.
+pub const TRANSLATED: &[(&str, &[&str])] = &[
+    ("max_tokens", &["/inferenceConfig/maxTokens"]),
+    ("max_completion_tokens", &["/inferenceConfig/maxTokens"]),
+    ("temperature", &["/inferenceConfig/temperature"]),
+    ("top_p", &["/inferenceConfig/topP"]),
+    ("stop", &["/inferenceConfig/stopSequences"]),
+    ("tools", &["/toolConfig/tools"]),
+    ("tool_choice", &["/toolConfig/toolChoice"]),
+    ("response_format", &["/outputConfig/textFormat"]),
+    (
+        "top_k",
+        &["/additionalModelRequestFields/inferenceConfig/topK"],
+    ),
+    (
+        "reasoning_effort",
+        &["/additionalModelRequestFields/reasoningConfig"],
+    ),
+];
 
 fn refusal(model: &LlmModel, what: &str) -> String {
     format!(
@@ -48,13 +85,208 @@ fn refusal(model: &LlmModel, what: &str) -> String {
 }
 
 /// The reason a chat request cannot be served by the Converse row `model`
-/// (a feature the model does not support, content Converse has no block
-/// for); `None` when it can, and for a row Converse does not serve.
-pub fn request_conflict(model: &LlmModel, request: &Value, stream: bool) -> Option<String> {
+/// (a parameter or feature the model does not support, content Converse has
+/// no block for); `None` when it can, and for a row Converse does not serve.
+/// The request is prepared as it would be sent (`providers::prepare_request`:
+/// the row's defaults, its dropped parameters), so the answer is the one
+/// sending it would give.
+pub fn request_conflict(model: &LlmModel, request: &Value, stream: bool) -> Option<ConverseError> {
     if !super::serves_chat(model) {
         return None;
     }
-    to_converse(request, model, stream).err()
+    let mut body = request.clone();
+    if let Err(e) = crate::services::providers::prepare_request(&mut body, model) {
+        return Some(ConverseError::Parameter(e));
+    }
+    to_converse(&body, model, stream).err()
+}
+
+/// The parameters the Converse body is built from (`to_converse_body`);
+/// [`converse_parameters`] leaves no other.
+const CONVERSE_FIELDS: &[&str] = &[
+    "model",
+    "stream",
+    "messages",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "reasoning_effort",
+];
+
+/// The value of a parameter Converse has no field for that changes nothing
+/// (OpenAI's default), so leaving it out loses nothing.
+fn no_effect(param: &str, value: &Value) -> bool {
+    use crate::services::llm_adapter::inert;
+    match param {
+        "n" => inert::is_one(value),
+        "presence_penalty" | "frequency_penalty" | "top_logprobs" => inert::is_zero(value),
+        "logprobs" | "store" => inert::is_false(value),
+        "parallel_tool_calls" => inert::is_true(value),
+        "logit_bias" | "metadata" | "suffix" => inert::is_empty(value),
+        "service_tier" => matches!(value.as_str(), Some("auto" | "default")),
+        "modalities" => value == &json!(["text"]),
+        "thinking" => value.get("type").and_then(Value::as_str) == Some("disabled"),
+        _ => false,
+    }
+}
+
+/// Hold the request to what Converse can carry for `model`: every parameter
+/// is one the Converse body takes, or it is left out where that loses
+/// nothing (no effect, a default of the row: `drop_or_refuse`), or the
+/// caller's value is refused, naming it. Run by the Bedrock adapter while
+/// the row's defaults are still noted, and again by [`to_converse`] for a
+/// body that did not come through the adapter (a batch line).
+pub fn converse_parameters(
+    obj: &mut Map<String, Value>,
+    model: &LlmModel,
+) -> Result<(), UnsupportedParameter> {
+    use crate::services::llm_adapter::{INJECTED_PARAMS_MARKER, drop_or_refuse, inert};
+    use crate::services::providers::OMIT_REASONING_MARKER;
+    let features = super::features(model);
+    const NO_FIELD: &str = "Amazon Bedrock's Converse API has no field for it";
+
+    let others: Vec<String> = obj
+        .keys()
+        .filter(|k| {
+            !CONVERSE_FIELDS.contains(&k.as_str())
+                && *k != INJECTED_PARAMS_MARKER
+                && *k != OMIT_REASONING_MARKER
+        })
+        .cloned()
+        .collect();
+    for param in others {
+        drop_or_refuse(obj, &param, |v| no_effect(&param, v), model, NO_FIELD)?;
+    }
+
+    // `tools` first: a request whose tools the model cannot take is refused
+    // for its tools, not for how it chose among them.
+    if !features.tools {
+        drop_or_refuse(
+            obj,
+            "tools",
+            inert::is_empty,
+            model,
+            "the model takes no tools on Amazon Bedrock's Converse API",
+        )?;
+    }
+    let has_tools = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    if !has_tools {
+        // With no tools, `none` and `auto` choose nothing.
+        drop_or_refuse(
+            obj,
+            "tool_choice",
+            |v| matches!(v.as_str(), Some("none" | "auto")),
+            model,
+            "the request offers no tools to choose",
+        )?;
+    } else if !features.forced_tool_choice {
+        drop_or_refuse(
+            obj,
+            "tool_choice",
+            |v| matches!(v.as_str(), Some("none" | "auto")),
+            model,
+            "the model cannot be made to call a tool on Amazon Bedrock's Converse API (`auto` \
+             and `none` are what it takes)",
+        )?;
+    }
+
+    if !features.top_k {
+        drop_or_refuse(
+            obj,
+            "top_k",
+            inert::never,
+            model,
+            "the model takes no top_k on Amazon Bedrock's Converse API",
+        )?;
+    }
+
+    match obj.get("reasoning_effort").and_then(Value::as_str) {
+        _ if !obj.contains_key("reasoning_effort") => {}
+        // No reasoning is the default of every Converse model.
+        Some("none") => {
+            obj.remove("reasoning_effort");
+        }
+        Some("low" | "medium" | "high") if features.reasoning => {}
+        _ if features.reasoning => {
+            return Err(UnsupportedParameter::new(
+                "reasoning_effort",
+                model,
+                "on Amazon Bedrock's Converse API the model takes `none`, `low`, `medium` or \
+                 `high`",
+            ));
+        }
+        _ => drop_or_refuse(
+            obj,
+            "reasoning_effort",
+            inert::never,
+            model,
+            "the model has no reasoning setting on Amazon Bedrock's Converse API",
+        )?,
+    }
+    if obj.get("reasoning_effort").and_then(Value::as_str) == Some("high") {
+        for param in ["temperature", "top_p", "top_k"] {
+            drop_or_refuse(
+                obj,
+                param,
+                inert::never,
+                model,
+                "Amazon Nova takes no sampling setting with `reasoning_effort: high`",
+            )?;
+        }
+    }
+
+    match obj
+        .get("response_format")
+        .and_then(|f| f.get("type"))
+        .and_then(Value::as_str)
+    {
+        None if !obj.contains_key("response_format") => {}
+        Some("text") => {
+            obj.remove("response_format");
+        }
+        Some("json_schema") if features.structured_output => {
+            let has_schema = obj
+                .get("response_format")
+                .and_then(|f| f.pointer("/json_schema/schema"))
+                .is_some_and(Value::is_object);
+            if !has_schema {
+                return Err(UnsupportedParameter::new(
+                    "response_format",
+                    model,
+                    "a `json_schema` response format needs `json_schema.schema`, an object",
+                ));
+            }
+        }
+        Some("json_schema") => drop_or_refuse(
+            obj,
+            "response_format",
+            inert::never,
+            model,
+            "the model has no structured output on Amazon Bedrock's Converse API",
+        )?,
+        _ => drop_or_refuse(
+            obj,
+            "response_format",
+            inert::never,
+            model,
+            "Amazon Bedrock's Converse API constrains an answer by a JSON schema only (`type: \
+             json_schema`, on a model with structured output)",
+        )?,
+    }
+    Ok(())
+}
+
+fn parameter(param: &str, model: &LlmModel, why: &str) -> ConverseError {
+    ConverseError::Parameter(UnsupportedParameter::new(param, model, why))
 }
 
 /// One `image_url` part as a Converse image block.
@@ -250,11 +482,36 @@ fn tool_config(
 /// The Converse request body for an OpenAI chat completion body. `Err` is
 /// the reason the request cannot be served by this model: the caller's to
 /// fix, and nothing is sent.
-pub fn to_converse(body: &Value, model: &LlmModel, stream: bool) -> Result<Value, String> {
-    let features = super::features(model);
-    let obj = body
+pub fn to_converse(body: &Value, model: &LlmModel, stream: bool) -> Result<Value, ConverseError> {
+    let mut obj = body
         .as_object()
-        .ok_or("the request body is not an object")?;
+        .ok_or_else(|| ConverseError::Request("the request body is not an object".into()))?
+        .clone();
+    obj.retain(|_, v| !v.is_null());
+    converse_parameters(&mut obj, model).map_err(ConverseError::Parameter)?;
+    if stream
+        && !super::features(model).streaming_tools
+        && obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+        && obj.get("tool_choice").and_then(Value::as_str) != Some("none")
+    {
+        return Err(parameter(
+            "tools",
+            model,
+            "the model takes no tools on a stream from Amazon Bedrock's Converse API",
+        ));
+    }
+    to_converse_body(&obj, model, stream).map_err(ConverseError::Request)
+}
+
+fn to_converse_body(
+    obj: &Map<String, Value>,
+    model: &LlmModel,
+    stream: bool,
+) -> Result<Value, String> {
+    let features = super::features(model);
     let mut system: Vec<Value> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
 
@@ -378,9 +635,27 @@ pub fn to_converse(body: &Value, model: &LlmModel, stream: bool) -> Result<Value
         out.insert("inferenceConfig".into(), Value::Object(inference));
     }
 
-    // A JSON-schema `response_format`, where the model has structured
-    // output; otherwise it has no Converse field and is not sent (as the
-    // Anthropic adapter does for a row without it).
+    // The model's own fields (`converse_parameters` kept them only where
+    // the model has them).
+    let mut additional = Map::new();
+    if let Some(k) = obj.get("top_k") {
+        additional.insert("inferenceConfig".into(), json!({"topK": k}));
+    }
+    if let Some(effort) = obj.get("reasoning_effort").and_then(Value::as_str) {
+        additional.insert(
+            "reasoningConfig".into(),
+            json!({"type": "enabled", "maxReasoningEffort": effort}),
+        );
+    }
+    if !additional.is_empty() {
+        out.insert(
+            "additionalModelRequestFields".into(),
+            Value::Object(additional),
+        );
+    }
+
+    // A JSON-schema `response_format` (`converse_parameters` kept it only
+    // where the model has structured output).
     if features.structured_output
         && let Some(format) = obj.get("response_format")
         && format.get("type").and_then(Value::as_str) == Some("json_schema")
@@ -498,7 +773,7 @@ pub fn response_to_openai(response: &Value, model: &LlmModel) -> Result<Value, S
     Ok(json!({
         "id": completion_id(),
         "object": "chat.completion",
-        "created": chrono::Utc::now().timestamp(),
+        "created": brutor_time::UtcDateTime::now().unix_seconds(),
         "model": model.model_name,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": usage(response.get("usage"))?,
@@ -527,7 +802,7 @@ impl StreamTranslator {
     pub fn new(model_name: &str) -> Self {
         Self {
             id: completion_id(),
-            created: chrono::Utc::now().timestamp(),
+            created: brutor_time::UtcDateTime::now().unix_seconds(),
             model: model_name.to_string(),
             tool_index: Vec::new(),
             stopped: false,
@@ -809,13 +1084,16 @@ mod tests {
         );
     }
 
+    fn refused_param(body: &Value, model: &LlmModel) -> String {
+        match to_converse(body, model, false) {
+            Err(ConverseError::Parameter(p)) => p.param,
+            other => panic!("not refused by name: {other:?}"),
+        }
+    }
+
     #[test]
-    fn parameters_with_no_converse_field_are_not_sent() {
-        let mut body = user("hi");
+    fn a_parameter_with_no_converse_field_is_refused_by_name() {
         for (k, v) in [
-            ("model", json!("bedrock/amazon.nova-pro-v1:0")),
-            ("stream", json!(true)),
-            ("stream_options", json!({"include_usage": true})),
             ("n", json!(2)),
             ("seed", json!(1)),
             ("presence_penalty", json!(1)),
@@ -823,15 +1101,35 @@ mod tests {
             ("logprobs", json!(true)),
             ("top_logprobs", json!(3)),
             ("logit_bias", json!({"1": 1})),
-            ("user", json!("u")),
             ("parallel_tool_calls", json!(false)),
-            ("reasoning_effort", json!("high")),
             (
                 "thinking",
                 json!({"type": "enabled", "budget_tokens": 1024}),
             ),
-            ("response_format", json!({"type": "json_object"})),
-            ("top_k", json!(5)),
+            ("metadata", json!({"k": "v"})),
+            ("x_unknown", json!(1)),
+        ] {
+            let mut body = user("hi");
+            body[k] = v;
+            assert_eq!(refused_param(&body, &nova()), k);
+        }
+    }
+
+    #[test]
+    fn a_value_that_changes_nothing_is_left_out() {
+        let mut body = user("hi");
+        for (k, v) in [
+            ("model", json!("bedrock/amazon.nova-pro-v1:0")),
+            ("stream", json!(true)),
+            ("stream_options", json!({"include_usage": true})),
+            ("user", json!("u")),
+            ("n", json!(1)),
+            ("presence_penalty", json!(0)),
+            ("logprobs", json!(false)),
+            ("parallel_tool_calls", json!(true)),
+            ("response_format", json!({"type": "text"})),
+            ("reasoning_effort", json!("none")),
+            ("seed", Value::Null),
         ] {
             body[k] = v;
         }
@@ -839,6 +1137,75 @@ mod tests {
             to_converse(&body, &nova(), true).unwrap(),
             json!({"messages": [{"role": "user", "content": [{"text": "hi"}]}]})
         );
+    }
+
+    #[test]
+    fn a_json_object_or_an_unconstrained_schema_is_refused_not_answered_free() {
+        let mut body = user("hi");
+        body["response_format"] = json!({"type": "json_object"});
+        let mistral = make_test_model("bedrock", "bedrock/mistral.mistral-large-3-675b-instruct");
+        // json_object has no Converse form, even on a model with structured
+        // output; a schema needs a model that has it.
+        assert_eq!(refused_param(&body, &mistral), "response_format");
+        assert_eq!(refused_param(&body, &nova()), "response_format");
+        body["response_format"] = json!({"type": "json_schema", "json_schema": {
+            "name": "verdict", "schema": {"type": "object"}}});
+        assert_eq!(refused_param(&body, &nova()), "response_format");
+        body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "v"}});
+        assert_eq!(refused_param(&body, &mistral), "response_format");
+    }
+
+    #[test]
+    fn top_k_and_reasoning_go_where_the_model_takes_them() {
+        let mut body = user("hi");
+        body["top_k"] = json!(20);
+        assert_eq!(
+            to_converse(&body, &nova(), false).unwrap()["additionalModelRequestFields"],
+            json!({"inferenceConfig": {"topK": 20}})
+        );
+        let nova2 = make_test_model("bedrock", "bedrock/global.amazon.nova-2-lite-v1:0");
+        assert_eq!(refused_param(&body, &nova2), "top_k");
+
+        let mut body = user("hi");
+        body["reasoning_effort"] = json!("medium");
+        assert_eq!(
+            to_converse(&body, &nova2, false).unwrap()["additionalModelRequestFields"],
+            json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "medium"}})
+        );
+        assert_eq!(refused_param(&body, &nova()), "reasoning_effort");
+        body["reasoning_effort"] = json!("minimal");
+        assert_eq!(refused_param(&body, &nova2), "reasoning_effort");
+        // Nova 2 takes no sampling setting with high effort.
+        body["reasoning_effort"] = json!("high");
+        body["temperature"] = json!(0.2);
+        assert_eq!(refused_param(&body, &nova2), "temperature");
+    }
+
+    #[test]
+    fn a_default_of_the_row_the_model_cannot_take_is_left_out() {
+        use crate::services::llm_adapter::mark_injected;
+        let nova2 = make_test_model("bedrock", "bedrock/global.amazon.nova-2-lite-v1:0");
+        let mut obj = user("hi").as_object().unwrap().clone();
+        obj.insert("reasoning_effort".into(), json!("high"));
+        obj.insert("temperature".into(), json!(0.7));
+        obj.insert("presence_penalty".into(), json!(0.5));
+        mark_injected(&mut obj, &["temperature", "presence_penalty"]);
+        converse_parameters(&mut obj, &nova2).unwrap();
+        assert!(!obj.contains_key("temperature"));
+        assert!(!obj.contains_key("presence_penalty"));
+        assert_eq!(obj["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn tools_on_a_stream_the_model_cannot_take_are_refused() {
+        let nova2 = make_test_model("bedrock", "bedrock/global.amazon.nova-2-lite-v1:0");
+        let mut body = user("hi");
+        body["tools"] = json!([{"type": "function", "function": {"name": "f"}}]);
+        assert!(to_converse(&body, &nova2, false).is_ok());
+        match to_converse(&body, &nova2, true) {
+            Err(ConverseError::Parameter(p)) => assert_eq!(p.param, "tools"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -896,6 +1263,7 @@ mod tests {
         assert!(
             to_converse(&tools, &deepseek, false)
                 .unwrap_err()
+                .to_string()
                 .contains("tools")
         );
         let history = json!({"messages": [
@@ -907,6 +1275,7 @@ mod tests {
         assert!(
             to_converse(&history, &deepseek, false)
                 .unwrap_err()
+                .to_string()
                 .contains("tools")
         );
         // A system prompt is a field of every Converse request.
@@ -944,12 +1313,7 @@ mod tests {
             json!({"textFormat": {"type": "json_schema", "structure": {"jsonSchema": {
                 "schema": "{\"type\":\"object\"}", "name": "verdict"}}}})
         );
-        assert!(
-            to_converse(&body, &nova(), false)
-                .unwrap()
-                .get("outputConfig")
-                .is_none()
-        );
+        assert_eq!(refused_param(&body, &nova()), "response_format");
     }
 
     #[test]

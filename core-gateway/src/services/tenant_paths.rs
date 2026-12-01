@@ -3,10 +3,11 @@
 
 //! # What the tenant layer requires of a path
 //!
-//! The tenant layer (`middleware::tenant`) decides three things from a
-//! request's path: whether a tenant is resolved at all, whether the request
-//! is refused when none is, and whether it is refused for a tenant that is
-//! suspended or whose trial is over. Those used to be three prefix lists
+//! The tenant layer (`middleware::tenant`) decides two things from a
+//! request's path: whether a tenant is resolved at all, and whether the
+//! request is refused when none is. Wherever a tenant is resolved, a tenant
+//! that is suspended (or, where the installation gates trials, whose trial
+//! is over) is refused: no rule serves a suspended tenant. Those used to be three prefix lists
 //! written into the middleware, with the paths of other distributions'
 //! features among them, and with one default: a path on no list needed no
 //! tenant. A route mounted under a prefix of its own silently got no tenant
@@ -21,6 +22,19 @@
 //! * **a path nobody registered gets [`TenantRule::MOST_RESTRICTIVE`]**: a
 //!   tenant is required, and a suspended tenant is blocked. Never "no
 //!   tenant required".
+//!
+//! ## Paths that resolve no tenant
+//!
+//! [`TenantRule::Open`] is for a path that is truly tenant-less (a probe, a
+//! public document, a static asset) or that carries its own tenant and
+//! checks it (a protocol with the tenant in the path, a signed link). Each
+//! is listed in the table with its reason, and the unit test
+//! `the_open_paths_are_exactly_these` names every one: adding one is a
+//! decision a reviewer sees.
+//!
+//! Whatever the rule, a request whose credential belongs to another tenant
+//! than the one its `X-Tenant-ID` names is refused by the layer before the
+//! rule is asked (`middleware::tenant`).
 //!
 //! ## Which rule wins
 //!
@@ -97,12 +111,12 @@ pub enum TenantRule {
     /// path.
     Open,
     /// A tenant is resolved from the request when it names one. An unknown
-    /// tenant is refused and an unreadable status is "unavailable", always.
+    /// tenant is refused, an unreadable status is "unavailable", and a
+    /// tenant that is suspended or whose trial is over is refused (403),
+    /// always.
     Resolve {
         /// Refuse (401) a request that names no tenant.
         tenant_required: bool,
-        /// Refuse (403) a tenant that is suspended or whose trial is over.
-        blocked_when_suspended: bool,
     },
 }
 
@@ -111,22 +125,13 @@ impl TenantRule {
     /// tenant is refused, a suspended tenant is blocked.
     pub const MOST_RESTRICTIVE: Self = Self::Resolve {
         tenant_required: true,
-        blocked_when_suspended: true,
     };
 
     /// A tenant is resolved when the request names one; nothing is refused
-    /// for want of one, and a suspended tenant is not blocked (the route
-    /// authenticates its caller itself).
+    /// for want of one (the route authenticates its caller itself). A
+    /// suspended tenant is refused, as on every path that resolves one.
     pub const TENANT_OPTIONAL: Self = Self::Resolve {
         tenant_required: false,
-        blocked_when_suspended: false,
-    };
-
-    /// Runtime traffic that may arrive without a tenant header (the route
-    /// resolves its caller) but is blocked for a suspended tenant.
-    pub const RUNTIME: Self = Self::Resolve {
-        tenant_required: false,
-        blocked_when_suspended: true,
     };
 
     pub fn skips_resolution(self) -> bool {
@@ -143,14 +148,10 @@ impl TenantRule {
         )
     }
 
+    /// Every rule that resolves a tenant refuses a suspended one: there is
+    /// no rule that serves it.
     pub fn blocks_suspended(self) -> bool {
-        matches!(
-            self,
-            Self::Resolve {
-                blocked_when_suspended: true,
-                ..
-            }
-        )
+        matches!(self, Self::Resolve { .. })
     }
 }
 
@@ -179,11 +180,19 @@ pub struct TenantPaths {
 
 /// The paths of the Community Edition.
 const COMMUNITY: &[(PathPattern, TenantRule)] = &[
-    // Infrastructure: health and version probes carry nothing.
+    // Infrastructure: the probes and the edition carry nothing and answer
+    // nothing of a tenant (the detail of `/health` answers the platform
+    // service key or a system administrator, which name no tenant).
     (PathPattern::Exact("/health"), TenantRule::Open),
     (PathPattern::Exact("/healthz"), TenantRule::Open),
-    (PathPattern::Exact("/v1/version"), TenantRule::Open),
+    (PathPattern::Exact("/ready"), TenantRule::Open),
     (PathPattern::Exact("/v1/auth/info"), TenantRule::Open),
+    // The version answers a valid credential: a tenant's is held to its
+    // tenant (resolved when it names one), the platform's names none.
+    (
+        PathPattern::Exact("/v1/version"),
+        TenantRule::TENANT_OPTIONAL,
+    ),
     // OAuth proxy: discovery and token exchange resolve their context from
     // path parameters, not from tenant headers or a token (RFC 8414).
     (PathPattern::Prefix("/v1/proxy/oauth/"), TenantRule::Open),
@@ -197,9 +206,35 @@ const COMMUNITY: &[(PathPattern, TenantRule)] = &[
         PathPattern::Prefix("/.well-known/a2a-jwks/"),
         TenantRule::Open,
     ),
+    // The tenants' token signing keys (public keys; the tenant is in the
+    // path; a relying party has no credential of the tenant's).
+    (
+        PathPattern::Prefix("/.well-known/brutor-token-keys/"),
+        TenantRule::Open,
+    ),
     // A2A v1.0 HTTP/REST: `/a2a/{tenant_id}/{card_name}/...`; the route
     // authenticates and checks the tenant's status itself.
     (PathPattern::Prefix("/a2a/"), TenantRule::Open),
+    // The governed MCP and vMCP routes, and the root-level form of their
+    // protected-resource metadata (`/.well-known/oauth-protected-resource/
+    // v1/proxy/{mcp,vmcp}/{id}`): a tenant is resolved when the request
+    // names one (a suspended tenant blocked); a standard MCP client names
+    // none before it has authorized. The route requires a tenant itself and
+    // takes it from the server id in the path for its two public answers
+    // only, its metadata and the 401 to a call with no credential
+    // (`services::public_route_tenant`).
+    (
+        PathPattern::Prefix("/.well-known/oauth-protected-resource/v1/proxy/"),
+        TenantRule::TENANT_OPTIONAL,
+    ),
+    (
+        PathPattern::Prefix("/v1/proxy/mcp/"),
+        TenantRule::TENANT_OPTIONAL,
+    ),
+    (
+        PathPattern::Prefix("/v1/proxy/vmcp/"),
+        TenantRule::TENANT_OPTIONAL,
+    ),
     // The proxy surfaces and the Anthropic-style messages API: a tenant is
     // required and a suspended tenant is blocked.
     (
@@ -212,25 +247,22 @@ const COMMUNITY: &[(PathPattern, TenantRule)] = &[
     ),
     // Google's native Gemini surface, merged at the root under its own
     // version prefix: billable runtime traffic like every provider call.
-    (PathPattern::Prefix("/v1beta/"), TenantRule::RUNTIME),
-    // Tool approvals: an agent polling its parked call, and a
-    // decision on it, are runtime traffic; a suspended tenant's agents must
-    // not learn a decision. The list route itself (`/v1/approvals`, no
-    // trailing segment) was never under the block.
-    (PathPattern::Prefix("/v1/approvals/"), TenantRule::RUNTIME),
+    (PathPattern::Prefix("/v1beta/"), TenantRule::TENANT_OPTIONAL),
+    // Tool approvals: an agent polling its parked call, a decision on it,
+    // and the list.
+    (
+        PathPattern::Prefix("/v1/approvals/"),
+        TenantRule::TENANT_OPTIONAL,
+    ),
     (
         PathPattern::Exact("/v1/approvals"),
         TenantRule::TENANT_OPTIONAL,
     ),
-    // Runs: closing and reading a run was never blocked for a suspended
-    // tenant; rating one is runtime traffic.
+    // Runs: opening a run, and closing, reading and rating one.
+    (PathPattern::Exact("/v1/runs"), TenantRule::TENANT_OPTIONAL),
     (
         PathPattern::Prefix("/v1/runs/"),
         TenantRule::TENANT_OPTIONAL,
-    ),
-    (
-        PathPattern::PrefixSuffix("/v1/runs/", "/feedback"),
-        TenantRule::RUNTIME,
     ),
     // Called by the control plane or a relying party with a credential of
     // their own; each route authenticates its caller.
@@ -242,9 +274,24 @@ const COMMUNITY: &[(PathPattern, TenantRule)] = &[
         PathPattern::Prefix("/v1/evidence/"),
         TenantRule::TENANT_OPTIONAL,
     ),
+    // The public evidence key set: every tenant's public keys, read by
+    // relying parties that hold no credential. Tenant-less.
     (
         PathPattern::Exact("/.well-known/brutor-evidence-keys.json"),
-        TenantRule::TENANT_OPTIONAL,
+        TenantRule::Open,
+    ),
+    // The session issuers' public keys: read by verifiers outside the
+    // gateway, which hold no credential. Tenant-less.
+    (
+        PathPattern::Exact("/.well-known/brutor-session-keys.json"),
+        TenantRule::Open,
+    ),
+    // The forwarded-certificate canary: the gateway's own self-test,
+    // through the proxy, with no credential and no tenant; it answers only
+    // what the hop forwarded.
+    (
+        PathPattern::Prefix("/.well-known/brutor-forwarded-certificate-canary/"),
+        TenantRule::Open,
     ),
     (
         PathPattern::Prefix("/v1/ingest/otel/"),
@@ -260,19 +307,44 @@ const COMMUNITY: &[(PathPattern, TenantRule)] = &[
         PathPattern::Prefix("/v1/internal/approvals/"),
         TenantRule::TENANT_OPTIONAL,
     ),
+    // The token exchange: the subject token is the credential; a tenant is
+    // required and a suspended tenant is refused.
     (
-        PathPattern::Prefix("/v1/assets/"),
-        TenantRule::TENANT_OPTIONAL,
+        PathPattern::Exact("/v1/auth/token"),
+        TenantRule::MOST_RESTRICTIVE,
     ),
+    // The control plane's token verification, for the tenant it names.
+    (
+        PathPattern::Prefix("/v1/internal/identity/"),
+        TenantRule::MOST_RESTRICTIVE,
+    ),
+    // The control plane's guardrail test, for the tenant it names
+    // (`X-Tenant-ID`, the platform service key).
+    (
+        PathPattern::Exact(crate::routes::guardrails_internal::TEST_PATH),
+        TenantRule::MOST_RESTRICTIVE,
+    ),
+    // A partner's finding on the mTLS listener: the route verifies the
+    // client certificate for the tenant X-Tenant-ID names and finds that
+    // tenant's credential for it; an unknown tenant answers as an unknown
+    // credential (one 401, no oracle), as on the Control Plane's route.
+    (
+        PathPattern::Exact("/v1/integrations/findings"),
+        TenantRule::Open,
+    ),
+    // Icons: public assets served without authentication, by id (an end
+    // user's photo by a capability token). Tenant-less.
+    (PathPattern::Prefix("/v1/assets/"), TenantRule::Open),
     // The filesystem media store's signed download links: the tenant is the
     // key's first segment and the signature covers it; the route checks it.
     (PathPattern::Prefix("/v1/media/"), TenantRule::Open),
-    // The API document and its viewer.
-    (PathPattern::Exact("/docs"), TenantRule::TENANT_OPTIONAL),
-    (PathPattern::Prefix("/docs/"), TenantRule::TENANT_OPTIONAL),
+    // The API document and its viewer: the same for everyone, no tenant
+    // data. Tenant-less.
+    (PathPattern::Exact("/docs"), TenantRule::Open),
+    (PathPattern::Prefix("/docs/"), TenantRule::Open),
     (
         PathPattern::Exact("/api-docs/openapi.json"),
-        TenantRule::TENANT_OPTIONAL,
+        TenantRule::Open,
     ),
 ];
 
@@ -374,11 +446,6 @@ mod tests {
         let every = [
             TenantRule::Open,
             TenantRule::TENANT_OPTIONAL,
-            TenantRule::RUNTIME,
-            TenantRule::Resolve {
-                tenant_required: true,
-                blocked_when_suspended: false,
-            },
             TenantRule::MOST_RESTRICTIVE,
         ];
         let strict = TenantRule::MOST_RESTRICTIVE;
@@ -396,10 +463,7 @@ mod tests {
         let entries = [
             (PathPattern::Prefix("/x/"), TenantRule::MOST_RESTRICTIVE),
             (PathPattern::Prefix("/x/open/"), TenantRule::Open),
-            (
-                PathPattern::PrefixSuffix("/x/", "/rate"),
-                TenantRule::RUNTIME,
-            ),
+            (PathPattern::PrefixSuffix("/x/", "/rate"), TenantRule::Open),
             (
                 PathPattern::Exact("/x/open/but-not-this"),
                 TenantRule::TENANT_OPTIONAL,
@@ -410,7 +474,7 @@ mod tests {
             ("/x/a", TenantRule::MOST_RESTRICTIVE),
             ("/x/open/a", TenantRule::Open),
             ("/x/open/but-not-this", TenantRule::TENANT_OPTIONAL),
-            ("/x/1/rate", TenantRule::RUNTIME),
+            ("/x/1/rate", TenantRule::Open),
             ("/xy", TenantRule::TENANT_OPTIONAL),
             ("/y", TenantRule::MOST_RESTRICTIVE),
         ];
@@ -467,12 +531,15 @@ mod tests {
         assert!(requires("/v1/proxy/llm/chat/completions"));
         // A new one is added, and is then taken.
         paths
-            .register(PathPattern::Prefix("/v1/ext/"), TenantRule::RUNTIME)
+            .register(PathPattern::Prefix("/v1/ext/"), TenantRule::TENANT_OPTIONAL)
             .expect("a new pattern");
-        assert_eq!(paths.rule_for("/v1/ext/reports"), TenantRule::RUNTIME);
+        assert_eq!(
+            paths.rule_for("/v1/ext/reports"),
+            TenantRule::TENANT_OPTIONAL
+        );
         assert!(
             paths
-                .register(PathPattern::Prefix("/v1/ext/"), TenantRule::RUNTIME)
+                .register(PathPattern::Prefix("/v1/ext/"), TenantRule::TENANT_OPTIONAL)
                 .is_err()
         );
     }
@@ -488,7 +555,115 @@ mod tests {
     }
 
     // -- blocked for a suspended tenant ---------------------------------------
-    // (were `middleware::tenant::tests::runtime_path_*`)
+    // Every path that resolves a tenant. Paths whose rule was "tenant
+    // optional" (assurance, ingest, evidence, runs, the approvals list)
+    // served a suspended tenant's administrator and keys.
+
+    #[test]
+    fn every_rule_that_resolves_a_tenant_blocks_a_suspended_one() {
+        for rule in [TenantRule::MOST_RESTRICTIVE, TenantRule::TENANT_OPTIONAL] {
+            assert!(rule.blocks_suspended(), "{rule:?}");
+        }
+        assert!(!TenantRule::Open.blocks_suspended());
+        for (pattern, rule) in COMMUNITY {
+            assert_eq!(
+                rule.blocks_suspended(),
+                !rule.skips_resolution(),
+                "{pattern}"
+            );
+        }
+        for path in [
+            "/v1/assurance/checks/compile",
+            "/v1/assurance/checks/backtest",
+            "/v1/ingest/otel/v1/traces",
+            "/v1/evidence/seal",
+            "/v1/audit/chains",
+            "/v1/runs",
+            "/v1/runs/root-1/end",
+            "/v1/runs/root-1",
+            "/v1/approvals",
+            "/v1/internal/approvals/decide",
+            "/v1/version",
+        ] {
+            assert!(runtime(path), "{path}");
+        }
+    }
+
+    /// The paths that resolve no tenant, each with its reason. A new one is
+    /// added here too, deliberately.
+    #[test]
+    fn the_open_paths_are_exactly_these() {
+        const OPEN: &[(&str, &str)] = &[
+            (
+                "/health",
+                "a probe: carries and answers nothing of a tenant",
+            ),
+            ("/healthz", "a probe"),
+            (
+                "/ready",
+                "a probe: whether this replica's Redis keeps the limits",
+            ),
+            (
+                "/v1/auth/info",
+                "the edition, before a credential: the same for everyone",
+            ),
+            (
+                "/v1/proxy/oauth/*",
+                "OAuth: the context is in the path; the route checks it",
+            ),
+            (
+                "/.well-known/agent-card/*",
+                "A2A discovery: the tenant is in the path",
+            ),
+            (
+                "/.well-known/a2a-jwks/*",
+                "A2A discovery: the tenant is in the path",
+            ),
+            (
+                "/.well-known/brutor-token-keys/*",
+                "public token signing keys: the tenant is in the path",
+            ),
+            (
+                "/a2a/*",
+                "A2A: the tenant is in the path; the route authenticates and checks it",
+            ),
+            (
+                "/.well-known/brutor-evidence-keys.json",
+                "public key set, read without a credential",
+            ),
+            (
+                "/.well-known/brutor-session-keys.json",
+                "public key set, read without a credential",
+            ),
+            (
+                "/.well-known/brutor-forwarded-certificate-canary/*",
+                "the gateway's own forwarded-certificate self-test: no credential, no tenant",
+            ),
+            (
+                "/v1/integrations/findings",
+                "a partner's finding on the mTLS listener: the route verifies the certificate \
+                 for the tenant it names, and answers an unknown tenant as an unknown credential",
+            ),
+            ("/v1/assets/*", "public icons"),
+            (
+                "/v1/media/*",
+                "a signed link: the signature covers the tenant",
+            ),
+            ("/docs", "the API document"),
+            ("/docs/*", "the API document"),
+            ("/api-docs/openapi.json", "the API document"),
+        ];
+        let open: Vec<String> = COMMUNITY
+            .iter()
+            .filter(|(_, rule)| rule.skips_resolution())
+            .map(|(pattern, _)| pattern.to_string())
+            .collect();
+        let mut listed: Vec<String> = OPEN.iter().map(|(p, _)| (*p).to_string()).collect();
+        let mut open_sorted = open.clone();
+        open_sorted.sort();
+        listed.sort();
+        assert_eq!(open_sorted, listed);
+    }
 
     #[test]
     fn runtime_path_proxy() {
@@ -514,17 +689,15 @@ mod tests {
             TenantPaths::community().registered("/v1/approvals-report"),
             None
         );
-        // the list route itself was never blocked
         assert_eq!(rule("/v1/approvals"), TenantRule::TENANT_OPTIONAL);
     }
 
     #[test]
-    fn runtime_path_run_feedback_but_not_run_end() {
-        // The rating route moved under /v1/runs and stays
-        // runtime traffic; the lifecycle routes there are unchanged.
+    fn runtime_path_runs() {
+        assert!(runtime("/v1/runs"));
         assert!(runtime("/v1/runs/root-1/feedback"));
-        assert!(!runtime("/v1/runs/root-1/end"));
-        assert!(!runtime("/v1/runs/root-1"));
+        assert!(runtime("/v1/runs/root-1/end"));
+        assert!(runtime("/v1/runs/root-1"));
     }
 
     #[test]
@@ -549,7 +722,7 @@ mod tests {
     fn skip_health_and_version_endpoints() {
         assert!(skips("/health"));
         assert!(skips("/healthz"));
-        assert!(skips("/v1/version"));
+        assert!(!skips("/v1/version"), "the version answers a credential");
         assert!(skips("/v1/auth/info"));
     }
 
@@ -574,6 +747,7 @@ mod tests {
     fn skip_a2a_discovery_paths() {
         // Public by definition: the tenant is in the path.
         assert!(skips("/.well-known/a2a-jwks/tenant-abc"));
+        assert!(skips("/.well-known/brutor-token-keys/tenant-abc"));
         assert!(skips("/.well-known/agent-card/tenant-abc/my-agent"));
     }
 
@@ -596,7 +770,55 @@ mod tests {
     #[test]
     fn requires_tenant_for_proxy_routes() {
         assert!(requires("/v1/proxy/llm/chat/completions"));
-        assert!(requires("/v1/proxy/mcp/server-123"));
+        assert!(requires("/v1/proxy/a2a/agent-1"));
+    }
+
+    /// The governed MCP and vMCP routes resolve a tenant when the request
+    /// names one (and block a suspended one) but leave the requirement to
+    /// the route, which takes the tenant from the server id for its public
+    /// answers only (`tests/integration/mcp_credential_wiring.rs`).
+    #[test]
+    fn the_governed_mcp_routes_require_their_tenant_themselves() {
+        let paths = TenantPaths::community();
+        for path in [
+            "/v1/proxy/mcp/server-123",
+            "/v1/proxy/mcp/server-123/.well-known/oauth-protected-resource",
+            "/v1/proxy/vmcp/vs-1",
+        ] {
+            let rule = paths.rule_for(path);
+            assert_eq!(rule, TenantRule::TENANT_OPTIONAL, "{path}");
+            assert!(rule.blocks_suspended(), "{path}");
+        }
+        assert!(requires("/v1/proxy/mcpx/server-123"));
+        assert!(requires("/v1/proxy/llm/chat/completions"));
+    }
+
+    /// The root-level form of a governed route's protected-resource
+    /// metadata is registered on its own (never left to the default), and
+    /// is treated exactly as the per-route form: a tenant is resolved when
+    /// one is named, and a suspended tenant is blocked.
+    #[test]
+    fn the_root_level_protected_resource_metadata_is_treated_as_its_route() {
+        let paths = TenantPaths::community();
+        for (root, per_route) in [
+            (
+                "/.well-known/oauth-protected-resource/v1/proxy/mcp/srv-1",
+                "/v1/proxy/mcp/srv-1/.well-known/oauth-protected-resource",
+            ),
+            (
+                "/.well-known/oauth-protected-resource/v1/proxy/vmcp/vs-1",
+                "/v1/proxy/vmcp/vs-1/.well-known/oauth-protected-resource",
+            ),
+        ] {
+            let (pattern, rule) = paths.registered(root).expect("registered");
+            assert_eq!(
+                pattern,
+                PathPattern::Prefix("/.well-known/oauth-protected-resource/v1/proxy/"),
+                "{root}"
+            );
+            assert_eq!(rule, paths.rule_for(per_route), "{root}");
+            assert_eq!(rule, TenantRule::TENANT_OPTIONAL, "{root}");
+        }
     }
 
     #[test]

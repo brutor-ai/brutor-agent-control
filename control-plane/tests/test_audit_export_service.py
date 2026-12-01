@@ -203,7 +203,10 @@ def _make_destination(
     return dest
 
 
-class _StubEncryptionService:
+from tests.encryption_stub import RowBoundSurface  # noqa: E402
+
+
+class _StubEncryptionService(RowBoundSurface):
     """Inverse of the API layer's `_encrypt_secrets_in_config` —
     accepts our test fixture's `ENCRYPTED:foo` markers and returns
     `foo`. Production code uses the real Fernet primitive; the unit

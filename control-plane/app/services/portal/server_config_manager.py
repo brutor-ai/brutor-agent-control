@@ -291,7 +291,7 @@ class ServerConfigManager:
             "oauth_client_id": oauth_client_id,
             "admin_id": admin_id,
             "group_count": len(group_ids) if group_ids else 0,
-            "is_global": not group_ids or len(group_ids) == 0
+            "unassigned": not group_ids,
         })
 
         return server_config.to_dict(include_relationships=True)
@@ -350,9 +350,10 @@ class ServerConfigManager:
             group_ids = update_dict.pop('group_ids')
 
             if group_ids is None or len(group_ids) == 0:
-                # Remove all group associations (make global)
+                # Remove all group associations: the config reaches no one
+                # (MCP servers are denied by default).
                 config.resource_groups = []
-                self.logger.debug("Removed all groups from server config (now global)", context={
+                self.logger.debug("Removed all groups from server config (now reaches no one)", context={
                     "config_id": config_id,
                     "tenant_id": config.tenant_id
                 })
@@ -712,14 +713,14 @@ class ServerConfigManager:
             ServerConfig.last_used.is_(None)
         ).count()
 
-        # Count configs with groups vs global configs
+        # Count configs bound to a group vs bound to none (those reach no one)
         configs_with_groups_query = base_query.join(
             resource_group_server_configs,
             ServerConfig.id == resource_group_server_configs.c.server_config_id
         ).distinct()
 
         configs_with_groups = configs_with_groups_query.count()
-        global_configs = total_configs - configs_with_groups
+        unassigned_configs = total_configs - configs_with_groups
 
         return {
             "total_configs": total_configs,
@@ -729,7 +730,7 @@ class ServerConfigManager:
             "active_last_30_days": active_configs,
             "never_used": never_used,
             "configs_with_groups": configs_with_groups,
-            "global_configs": global_configs,
+            "unassigned_configs": unassigned_configs,
             "tenant_id": tenant_id
         }
 

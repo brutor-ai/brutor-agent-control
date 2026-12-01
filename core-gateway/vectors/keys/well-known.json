@@ -22,6 +22,18 @@
       "status": "retired",
       "use": "sig",
       "x": "y5-Hk_6A6JTIMdGmeY_i7ySVj5kKn21avTSfDTNcSCs"
+    },
+    {
+      "alg": "ES256",
+      "crv": "P-256",
+      "issuer": "urn:brutor:deployment:vectors",
+      "kid": "3059301306072a8648ce3d020106082a8648ce3d030107034200046495477564c4543388c1933192808e33b6cc020f235e9e728f06c6dc4875a0f9feb2f87eed699a5c58a3fe88b5b26dd67e095c8221ec2a72e0b0bde9fe39ee9f",
+      "kty": "EC",
+      "scope": "deployment",
+      "status": "active",
+      "use": "sig",
+      "x": "ZJVHdWTEVDOIwZMxkoCOM7bMAg8jXp5yjwbG3Eh1oPk",
+      "y": "_rL4fu1pmlxYo_6ItbJt1n4JXIIh7Cpy4LC96f457p8"
     }
   ],
   "record_schema": "ai.brutor/action-record/v1",

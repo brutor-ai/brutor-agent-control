@@ -73,8 +73,8 @@ export class LlmProvidersApi extends GatewayApiBase {
         });
     }
 
-    async createProvider(
-        body: import('../llmProviderTypes').LlmProviderCreateRequest,
+    async createProvider<Sent>(
+        body: ApiBodyExactly<'/v1/admin/providers', 'post', Sent>,
     ): Promise<import('../llmProviderTypes').LlmProviderResponse> {
         return this.request<
             import('../llmProviderTypes').LlmProviderResponse

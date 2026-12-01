@@ -23,6 +23,7 @@ that doesn't set categories explicitly.
 from __future__ import annotations
 
 import pytest
+from tests.guardrail_payloads import toggles
 from pydantic import ValidationError
 
 from app.api.v1.endpoints.admin.guardrails import _config_to_response
@@ -62,7 +63,6 @@ def _bare_config(**overrides) -> GuardrailConfig:
         moderation_input_enabled=True,
         mcp_input_enabled=True,
         mcp_output_enabled=True,
-        mcp_registration_enabled=True,
         skill_input_enabled=True,
         skill_output_enabled=True,
         a2a_inbound_enabled=False,
@@ -223,6 +223,7 @@ class TestResponseExplicitValuesPreserved:
 class TestCreateRequestCarriesSecretsFields:
     def test_explicit_secrets_fields_round_trip(self):
         req = GuardrailConfigCreateRequest(
+            surfaces=toggles(),
             name="probe",
             builtin=GuardrailBuiltinConfig(
                 secrets_enabled=True,
@@ -242,6 +243,7 @@ class TestCreateRequestCarriesSecretsFields:
         # Untouched fields stay None so a PATCH-style replay
         # doesn't clobber operator edits.
         req = GuardrailConfigCreateRequest(
+            surfaces=toggles(),
             name="probe",
             builtin=GuardrailBuiltinConfig(),
         )

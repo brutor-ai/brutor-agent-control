@@ -17,14 +17,18 @@ import {
 } from 'lucide-react';
 import { ResourceGroup, AgentSkillInfo, EffectiveAgentSkillsResponse, formatGroupLabel } from '../../../lib/groupTypes';
 import { formatSkillName } from '../../../lib/agentSkillTypes';
+import { useAuth } from '../../../hooks/useAuth';
+import { SKILL_PUBLISH } from '../../../lib/skillAdmission';
+import { groupPin, lifecycleRefusalWords } from '../../../lib/skillLifecycle';
+import { serverRefusal } from '../../../lib/serverRefusal';
 import { useGateway } from '../../../hooks/useGateway';
 import { useToast } from '../../common/Toast';
 import GenericDeleteConfirmationModal from '../../common/GenericDeleteConfirmationModal';
 import GroupAgentSkillsTableView from './GroupAgentSkillsTableView';
 import SkillLimitsDialog from './SkillLimitsDialog';
 import SkillGovernanceDialog from './SkillGovernanceDialog';
-import { errorKind, errorMessage } from '../../../lib/narrow';
-import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
+import { errorKind, errorMessage, failureSentence } from '../../../lib/narrow';
+import { asyncHandler, runBackground, runUserAction } from '../../../lib/asyncSafe';
 
 interface Props {
     group: ResourceGroup;
@@ -34,7 +38,9 @@ interface Props {
 type ViewMode = 'all' | 'direct' | 'inherited';
 
 const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
-    const { fetchEffectiveAgentSkills, removeSkillFromGroup, getSkillGlobalGovernance, updateSkillGlobalGovernance } = useGateway();
+    const { fetchEffectiveAgentSkills, removeSkillFromGroup, getSkillGlobalGovernance, updateSkillGlobalGovernance, gatewayClient } = useGateway();
+    const { hasPermission } = useAuth();
+    const canPin = hasPermission(SKILL_PUBLISH);
     const toast = useToast();
 
     const [effectiveSkills, setEffectiveSkills] = useState<EffectiveAgentSkillsResponse | null>(null);
@@ -50,6 +56,12 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
 
     // Governance dialog state
     const [governanceSkill, setGovernanceSkill] = useState<AgentSkillInfo | null>(null);
+
+    // Version pins of this group, by skill id (the versions of each name the group assigns directly).
+    const [pins, setPins] = useState<Record<string, { servable: boolean }>>({});
+    const [pinsError, setPinsError] = useState('');
+    const [pinningId, setPinningId] = useState<string | null>(null);
+    const [pinReload, setPinReload] = useState(0);
 
     // Skill discovery toggle
     const [updatingDiscovery, setUpdatingDiscovery] = useState(false);
@@ -81,6 +93,51 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
     useEffect(() => {
         runBackground(loadSkills(), 'skills');
     }, [loadSkills]);
+
+    // A pin lives on the group's own assignment of a version: read the versions of each name it assigns directly.
+    const directNames = [...new Set((effectiveSkills?.direct_skills ?? []).map((s) => s.name))].sort().join('\n');
+    useEffect(() => {
+        if (!directNames) return undefined;
+        let cancelled = false;
+        const names = directNames.split('\n');
+        runBackground(Promise.allSettled(names.map((n) => gatewayClient.getSkillVersions(n))).then((results) => {
+            if (cancelled) return;
+            const next: Record<string, { servable: boolean }> = {};
+            let failure = '';
+            for (const r of results) {
+                if (r.status === 'rejected') {
+                    failure = failureSentence('The version pins of some skills could not be read', r.reason);
+                    continue;
+                }
+                const pin = groupPin(r.value, group.id);
+                if (pin) next[pin.skill_id] = { servable: pin.servable };
+            }
+            setPins(next);
+            setPinsError(failure);
+        }), 'pins');
+        return () => {
+            cancelled = true;
+        };
+    }, [gatewayClient, group.id, directNames, pinReload]);
+
+    const changePin = async (skill: AgentSkillInfo, done: string, run: () => Promise<unknown>) => {
+        setPinningId(skill.id);
+        try {
+            await run();
+            toast.success(done);
+            setPinReload((n) => n + 1);
+        } catch (err) {
+            const refusal = serverRefusal(err);
+            toast.error(lifecycleRefusalWords(refusal?.code, refusal?.message, errorMessage(err, 'The pin change failed')));
+        } finally {
+            setPinningId(null);
+        }
+    };
+
+    const handlePin = (skill: AgentSkillInfo) =>
+        changePin(skill, `${formatGroupLabel(group)} now pins ${formatSkillName(skill.name)} v${skill.version}`, () => gatewayClient.pinSkillVersion(skill.name, group.id, skill.id));
+    const handleUnpin = (skill: AgentSkillInfo) =>
+        changePin(skill, `${formatGroupLabel(group)} no longer pins ${formatSkillName(skill.name)}`, () => gatewayClient.unpinSkillVersion(skill.name, group.id));
 
     const handleRemoveSkill = (skillId: string, skillName: string) => {
         setDeleteError(null);
@@ -195,6 +252,12 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
                     </div>
                 </div>
             )}
+
+            {pinsError && <p className="text-xs text-amber-800" data-testid="skill-pins-error">{pinsError}</p>}
+            <p className="text-xs text-muted" data-testid="skill-pins-help">
+                A pin makes callers in this group (and the groups that inherit from it) reach a skill&apos;s name as exactly the pinned version, before the tenant&apos;s
+                active version. Pinning needs the permission {SKILL_PUBLISH}. A pinned version cannot be deprecated or archived until the pin is moved.
+            </p>
 
             {/* Programmatic Skill Discovery Toggle */}
             <div className="flex items-center justify-between p-4 bg-surface-alt border border-default rounded-lg">
@@ -340,6 +403,11 @@ const GroupAgentSkillsTab: React.FC<Props> = ({ group, onUpdate }) => {
                     onConfigureGovernance={setGovernanceSkill}
                     onConfigureLimits={setLimitsSkill}
                     removingId={removingId}
+                    pins={pins}
+                    canPin={canPin}
+                    onPin={(skill) => runUserAction(handlePin(skill), 'pin')}
+                    onUnpin={(skill) => runUserAction(handleUnpin(skill), 'unpin')}
+                    pinningId={pinningId}
                 />
             )}
 

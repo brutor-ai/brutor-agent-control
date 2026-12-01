@@ -19,7 +19,7 @@
 //!   * `CallChain` — the cross-surface alias every new caller
 //!     should use; `pub type CallChain = DelegationChain` so the
 //!     two are the same data shape at the type level.
-//!   * `parse_or_mint`, `derive_tenant_key`, the four `HEADER_*`
+//!   * `ChainKeys` (the keys a chain verifies under), the four `HEADER_*`
 //!     constants, `ABSOLUTE_MAX_DEPTH`, `TraceContinuity`,
 //!     `DelegationError` — everything else the route handlers and
 //!     the proxy logger need.
@@ -35,9 +35,9 @@
 //! valid as an alias.
 
 pub use crate::services::a2a_delegation::{
-    ABSOLUTE_MAX_DEPTH, CallChain, DelegationChain, DelegationError, HEADER_DEPTH, HEADER_PARENT,
-    HEADER_ROOT, HEADER_RUN_ID, HEADER_SIG, MAX_RUN_ID_LEN, TraceContinuity, asserted_root,
-    derive_asserted_root, derive_tenant_key, parse_or_mint,
+    ABSOLUTE_MAX_DEPTH, CHAIN_FORMAT, CallChain, ChainKeys, DelegationChain, DelegationError,
+    HEADER_DEPTH, HEADER_PARENT, HEADER_ROOT, HEADER_RUN_ID, HEADER_SIG, Issue, MAX_RUN_ID_LEN,
+    TraceContinuity, chain_ttl_secs,
 };
 
 // ---------------------------------------------------------------------------

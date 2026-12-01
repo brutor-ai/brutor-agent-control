@@ -328,8 +328,15 @@ export interface PrincipalSlotItem {
     TenantChoice?: React.ComponentType<{ value: string; onChange: (tenantId: string) => void }>;
     /** Sign in with a password. Answers as the tenant administrator's sign-in does. */
     signIn: (client: GatewayApiClient, credentials: { username: string; password: string }) => Promise<PasswordSignIn>;
-    /** The sign-in form while its option is picked. */
+    /** The sign-in form of this principal. */
     signInForm: {
+        /**
+         * The console's address that signs this principal in (`system`: the
+         * path `/system`). The form there is this principal's, and no other
+         * address offers it: the console's form everywhere else is the
+         * tenant administrator's.
+         */
+        address: string;
         icon: SlotIcon;
         /** Under the options. */
         hint: string;
@@ -410,6 +417,12 @@ export interface SignInSlotItem {
     footer: string;
 }
 
+/** The end user a section of the End Users page is about. */
+export interface EndUserRef {
+    id: number;
+    username: string;
+}
+
 export interface SlotItems {
     /** Full-page views opened from the header of the Asset Register. */
     'asset-register.views': PageViewSlotItem;
@@ -433,6 +446,17 @@ export interface SlotItems {
     'feature-disabled.reason': SlotItem<{ flag: string; featureName: string; fallback: React.ReactNode }>;
     /** Actions of the End Users list, between Create User and Export. */
     'end-users.actions': ActionSlotItem<unknown, unknown>;
+    /**
+     * Notices above the End Users list (requests waiting for the viewer's
+     * approval, for instance). A notice reads and refreshes what it shows
+     * itself: nothing it changes is in the list.
+     */
+    'end-users.notices': SlotItem<void>;
+    /**
+     * Sections of an end user's details dialog, below the user's
+     * information. A section reads and refreshes what it shows itself.
+     */
+    'end-users.user-sections': SlotItem<{ user: EndUserRef }>;
     /** Tabs of the Routing Groups page. */
     'llm-routing.tabs': TabSlotItem<void>;
     /** Import sources of the LLM Models page. */
@@ -465,6 +489,12 @@ export interface SlotItems {
     'resource-group.tabs': TabSlotItem<{ group: ResourceGroup; onUpdate: () => void }>;
     /** Sub-tabs under the Resources tab of the Resource Group detail panel. */
     'resource-group.resource-tabs': TabSlotItem<{ group: ResourceGroup }>;
+    /**
+     * Sub-tabs of an AI System's governance (its contract sub-tabs), after
+     * the console's own. A tab is given the AI System's id and, where the host
+     * has one, the console's navigation (`setActiveTab`).
+     */
+    'ai-system.governance-tabs': TabSlotItem<{ aiSystemId: string; setActiveTab?: (tab: string) => void }>;
     /** Tabs of the Settings page. */
     'settings.tabs': TabSlotItem<void>;
     /** Sub-tabs of the tenant settings page (Settings → Tenant): read-only, or saving themselves. */

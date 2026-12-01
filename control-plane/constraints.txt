@@ -7,7 +7,7 @@
 # holds the two equal). The ranges in `pyproject.toml` stay the contract; this
 # file is the resolution of them the image ships.
 #
-# The images are Linux (python:3.13-slim) on amd64 and arm64, and this is
+# The images are Linux (python:3.14-slim-trixie) on amd64 and arm64, and this is
 # what their install resolves to there. It is not what a Mac resolves to:
 # SQLAlchemy needs greenlet on x86_64 and aarch64 only, so greenlet is
 # pinned here although a macOS arm64 install does not have it. (A constraint
@@ -17,17 +17,20 @@
 #
 # Refresh deliberately, then record the Linux resolutions and regenerate the
 # licences:
-#   python3.13 -m venv /tmp/lock && /tmp/lock/bin/pip install --upgrade pip setuptools wheel \
+#   python3.14 -m venv /tmp/lock && /tmp/lock/bin/pip install --upgrade pip setuptools wheel \
 #     && /tmp/lock/bin/pip install . && /tmp/lock/bin/pip freeze --all --exclude brutor-agent-control-plane
 #   (add what only Linux installs, from the recording below)
 #   scripts/record_linux_resolution.sh          (Docker: linux/amd64 and linux/arm64)
 #   python scripts/third_party_licenses.py regenerate community
+#   python3 scripts/hash_pins.py write control-plane/constraints.txt   (from the repository root:
+#   the hashed lock the image installs, constraints.hashes.txt beside this file)
 # `tests/test_third_party_licenses.py` holds this file equal to both
 # recordings (`tests/fixtures/linux_resolution/`).
 alembic==1.20.1
 annotated-doc==0.0.6
 annotated-types==0.8.0
 anyio==4.16.0
+asn1crypto==1.5.1
 attrs==26.1.0
 bcrypt==4.3.0
 boto3==1.44.3
@@ -68,6 +71,7 @@ PyOTP==2.12.0
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
 python-multipart==0.0.34
+python-pkcs11==0.10.1
 python-ulid==2.7.0
 PyYAML==6.0.3
 qrcode==8.2

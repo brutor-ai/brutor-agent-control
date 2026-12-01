@@ -169,7 +169,7 @@ def unphased_run(db):
 
 
 def test_turns_group_by_asserted_id(db, phased_run):
-    turns = trajectory_search.turns_in_run(
+    turns, _total = trajectory_search.turns_in_run(
         db, tenant_id=TENANT, root_task_id=phased_run
     )
     assert [t.turn_id for t in turns] == ["t1", "t2", "t3"]
@@ -179,7 +179,7 @@ def test_turns_group_by_asserted_id(db, phased_run):
 
 
 def test_step_filter_narrows_to_one_phase(db, phased_run):
-    turns = trajectory_search.turns_in_run(
+    turns, _total = trajectory_search.turns_in_run(
         db, tenant_id=TENANT, root_task_id=phased_run, step_id="s2"
     )
     assert [t.turn_id for t in turns] == ["t3"]
@@ -193,7 +193,7 @@ def test_unasserted_turns_are_inferred_like_the_rollup(db, unphased_run):
     grouping instead lumped everything into one NULL turn, the drill-down
     would contradict `turn_count` on the very same row.
     """
-    turns = trajectory_search.turns_in_run(
+    turns, _total = trajectory_search.turns_in_run(
         db, tenant_id=TENANT, root_task_id=unphased_run
     )
     # Two model calls -> two turns; the embedding joins the second, not a third.
@@ -238,7 +238,7 @@ def test_consequences_are_bounded_and_ordered(db):
     )
     db.commit()
 
-    pairs = trajectory_search.consequences_of_trips(
+    pairs, _total = trajectory_search.consequences_of_trips(
         db, tenant_id=TENANT, root_task_id=run, within=10
     )
     caps = [p["after_capability"] for p in pairs]
@@ -256,7 +256,7 @@ def test_within_bounds_the_lookahead(db):
     db.add_all(rows)
     db.commit()
 
-    near = trajectory_search.consequences_of_trips(
+    near, _total = trajectory_search.consequences_of_trips(
         db, tenant_id=TENANT, root_task_id=run, within=2
     )
     assert [p["actions_apart"] for p in near] == [1, 2]
@@ -276,7 +276,7 @@ def test_a_trip_on_the_last_action_has_no_consequences(db):
         trajectory_search.consequences_of_trips(
             db, tenant_id=TENANT, root_task_id=run, within=10
         )
-        == []
+        == ([], 0)
     )
 
 
@@ -284,10 +284,10 @@ def test_a_trip_on_the_last_action_has_no_consequences(db):
 
 
 def test_find_actions_filters_by_capability_and_phase(db, phased_run):
-    hits = trajectory_search.find_actions(
+    hits, total = trajectory_search.find_actions(
         db, tenant_id=TENANT, capability="issue_payment", since_hours=8760
     )
-    assert len(hits) == 1
+    assert len(hits) == 1 and total == 1
     assert hits[0]["step_name"] == "settle"
     assert hits[0]["root_task_id"] == phased_run
 
@@ -301,10 +301,37 @@ def test_find_actions_only_blocked(db):
         ]
     )
     db.commit()
-    hits = trajectory_search.find_actions(
+    hits, total = trajectory_search.find_actions(
         db, tenant_id=TENANT, only_blocked=True, since_hours=8760
     )
     assert {h["mcp_capability_name"] for h in hits} == {"bad_tool"}
+    assert total == len(hits)
+
+
+def test_find_actions_pages_with_the_total_of_every_match(db):
+    # Seven actions of one capability, two of them in one instant: the
+    # proxy-log id ends the order, so no page repeats or skips one.
+    run = f"run-{uuid.uuid4().hex[:8]}"
+    cap = f"paged_{uuid.uuid4().hex[:6]}"
+    rows = [_action(run=run, seq=i, proxy_type="mcp", capability=cap) for i in range(6)]
+    rows.append(_action(run=run, seq=5, proxy_type="mcp", capability=cap))
+    db.add_all(rows)
+    db.commit()
+    seen, offset = [], 0
+    while True:
+        hits, total = trajectory_search.find_actions(
+            db, tenant_id=TENANT, capability=cap, since_hours=8760, limit=3, offset=offset
+        )
+        assert total == 7, "the total counts every match, not the page"
+        seen.extend(h["proxy_log_id"] for h in hits)
+        offset += 3
+        if offset >= total:
+            break
+    assert len(seen) == len(set(seen)) == 7
+    past, total = trajectory_search.find_actions(
+        db, tenant_id=TENANT, capability=cap, since_hours=8760, limit=3, offset=30
+    )
+    assert past == [] and total == 7
 
 
 def test_tenant_isolation(db, phased_run):
@@ -312,5 +339,49 @@ def test_tenant_isolation(db, phased_run):
         trajectory_search.turns_in_run(
             db, tenant_id="someone-else", root_task_id=phased_run
         )
-        == []
+        == ([], 0)
     )
+
+
+# ── paging: nothing cut where a ceiling falls ───────────────────────────
+
+
+def test_every_turn_is_reachable_page_by_page(db):
+    """The rollup used to stop at 2000 turns and say nothing; now it pages,
+    with the count of every turn (the step filter applied)."""
+    run = f"run-{uuid.uuid4().hex[:8]}"
+    db.add_all([_action(run=run, seq=i, model="gpt-5.2", step_id="s1" if i < 5 else "s2", turn_id=f"t{i:02d}")
+                for i in range(7)])
+    db.commit()
+    seen, offset = [], 0
+    while True:
+        turns, total = trajectory_search.turns_in_run(db, tenant_id=TENANT, root_task_id=run, limit=3, offset=offset)
+        assert total == 7, "the total counts every turn, not the page"
+        seen.extend(t.turn_id for t in turns)
+        offset += 3
+        if offset >= total:
+            break
+    assert seen == [f"t{i:02d}" for i in range(7)], "run order, no turn repeated or skipped"
+    past, total = trajectory_search.turns_in_run(db, tenant_id=TENANT, root_task_id=run, limit=3, offset=30)
+    assert past == [] and total == 7
+    _, s2 = trajectory_search.turns_in_run(db, tenant_id=TENANT, root_task_id=run, step_id="s2", limit=1)
+    assert s2 == 2
+
+
+def test_every_consequence_is_reachable_page_by_page(db):
+    run = f"run-{uuid.uuid4().hex[:8]}"
+    rows = [_action(run=run, seq=0, proxy_type="mcp", capability="lookup", blocked=True)]
+    rows += [_action(run=run, seq=i, proxy_type="mcp", capability=f"tool_{i}") for i in range(1, 6)]
+    db.add_all(rows)
+    db.commit()
+    seen, offset = [], 0
+    while True:
+        pairs, total = trajectory_search.consequences_of_trips(
+            db, tenant_id=TENANT, root_task_id=run, within=10, limit=2, offset=offset
+        )
+        assert total == 5
+        seen.extend(p["after_capability"] for p in pairs)
+        offset += 2
+        if offset >= total:
+            break
+    assert seen == [f"tool_{i}" for i in range(1, 6)]

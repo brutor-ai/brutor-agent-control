@@ -7,7 +7,9 @@ Handles business logic for LLM operations with group-based access control
 """
 
 import asyncio
+import json
 import httpx
+from app.services.first_party_http import first_party_async_client
 import re
 from typing import Optional, Dict, Any
 from datetime import datetime, timezone
@@ -141,7 +143,7 @@ async def _attempt_catalog_probe(
     probe actually ran.
     """
     try:
-        async with httpx.AsyncClient(timeout=timeout + 5) as client:
+        async with first_party_async_client("core-gateway", timeout=timeout + 5) as client:
             resp = await client.post(
                 f"{proxy_url}/v1/proxy/llm/admin/{model_id}/probe-catalog",
                 headers=headers,
@@ -470,7 +472,8 @@ class LLModelsManager:
         if self._proxy_internal_client is None:
             async with self._proxy_internal_client_lock:
                 if self._proxy_internal_client is None:
-                    self._proxy_internal_client = httpx.AsyncClient(
+                    self._proxy_internal_client = first_party_async_client(
+                        "core-gateway",
                         timeout=httpx.Timeout(connect=10.0, read=8.0, write=5.0, pool=5.0),
                         limits=httpx.Limits(
                             max_keepalive_connections=20,
@@ -707,7 +710,7 @@ class LLModelsManager:
                 # embedding. Tag accordingly so the badge reads
                 # "Endpoint Probe" not the default synthetic.
                 result["probe_type"] = "endpoint"
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/embeddings",
                         json={"model": model.model_name, "input": ["health check"]},
@@ -747,7 +750,7 @@ class LLModelsManager:
                 #   401  → real auth failure. Unhealthy.
                 #   404  → bad model id. Unhealthy.
                 #   other → unhealthy.
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/images/generations",
                         json={
@@ -800,7 +803,7 @@ class LLModelsManager:
                 voice = (
                     getattr(model, "default_voice", None) or "alloy"
                 )
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/audio/speech",
                         json={
@@ -837,7 +840,7 @@ class LLModelsManager:
                 # successful round-trip even if the underlying model
                 # returns an empty transcription.
                 result["probe_type"] = "endpoint"
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/audio/transcriptions",
                         data={"model": model.model_name},
@@ -885,7 +888,7 @@ class LLModelsManager:
                 # before forwarding to the upstream. A 400 means the
                 # proxy was reachable + auth was accepted; that's
                 # enough to declare the model healthy.
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/video/generations",
                         json={
@@ -943,7 +946,7 @@ class LLModelsManager:
                 # as "Proxy returned 404:" with no body. Same prefix the
                 # embedding probe above already uses correctly.
                 result["probe_type"] = "endpoint"
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/completions",
                         json={"model": model.model_name, "prompt": "Say hello", "max_tokens": 5},
@@ -987,7 +990,7 @@ class LLModelsManager:
                     "max_output_tokens": 64,
                     "reasoning": {"effort": "low"},
                 }
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/responses",
                         json=probe_body,
@@ -1057,7 +1060,7 @@ class LLModelsManager:
                 # fallback reports healthy and annotates the response
                 # text so the operator knows to flip the mode.
                 result["probe_type"] = "endpoint"
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with first_party_async_client("core-gateway", timeout=timeout) as client:
                     resp = await client.post(
                         f"{proxy_url}/v1/proxy/llm/chat/completions",
                         json={"model": model.model_name, "messages": [{"role": "user", "content": "test"}], "max_tokens": 5},
@@ -1547,6 +1550,24 @@ class LLModelsManager:
         if model.total_requests and model.total_requests > 0:
             success_rate = ((model.total_requests - model.failed_requests) / model.total_requests) * 100
 
+        # The stored credentials, opened as the gateway opens them
+        # (`llm_router::open_model_credentials`): what the response says of
+        # them, never their values.
+        encryption = getattr(self, "encryption_service", None)
+        api_key, key_unreadable = provider_config_rules.opened(
+            model.api_key, encryption, provider_config_rules.api_key_row(model.id, model.tenant_id)
+        )
+        sealed_config, config_unreadable = provider_config_rules.opened(
+            model.provider_config, encryption,
+            provider_config_rules.model_row(model.id, model.tenant_id),
+        )
+        try:
+            config = json.loads(sealed_config) if sealed_config else None
+        except ValueError:
+            config, config_unreadable = None, True
+        if config is not None and not isinstance(config, dict):
+            config, config_unreadable = None, True
+
         # Build response matching LLModelResponse Pydantic model
         response = {
             # Basic Information
@@ -1585,8 +1606,14 @@ class LLModelsManager:
             # The cloud credential: that one is stored, the region, and
             # which secret keys are stored. Never a secret.
             "has_provider_config": bool(model.provider_config),
-            **provider_config_rules.public_view(
-                provider_config_rules.read(model.provider_config, getattr(self, "encryption_service", None))
+            **provider_config_rules.public_view(config),
+            "credential_configured": provider_config_rules.credential_configured(
+                provider=model.provider.key if model.provider else None,
+                auth_type=model.auth_type,
+                mode=model.mode,
+                api_key=api_key,
+                config=config,
+                unreadable=key_unreadable or config_unreadable,
             ),
 
             # Model Configuration
@@ -1643,6 +1670,8 @@ class LLModelsManager:
             # Cost Management
             "cost_per_input_token": model.cost_per_input_token,
             "cost_per_output_token": model.cost_per_output_token,
+            "batch_cost_per_input_token": model.batch_cost_per_input_token,
+            "batch_cost_per_output_token": model.batch_cost_per_output_token,
 
             # Multimodal: image generation
             "cost_per_image": model.cost_per_image,

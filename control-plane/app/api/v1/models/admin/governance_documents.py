@@ -19,7 +19,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import ConfigDict, Field, TypeAdapter
+from app.core.model_base import BrutorModel
 
 from app.database.models.resource_group import MAX_APPROVAL_TIMEOUT_SECONDS
 
@@ -29,7 +30,7 @@ _APPROVAL_WINDOW = (
 )
 
 
-class LlmTemperatureGovernance(BaseModel):
+class LlmTemperatureGovernance(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     max: Optional[float] = Field(None, ge=0.0, le=2.0, description="The highest temperature a request may ask for.")
@@ -38,7 +39,7 @@ class LlmTemperatureGovernance(BaseModel):
     )
 
 
-class LlmContextWindowGovernance(BaseModel):
+class LlmContextWindowGovernance(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     max_input_tokens: Optional[int] = Field(
@@ -59,7 +60,7 @@ class LlmContextWindowGovernance(BaseModel):
     )
 
 
-class LlmToolUseGovernance(BaseModel):
+class LlmToolUseGovernance(BrutorModel):
     """What a model may do with tools. Nothing is held for a person here:
     there is no `approval_required` access and no approval window."""
 
@@ -86,14 +87,14 @@ class LlmToolUseGovernance(BaseModel):
     max_tool_calls_per_day: Optional[int] = Field(None, ge=1, description="Tool calls allowed in a day.")
 
 
-class LlmMandatoryFragment(BaseModel):
+class LlmMandatoryFragment(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     position: Literal["prepend", "append"] = Field(..., description="Where the text goes in the system prompt.")
     text: str = Field(..., description="The text put into the system prompt of every request.")
 
 
-class LlmSystemPromptGovernance(BaseModel):
+class LlmSystemPromptGovernance(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     mandatory_fragments: Optional[List[LlmMandatoryFragment]] = Field(
@@ -104,7 +105,7 @@ class LlmSystemPromptGovernance(BaseModel):
     )
 
 
-class LlmGovernanceDocument(BaseModel):
+class LlmGovernanceDocument(BrutorModel):
     """LLM governance: of a resource group for every model, or for one model
     of the group. Any other section is refused."""
 
@@ -123,7 +124,7 @@ _ACCESS_NOTE = (
 )
 
 
-class McpGovernanceDocument(BaseModel):
+class McpGovernanceDocument(BrutorModel):
     """MCP governance of a resource group: the access a capability has
     unless it is given one of its own. Any other key is refused."""
 
@@ -140,7 +141,7 @@ class McpGovernanceDocument(BaseModel):
     )
 
 
-class SkillGovernanceDocument(BaseModel):
+class SkillGovernanceDocument(BrutorModel):
     """Skill governance: of a resource group for every skill, or for one
     skill of the group. Any other key is refused."""
 
@@ -163,7 +164,7 @@ class SkillGovernanceDocument(BaseModel):
     max_tool_calls_per_execution: Optional[int] = Field(None, ge=1, description="Advisory: the gateway hands this number to the agent with the skill, and the agent is expected to stop after it; the gateway does not count the tool calls of an execution.")
 
 
-class A2ACapabilityGovernance(BaseModel):
+class A2ACapabilityGovernance(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     default_access: Optional[_ACCESS] = Field(None, description=_ACCESS_NOTE)
@@ -172,13 +173,13 @@ class A2ACapabilityGovernance(BaseModel):
     )
 
 
-class A2ADataGovernance(BaseModel):
+class A2ADataGovernance(BrutorModel):
     deny_classifications: Optional[List[str]] = Field(
         None, description="Data classifications a call must not carry. Every level's are added up."
     )
 
 
-class A2ARemoteGovernance(BaseModel):
+class A2ARemoteGovernance(BrutorModel):
     allowed_globs: Optional[List[str]] = Field(
         None,
         description=(
@@ -188,7 +189,7 @@ class A2ARemoteGovernance(BaseModel):
     )
 
 
-class A2AGovernanceDocument(BaseModel):
+class A2AGovernanceDocument(BrutorModel):
     """An A2A policy: a resource group's A2A governance or an agent card's
     tenant governance. Any other section is refused."""
 

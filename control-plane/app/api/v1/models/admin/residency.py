@@ -26,7 +26,8 @@ from __future__ import annotations
 import re
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
+from app.core.model_base import BrutorModel
 
 
 # Region tokens are lowercase ASCII per cloud convention
@@ -53,7 +54,7 @@ def _validate_region_token(v: Optional[str]) -> Optional[str]:
     return v
 
 
-class DataResidencyProfile(BaseModel):
+class DataResidencyProfile(BrutorModel):
     """Per-tenant residency profile shape stored at
     `tenants.data_residency`. Read by the Rust runtime to gate
     request routing."""

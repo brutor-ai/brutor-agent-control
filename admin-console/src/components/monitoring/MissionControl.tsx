@@ -32,6 +32,7 @@ import {
     Image as ImageIcon,
     MessageSquare,
     Mic,
+    Radio,
     Speaker,
     Video,
     RefreshCw,
@@ -74,14 +75,21 @@ import {
     MonthlyUnitCostChart,
     MonthlyRequestsChart,
     CostCompositionChart,
-    MonthlyCostPoint
+    CostDeltaChip,
+    CostResourceTypeTiles,
+    MonthlyCostPoint,
+    type CostSeriesResponse,
 } from './MissionControlCharts';
+import { costSeriesKeyLabel, type CostBreakdown, type CostRow, type CostSeriesDimension } from '../../lib/costBreakdown';
 import { runBackground } from '../../lib/asyncSafe';
-import { errorKind, failureSentence } from '../../lib/narrow';
+import { errorKind, failureSentence, getNumber } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
 import McpServerHealthRow from './McpServerHealthRow';
+import LiveRunsPanel from '../ai-systems/LiveRunsPanel';
 import { serverHealthReading, type ServerHealthStatus } from '../../lib/serverHealth';
+import { fetchEveryAISystem } from '../../lib/aiSystemList';
+import { TopEightNote } from '../common/TopEightNote';
 
 
 // ============================================================================
@@ -161,7 +169,6 @@ interface DashboardKPIs {
     activeConnections: number;
     errorRate: number;
     avgResponseTime: number;
-    uptime: number;
     cpuUsage?: number;
     memoryUsage?: number;
 }
@@ -216,12 +223,17 @@ interface MissionControlState {
     mcpToolCalls: Record<string, { count: number; avg_duration: number; success_rate: number; server_name?: string }> | null;
     topMcpServers: Array<{ server_id: string; server_name?: string; request_count: number }>;
     topLlmModels: Array<{ model_id: string; model_name: string; name: string; request_count: number }>;
+    // Each ranking holds the server's top 8 rows; `*Total` is how many rows
+    // the server ranked (`top_*_total`), which the "Top 8 of N" caption says.
+    topMcpServersTotal: number;
+    topLlmModelsTotal: number;
     // A2A — Agent-to-Agent traffic. Sourced from proxy_logs (not
     // proxy_metrics) so the keys here are independent of the MCP
     // mcp_data shape but follow the same count/avg_duration/success_rate
     // contract for UI reuse.
     a2aCapabilities: Record<string, { count: number; avg_duration: number; success_rate: number; card_name?: string }> | null;
     topA2aAgents: Array<{ card_id: string; card_name: string; request_count: number }>;
+    topA2aAgentsTotal: number;
     a2aOverview: {
         total_requests: number;
         successful_requests: number;
@@ -253,7 +265,7 @@ interface MissionControlProps {
     initialGroupId?: string;
 }
 
-type TabId = 'cost' | 'economics' | 'governance' | 'agents' | 'usage' | 'reliability';
+type TabId = 'cost' | 'economics' | 'governance' | 'agents' | 'live' | 'usage' | 'reliability';
 
 /** A tab of the strip: one of this page's own or one contributed to its slot. */
 interface TabDef {
@@ -591,6 +603,8 @@ const TABS: (TabDef & { id: TabId })[] = [
     { id: 'economics',    label: 'LLM Economics', icon: <TrendingUp className="w-4 h-4" /> },
     { id: 'governance',   label: 'Governance',  icon: <Shield className="w-4 h-4" /> },
     { id: 'agents',       label: 'Agents',      icon: <Bot className="w-4 h-4" /> },
+    // The runs in flight, every AI System's: where an operator stops one.
+    { id: 'live',         label: 'Live runs',   icon: <Radio className="w-4 h-4" /> },
     { id: 'reliability',  label: 'Reliability', icon: <Zap className="w-4 h-4" /> },
 ];
 
@@ -642,6 +656,8 @@ const ANALYTICS_TAB_PARTS: Record<string, AnalyticsPart[]> = {
     economics: ['performance', 'costMonthly', 'costSavings'],
     governance: ['posture', 'compliance', 'usageAlerts'],
     agents: ['agents'],
+    // The Live runs panel reads and reports its own list.
+    live: [],
 };
 
 const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActiveTab: setAppTab, initialGroupId }) => {
@@ -723,10 +739,12 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
     // Cost (FinOps) + Governance tab data — loaded lazily when their tab is
     // active (and on period/plane change). Separate from the proxy_metrics
     // state because they read usage_logs / proxy_logs aggregations.
-    const [costData, setCostData] = useState<any>(null);
+    const [costData, setCostData] = useState<CostBreakdown | null>(null);
+    // What the composition-over-time chart is split by.
+    const [costDimension, setCostDimension] = useState<CostSeriesDimension>('provider');
     // Cost composition over time (daily; rolled up client-side) + the
     // Economics tab's "cost avoided" panel.
-    const [costSeries, setCostSeries] = useState<any>(null);
+    const [costSeries, setCostSeries] = useState<CostSeriesResponse | null>(null);
     const [costSavings, setCostSavings] = useState<any>(null);
     const [costBudgets, setCostBudgets] = useState<any>(null);
     const [costMonthly, setCostMonthly] = useState<{ data: MonthlyCostPoint[] } | null>(null);
@@ -757,14 +775,17 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
         mcpMethods: null,
         mcpToolCalls: null,
         topMcpServers: [],
+        topMcpServersTotal: 0,
         topLlmModels: [],
+        topLlmModelsTotal: 0,
         a2aCapabilities: null,
         topA2aAgents: [],
+        topA2aAgentsTotal: 0,
         a2aOverview: null,
         usagePatterns: null,
         kpis: {
             requestsLastHour: 0, requestsLastDay: 0, activeConnections: 0,
-            errorRate: 0, avgResponseTime: 0, uptime: 0,
+            errorRate: 0, avgResponseTime: 0,
         },
         serverHealth: [],
         aiModelHealth: [],
@@ -920,9 +941,12 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                 update.mcpMethods = pm?.mcp_methods || null;
                 update.mcpToolCalls = pm?.mcp_tool_calls || null;
                 update.topMcpServers = pm?.top_mcp_servers || [];
+                update.topMcpServersTotal = getNumber(pm, 'top_mcp_servers_total') ?? 0;
                 update.topLlmModels = pm?.top_llm_models || [];
+                update.topLlmModelsTotal = getNumber(pm, 'top_llm_models_total') ?? 0;
                 update.a2aCapabilities = pm?.a2a_capabilities || null;
                 update.topA2aAgents = pm?.top_a2a_agents || [];
+                update.topA2aAgentsTotal = getNumber(pm, 'top_a2a_agents_total') ?? 0;
                 update.a2aOverview = pm?.a2a_overview || null;
                 update.usagePatterns = pm?.usage_patterns || null;
                 update.llmEconomics = pm?.llm_economics || null;
@@ -932,7 +956,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
             // Dashboard KPIs
             const kpis: DashboardKPIs = {
                 requestsLastHour: 0, requestsLastDay: 0, activeConnections: 0,
-                errorRate: 0, avgResponseTime: 0, uptime: 0,
+                errorRate: 0, avgResponseTime: 0,
             };
             if (dashboardResult.status === 'fulfilled' && dashboardResult.value) {
                 const d = dashboardResult.value.dashboard;
@@ -945,7 +969,6 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                 kpis.memoryUsage = d.memory_usage_percent;
             }
             if (statsResult.status === 'fulfilled' && statsResult.value) {
-                kpis.uptime = statsResult.value.uptime || 0;
                 kpis.activeConnections = kpis.activeConnections || statsResult.value.active_connections || 0;
                 kpis.errorRate = kpis.errorRate || statsResult.value.error_rate || 0;
             }
@@ -1021,7 +1044,9 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
     useEffect(() => {
         if (!isAuthenticated || !gatewayClient) return;
         let cancelled = false;
-        gatewayClient.fetchAISystems({ include_health: true, limit: 200 })
+        // Every system, page after page: a scope to one past the first page
+        // would read as unknown below and be dropped.
+        fetchEveryAISystem((filters) => gatewayClient.fetchAISystems(filters), { include_health: true })
             .then((f) => {
                 if (cancelled) return;
                 setFleet(f);
@@ -1183,7 +1208,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
             }),
             gatewayClient.fetchCostBudgets(),
             gatewayClient.fetchCostSeries({
-                dimension: 'provider',
+                dimension: costDimension,
                 period_hours: range.period_hours, start: range.start, end: range.end,
                 plane: planeParam, group_id: groupParam,
             }),
@@ -1198,7 +1223,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
             if (bg.status === 'fulfilled') { setCostBudgets(bg.value); reads.loaded('costBudgets'); }
             else reads.failed('costBudgets', ANALYTICS_PART_FAILED.costBudgets, bg.reason);
         }).finally(() => setCostLoading(false)), 'all settled');
-    }, [activeTab, selectedPeriod, plane, groupFilterId, isAuthenticated, gatewayClient, refreshTick, reads]);
+    }, [activeTab, selectedPeriod, plane, groupFilterId, costDimension, isAuthenticated, gatewayClient, refreshTick, reads]);
 
     // LLM Economics tab — monthly series + cost savings. The monthly series is
     // always the last 12 calendar months: the unit-cost trend is a story told
@@ -1727,7 +1752,8 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                                         </div>
                                     );
                                 })}
-                                {state.topLlmModels.length === 0 && (
+                                <TopEightNote total={state.topLlmModelsTotal} noun="models" />
+{state.topLlmModels.length === 0 && (
                                     <p className="text-xs text-muted text-center py-4">No AI model activity</p>
                                 )}
                             </div>
@@ -1758,7 +1784,8 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                                         </div>
                                     );
                                 })}
-                                {state.topMcpServers.length === 0 && (
+                                <TopEightNote total={state.topMcpServersTotal} noun="servers" />
+{state.topMcpServers.length === 0 && (
                                     <p className="text-xs text-muted text-center py-4">No MCP server activity</p>
                                 )}
                             </div>
@@ -1847,7 +1874,8 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                                         </div>
                                     );
                                 })}
-                                {state.topA2aAgents.length === 0 && (
+                                <TopEightNote total={state.topA2aAgentsTotal} noun="agent cards" />
+{state.topA2aAgents.length === 0 && (
                                     <p className="text-xs text-muted text-center py-4">No agent activity</p>
                                 )}
                             </div>
@@ -1919,29 +1947,6 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
      *  cost surface, down is the good direction. Rendered only when the
      *  compare window exists (never for all-time) and the change is
      *  non-trivial. "new" marks spend with no previous-window baseline. */
-    const DeltaChip: React.FC<{ cost: number; prev?: number | null }> = ({ cost, prev }) => {
-        if (prev === undefined || prev === null) return null;
-        if (prev === 0) {
-            if (cost === 0) return null;
-            return (
-                <span className="text-[10px] font-semibold px-1 py-0.5 rounded bg-sky-100 text-sky-700"
-                    title="No spend in the preceding window — new spend">new</span>
-            );
-        }
-        const pct = ((cost - prev) / prev) * 100;
-        if (Math.abs(pct) < 0.05) return null;
-        const up = pct > 0;
-        return (
-            <span
-                className={`text-[10px] font-semibold px-1 py-0.5 rounded ${
-                    up ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'
-                }`}
-                title={`Previous window: ${fmtCost(prev)}`}
-            >
-                {up ? '▲' : '▼'}{Math.abs(pct) >= 100 ? Math.round(Math.abs(pct)) : Math.abs(pct).toFixed(1)}%
-            </span>
-        );
-    };
 
     /** "Export exactly what's on screen" — one click, RFC 4180, BOM'd
      *  for Excel, no server round-trip. */
@@ -1960,8 +1965,8 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
 
     const renderCostTopTable = (
         title: string,
-        rows: any[],
-        labelFn?: (r: { name?: string | null; key?: string | null }) => string,
+        rows: CostRow[],
+        labelFn?: (r: CostRow) => string,
     ) => (
         <div className="bg-surface rounded-lg border p-4">
             <h4 className="font-medium text-default mb-3 flex items-center justify-between">
@@ -1969,7 +1974,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                 <CsvButton
                     filename={`${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`}
                     headers={['name', 'cost_usd', 'tokens', 'requests', 'prev_cost_usd']}
-                    rows={(rows || []).map((r: any) => [
+                    rows={rows.map((r) => [
                         (labelFn ? labelFn(r) : (r.name || r.key)), r.cost, r.tokens, r.requests,
                         r.prev_cost ?? '',
                     ])}
@@ -1990,7 +1995,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                                             {label}
                                         </span>
                                         <span className="text-xs text-muted flex-shrink-0 ml-2 inline-flex items-center gap-1.5">
-                                            <DeltaChip cost={r.cost} prev={r.prev_cost} />
+                                            <CostDeltaChip cost={r.cost} prev={r.prev_cost} />
                                             {fmtCost(r.cost)} &middot; {fmt(r.requests)} req
                                         </span>
                                     </div>
@@ -2019,15 +2024,15 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                     <div className="bg-surface rounded-lg border p-4">
                         <div className="text-xs text-muted mb-1">Total Spend ({PLANE_OPTIONS.find(p => p.value === plane)?.label})</div>
                         <div className="text-2xl font-bold text-green-700 flex items-center gap-2">
-                            {fmtCost(costData?.totals?.cost)}
+                            {fmtCost(costData?.totals.cost)}
                             {costData?.previous && (
-                                <DeltaChip cost={costData.totals?.cost ?? 0} prev={costData.previous.totals?.cost} />
+                                <CostDeltaChip cost={costData.totals.cost} prev={costData.previous.totals.cost} />
                             )}
                         </div>
                         <div className="text-xs text-muted mt-1">
-                            {fmt(costData?.totals?.tokens)} tokens &middot; {fmt(costData?.totals?.requests)} req
+                            {fmt(costData?.totals.tokens)} tokens &middot; {fmt(costData?.totals.requests)} req
                             {costData?.previous && (
-                                <span title={`Preceding equal window: ${fmtCost(costData.previous.totals?.cost)}`}> &middot; prev {fmtCost(costData.previous.totals?.cost)}</span>
+                                <span title={`Preceding equal window: ${fmtCost(costData.previous.totals.cost)}`}> &middot; prev {fmtCost(costData.previous.totals.cost)}</span>
                             )}
                         </div>
                     </div>
@@ -2042,6 +2047,10 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                         <div className="text-xs text-muted mt-1">{fmt(src?.observed?.requests)} requests &middot; observability only</div>
                     </div>
                 </div>
+
+                {/* Model / tool: model spend and declared tool spend, the
+                    tool side by price kind with failed and unpriced calls. */}
+                {costData && <CostResourceTypeTiles breakdown={costData} />}
 
                 {/* Cost per completed task — the run ledger's FinOps headline.
                     Only meaningful scoped to one AI System: tasks belong to a
@@ -2084,11 +2093,11 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                     <DollarSign className="w-4 h-4" /> Cost Attribution
                 </h3>
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
-                    {renderCostTopTable('By Provider', costData?.by_provider || [])}
-                    {renderCostTopTable('By Model', costData?.by_model || [])}
+                    {renderCostTopTable('By Provider', costData?.by_provider ?? [])}
+                    {renderCostTopTable('By Model', costData?.by_model ?? [])}
                     {renderCostTopTable(
                         'By Team (Resource Group)',
-                        costData?.by_team || [],
+                        costData?.by_team ?? [],
                         (r) =>
                             r.name && r.key && r.name !== r.key
                                 ? `${r.name} (${r.key})`
@@ -2103,17 +2112,17 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                 <div className="mb-6">
                     <div className="flex justify-end mb-1">
                         <CsvButton
-                            filename="cost-composition-daily.csv"
+                            filename={`cost-composition-${costDimension}-daily.csv`}
                             headers={['date', 'key', 'name', 'cost_usd', 'requests']}
-                            rows={(costSeries?.data || []).flatMap((d: any) =>
-                                Object.entries(d.values).map(([k, v]: [string, any]) => [
+                            rows={(costSeries?.data ?? []).flatMap((d) =>
+                                Object.entries(d.values).map(([k, v]) => [
                                     d.date, k,
-                                    costSeries.keys.find((x: any) => x.key === k)?.name ?? k,
+                                    costSeriesKeyLabel(costSeries?.dimension ?? costDimension, k, costSeries?.keys.find((x) => x.key === k)?.name ?? k),
                                     v.cost, v.requests,
                                 ]))}
                         />
                     </div>
-                    <CostCompositionChart series={costSeries} />
+                    <CostCompositionChart series={costSeries} dimension={costDimension} onDimensionChange={setCostDimension} />
                 </div>
 
                 {/* Token economics + media (reused) */}
@@ -2129,10 +2138,9 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
     // user, and the residual row makes the unattributed remainder explicit
     // instead of leaving the arithmetic silently short.
     const renderCostByUser = () => {
-        const rows: Array<{ key?: string; name?: string; cost: number; requests: number }> =
-            costData?.by_user || [];
-        const totalCost: number = costData?.totals?.cost || 0;
-        const totalReqs: number = costData?.totals?.requests || 0;
+        const rows: CostRow[] = costData?.by_user ?? [];
+        const totalCost: number = costData?.totals.cost ?? 0;
+        const totalReqs: number = costData?.totals.requests ?? 0;
         const attributedCost = rows.reduce((a, r) => a + (r.cost || 0), 0);
         const attributedReqs = rows.reduce((a, r) => a + (r.requests || 0), 0);
         const residualCost = Math.max(0, totalCost - attributedCost);
@@ -2493,6 +2501,7 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
             case 'economics':       return renderEconomics();
             case 'governance':      return renderGovernance();
             case 'agents':          return renderAgents();
+            case 'live':            return <LiveRunsPanel setActiveTab={setAppTab} />;
             case 'usage':           return renderUsage();
             case 'reliability':     return renderReliability();
             default:
@@ -2678,9 +2687,10 @@ const MissionControl: React.FC<MissionControlProps> = ({ className = '', setActi
                                         <span className="block text-muted">Raw metrics payload for this period</span>
                                     </button>
                                     <button onClick={() => { setExportMenuOpen(false); runBackground(handleExportFocus(), 'export focus'); }}
-                                        className="w-full text-left px-3 py-2 hover:bg-surface-raised text-default">
+                                        className="w-full text-left px-3 py-2 hover:bg-surface-raised text-default"
+                                        title="FinOps Open Cost & Usage Specification rows: model cost per day, provider, model and resource group; declared prices per day, target (MCP server, skill or agent card), item and resource group, with the custom columns x_ToolName, x_PriceKind, x_FailedCalls and x_UnpricedCalls. Governed rows are read from the audit log.">
                                         FOCUS CSV (FinOps)
-                                        <span className="block text-muted">Daily cost rows, FinOps Open Cost &amp; Usage spec</span>
+                                        <span className="block text-muted">Daily cost rows, FinOps Open Cost &amp; Usage spec; one row per day, target and item for declared prices</span>
                                     </button>
                                     <button onClick={() => { setExportMenuOpen(false); runBackground(handleExportStatement(), 'export statement'); }}
                                         disabled={!singleSystemId}

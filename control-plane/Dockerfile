@@ -18,7 +18,7 @@
 # =============================================================================
 # Stage 1: Builder - Install dependencies
 # =============================================================================
-FROM python:3.13-slim AS builder
+FROM python:3.14-slim-trixie@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f AS builder
 
 WORKDIR /build
 
@@ -31,12 +31,21 @@ RUN apt-get update && apt-get install -y \
 
 # The package definition (and the README it names) and the lock. No source
 # yet, so this layer changes only with the dependencies.
-COPY pyproject.toml README.md constraints.txt ./
+COPY pyproject.toml README.md constraints.txt constraints.hashes.txt ./
 
-# Every package comes from the lock (`constraints.txt`): the environment the
-# image ships is exactly that list.
-RUN pip install --no-cache-dir -c constraints.txt --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir -e . -c constraints.txt --no-binary psycopg2
+# Every package comes from the lock, each file checked against its sha256
+# (`constraints.hashes.txt`, written from `constraints.txt` by
+# `scripts/hash_pins.py`): the environment the image ships is exactly that
+# list, and nothing is fetched that the lock does not hash. pip, setuptools and
+# wheel first, so that the sdist of psycopg2 and the package itself build with
+# them, in this environment, with no isolated build environment that would
+# fetch its own unhashed tools. The package itself is the source in this
+# directory, installed with no dependencies.
+RUN grep -E '^(pip|setuptools|wheel)==' constraints.hashes.txt > /tmp/build-tools.hashes.txt && \
+    pip install --no-cache-dir --no-deps --require-hashes -r /tmp/build-tools.hashes.txt && \
+    pip install --no-cache-dir --no-deps --require-hashes --no-build-isolation --no-binary psycopg2 -r constraints.hashes.txt && \
+    pip install --no-cache-dir --no-deps --no-build-isolation -e . && \
+    rm /tmp/build-tools.hashes.txt
 
 # The PostgreSQL driver is compiled here against Debian's libpq (libpq-dev,
 # gcc), never taken from a wheel (`--no-binary psycopg2`): the
@@ -44,8 +53,8 @@ RUN pip install --no-cache-dir -c constraints.txt --upgrade pip setuptools wheel
 # licence texts. At run time it links the image's libpq5 and what that
 # depends on, Debian packages whose copyright files ship in
 # /usr/share/doc. The build fails if it links anything bundled.
-RUN ldd /usr/local/lib/python3.13/site-packages/psycopg2/_psycopg*.so | grep -Eq 'libpq.so.5 => /(usr/)?lib/' && \
-    ! ls -d /usr/local/lib/python3.13/site-packages/psycopg2*.libs 2>/dev/null
+RUN ldd /usr/local/lib/python3.14/site-packages/psycopg2/_psycopg*.so | grep -Eq 'libpq.so.5 => /(usr/)?lib/' && \
+    ! ls -d /usr/local/lib/python3.14/site-packages/psycopg2*.libs 2>/dev/null
 
 # The third-party licences: every package of that environment, which ships
 # unmodified, with its licence and full licence texts. pip-licenses
@@ -56,12 +65,12 @@ COPY scripts/third_party_licenses.py scripts/third_party_licenses.toml scripts/t
 COPY scripts/licence-texts/ scripts/licence-texts/
 RUN python -m venv /opt/pip-licenses && \
     /opt/pip-licenses/bin/pip install --no-cache-dir --no-deps --require-hashes -r scripts/third_party_licenses_tool.txt && \
-    python scripts/third_party_licenses.py generate community --site-packages /usr/local/lib/python3.13/site-packages --pip-licenses /opt/pip-licenses/bin/pip-licenses --out /build/THIRD_PARTY_LICENSES
+    python scripts/third_party_licenses.py generate community --site-packages /usr/local/lib/python3.14/site-packages --pip-licenses /opt/pip-licenses/bin/pip-licenses --out /build/THIRD_PARTY_LICENSES
 
 # =============================================================================
 # Stage 2: Runtime
 # =============================================================================
-FROM python:3.13-slim
+FROM python:3.14-slim-trixie@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 
 # Platform version baked into the image. Read by /health and stamped into
 # schema_version.app_version on boot (app/database/__init__.py). CI passes
@@ -70,11 +79,11 @@ FROM python:3.13-slim
 ARG BRUTOR_VERSION=dev
 ENV BRUTOR_VERSION=${BRUTOR_VERSION}
 
-# The image is `ghcr.io/brutor-ai/brutor-agent-control-control-plane`; the
-# names and these labels are one list, `scripts/image-names.txt`, and
-# `tests/test_image_names.py` holds this file to it. The version and revision
-# labels (`org.opencontainers.image.version`, `.revision`) are given by the
-# build that knows them.
+# The image is `ghcr.io/brutor-ai/brutor-agent-control-control-plane`, the
+# target `control-plane` of `package/docker-bake.hcl`; these labels are those
+# of its edition, and `tests/test_image_names.py` holds this file to them.
+# The version and revision labels (`org.opencontainers.image.version`,
+# `.revision`) are given by the build that knows them.
 LABEL org.opencontainers.image.title="Brutor Agent Control Control Plane (Community Edition)"
 LABEL org.opencontainers.image.description="Brutor Agent Control Control Plane, Community Edition: the admin API behind the Admin Console, owner of the database schema"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
@@ -105,7 +114,7 @@ RUN groupadd -r brutor && \
 WORKDIR /app
 
 # Python dependencies from the builder
-COPY --from=builder /usr/local/lib/python3.13/site-packages /usr/local/lib/python3.13/site-packages
+COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
 # The application: sources, as they are in the repository.
@@ -118,8 +127,10 @@ COPY --from=builder /build/THIRD_PARTY_LICENSES /app/THIRD_PARTY_LICENSES
 
 # Install the package where it is: its dependencies came from the builder;
 # this points the package and its console script
-# (`brutor-agent-control-plane`) at /app.
-RUN pip install --no-cache-dir --no-deps -e .
+# (`brutor-agent-control-plane`) at /app. It builds with the setuptools the
+# builder installed from the hashed lock, never an isolated build environment
+# that would fetch its own.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
 RUN mkdir -p /app/logs /app/data && \
     chown -R brutor:brutor /app

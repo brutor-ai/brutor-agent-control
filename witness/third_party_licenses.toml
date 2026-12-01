@@ -8,7 +8,7 @@
 
 component = "Brutor Agent Control Witness"
 root = "."
-# The image's interpreter (`python:3.12.13-slim-bookworm`).
+# The image's interpreter (`python:3.12.16-slim-bookworm`).
 python = "3.12"
 # The Linux wheel tags that interpreter installs (Debian bookworm, glibc
 # 2.36), most specific first, the order pip prefers them in: `regenerate`

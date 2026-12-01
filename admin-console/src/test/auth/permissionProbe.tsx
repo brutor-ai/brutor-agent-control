@@ -20,13 +20,13 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { SlotProvider } from '../../app/SlotProvider';
 import type { SlotRegistry } from '../../app/slots';
 import { AuthProvider, useAuth } from '../../hooks/useAuth';
-import { mocks, seedStoredSession } from './authClient';
+import { mocks, NO_SESSION, seedSession } from './authClient';
 
-/** The set-up of the `hasPermission` cases: nothing stored, the console quiet. */
+/** The set-up of the `hasPermission` cases: no session, the console quiet. */
 export function permissionSetup(): void {
     beforeEach(() => {
-        localStorage.clear();
         vi.clearAllMocks();
+        mocks.restoreSession.mockResolvedValue(NO_SESSION);
         vi.spyOn(console, 'error').mockImplementation(() => {});
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -59,10 +59,7 @@ export async function renderWithUser(
         if (isLoading) return <div data-testid="allowed">loading</div>;
         return <span data-testid="allowed">{hasPermission(permission) ? 'yes' : 'no'}</span>;
     }
-    if (user) {
-        seedStoredSession(adminType);
-        mocks.validateToken.mockResolvedValue({ valid: true, user });
-    }
+    if (user) seedSession(user, adminType);
     render(
         <SlotProvider slots={slots}>
             <AuthProvider>

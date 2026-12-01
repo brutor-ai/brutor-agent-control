@@ -166,7 +166,7 @@ def test_the_community_seed_writes_no_enterprise_only_table(recorded):
         ("llm-01M74R93C44A9JRVFAJ372TJT4", "llm-<ulid>"),
         ("2026-11-11T07:28:16.123456+00:00", "<timestamp>"),
         ("$2b$12$" + "a" * 53, "<bcrypt>"),
-        ("gAAAAAB" + "x" * 40 + "==", "<fernet>"),
+        ("bk1." + "x" * 40, "<envelope>"),
         ("group-default-default", "group-default-default"),
         ("deadbeef", "deadbeef"),
         ({"b": ["01M74R93C44A9JRVFAJ372TJT4"], "a": 1}, {"a": 1, "b": ["<ulid>"]}),
@@ -196,3 +196,15 @@ def test_the_community_tree_holds_the_community_recording_alone():
         if path.relative_to(REPO).parts[0] not in ("enterprise", ".venv", "node_modules", "mcp-server-builds")
     )
     assert found == ["tests/fixtures/seed_recording_community.json"]
+
+
+def test_a_tenant_created_at_runtime_gets_a_signing_key(run):
+    """Its Brutor tokens are signed with its own key from its creation: the
+    provisioning step writes one active key in the provisioning transaction."""
+    _, current = run
+    second = json.loads(current)["second_tenant"]
+    keys = second["rows"].get("brutor_token_keys", {"added": [], "removed": []})
+    ours = [row for row in keys["added"] if row.get("tenant_id") == seed_recorder.SECOND_TENANT]
+    assert [row.get("status") for row in ours] == ["active"], keys
+    install = json.loads(current)["install"]["rows"].get("brutor_token_keys", {"added": []})
+    assert [row.get("status") for row in install["added"]] == ["active"], "the default tenant's key"

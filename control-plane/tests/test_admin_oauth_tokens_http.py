@@ -24,13 +24,14 @@ from app.database.models.idp_server import IdPServer
 from app.database.models.mcp_server import MCPServer
 from app.database.models.oauth_token import OAuthToken
 from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.encryption_stub import RowBoundSurface
 
 BASE = "/v1/admin/oauth-tokens"
 PLAINTEXT = "plain-access-token-value"
 _ids = itertools.count()
 
 
-class FakeEncryption:
+class FakeEncryption(RowBoundSurface):
     def encrypt(self, value):
         return f"enc::{value}"
 
@@ -163,7 +164,8 @@ class TestRevoke:
         assert r.status_code == 200, r.text
         row = _row(h, tid)
         assert row["revoked"] is True
-        assert PLAINTEXT not in row["access"]
+        # No material left: the sealed tokens are erased with the revocation.
+        assert row["access"] is None and row["refresh"] is None
         assert idp_http["calls"][0]["url"] == "https://t1.example/revoke"
         assert PLAINTEXT not in r.text
         s = h.Factory()

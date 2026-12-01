@@ -56,7 +56,7 @@ export function useIdpGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewayClient
         }
     }, [gatewayClient, addError]);
 
-    const createIdPConfig = useCallback(async (idpData: any) => {
+    const createIdPConfig = useCallback(async <Sent>(idpData: ApiBodyExactly<'/v1/admin/idps', 'post', Sent>) => {
         try {
             return await gatewayClient.createIdPConfig(idpData);
         } catch (error) {

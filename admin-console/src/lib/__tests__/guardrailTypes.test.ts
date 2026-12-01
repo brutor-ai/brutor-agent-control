@@ -31,7 +31,7 @@ import {
 
 const surfaces = (on: Record<string, boolean> = {}): GuardrailSurfaceToggles =>
     Object.fromEntries(
-        [...ALL_CHECK_SURFACES, 'mcp_registration'].map((s) => [s, on[s] ?? false]),
+        ALL_CHECK_SURFACES.map((s) => [s, on[s] ?? false]),
     ) as unknown as GuardrailSurfaceToggles;
 
 const config = (over: Partial<GuardrailConfigResponse> = {}): GuardrailConfigResponse =>
@@ -64,11 +64,6 @@ describe('surfaceGroupLabels', () => {
         expect(surfaceGroupLabels(surfaces({ skill_input: true }))).toEqual(['Skill']);
         expect(surfaceGroupLabels(surfaces({ a2a_inbound: true }))).toEqual(['A2A in']);
         expect(surfaceGroupLabels(surfaces({ a2a_outbound: true }))).toEqual(['A2A out']);
-    });
-
-    it('does not count MCP registration as an MCP traffic surface', () => {
-        // Registration scanning is a catalog check, not inline tool traffic.
-        expect(surfaceGroupLabels(surfaces({ mcp_registration: true }))).toEqual([]);
     });
 
     it('lists every active group once, in a stable order', () => {
@@ -107,10 +102,9 @@ describe('countActiveSurfaces', () => {
         ).toBe(1);
     });
 
-    it('counts MCP registration as part of the MCP group', () => {
-        // Unlike the badge list, the surface COUNT does include registration.
+    it('counts MCP traffic as one group', () => {
         expect(
-            countActiveSurfaces(config({ surfaces: surfaces({ mcp_registration: true }) })),
+            countActiveSurfaces(config({ surfaces: surfaces({ mcp_input: true, mcp_output: true }) })),
         ).toBe(1);
     });
 
@@ -217,14 +211,11 @@ describe('the check surfaces', () => {
         expect(ALL_CHECK_SURFACES).toEqual(named);
     });
 
-    it('do not include MCP registration, which is a switch of the configuration and no check runs on', () => {
-        expect(ALL_CHECK_SURFACES).not.toContain('mcp_registration');
-    });
 });
 
 describe('SURFACE_METADATA', () => {
-    it('describes every check surface, and MCP registration, exactly once', () => {
-        expect(SURFACE_METADATA.map((m) => m.surface).sort()).toEqual([...ALL_CHECK_SURFACES, 'mcp_registration'].sort());
+    it('describes every check surface exactly once', () => {
+        expect(SURFACE_METADATA.map((m) => m.surface).sort()).toEqual([...ALL_CHECK_SURFACES].sort());
     });
 
     it('locks moderation input — a safety classifier scanning itself would recurse', () => {

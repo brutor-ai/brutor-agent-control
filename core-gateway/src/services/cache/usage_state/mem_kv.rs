@@ -4,8 +4,9 @@
 //! In-process stand-in for the Redis keyspace the limiters use.
 //!
 //! The gateway does not run without Redis (main refuses to start without
-//! one), so this store backs exactly one thing: `UsageState::new(None)` in
-//! tests. It keeps the SAME keys the Redis scripts use (window index and
+//! one), so this store backs two things: `UsageState::new(None)` in tests,
+//! and the opt-in degraded admission of a replica that lost Redis
+//! (`degraded`), which admits here against its share of each limit. It keeps the SAME keys the Redis scripts use (window index and
 //! all), so a test reads back precisely what production would have written,
 //! and one mutex makes every multi-key operation atomic the way a Lua script
 //! is. It is not evidence of cross-replica atomicity — that needs a real-Redis
@@ -27,7 +28,11 @@ pub(crate) enum MemVal {
     Zset(HashMap<String, i64>),
     /// Set of distinct members.
     Set(std::collections::HashSet<String>),
+    /// Hash: field -> integer value.
+    Hash(HashMap<String, i64>),
     Str(String),
+    /// List of strings (a run's hot history of one action).
+    List(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -105,10 +110,10 @@ impl MemTx<'_> {
         };
         let next = (cur + delta).max(0);
         entry.val = MemVal::Int(next);
-        if fresh || refresh_ttl || entry.expires_ms.is_none() {
-            if let Some(t) = ttl_ms {
-                entry.expires_ms = Some(now + t);
-            }
+        if (fresh || refresh_ttl || entry.expires_ms.is_none())
+            && let Some(t) = ttl_ms
+        {
+            entry.expires_ms = Some(now + t);
         }
         next
     }
@@ -290,6 +295,16 @@ impl MemTx<'_> {
         self.zset(key).len() as i64
     }
 
+    /// `ZSCORE`: the member's score, if it is in the set.
+    pub fn zscore(&mut self, key: &str, member: &str) -> Option<i64> {
+        self.zset(key).get(member).copied()
+    }
+
+    /// The lowest score in the set (`ZRANGE key 0 0 WITHSCORES`).
+    pub fn zmin(&mut self, key: &str) -> Option<i64> {
+        self.zset(key).values().min().copied()
+    }
+
     /// Members scored at or before `max`, lowest first, at most `limit`.
     pub fn zrange_upto(&mut self, key: &str, max: i64, limit: usize) -> Vec<String> {
         let mut v: Vec<(i64, String)> = self
@@ -300,5 +315,134 @@ impl MemTx<'_> {
             .collect();
         v.sort();
         v.into_iter().take(limit).map(|(_, m)| m).collect()
+    }
+
+    fn hash(&mut self, key: &str) -> &mut HashMap<String, i64> {
+        if !matches!(self.live(key).map(|e| &e.val), Some(MemVal::Hash(_))) {
+            self.map.insert(
+                key.to_string(),
+                MemEntry {
+                    val: MemVal::Hash(HashMap::new()),
+                    expires_ms: None,
+                },
+            );
+        }
+        match &mut self.map.get_mut(key).expect("just inserted").val {
+            MemVal::Hash(h) => h,
+            _ => unreachable!("hash() always leaves a hash at the key"),
+        }
+    }
+
+    fn list(&mut self, key: &str) -> &mut Vec<String> {
+        if !matches!(self.live(key).map(|e| &e.val), Some(MemVal::List(_))) {
+            self.map.insert(
+                key.to_string(),
+                MemEntry {
+                    val: MemVal::List(Vec::new()),
+                    expires_ms: None,
+                },
+            );
+        }
+        match &mut self.map.get_mut(key).expect("just inserted").val {
+            MemVal::List(l) => l,
+            _ => unreachable!("list() always leaves a list at the key"),
+        }
+    }
+
+    /// `RPUSH` of one item.
+    pub fn rpush(&mut self, key: &str, item: String) {
+        self.list(key).push(item);
+    }
+
+    /// `LRANGE key 0 -1`.
+    pub fn lrange(&mut self, key: &str) -> Vec<String> {
+        match self.live(key).map(|e| &e.val) {
+            Some(MemVal::List(l)) => l.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `HSET`.
+    pub fn hset(&mut self, key: &str, field: &str, value: i64) {
+        self.hash(key).insert(field.to_string(), value);
+    }
+
+    /// `HGET`: the field's value, if it is set.
+    pub fn hget(&mut self, key: &str, field: &str) -> Option<i64> {
+        self.hash(key).get(field).copied()
+    }
+
+    /// The live keys starting with `prefix` (`SCAN MATCH prefix*`).
+    pub fn keys_with_prefix(&mut self, prefix: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .map
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter(|k| self.live(k).is_some())
+            .collect()
+    }
+
+    /// `HGETALL`: the hash's fields, none when the key holds no hash.
+    pub fn hash_fields(&mut self, key: &str) -> Vec<(String, i64)> {
+        match self.live(key).map(|e| &e.val) {
+            Some(MemVal::Hash(h)) => h.iter().map(|(f, v)| (f.clone(), *v)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `HDEL`.
+    pub fn hdel(&mut self, key: &str, field: &str) {
+        self.hash(key).remove(field);
+    }
+
+    /// The members of a sorted set scored above `min`
+    /// (`ZRANGEBYSCORE key (min +inf`).
+    pub fn zmembers_above(&mut self, key: &str, min: i64) -> Vec<String> {
+        self.zset(key)
+            .iter()
+            .filter(|(_, s)| **s > min)
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
+    /// The members of a set (`SMEMBERS`).
+    pub fn set_members(&mut self, key: &str) -> Vec<String> {
+        match self.live(key) {
+            Some(MemEntry {
+                val: MemVal::Set(s),
+                ..
+            }) => s.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `SREM`.
+    pub fn set_rem(&mut self, key: &str, member: &str) {
+        if let Some(MemEntry {
+            val: MemVal::Set(s),
+            ..
+        }) = self.live(key)
+        {
+            s.remove(member);
+        }
+    }
+
+    /// Delete every live key `pick` names; how many it deleted.
+    pub fn del_where(&mut self, pick: impl Fn(&str) -> bool) -> usize {
+        let now = self.now_ms;
+        let mut removed = 0;
+        self.map.retain(|k, e| {
+            let live = e.expires_ms.is_none_or(|t| t > now);
+            if live && pick(k) {
+                removed += 1;
+                false
+            } else {
+                live
+            }
+        });
+        removed
     }
 }

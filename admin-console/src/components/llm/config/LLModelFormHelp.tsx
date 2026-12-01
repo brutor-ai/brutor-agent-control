@@ -318,17 +318,17 @@ const AccessControlHelp: React.FC = () => (
         <InfoBox icon={<Users className="w-5 h-5" />} title="How Resource Group Access Works" variant="info">
             <div className="space-y-3 text-sm">
                 <p>
-                    Every model automatically belongs to the <strong>Default group</strong>, which gives all users
-                    basic access. You can assign additional Resource Groups to enable fine-grained control.
+                    Models are denied by default: a model is reached only through the Resource Groups it is
+                    assigned to, and the groups that inherit from them. A group with no model assigned reaches none.
                 </p>
                 <div className="bg-surface border border-default rounded p-3 space-y-2">
                     <div className="flex items-start space-x-2">
                         <CheckCircle2 className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" />
                         <div>
-                            <strong className="text-default">Default Group (always assigned)</strong>
+                            <strong className="text-default">Default Group (when no group is chosen)</strong>
                             <p className="text-xs text-secondary mt-0.5">
-                                Every model belongs to the Default group. This ensures all users have access unless
-                                you configure more restrictive group-based policies.
+                                A model saved without a group is assigned to the <strong>Default group</strong> and is
+                                available to its members. Remove it from Default to restrict it to the groups you choose.
                             </p>
                         </div>
                     </div>
@@ -435,8 +435,8 @@ const AccessControlHelp: React.FC = () => (
                     </ol>
                 </div>
                 <p className="text-xs text-secondary">
-                    If the model is in the Default group, all users have access regardless of their specific
-                    group membership.
+                    A caller none of whose groups holds the model is refused: being in the Default group gives
+                    access only to Default&apos;s members.
                 </p>
             </div>
         </InfoBox>

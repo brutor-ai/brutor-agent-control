@@ -62,10 +62,11 @@
 //     - Proxy metric with endpoint_category "skill_exec"
 //     - Usage log with resource_type "skill" for quota tracking
 
+use crate::services::json_body::JsonBody;
 use std::time::Instant;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -76,19 +77,9 @@ use crate::middleware::tenant::TenantContext;
 use crate::models::auth::AuthType;
 use crate::models::proxy::{SkillExecuteRequest, SkillExecuteResponse};
 use crate::routes::route_helpers;
-use crate::services::call_chain::{derive_tenant_key, parse_or_mint};
 use crate::services::skill_orchestrator::{self, SkillError};
+use crate::services::url_params::{Path, Query};
 use crate::services::{SharedState, auth, guardrails, proxy_logger, proxy_metrics, usage};
-
-/// Header getter for `parse_or_mint`'s closure-shaped contract.
-/// Mirrors the same helper in `routes/llm.rs`, `routes/mcp.rs`,
-/// and `routes/a2a.rs`.
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-}
 
 /// Tag the root span's kind for skill
 /// executions. Mirrors `root_kind_for_auth` in `routes::mcp` +
@@ -141,8 +132,101 @@ fn refuse_unchecked_skill(
     execution_id: Option<&str>,
     group_id: Option<&str>,
     message: &str,
+    price: crate::services::tool_pricing::PriceColumns,
+    record: Option<&crate::services::action_gate::StepRecord>,
 ) -> Response {
     let response = error_response(StatusCode::SERVICE_UNAVAILABLE, message);
+    write_skill_refusal_row(
+        ctx,
+        skill_id,
+        execution_id,
+        group_id,
+        response.status(),
+        message,
+        price,
+        |log| {
+            if let Some(record) = record {
+                record.apply_to_row(log);
+            }
+        },
+    );
+    response
+}
+
+/// The answer for an execution cancelled while it ran (a person cancelled
+/// it, or its version was revoked): `409`, the output withheld.
+fn refuse_cancelled_skill(
+    ctx: &SkillRowCtx<'_>,
+    skill_id: Option<&str>,
+    execution_id: Option<&str>,
+    group_id: Option<&str>,
+    message: &str,
+    price: crate::services::tool_pricing::PriceColumns,
+    record: Option<&crate::services::action_gate::StepRecord>,
+) -> Response {
+    let response = error_response(StatusCode::CONFLICT, message);
+    write_skill_refusal_row(
+        ctx,
+        skill_id,
+        execution_id,
+        group_id,
+        response.status(),
+        message,
+        price,
+        |log| {
+            if let Some(record) = record {
+                record.apply_to_row(log);
+            }
+        },
+    );
+    response
+}
+
+/// The refusal of a skill result the policy attachments refused: their
+/// code in the envelope and on the row, their policy in the header.
+async fn refuse_attached_skill(
+    ctx: &SkillRowCtx<'_>,
+    skill_id: Option<&str>,
+    execution_id: Option<&str>,
+    group_id: Option<&str>,
+    refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    price: crate::services::tool_pricing::PriceColumns,
+    record: Option<&crate::services::action_gate::StepRecord>,
+) -> Response {
+    let message = refusal.message();
+    let response = error_response(refusal.status(), &message);
+    write_skill_refusal_row(
+        ctx,
+        skill_id,
+        execution_id,
+        group_id,
+        response.status(),
+        &message,
+        price,
+        |log| {
+            refusal.apply_to_row(log);
+            // The step ran: its event (completed `error`, the output
+            // withheld) and decisions are on its row.
+            if let Some(record) = record {
+                record.apply_to_row(log);
+            }
+        },
+    );
+    refusal.respond(response).await
+}
+
+/// The refused row of a skill result that is not returned (`stamp` adds
+/// what the refusal records on it).
+fn write_skill_refusal_row(
+    ctx: &SkillRowCtx<'_>,
+    skill_id: Option<&str>,
+    execution_id: Option<&str>,
+    group_id: Option<&str>,
+    status: StatusCode,
+    message: &str,
+    price: crate::services::tool_pricing::PriceColumns,
+    stamp: impl FnOnce(&mut crate::models::db::ProxyLogInsert),
+) {
     let mut log = proxy_logger::build_proxy_log(
         constants::proxy::SKILL,
         ctx.auth_ctx,
@@ -150,7 +234,7 @@ fn refuse_unchecked_skill(
         "/v1/proxy/skills/execute",
         Some(crate::constants::system_server::agent_skill::BASE_URL),
         skill_id,
-        response.status().as_u16(),
+        status.as_u16(),
         ctx.start.elapsed().as_secs_f64() * 1000.0,
         false,
         Some(message),
@@ -162,6 +246,7 @@ fn refuse_unchecked_skill(
         .map(str::to_owned)
         .or_else(|| ctx.auth_ctx.resolved_group_id.clone());
     log.proxy_subtype = Some(crate::constants::proxy_subtype::ENGINE_FAILURE.to_string());
+    crate::services::tool_pricing::apply_to_row(&mut log, price);
     log.user_agent = proxy_logger::extract_user_agent(ctx.headers);
     log.request_body_preview = Some(proxy_logger::body_preview(ctx.request_body));
     log.request_size_bytes = Some(ctx.request_body.len() as i32);
@@ -172,10 +257,10 @@ fn refuse_unchecked_skill(
         ctx.trace_continuity,
         ctx.trace_root_kind,
     );
+    stamp(&mut log);
     ctx.state
         .background_writer
         .write_proxy_log(ctx.state.db.clone(), log);
-    response
 }
 
 fn skill_error_to_response(e: SkillError) -> Response {
@@ -184,6 +269,16 @@ fn skill_error_to_response(e: SkillError) -> Response {
     // that must be returned verbatim, not wrapped in the canonical error shape.
     if let Some(body) = e.body {
         return (status, axum::Json(body)).into_response();
+    }
+    // A coded run refusal (a run context, a price requirement) states its
+    // code and members.
+    if let Some(response) = e.run_refusal.as_deref().and_then(|r| r.canonical()) {
+        return response;
+    }
+    // A run policy's refusal: the coded envelope with its member and header
+    // (`Retry-After` on a 503).
+    if let Some(r) = e.run_policy.as_deref() {
+        return r.refusal.coded_response();
     }
     error_response(status, &e.message)
 }
@@ -214,6 +309,8 @@ fn write_skill_guardrail_block(
     current_task_id_str: &str,
     trace_continuity: crate::services::a2a_delegation::TraceContinuity,
     trace_root_kind: Option<&str>,
+    price: crate::services::tool_pricing::PriceColumns,
+    record: Option<&crate::services::action_gate::StepRecord>,
 ) {
     let mut log = proxy_logger::build_proxy_log(
         constants::proxy::SKILL,
@@ -256,6 +353,10 @@ fn write_skill_guardrail_block(
         trace_continuity,
         trace_root_kind,
     );
+    crate::services::tool_pricing::apply_to_row(&mut log, price);
+    if let Some(record) = record {
+        record.apply_to_row(&mut log);
+    }
     state
         .background_writer
         .write_proxy_log(state.db.clone(), log);
@@ -291,10 +392,10 @@ fn write_skill_guardrail_block(
 )]
 pub(crate) async fn execute_skill(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut request): Json<SkillExecuteRequest>,
+    JsonBody(mut request): JsonBody<SkillExecuteRequest>,
 ) -> Response {
     let start = Instant::now();
 
@@ -311,17 +412,16 @@ pub(crate) async fn execute_skill(
 
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     let correlation_id = route_helpers::extract_correlation_id(&headers);
 
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_addr.ip(),
+        &client_addr,
         true,
     )
     .await
@@ -337,17 +437,41 @@ pub(crate) async fn execute_skill(
         .await;
     }
 
+    // The run this execution belongs to, resolved now that the caller is
+    // authenticated and judged. A skill invoked by an LLM's tool_call
+    // decision carries the parent chain in the inbound headers; a direct
+    // operator invocation starts a run with `trace_root_kind=skill_execution`.
+    let run = match crate::services::run_identity::resolve(&state, &auth_ctx, &headers, &tenant_id)
+        .await
+    {
+        Ok(run) => run,
+        Err(refused) => {
+            return refused
+                .respond(error_response(refused.status(), &refused.message()))
+                .await;
+        }
+    };
+    // Every governed response of this execution carries its run, opened in
+    // the group the execution is attributed to.
+    let mut acting_group_id: Option<String> = auth_ctx.bound_group_id().map(str::to_owned);
+    let mut response = async {
+
     // Resolve the skill's id up front for audit rows. Callers usually invoke by
     // NAME, so the by-name deny / guardrail-block log rows would otherwise carry
     // an empty skill_id even though the skill is known. Prefer an explicit id;
-    // otherwise look it up by name (published wins). Cheap, and only the block
-    // paths depend on it.
+    // otherwise look it up by name (a published version first, the highest of
+    // them; never "the newest created"). For the record only: the version
+    // the call runs is resolved for its group (`resolve_skill_for_group`).
+    // Cheap, and only the block paths depend on it.
     let resolved_skill_id: Option<String> = match request.skill_id.clone() {
         Some(id) => Some(id),
         None => match request.skill_name.as_deref() {
             Some(name) => match sqlx::query_scalar::<_, String>(
                 "SELECT id FROM agent_skills WHERE tenant_id = $1 AND name = $2 \
-                 ORDER BY (status::text = 'PUBLISHED') DESC, created_at DESC LIMIT 1",
+                 ORDER BY (status::text = 'PUBLISHED') DESC, \
+                          CASE WHEN version ~ '^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$' \
+                               THEN string_to_array(version, '.')::int[] END DESC NULLS LAST, \
+                          id LIMIT 1",
             )
             .bind(&tenant_id)
             .bind(name)
@@ -398,11 +522,10 @@ pub(crate) async fn execute_skill(
     // sent to the runner is unchanged — this is the logged/forensic copy only).
     let request_body_for_log: String = {
         let mut v = serde_json::to_value(&request).unwrap_or_else(|_| serde_json::json!({}));
-        if v.get("skill_id").map(|x| x.is_null()).unwrap_or(false) {
-            if let Some(id) = &resolved_skill_id {
+        if v.get("skill_id").map(|x| x.is_null()).unwrap_or(false)
+            && let Some(id) = &resolved_skill_id {
                 v["skill_id"] = serde_json::Value::String(id.clone());
             }
-        }
         v.to_string()
     };
 
@@ -414,16 +537,10 @@ pub(crate) async fn execute_skill(
             .with(request.approval_token.as_deref()),
     );
 
-    // Mint or inherit the call chain at
-    // skill route entry. A skill invoked by an LLM's tool_call
-    // decision carries the parent chain in the inbound headers;
-    // `parse_or_mint` extends it one depth. A direct operator
-    // invocation mints fresh with `trace_root_kind=skill_execution`.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    let current_task_id_str = current_task_id.to_string();
-    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    let call_chain = run.chain.clone();
+    let current_task_id_str = run.current_task_id.to_string();
+    let trace_continuity = run.trace_continuity;
+    let trace_root_kind = root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
     let row_ctx = SkillRowCtx {
         state: &state,
         auth_ctx: &auth_ctx,
@@ -472,14 +589,37 @@ pub(crate) async fn execute_skill(
                         None,
                         None,
                         "guardrails_unavailable: refusing to run a skill we cannot check",
+                        // Nothing ran: no price.
+                        Default::default(),
+                        None,
                     );
                 }
             };
             if !configs.is_empty() {
                 let combined = guardrails::body_redact::join_for_detector(&leaves);
-                match guardrails::check_input(&combined, &configs, "skill", &state.http_client)
-                    .await
-                {
+                let outcome =
+                    guardrails::check_input(&combined, &configs, "skill", &state.http_client).await;
+                // A redaction is written into `input_params` here; one that
+                // cannot be written back is refused as a block (the skill is
+                // never dispatched the original in its place).
+                let outcome = match outcome {
+                    guardrails::CheckOutcome::Redacted { content, warnings } => {
+                        let written = request.input_params.as_mut().is_some_and(|input| {
+                            guardrails::body_redact::apply_redactions_to_leaves(
+                                input, &leaves, &content,
+                            )
+                        });
+                        if written {
+                            guardrails::CheckOutcome::Redacted { content, warnings }
+                        } else {
+                            guardrails::CheckOutcome::Block(guardrails::write_back::unwritable(
+                                &warnings, "skill",
+                            ))
+                        }
+                    }
+                    other => other,
+                };
+                match outcome {
                     guardrails::CheckOutcome::Block(violation) => {
                         tracing::warn!(
                             check = %violation.check,
@@ -511,37 +651,17 @@ pub(crate) async fn execute_skill(
                             &current_task_id_str,
                             trace_continuity,
                             trace_root_kind,
+                            // Nothing ran: no price.
+                            Default::default(),
+                            None,
                         );
                         return error_response(axum::http::StatusCode::FORBIDDEN, &msg);
                     }
                     guardrails::CheckOutcome::Redacted {
-                        content: redacted,
+                        content: _,
                         warnings,
                     } => {
-                        // Splice the redacted text back into
-                        // input_params using the same leaf-paths
-                        // we collected on the way in. Same
-                        // fallback as the other surfaces: on
-                        // split-count mismatch, forward the
-                        // original payload rather than corrupting
-                        // it partially.
-                        if let Some(parts) =
-                            guardrails::body_redact::split_redacted(&redacted, leaves.len())
-                        {
-                            if let Some(input_mut) = request.input_params.as_mut() {
-                                for (leaf, part) in leaves.iter().zip(parts.iter()) {
-                                    guardrails::body_redact::set_string_at_path(
-                                        input_mut, &leaf.path, part,
-                                    );
-                                }
-                            }
-                        } else {
-                            tracing::warn!(
-                                target: "guardrails",
-                                surface = "skill",
-                                "Skill input redaction split-count mismatch; forwarding original",
-                            );
-                        }
+                        // Written into `input_params` above.
                         for w in &warnings {
                             tracing::warn!(target: "guardrails", check=%w.check, surface=%w.surface, "{}", w.message);
                         }
@@ -581,12 +701,7 @@ pub(crate) async fn execute_skill(
                 subject: auth_ctx.gateway_user_id.clone(),
             };
             // The judge's call is a step of this execution's run.
-            let auth_headers = crate::routes::llm_helpers::judge_self_call_headers(
-                &headers,
-                &call_chain,
-                current_task_id,
-                &tenant_key,
-            );
+            let auth_headers = crate::routes::llm_helpers::judge_self_call_headers(&state, &headers, &run);
             let outcome = semantic_policy::load_and_evaluate(
                 &state.semantic_policy_cache,
                 state.semantic_policy_judge.as_ref(),
@@ -667,17 +782,9 @@ pub(crate) async fn execute_skill(
         &auth_ctx,
         &request,
         &correlation_id,
-        &crate::services::run_controls::RunScope::from_chain(
-            &call_chain,
-            &current_task_id_str,
-            trace_root_kind,
-        )
-        // An execution on a verified chain continues its run; any other
-        // starts one for its credential if the run is new.
-        .started_by(crate::services::run_controls::run_starter(
-            &auth_ctx,
-            trace_continuity == crate::services::a2a_delegation::TraceContinuity::Verified,
-        )),
+        // An execution that continues a run (its chain or its handle) starts
+        // none; any other starts one for its principal if the run is new.
+        &run.run_scope(trace_root_kind),
         // The skill route received the request: the execution is the action.
         crate::services::run_controls::StepKind::Action,
     )
@@ -712,6 +819,17 @@ pub(crate) async fn execute_skill(
             // sealed as the verdict it was (denied / awaiting_human /
             // engine_failure) and not as a failed execution.
             log.proxy_subtype = e.refusal.map(str::to_owned);
+            if let Some(refusal) = e.run_refusal.as_deref() {
+                refusal.apply_to_row(&mut log);
+            }
+            // The refused step's row takes the id its event names.
+            e.record.apply_to_row(&mut log);
+            if let Some(error_type) = e.error_type {
+                log.error_type = Some(error_type.to_owned());
+            }
+            if let Some(r) = e.run_policy.as_deref() {
+                r.apply_to_row(&mut log);
+            }
             log.request_body_preview = Some(proxy_logger::body_preview(&request_body_for_log));
             log.request_size_bytes = Some(request_body_for_log.len() as i32);
             let resp_str = e
@@ -746,6 +864,7 @@ pub(crate) async fn execute_skill(
         }
     };
 
+    acting_group_id = Some(result.group_id.clone());
     // Every gate has passed and the execution starts now. For a two-phase
     // system the `planned` record is sealed before the outcome.
     crate::services::evidence::planned::dispatching(
@@ -762,19 +881,15 @@ pub(crate) async fn execute_skill(
     // the calling agent will inject into the LLM) and
     // `skill_description`. Both are text the operator's policy may
     // want to scan / redact before it reaches the agent.
-    let combined_output = {
-        let mut s = String::new();
-        if let Some(p) = &result.skill_prompt {
-            s.push_str(p);
-        }
-        if let Some(d) = &result.skill_description {
-            if !s.is_empty() {
-                s.push('\n');
-            }
-            s.push_str(d);
-        }
-        s
-    };
+    // The slots are the two fields that are present, joined as
+    // `write_back::join` does, so a redaction is split back by
+    // `write_back::splice` (a multi-line prompt stays the prompt).
+    let combined_output = guardrails::write_back::join(
+        [&result.skill_prompt, &result.skill_description]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    );
     if !combined_output.is_empty() {
         let configs = state
             .guardrails_cache
@@ -795,7 +910,7 @@ pub(crate) async fn execute_skill(
                 // The execution was dispatched (RUNNING): settle it, or it
                 // holds a concurrency slot for good.
                 skill_orchestrator::settle_unrun(
-                    &state.db,
+                    &state,
                     &tenant_id,
                     &mut result,
                     "guardrails_unavailable",
@@ -808,13 +923,35 @@ pub(crate) async fn execute_skill(
                     Some(&result.execution_id),
                     Some(&result.group_id),
                     "guardrails_unavailable: refusing to return an unchecked skill result",
+                    result.charge.columns(),
+                    Some(&result.dispatched.record),
                 );
             }
         };
         if !configs.is_empty() {
-            match guardrails::check_output(&combined_output, &configs, "skill", &state.http_client)
-                .await
-            {
+            let outcome =
+                guardrails::check_output(&combined_output, &configs, "skill", &state.http_client)
+                    .await;
+            // A redaction is written into the prompt and description here;
+            // one that cannot be written back is refused as a block (the
+            // agent never receives the original in its place).
+            let outcome = match outcome {
+                guardrails::CheckOutcome::Redacted { content, warnings } => {
+                    let slots = [&mut result.skill_prompt, &mut result.skill_description]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    if guardrails::write_back::splice(slots, &content, "skill") {
+                        guardrails::CheckOutcome::Redacted { content, warnings }
+                    } else {
+                        guardrails::CheckOutcome::Block(guardrails::write_back::unwritable(
+                            &warnings, "skill",
+                        ))
+                    }
+                }
+                other => other,
+            };
+            match outcome {
                 guardrails::CheckOutcome::Block(violation) => {
                     tracing::warn!(
                         check = %violation.check,
@@ -826,6 +963,16 @@ pub(crate) async fn execute_skill(
                         "Skill output blocked by guardrail '{}' (check={}): {}",
                         violation.config_name, violation.check, violation.message
                     );
+                    // Dispatched but refused before it ran: settle it (its
+                    // event an `error`, on the row below).
+                    skill_orchestrator::settle_unrun(
+                        &state,
+                        &tenant_id,
+                        &mut result,
+                        "guardrail_blocked",
+                        &msg,
+                    )
+                    .await;
                     let req_json = Some(request_body_for_log.clone());
                     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
                     write_skill_guardrail_block(
@@ -842,37 +989,17 @@ pub(crate) async fn execute_skill(
                         &current_task_id_str,
                         trace_continuity,
                         trace_root_kind,
+                        // It never ran: no price.
+                        Default::default(),
+                        Some(&result.dispatched.record),
                     );
-                    // Dispatched but refused before it ran: settle it.
-                    skill_orchestrator::settle_unrun(
-                        &state.db,
-                        &tenant_id,
-                        &mut result,
-                        "guardrail_blocked",
-                        &msg,
-                    )
-                    .await;
                     return error_response(axum::http::StatusCode::FORBIDDEN, &msg);
                 }
                 guardrails::CheckOutcome::Redacted {
-                    content: redacted,
+                    content: _,
                     warnings,
                 } => {
-                    // Split the redacted blob back on the `\n`
-                    // separator. Two slots: skill_prompt then
-                    // skill_description (only the slots that
-                    // were non-empty when we concatenated).
-                    let mut iter = redacted.split('\n');
-                    if result.skill_prompt.is_some() {
-                        if let Some(p) = iter.next() {
-                            result.skill_prompt = Some(p.to_string());
-                        }
-                    }
-                    if result.skill_description.is_some() {
-                        if let Some(d) = iter.next() {
-                            result.skill_description = Some(d.to_string());
-                        }
-                    }
+                    // Written into the prompt and description above.
                     for w in &warnings {
                         tracing::warn!(target: "guardrails", check=%w.check, surface=%w.surface, "{}", w.message);
                     }
@@ -905,6 +1032,19 @@ pub(crate) async fn execute_skill(
             output,
             pii_redacted,
         } => (output, pii_redacted),
+        // Cancelled while it ran (a person, or the revocation of its
+        // version): the output is withheld.
+        skill_orchestrator::Settlement::Cancelled { message } => {
+            return refuse_cancelled_skill(
+                &row_ctx,
+                Some(&result.skill_id),
+                Some(&result.execution_id),
+                Some(&result.group_id),
+                &message,
+                result.charge.columns(),
+                Some(&result.dispatched.record),
+            );
+        }
         skill_orchestrator::Settlement::GuardrailsUnavailable(e) => {
             tracing::error!(error = %e, "guardrail configs unavailable for skill output");
             return refuse_unchecked_skill(
@@ -913,7 +1053,22 @@ pub(crate) async fn execute_skill(
                 Some(&result.execution_id),
                 Some(&result.group_id),
                 "guardrails_unavailable: refusing to return an unchecked skill result",
+                result.charge.columns(),
+                Some(&result.dispatched.record),
             );
+        }
+        skill_orchestrator::Settlement::Refused(r) => {
+            return refuse_attached_skill(
+                &row_ctx,
+                Some(&result.skill_id),
+                Some(&result.execution_id),
+                Some(&result.group_id),
+                &r,
+                // It ran: its charge is on the refused row.
+                result.charge.columns(),
+                Some(&result.dispatched.record),
+            )
+            .await;
         }
         skill_orchestrator::Settlement::OutputBlocked { check, message } => {
             let req_json = Some(request_body_for_log.clone());
@@ -932,6 +1087,8 @@ pub(crate) async fn execute_skill(
                 &current_task_id_str,
                 trace_continuity,
                 trace_root_kind,
+                result.charge.columns(),
+                Some(&result.dispatched.record),
             );
             return error_response(axum::http::StatusCode::FORBIDDEN, &message);
         }
@@ -964,6 +1121,9 @@ pub(crate) async fn execute_skill(
     );
     log.skill_id = Some(result.skill_id.clone());
     log.skill_execution_id = Some(result.execution_id.clone());
+    crate::services::tool_pricing::apply_to_row(&mut log, result.charge.columns());
+    // The execution's id, decisions and completed event.
+    result.dispatched.record.apply_to_row(&mut log);
     log.user_agent = proxy_logger::extract_user_agent(&headers);
     // Stamp the resolved skill's group so RG-keyed compliance
     // frameworks tag skill success rows.
@@ -1076,6 +1236,10 @@ pub(crate) async fn execute_skill(
 
     // Attach usage warning headers if quota is approaching limits
     let mut resp = (answered, Json(response)).into_response();
+    crate::services::run_policy::stamp_warning(
+        resp.headers_mut(),
+        result.dispatched.record.warning_header().as_deref(),
+    );
     for (name, value) in &result.warning_headers {
         if let (Ok(n), Ok(v)) = (
             axum::http::HeaderName::from_bytes(name.as_bytes()),
@@ -1085,6 +1249,16 @@ pub(crate) async fn execute_skill(
         }
     }
     resp
+    }
+    .await;
+    crate::services::run_identity::stamp(
+        &state,
+        response.headers_mut(),
+        &run,
+        acting_group_id.as_deref(),
+    )
+    .await;
+    response
 }
 
 // ============================================================================
@@ -1106,23 +1280,23 @@ pub(crate) async fn execute_skill(
 )]
 pub(crate) async fn get_execution(
     State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(execution_id): Path<String>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // The execution is read by the caller that started it.
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        None,
+        &client_addr,
         true,
     )
     .await
@@ -1154,6 +1328,8 @@ pub(crate) async fn get_execution(
         "execution_id": result.execution_id,
         "skill_id": result.skill_id,
         "skill_name": result.skill_name,
+        "skill_version": result.skill_version,
+        "skill_content_hash": result.skill_content_hash,
         "execution_status": result.execution_status,
         "correlation_id": result.correlation_id,
         "message": result.message,
@@ -1182,22 +1358,22 @@ pub(crate) async fn get_execution(
 )]
 pub(crate) async fn cancel_execution(
     State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(execution_id): Path<String>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        None,
+        &client_addr,
         true,
     )
     .await
@@ -1232,6 +1408,8 @@ pub(crate) async fn cancel_execution(
         "execution_id": result.execution_id,
         "skill_id": result.skill_id,
         "skill_name": result.skill_name,
+        "skill_version": result.skill_version,
+        "skill_content_hash": result.skill_content_hash,
         "execution_status": result.execution_status,
         "correlation_id": result.correlation_id,
         "message": result.message,
@@ -1265,22 +1443,22 @@ pub struct CatalogQuery {
 )]
 pub(crate) async fn get_catalog(
     State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Query(params): Query<CatalogQuery>,
 ) -> Response {
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        None,
+        &client_addr,
         true,
     )
     .await
@@ -1296,12 +1474,17 @@ pub(crate) async fn get_catalog(
         .await;
     }
 
+    // A listing admits no call: an agent's grants are previewed at the
+    // depth its context presents, never shallower than its delegated floor.
+    let depth =
+        crate::services::run_identity::listing_depth(&state, &auth_ctx, &headers, &tenant_id).await;
     let catalog = match skill_orchestrator::get_catalog(
         &state.db,
         &auth_ctx,
         &tenant_id,
         params.category.as_deref(),
         params.tag.as_deref(),
+        depth,
     )
     .await
     {
@@ -1326,6 +1509,18 @@ pub(crate) async fn get_catalog(
             let mut line = format!("- {name}: {desc}");
             if let Some(cat) = category {
                 line.push_str(&format!(" [category: {cat}]"));
+            }
+            // The price its invocation is charged, as the JSON listing's
+            // `price` states it.
+            if let Some(price) = skill.get("price") {
+                let amount = price.get("amount").and_then(|v| v.as_str()).unwrap_or("?");
+                let charge_on = price
+                    .get("charge_on")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dispatch");
+                line.push_str(&format!(
+                    " [price: ${amount} USD per invocation, charged on {charge_on}]"
+                ));
             }
             line.push('\n');
 

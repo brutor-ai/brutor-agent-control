@@ -4,20 +4,24 @@
 """Check editions.yaml against the code: every path, route prefix, table,
 feature flag, nav id and docs page it names must exist.
 
-    python3 check_editions.py [--layout public|private] [--print-layout]
+    python3 check_editions.py [--layout public|monorepo] [--print-layout]
 
 Needs PyYAML. Exits 1 if anything is not found. editions.yaml is the file
 beside this one; every path in it is relative to its component's directory,
-and the component directories come from one mapping, LAYOUTS below:
+and the component directories come from one mapping, LAYOUTS below. Both
+layouts have this file at the repository root, beside core-gateway/,
+control-plane/ and admin-console/:
 
-  public   the Community repository: this file at its root, beside
-           core-gateway/, control-plane/ and admin-console/. The Enterprise
-           trees and the docs site are not there: every check that needs
-           them is skipped and counted, every check of the Community side runs.
-  private  the sibling repositories, each with its enterprise/ directory, and
-           the docs site.
+  public    the Community repository. The Enterprise trees are not there:
+            every check that needs them is skipped and counted, every check
+            of the Community side runs.
+  monorepo  the Enterprise repository: each component holds its enterprise/
+            directory.
 
-Without --layout the layout is the one whose directories are beside this file.
+The docs site is a separate repository and is in neither layout. Without
+--layout the layout is the one the tree has: public when no component holds
+an enterprise/ directory, monorepo when every component does. A tree where
+only some do is refused.
 """
 import yaml, json, os, re, sys, argparse
 HERE=os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +30,7 @@ HERE=os.path.dirname(os.path.abspath(__file__))
 # tree (None: not in this layout); `docs` is the docs site (None: not here).
 LAYOUTS={
     "public":{"base":".","core_gateway":"core-gateway","control_plane":"control-plane","admin_console":"admin-console","docs":None,"enterprise":None},
-    "private":{"base":"../../..","core_gateway":"brutor-gateway-core","control_plane":"brutor-gateway-control","admin_console":"brutor-gateway-admin","docs":"brutor-ai-docs","enterprise":"enterprise"},
+    "monorepo":{"base":".","core_gateway":"core-gateway","control_plane":"control-plane","admin_console":"admin-console","docs":None,"enterprise":"enterprise"},
 }
 def layout_roots(name,here=HERE):
     """{component key: absolute directory} of a layout, plus `docs` and `enterprise`."""
@@ -35,20 +39,34 @@ def layout_roots(name,here=HERE):
     out["docs"]=os.path.join(base,lay["docs"]) if lay["docs"] else None
     out["enterprise"]=lay["enterprise"]
     return out
+COMPONENTS=("core_gateway","control_plane","admin_console")
 def detect_layout(here=HERE):
-    found=[n for n in LAYOUTS if all(os.path.isdir(d) for k,d in layout_roots(n,here).items() if k in ("core_gateway","control_plane","admin_console"))]
-    return found[0] if len(found)==1 else None
+    """The layout of the tree beside this file, or (None, why).
+
+    public and monorepo have the same component directories, so the Enterprise
+    directories tell them apart: in none of the components is public, in every
+    one is monorepo. A tree with only some of them would be checked as one and
+    miss the other, so it is refused."""
+    roots=layout_roots("monorepo",here)
+    missing=[roots[k] for k in COMPONENTS if not os.path.isdir(roots[k])]
+    if missing: return None,f"component directories not found beside this file: {missing}"
+    ent=[k for k in COMPONENTS if os.path.isdir(os.path.join(roots[k],LAYOUTS["monorepo"]["enterprise"]))]
+    if not ent: return "public",None
+    if len(ent)==len(COMPONENTS): return "monorepo",None
+    return None,f"enterprise/ is present in {ent} only, not in {[k for k in COMPONENTS if k not in ent]}: neither the public nor the monorepo layout"
 _ap=argparse.ArgumentParser(description="Check editions.yaml against the code.")
 _ap.add_argument("--layout",choices=sorted(LAYOUTS))
 _ap.add_argument("--print-layout",action="store_true",help="print the component directories as JSON and exit")
 _args=_ap.parse_args()
-LAYOUT=_args.layout or detect_layout()
-if LAYOUT is None: sys.exit("check_editions: no layout given and none found beside this file (public: core-gateway/, control-plane/, admin-console/)")
+if _args.layout: LAYOUT=_args.layout
+else:
+    LAYOUT,_why=detect_layout()
+    if LAYOUT is None: sys.exit(f"check_editions: no layout given and none recognised: {_why}")
 ROOTS=layout_roots(LAYOUT)
 if _args.print_layout:
     print(json.dumps({"layout":LAYOUT,**ROOTS},indent=1,sort_keys=True)); raise SystemExit(0)
 CORE,CTL,ADM=ROOTS["core_gateway"],ROOTS["control_plane"],ROOTS["admin_console"]
-EROOT=ROOTS["enterprise"]            # "enterprise" in the private layout, None in the public one
+EROOT=ROOTS["enterprise"]            # "enterprise" in the monorepo layout, None in the public one
 ENT=EROOT is not None
 e=yaml.safe_load(open(os.path.join(HERE,"editions.yaml")))
 bad=[]
@@ -59,7 +77,7 @@ def absent(rel):
     skipped.append(rel); return True
 def skip(what):
     skipped.append(what)
-for _k,_d in (("core_gateway",CORE),("control_plane",CTL),("admin_console",ADM)):
+for _k,_d in ((k,ROOTS[k]) for k in COMPONENTS):
     if not os.path.isdir(_d): bad.append(("component directory not found",LAYOUT,_k,_d))
     # A layout with Enterprise trees that are not there would check nothing of them and pass.
     elif ENT and not os.path.isdir(f"{_d}/{EROOT}"): bad.append(("Enterprise directory not found",LAYOUT,_k,f"{_d}/{EROOT}"))
@@ -185,16 +203,26 @@ for p in flat(e["core_gateway"]["enterprise_modules"]):
 core_state=open(f"{CORE}/src/services/mod.rs").read()
 for hook,h in e["core_gateway"].get("hooks_built",{}).items():
     if hook not in e["core_gateway"]["hooks"]: bad.append(("built hook not in hooks",hook))
-    for k in ("module","enterprise_impl"):
+    # A hook built before its Enterprise implementation exists names none
+    # (enterprise_impl and enterprise_type are added with the extension).
+    built_alone="enterprise_impl" not in h
+    if built_alone!=("enterprise_type" not in h): bad.append(("core hook names one of enterprise_impl and enterprise_type without the other",hook))
+    for k in ("module",)+(() if built_alone else ("enterprise_impl",)):
         if not absent(h[k]) and not os.path.exists(f"{CORE}/{h[k]}"): bad.append(("core hook path",hook,h[k]))
+    for q in h.get("asked_in",[]):
+        if not os.path.isfile(f"{CORE}/{q}"): bad.append(("core hook asked in a file that is not there",hook,q)); continue
+        _attr=re.sub(r"(?<!^)(?=[A-Z])","_",hook).lower()
+        if not re.search(r"\.%s\.(admit|asks)\("%_attr,open(f"{CORE}/{q}").read()): bad.append(("core hook is not asked where it is said to be",hook,q))
     if os.path.exists(f"{CORE}/{h['module']}"):
         src=open(f"{CORE}/{h['module']}").read()
         if f"pub trait {hook}" not in src: bad.append(("core hook trait not in its module",hook))
         if f"pub struct {h['default']}" not in src: bad.append(("core hook default not in its module",hook,h["default"]))
-        if h["enterprise_type"] in src: bad.append(("community hook module names the enterprise type",hook))
+        if not built_alone and h["enterprise_type"] in src: bad.append(("community hook module names the enterprise type",hook))
     if f"::{h['default']})" not in core_state and f"::{h['default']}," not in core_state: bad.append(("core state does not start with the hook default",hook,h["default"]))
-    if not absent(h["enterprise_impl"]) and os.path.exists(f"{CORE}/{h['enterprise_impl']}") and f"pub struct {h['enterprise_type']}" not in open(f"{CORE}/{h['enterprise_impl']}").read(): bad.append(("core hook enterprise type not in its module",hook))
     feat=e["core_gateway"]["hooks"].get(hook)
+    if feat not in e["enterprise_features"]: bad.append(("core hook feature is not an Enterprise feature",hook,feat))
+    if built_alone: continue
+    if not absent(h["enterprise_impl"]) and os.path.exists(f"{CORE}/{h['enterprise_impl']}") and f"pub struct {h['enterprise_type']}" not in open(f"{CORE}/{h['enterprise_impl']}").read(): bad.append(("core hook enterprise type not in its module",hook))
     if h["enterprise_impl"] not in list(flat(e["core_gateway"]["enterprise_modules"].get(feat,[]))): bad.append(("core hook implementation not listed under its feature",hook,feat))
     for rf in sorted(os.listdir(f"{CORE}/src/routes")):
         if rf.endswith(".rs") and h["enterprise_type"] in open(f"{CORE}/src/routes/{rf}").read(): bad.append(("route names a hook's enterprise type",hook,rf))
@@ -255,8 +283,7 @@ for _dp,_dn,_fn in os.walk(f"{ADM}/src"):
             if os.path.normpath(os.path.join(os.path.dirname(_rel),_spec)).split(os.sep)[0]!=AX["root"]: continue
             bad.append(("community file loads from the Enterprise tree",_rel,_spec))
 # The Community package names no Enterprise-only package, and the Community
-# build configuration has neither the obfuscator nor the Monaco chunk; the
-# Enterprise package declares them.
+# build configuration has no obfuscator; the Enterprise package declares them.
 import json as _json
 _cpkg=_json.load(open(f"{ADM}/package.json"))
 _epkg=_json.load(open(f"{ADM}/{AX['package']}")) if os.path.isfile(f"{ADM}/{AX['package']}") else {}
@@ -270,13 +297,14 @@ if not _lint or sorted(re.findall(r"'([^']+)'",_lint.group(1)))!=sorted(AX["ente
 if ENT and _epkg.get("name")!=AX["package_name"]: bad.append(("admin Enterprise package name",_epkg.get("name")))
 if ENT and _epkg.get("version")!=_cpkg.get("version"): bad.append(("admin package versions differ (the two packages are versioned in lockstep)",_cpkg.get("version"),_epkg.get("version")))
 _cvite=open(f"{ADM}/vite.config.ts").read()
-for _w in ("obfuscat","monaco"):
+for _w in ("obfuscat",):
     if _w in re.sub(r"//.*","",_cvite).lower(): bad.append(("the Community vite configuration names",_w))
 # The Community bundle scan reads its own copy of the lists below; the copy is these lists.
 _deny=_json.load(open(f"{ADM}/{ac['bundle_scan']['denylist']}"))
 if not os.path.isfile(f"{ADM}/{ac['bundle_scan']['script']}"): bad.append(("admin bundle scan script",ac["bundle_scan"]["script"]))
 if sorted(_deny["routePrefixes"])!=sorted(flat(e["control_plane"]["enterprise_route_prefixes"])): bad.append(("admin bundle denylist route prefixes differ from control_plane.enterprise_route_prefixes",sorted(set(_deny["routePrefixes"])^set(flat(e["control_plane"]["enterprise_route_prefixes"])))))
 if sorted(_deny["navIds"])!=sorted(list(flat(ac["enterprise_nav_ids"]))+ac["tenant_console_nav_ids"]): bad.append(("admin bundle denylist nav ids differ from enterprise_nav_ids and tenant_console_nav_ids",sorted(set(_deny["navIds"])^(set(flat(ac["enterprise_nav_ids"]))|set(ac["tenant_console_nav_ids"])))))
+if sorted(_deny.get("enterpriseValues",[]))!=sorted(ac["bundle_scan"].get("enterprise_values",[])): bad.append(("admin bundle denylist enterprise values differ from bundle_scan.enterprise_values",sorted(set(_deny.get("enterpriseValues",[]))^set(ac["bundle_scan"].get("enterprise_values",[])))))
 if sorted(_deny.get("sharedNavIds",{}))!=sorted(ac["bundle_scan"]["shared_nav_ids"]): bad.append(("admin bundle denylist shared nav ids differ from bundle_scan.shared_nav_ids",sorted(_deny.get("sharedNavIds",{}))))
 for _i,_row in (_deny.get("sharedNavIds",{}).items() if ent_nav is not None else []):
     if f"id: '{_i}', label: '{_row['label']}'" not in re.sub(r"\s+"," ",ent_nav): bad.append(("admin bundle denylist label is not the Enterprise entry's",_i,_row["label"]))
@@ -373,7 +401,12 @@ if not absent(AX["slots"]):
     _reg=bsrc[bsrc.index("export const ENTERPRISE_SLOTS"):]
     if len(_re.findall(r"\bid: '",_reg))!=bsrc.count("            id: '"): bad.append(("a built-in slot item is not written one field per line, so it was not checked",))
     slot_names=set(_re.findall(r"^    '([a-z0-9.-]+)': ",open(f"{ADM}/src/app/slots.ts").read(),_re.M))
-    if slot_names!={row[0] for row in built}: bad.append(("slots declared in slots.ts differ from the slots with built-in items",sorted(slot_names^{row[0] for row in built})))
+    # A slot built before any Enterprise item exists is listed with no items
+    # (`[]`); it may hold none.
+    _empty={slot for slot,items in ac["slots"].items() if items==[]}
+    for row in sorted(built):
+        if row[0] in _empty: bad.append(("a slot listed as empty has a built-in item",)+row)
+    if slot_names!={row[0] for row in built}|_empty: bad.append(("slots declared in slots.ts differ from the slots with built-in items and the empty ones",sorted(slot_names^({row[0] for row in built}|_empty))))
     if _re.search(r"from '\.\./",bsrc[:bsrc.index("export const ENTERPRISE_SLOTS")]): bad.append(("the extension's slot file has a relative import the check below does not read",))
     # A component reaches the slot file by a relative path into the features
     # root: every piece a slot item is made of is a file of an Enterprise feature.
@@ -429,8 +462,12 @@ def _cp_rel(module):
     `brutor_enterprise.x.y` is enterprise/brutor_enterprise/x/y."""
     return ("enterprise/" if module.split(".")[0]=="brutor_enterprise" else "")+module.replace(".","/")
 def _cp_trees():
-    """The control plane's source trees: Community, and the Enterprise package."""
-    return [f"{CTL}/app",f"{CTL}/enterprise/brutor_enterprise"]
+    """The control plane's source trees: Community, and the Enterprise package in the layout that has it.
+
+    The public layout is the Community repository: the Enterprise package is not part of it even where the
+    directory is on disk (the public layout run at the root of the monorepo), so what it publishes, registers
+    or names is checked in the monorepo layout only."""
+    return [f"{CTL}/app"]+([] if absent("enterprise/brutor_enterprise/") else [f"{CTL}/enterprise/brutor_enterprise"])
 def expected(module):
     path=_cp_rel(module)+".py"
     for q,f in mod_feature.items():
@@ -534,6 +571,35 @@ core_main=None if absent("enterprise/src/main.rs") else open(f"{CORE}/enterprise
 if ".extension(" in open(f"{CORE}/src/main.rs").read(): bad.append(("core Community main.rs composes an extension",))
 if "brutor-license" in open(f"{CORE}/Cargo.toml").read() or "git+" in open(f"{CORE}/Cargo.lock").read(): bad.append(("core Community manifest or lock file names the private licence dependency or a git source",))
 builtin_task_names={name for name,_,_,_ in table}
+def _ext_text(x,xsrc,body,const_name):
+    """The text of an extension's table of tasks or invalidation handlers, with the string constants it names
+    (FEATURE, `settings::INVALIDATION_TYPE`) written out. The table is in the trait method, or in the module constant
+    (`TASKS`, `INVALIDATION_HANDLERS`) the method returns."""
+    if re.search(r"\{\s*"+const_name+r"\s*\}",body):
+        m=re.search(r"pub const "+const_name+r": &\[[A-Za-z]+\] = &\[(.*?)\n\];",xsrc,re.S)
+        body=body+(m.group(1) if m else "")
+    # A constant another module of the extension's crate defines, named by its path
+    # (`crate::acs::attachments::INVALIDATION_TYPE`, a string; `crate::acs::annotators::GUARDRAIL_INVALIDATION_TYPES`,
+    # an array of strings): written out from that module.
+    _croot=f"{CORE}/{x['module'].split('/src/')[0]}/src" if "/src/" in x["module"] else f"{CORE}/src"
+    def _crate_const(m):
+        mod,name=m.group(1),m.group(2)
+        for cand in (f"{_croot}/{mod.replace('::','/')}.rs",f"{_croot}/{mod.replace('::','/')}/mod.rs"):
+            if os.path.exists(cand):
+                t=open(cand).read()
+                one=re.search(r'\bconst '+name+r': &str = "([^"]*)";',t)
+                if one: return '"%s"'%one.group(1)
+                many=re.search(r'\bconst '+name+r': \[&str; \d+\] = \[([^\]]*)\];',t)
+                if many: return "["+many.group(1)+"]"
+        return m.group(0)
+    body=re.sub(r"\bcrate::((?:[a-z_0-9]+::)*[a-z_0-9]+)::([A-Z][A-Z0-9_]+)\b",_crate_const,body)
+    consts={}
+    xdir=os.path.dirname(f"{CORE}/{x['module']}")
+    for rt,_,fs in os.walk(xdir):
+        for f in fs:
+            if f.endswith(".rs"):
+                for n,v in re.findall(r'\bconst ([A-Z][A-Z0-9_]+): &str = "([^"]*)";',open(os.path.join(rt,f)).read()): consts.setdefault(n,set()).add(v)
+    return re.sub(r"\b(?:[a-z_]+::)*([A-Z][A-Z0-9_]+)\b",lambda m: '"%s"'%next(iter(consts[m.group(1)])) if len(consts.get(m.group(1),()))==1 else m.group(0),body)
 ext_tasks=0
 for feat,x in ext_built.items():
     if feat not in e["core_gateway"]["enterprise_modules"]: bad.append(("core extension feature unknown",feat)); continue
@@ -552,7 +618,7 @@ for feat,x in ext_built.items():
     if not xm: bad.append(("core extension does not implement Extension",feat,x["type"])); continue
     if not re.search(r"fn interface_version\(&self\) -> u32 \{\s*1\s*\}",xm.group(1)): bad.append(("core extension does not state interface version 1 as a literal",feat))
     if f".extension({x['type']}::" not in core_main: bad.append(("core main.rs does not compose the extension",feat,x["type"]))
-    xtable=re.findall(r'name: "([a-z0-9_]+)",\s*feature: (None|Some\("([a-z_]+)"\)),\s*start: ([a-z0-9_]+),',xm.group(1))
+    xtable=re.findall(r'name: "([a-z0-9_]+)",\s*feature: (None|Some\("([a-z_]+)"\)),\s*start: ([a-z0-9_]+),',_ext_text(x,xsrc,xm.group(1),"TASKS"))
     if [n for n,_,_,_ in xtable]!=list(x.get("tasks",[])): bad.append(("core extension tasks differ from extensions_built",feat,[n for n,_,_,_ in xtable]))
     for name,_,tf,fn in xtable:
         ext_tasks+=1
@@ -643,7 +709,9 @@ for feat,x in ext_built.items():
     xp=f"{CORE}/{x['module']}"
     if absent(x["module"]) or not os.path.exists(xp): continue
     xsrc=open(xp).read()
-    xrows=re.findall(r'InvalidationHandler \{\s*name: "([a-z0-9_]+)",\s*resource_types: &\[([^\]]*)\],\s*feature: (None|Some\("([a-z_]+)"\)),\s*handle: ([a-z0-9_]+),\s*flush: (None|Some\(([a-z0-9_]+)\)),\s*\}',xsrc.split("#[cfg(test)]\nmod tests")[0])
+    _xm=re.search(r"impl Extension for "+x["type"]+r" \{\n(.*?)\n\}\n",xsrc,re.S)
+    _htext=_ext_text(x,xsrc,_xm.group(1) if _xm else "","INVALIDATION_HANDLERS")
+    xrows=re.findall(r'InvalidationHandler \{\s*name: "([a-z0-9_]+)",\s*resource_types: &\[([^\]]*)\],\s*feature: (None|Some\("([a-z_]+)"\)),\s*handle: ([a-z0-9_]+),\s*flush: (None|Some\(([a-z0-9_]+)\)),\s*\}',xsrc.split("#[cfg(test)]\nmod tests")[0]+_htext)
     if [r[0] for r in xrows]!=listed: bad.append(("core extension invalidation handlers differ from extensions_built",feat,[r[0] for r in xrows]))
     if listed and "fn invalidation_handlers(&self)" not in xsrc: bad.append(("core extension lists invalidation handlers and does not contribute them",feat))
     for row in xrows:
@@ -672,23 +740,30 @@ if enterprise_reach(msrc,"self"): bad.append(("the invalidation listener itself 
 registered_types=set()
 for _,types,_,_,_,_,_ in itable+ext_handler_rows: registered_types|=set(re.findall(r'"([a-z_]+)"',types))
 publishers={"invalidate_proxy_cache","publish_invalidation","publish_invalidation_sync"}
-published=set(); unresolved=[]; str_consts={}; calls=[]
+published=set(); unresolved=[]; str_consts={}; calls=[]; file_consts={}
 for root,_,files in (x for _t in _cp_trees() for x in os.walk(_t)):
     for fn in files:
         if not fn.endswith(".py"): continue
         full=os.path.join(root,fn); mtree=ast.parse(open(full).read())
+        file_consts[os.path.relpath(full,f"{CTL}")]=fconsts={}
         for n in mtree.body:
             if isinstance(n,ast.Assign) and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str):
                 for t in n.targets:
-                    if isinstance(t,ast.Name): str_consts.setdefault(t.id,set()).add(n.value.value)
+                    if isinstance(t,ast.Name): str_consts.setdefault(t.id,set()).add(n.value.value); fconsts[t.id]=n.value.value
         for n in ast.walk(mtree):
             if isinstance(n,ast.Call):
                 f=n.func; name=f.id if isinstance(f,ast.Name) else (f.attr if isinstance(f,ast.Attribute) else None)
                 if name in publishers:
                     v=next((k.value for k in n.keywords if k.arg=="resource_type"),n.args[1] if len(n.args)>1 else None)
-                    calls.append((os.path.relpath(full,f"{CTL}"),n.lineno,v))
-for rel,line,v in calls:
+                    calls.append((os.path.relpath(full,f"{CTL}"),n.lineno,v,imports(mtree)))
+def _module_const(imps,v):
+    """The value of `module.CONST` where `module` is imported from a package of the control plane: that module's own constant."""
+    if not (isinstance(v,ast.Attribute) and isinstance(v.value,ast.Name) and v.value.id in imps): return None
+    path=_cp_rel(f"{imps[v.value.id]}.{v.value.id}")+".py"
+    return file_consts.get(path,{}).get(v.attr)
+for rel,line,v,imps in calls:
     if isinstance(v,ast.Constant) and isinstance(v.value,str): published.add(v.value)
+    elif _module_const(imps,v) is not None: published.add(_module_const(imps,v))
     elif isinstance(v,ast.Name) and len(str_consts.get(v.id,()))==1: published|=str_consts[v.id]
     elif rel=="app/services/cache_invalidation.py": pass  # the wrappers passing their own parameter on
     else: unresolved.append((rel,line))
@@ -697,6 +772,8 @@ known_unhandled=set(e["core_gateway"]["published_without_handler"])
 if not ENT:
     # Without the extensions' handlers: what the Community tree publishes has a built-in handler or is listed as having none.
     if (published-registered_types)-known_unhandled: bad.append(("published invalidation types without a handler are not listed in published_without_handler",sorted((published-registered_types)-known_unhandled)))
+    # The Enterprise publishers of the listed types are not in this layout; a listed type with a built-in handler is wrong in every layout.
+    if known_unhandled&registered_types: bad.append(("published_without_handler names a type with a built-in handler",sorted(known_unhandled&registered_types)))
 elif published-registered_types!=known_unhandled:
     bad.append(("published invalidation types without a handler differ from published_without_handler",sorted((published-registered_types)^known_unhandled)))
 print(f"core invalidation handlers: {len(itable)} built in and {len(ext_handler_rows)} registered by extensions, tagged enterprise: {len(tagged_handlers)}; types published by the control plane: {len(published)}, without a handler: {len(published-registered_types)}")
@@ -814,11 +891,13 @@ _cdf_code="\n".join(l for l in _cdf.splitlines() if not l.strip().startswith("#"
 for word in ("enterprise","compileall","CLOUD_CLIS"):
     if word in _cdf_code: bad.append(("control packaging: the Community Dockerfile mentions",word))
 if ENT:
-    # The repository's own image workflow publishes the Enterprise image (private layout only:
-    # the public repository's workflows are at its root and publish Community images only).
-    _wf=yaml.safe_load(open(f"{_CPR}/{pk['publish_workflow']}"))
-    _pushed=[st["with"]["file"].lstrip("./") for job in _wf["jobs"].values() for st in job.get("steps",[]) if isinstance(st.get("with"),dict) and "file" in st["with"] and "push" in st["with"]]
-    if _pushed!=[pk["published_image_dockerfile"]]: bad.append(("control packaging: the published image is not built from the Enterprise Dockerfile",_pushed))
+    # The Enterprise bake file publishes the control plane's Enterprise image (monorepo layout only:
+    # the public repository builds and publishes Community images only).
+    _tm=re.search(r'^target "%s" \{\n(.*?)^\}' % re.escape(pk["publish_target"]), open(f"{_CPR}/{pk['publish_bake']}").read(), re.M|re.S)
+    _ctx=re.search(r'^\s*context\s*=\s*"([^"]*)"', _tm.group(1), re.M) if _tm else None
+    _df=re.search(r'^\s*dockerfile\s*=\s*"([^"]*)"', _tm.group(1), re.M) if _tm else None
+    _pushed=(_ctx.group(1) if _ctx else None, _df.group(1) if _df else None)
+    if _pushed!=(os.path.basename(os.path.normpath(_CPR)), pk["published_image_dockerfile"]): bad.append(("control packaging: the published image is not built from the Enterprise Dockerfile",_pushed))
     if pk["smoke_script"] not in open(f"{_CPR}/{pk['publish_workflow']}").read() or not os.access(f"{_CPR}/{pk['smoke_script']}",os.X_OK):
         bad.append(("control packaging: the image smoke script is missing, not executable, or not run by the workflow",pk["smoke_script"]))
 else:
@@ -980,7 +1059,7 @@ def _registry_files(reg_path,reg_text,entries,subdir):
         elif spec.startswith(("./","../")): q=os.path.normpath(os.path.join(os.path.dirname(reg_path),spec))+".ts"
         else: bad.append(("enterprise registry import not readable",reg_path,spec)); continue
         if not os.path.isfile(f"{ADM}/{q}"): bad.append(("enterprise registry import not found",reg_path,q)); continue
-        if q!=f"{FROOT}/{_fdir(feature)}/{subdir}/{name}.ts": bad.append(("enterprise module file is not in its feature's directory",name,feature,q))
+        if q not in [f"{FROOT}/{_fdir(feature)}/{p}{subdir}/{name}.ts" for p in [""]+[f"{sd}/" for sd in AX.get("feature_subdirs",{}).get(feature,[])]]: bad.append(("enterprise module file is not in its feature's directory",name,feature,q))
         out[name]=q
     return out
 api_file={n:f"src/lib/gatewayApi/{n}.ts" for n,_,_ in com_api}
@@ -1066,8 +1145,135 @@ for name,feature,_ in hook_modules:
         of=code_tagged.get(owner)
         if of and of!=feature: bad.append(("hook wraps another feature's client method",name,feature or "community",call,owner,of))
 print(f"admin hook modules: {len(hook_modules)}, tagged enterprise: {len(hook_tagged)}")
+# --- The shared vocabulary: values in the one schema that only the feature
+# named writes. Each value is in the schema (the named CHECK, as a
+# migration creates it) or in the core (a quoted name of its source); a
+# value that is a compound name is spelled by no Community module of the
+# control plane but the edition map, and is in no Community API document;
+# a row the edition guard checks is a check of both planes. Every compound
+# value, and the feature's name, is in the Admin Console's bundle denylist.
+_sv=e.get("shared_vocabulary",{})
+_migration_files=[open(os.path.join(f"{CTL}/alembic/versions",f)).read() for f in sorted(os.listdir(f"{CTL}/alembic/versions")) if f.endswith(".py")]
+_core_src="".join(open(os.path.join(d,f)).read() for d,_,fs in os.walk(f"{CORE}/src") for f in fs if f.endswith(".rs"))
+_map_module=e["control_plane"]["edition_guard"]["map_module"]
+_community_py={os.path.relpath(os.path.join(d,f),CTL):open(os.path.join(d,f)).read() for d,_,fs in os.walk(f"{CTL}/app") for f in fs if f.endswith(".py")}
+_community_doc=None if absent(e["admin_console"]["api_contract"]["community"]["control_document"]) else open(f"{CTL}/{e['admin_console']['api_contract']['community']['control_document']}").read()
+_guard_core=open(f"{CORE}/{e['core_gateway']['edition_guard']['module']}").read()
+_map_src=open(f"{CTL}/{_map_module}").read()
+_denied=set(ac["bundle_scan"].get("enterprise_values",[]))
+for subject,row in _sv.items():
+    if row.get("feature") not in e["enterprise_features"]: bad.append(("shared vocabulary feature is not an Enterprise feature",subject,row.get("feature")))
+    if row.get("edition_guard") not in ("value","none"): bad.append(("shared vocabulary edition_guard is neither value nor none",subject))
+    if "check" in row:
+        # The latest migration that names the CHECK defines it as it is now.
+        _naming=[src for src in _migration_files if f'"{row["check"]}"' in src]
+        if not _naming: bad.append(("shared vocabulary CHECK is in no migration",subject,row["check"]))
+        for v in (row["values"] if _naming else []):
+            if f"'{v}'" not in _naming[-1]: bad.append(("shared vocabulary value is not in its CHECK",subject,row["check"],v))
+    elif row.get("reserved") is True:
+        for v in row["values"]:
+            if f"'{v}'" in "".join(_migration_files): bad.append(("a reserved shared vocabulary value is in the schema: it is no longer reserved",subject,v))
+    else:
+        for v in row["values"]:
+            if f'"{v}"' not in _core_src: bad.append(("shared vocabulary value is not a name of the core",subject,v))
+    for v in row["values"]:
+        if "_" not in v or ":" in v or v==row["feature"]: continue    # an ordinary word, a prefix, the feature's own name
+        _pat=re.compile(r"\b%s\b"%re.escape(v))
+        for rel,src in sorted(_community_py.items()):
+            if rel!=_map_module and _pat.search(src): bad.append(("shared vocabulary value in a Community module of the control plane",subject,v,rel))
+        if _community_doc is not None and _pat.search(_community_doc): bad.append(("shared vocabulary value in the Community API document",subject,v))
+        if v not in _denied: bad.append(("shared vocabulary value not in the admin bundle denylist",subject,v))
+    if row.get("edition_guard")=="value":
+        for where,src in (("control",_map_src),("core",_guard_core)):
+            if f'"{subject}"' not in src: bad.append(("shared vocabulary value check missing in a plane",where,subject))
+            for v in row["values"]:
+                if f'"{v}"' not in src: bad.append(("shared vocabulary value missing from a plane's value check",where,subject,v))
+for f in {row["feature"] for row in _sv.values()}:
+    if f not in _denied and f.replace("_","-") not in _denied: bad.append(("shared vocabulary feature name not in the admin bundle denylist",f))
+print(f"shared vocabulary: {len(_sv)} rows, {sum(1 for r in _sv.values() if r.get('edition_guard')=='value')} checked by the edition guard")
+# --- Control plane Inbox categories: the categories the Enterprise extension declares
+# (brutor_enterprise/inbox_categories.py) are the ones of enterprise_inbox_categories, each with its feature.
+if not absent("enterprise/brutor_enterprise/inbox_categories.py"):
+    _itree=ast.parse(open(f"{CPX}/inbox_categories.py").read())
+    _cats={}
+    for _c in ast.walk(_itree):
+        if isinstance(_c,ast.Call) and getattr(_c.func,"id","")=="InboxCategorySpec":
+            _kw={k.arg:k.value for k in _c.keywords}
+            _name=_kw["name"].value if isinstance(_kw.get("name"),ast.Constant) else None
+            _feat=consts.get(getattr(_kw.get("feature"),"id",None))
+            if _name is None or _feat is None or _feat not in feats: bad.append(("Inbox category without a constant name or a known feature",ast.unparse(_c)[:60])); continue
+            _cats.setdefault(_feat,[]).append(_name)
+    if _cats!={f:list(v) for f,v in e["control_plane"]["enterprise_inbox_categories"].items()}:
+        bad.append(("Inbox categories declared in the code differ from enterprise_inbox_categories",_cats))
+    print(f"control inbox categories: {sum(len(v) for v in _cats.values())}, all tagged enterprise")
+# The SDKs: every package directory under sdk/ (a pyproject.toml, a package.json or a .csproj) is
+# listed on one side; the Enterprise ones are under sdk/enterprise/, which the export leaves out
+# (release/export/layout.json enterprise_only, never ship) and whose workflows stay private (not in
+# layout.json workflows). Each Enterprise package names its distribution, import and licence as its
+# manifest does.
+_sdk=e.get("sdk") or {}
+_base=os.path.abspath(os.path.join(HERE,LAYOUTS[LAYOUT]["base"]))
+_sdk_root=os.path.join(_base,"sdk")
+_ent_root=_sdk.get("enterprise_root","sdk/enterprise")
+_pkg_paths={v["path"] for v in (_sdk.get("packages") or {}).values()}
+_listed=set(_sdk.get("community") or [])|_pkg_paths
+_found=set()
+for _d,_dirs,_files in os.walk(_sdk_root):
+    _dirs[:]=[x for x in _dirs if x not in ("node_modules",".venv","dist","build","bin","obj","tests","fixtures") and not x.startswith(".")]
+    if "pyproject.toml" in _files or "package.json" in _files or any(f.endswith(".csproj") for f in _files):
+        _found.add(os.path.relpath(_d,_base).replace(os.sep,"/")); _dirs[:]=[]
+for _p in sorted(_found-_listed): bad.append(("sdk package not listed in editions.yaml sdk",_p))
+for _p in sorted(_listed-_found):
+    if _p.startswith(_ent_root+"/") and not ENT: skip(_p); continue
+    bad.append(("sdk package listed but not found",_p))
+for _p in sorted(_sdk.get("community") or []):
+    if _p==_ent_root or _p.startswith(_ent_root+"/"): bad.append(("a Community sdk package is under the Enterprise root",_p))
+for _p in sorted(_pkg_paths):
+    if not _p.startswith(_ent_root+"/"): bad.append(("an Enterprise sdk package is outside the Enterprise root",_p))
+_layout_json=os.path.join(_base,"release","export","layout.json")
 if not ENT:
+    skip("sdk: release/export/layout.json")
+elif not os.path.isfile(_layout_json):
+    bad.append(("sdk: layout.json not found","release/export/layout.json"))
+else:
+    _lj=json.load(open(_layout_json))
+    if _ent_root not in _lj.get("enterprise_only",[]): bad.append(("sdk: the Enterprise root is not enterprise_only in layout.json",_ent_root))
+    for _x in _lj.get("ship",[]):
+        if _x==_ent_root or _x.startswith(_ent_root+"/"): bad.append(("sdk: layout.json ships an Enterprise sdk path",_x))
+    for _w in sorted(_sdk.get("workflows_private") or []):
+        if _w in _lj.get("workflows",[]): bad.append(("sdk: a private sdk workflow is exported",_w))
+        if not os.path.isfile(os.path.join(_base,".github","workflows",_w)): bad.append(("sdk: private workflow not found",_w))
+for _lang,_pk in sorted((_sdk.get("packages") or {}).items()):
+    _dir=os.path.join(_base,_pk["path"])
+    if not ENT or not os.path.isdir(_dir): continue
+    if _lang=="python":
+        _pj=open(os.path.join(_dir,"pyproject.toml")).read()
+        _nm=re.search(r'^name\s*=\s*"([^"]+)"',_pj,re.M); _lc=re.search(r'^license\s*=\s*"([^"]+)"',_pj,re.M)
+        if not _nm or _nm.group(1)!=_pk["distribution"]: bad.append(("sdk distribution name differs",_pk["path"],_pk["distribution"]))
+        if not _lc or _lc.group(1)!=_pk.get("licence"): bad.append(("sdk licence differs",_pk["path"],_pk.get("licence")))
+        if not os.path.isfile(os.path.join(_dir,"src",*_pk["import"].split("."),"__init__.py")): bad.append(("sdk import package not found",_pk["path"],_pk["import"]))
+        if os.path.exists(os.path.join(_dir,"src",_pk["import"].split(".")[0],"__init__.py")): bad.append(("sdk namespace package is closed",_pk["path"]))
+    if _lang=="typescript":
+        _pkj=json.load(open(os.path.join(_dir,"package.json")))
+        if _pkj.get("name")!=_pk["package"]: bad.append(("sdk package name differs",_pk["path"],_pk["package"]))
+        if _pkj.get("license")!=_pk.get("licence"): bad.append(("sdk licence differs",_pk["path"],_pk.get("licence")))
+        if _pk["package"]!=_sdk["published_ids"]["npm"]: bad.append(("sdk npm package differs from sdk.published_ids.npm",_pk["path"],_pk["package"]))
+print(f"sdk packages: {len(_found)} found, {len(_sdk.get('community') or [])} Community, {len(_pkg_paths)} Enterprise; private sdk workflows: {len(_sdk.get('workflows_private') or [])}")
+# The Enterprise SDK's published ids and the Community package name are the ones of their manifests and workflows.
+if os.path.isdir(_sdk_root):
+    if ENT:
+        _epk=sorted(p for p in os.listdir(os.path.join(_base,_ent_root)) if os.path.isdir(os.path.join(_base,_ent_root,p)))
+        if not _epk: bad.append(("sdk/enterprise holds no language directory",))
+    _pj=open(os.path.join(_base,"sdk/python/brutor-agent-auth/pyproject.toml")).read()
+    if f'name = "{_sdk["community_packages"]["python"]}"' not in _pj: bad.append(("sdk community python package name differs from its pyproject",_sdk["community_packages"]["python"]))
+    if ENT:
+        _lay=json.load(open(_layout_json))
+        if "sdk" not in _lay["ship"]: bad.append(("release/export/layout.json does not ship sdk",))
+        _npm=open(os.path.join(_base,"release/sign/npm-mirror/publish.yml")).read()
+        if f'PACKAGE: "{_sdk["published_ids"]["npm"]}"' not in _npm: bad.append(("sdk npm package id differs from the npm mirror workflow",_sdk["published_ids"]["npm"]))
+        if _sdk["published_ids"]["python"]!=_sdk["packages"]["python"]["distribution"]: bad.append(("sdk python published id differs from its package's distribution",_sdk["published_ids"]["python"]))
+if skipped:
     _sk=sorted(set(skipped))
-    print(f"not checked in the {LAYOUT} layout (the Enterprise trees and the docs site are not in it): {len(_sk)} paths and checks")
+    print(f"not checked in the {LAYOUT} layout ({'the Enterprise trees and ' if not ENT else ''}the docs site {'are' if not ENT else 'is'} not in it): {len(_sk)} paths and checks")
 print("NOT FOUND:",bad if bad else "none")
 raise SystemExit(1 if bad else 0)

@@ -149,10 +149,51 @@ const SystemOverviewPane: React.FC<Props> = ({ onTabChange }) => {
                 </div>
             </header>
 
+            {/* ── Readiness warnings: not outages, things to change before production ── */}
+            {(data.warnings ?? []).length > 0 && (
+                <section data-testid="system-overview-warnings" className="space-y-3">
+                    <h2 className="text-base font-semibold text-default">Production readiness</h2>
+                    {data.warnings.map(w => (
+                        <div
+                            key={w.code}
+                            role="alert"
+                            data-testid={`system-overview-warning-${w.code}`}
+                            className="rounded-md border border-yellow-300 bg-yellow-50 dark:bg-yellow-900/20 dark:border-yellow-700 p-3 text-sm text-yellow-900 dark:text-yellow-200"
+                        >
+                            <div className="flex items-center gap-2 font-medium">
+                                <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+                                {w.title}
+                            </div>
+                            <p className="mt-1">{w.detail}</p>
+                            <ul className="mt-2 flex flex-wrap gap-2">
+                                {w.items.map(item => (
+                                    <li key={item.id}>
+                                        <button
+                                            type="button"
+                                            onClick={() => onTabChange?.(item.target_route)}
+                                            className="underline hover:no-underline"
+                                        >
+                                            {item.name}
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                            <button
+                                type="button"
+                                onClick={() => onTabChange?.(w.setting_route)}
+                                className="mt-2 underline hover:no-underline font-medium"
+                            >
+                                Require signed cards
+                            </button>
+                        </div>
+                    ))}
+                </section>
+            )}
+
             {/* ── Card grid, grouped by kind ── */}
             <CardGroup
                 title="Infrastructure"
-                description="Postgres, Redis, Qdrant — the dependencies every gateway replica needs to serve a request."
+                description="Postgres, Redis, Qdrant — the dependencies every gateway instance needs to serve a request."
                 cards={grouped.infra}
                 emptyHint="Probes will appear once configured."
                 onTabChange={onTabChange}

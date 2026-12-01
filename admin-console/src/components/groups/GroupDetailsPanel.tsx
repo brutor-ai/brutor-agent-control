@@ -146,9 +146,13 @@ interface Props {
     /** Sub-section within the General tab (e.g. 'ownership'), for deep
      *  links that target one field rather than the tab as a whole. */
     initialGeneralSection?: 'identity' | 'ownership' | 'hierarchy' | 'audit';
+    /** Sub-tab of the Governance tab (e.g. 'identity'), for deep links that
+     *  target one governance pane. Wins over the remembered sub-tab; an id
+     *  that names no sub-tab is ignored. */
+    initialGovernanceSection?: string;
 }
 
-const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initialTab, initialGeneralSection }) => {
+const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initialTab, initialGeneralSection, initialGovernanceSection }) => {
     const { fetchGroupAlerts, acknowledgeUsageAlert } = useGateway();
     const { theme } = useTenantTheme();
     const primaryColor = theme.primary_color || '#1BB5E8';
@@ -175,6 +179,9 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
     });
 
     const [governanceSubTab, setGovernanceSubTab] = useState<GovernanceSubTab>(() => {
+        // A deep link to a sub-tab wins over the one remembered.
+        const linked = GOVERNANCE_SUB_TABS.find(t => t.id === initialGovernanceSection);
+        if (linked) return linked.id;
         try {
             const savedSub = localStorage.getItem(GOV_SUB_TAB_STORAGE_KEY);
             if (savedSub && GOVERNANCE_SUB_TABS.some(t => t.id === savedSub)) {
@@ -193,10 +200,28 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
         }
     }, [initialTab, tabs]);
 
+    // A new deep link while the panel is open: adjusted during render, so the
+    // sub-tab it names shows in the same pass.
+    const [governanceLink, setGovernanceLink] = useState(initialGovernanceSection);
+    if (governanceLink !== initialGovernanceSection) {
+        setGovernanceLink(initialGovernanceSection);
+        const linked = GOVERNANCE_SUB_TABS.find(t => t.id === initialGovernanceSection);
+        if (linked) setGovernanceSubTab(linked.id);
+    }
+
     useEffect(() => {
         try { localStorage.setItem(TAB_STORAGE_KEY, activeTab); }
         catch { /* ignore */ }
     }, [activeTab]);
+
+    // A later deep link to another Governance sub-tab, while the panel is
+    // open, opens it too (adjusted while rendering, not in an effect).
+    const [linkedGovernanceSection, setLinkedGovernanceSection] = useState(initialGovernanceSection);
+    if (linkedGovernanceSection !== initialGovernanceSection) {
+        setLinkedGovernanceSection(initialGovernanceSection);
+        const linked = GOVERNANCE_SUB_TABS.find(t => t.id === initialGovernanceSection);
+        if (linked) setGovernanceSubTab(linked.id);
+    }
 
     useEffect(() => {
         try { localStorage.setItem(GOV_SUB_TAB_STORAGE_KEY, governanceSubTab); }
@@ -353,7 +378,15 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
             case 'usage':        return <GroupUsageTab group={group} />;
             case 'resources':    return renderResources();
             case 'members':      return <GroupMembersTab group={group} onUpdate={onUpdate} />;
-            case 'api-keys':     return <GroupAPIKeysTab group={group} />;
+            case 'api-keys':     return (
+                <GroupAPIKeysTab
+                    group={group}
+                    onOpenIdentity={() => {
+                        setGovernanceSubTab('identity');
+                        setActiveTab('governance');
+                    }}
+                />
+            );
             case 'governance':   return renderGovernance();
             default:             return null;
         }

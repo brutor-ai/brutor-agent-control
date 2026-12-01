@@ -112,7 +112,7 @@ def test_predicates_registry_covers_all_analyzers():
 
 def test_update_allows_partial_patch_without_validating_predicates():
     # Only patching `description` — no cross-field check needed.
-    body = ArgumentPolicyUpdateRequest(description="new description")
+    body = ArgumentPolicyUpdateRequest(revision=1, description="new description")
     assert body.description == "new description"
     assert body.analyzer is None
     assert body.rules is None
@@ -121,6 +121,7 @@ def test_update_allows_partial_patch_without_validating_predicates():
 def test_update_validates_when_both_analyzer_and_rules_change():
     with pytest.raises(ValueError, match="not valid for"):
         ArgumentPolicyUpdateRequest(
+            revision=1,
             analyzer="url",
             rules=[{"deny_if": "writes", "message": "x"}],  # SQL-only predicate
         )
@@ -128,6 +129,7 @@ def test_update_validates_when_both_analyzer_and_rules_change():
 
 def test_update_passes_when_both_change_compatibly():
     body = ArgumentPolicyUpdateRequest(
+        revision=1,
         analyzer="url",
         rules=[{"deny_if": "host_in_private_range", "message": "no SSRF"}],
     )

@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import timedelta
@@ -31,13 +30,23 @@ from app.database.models.llm_model import LLModel  # noqa: F401 — mapper regis
 from app.database.models.mcp_server import MCPServer
 from app.database.models.resource_group import (
     ResourceGroup,
+    resource_group_llm_models,
     resource_group_mcp_capabilities,
     resource_group_server_configs,
 )
 from app.database.models.server_config import ServerConfig
 from app.services.ai_system_closure import resolve_and_hash
 from app.services.ai_system_contract_service import diff_closures
-from tests.test_ai_system_composition import T1, _now, card, composition, edge, h, system  # noqa: F401
+from tests.test_ai_system_composition import (  # noqa: F401
+    T1,
+    _now,
+    _provider,
+    card,
+    composition,
+    edge,
+    h,
+    system,
+)
 
 _n = count(1)
 
@@ -61,12 +70,29 @@ def bind_mcp(h, sid, *tools):
     return f"{srv}-cfg"
 
 
-def bind_skill(h, sid, *, metadata=None, governance=None):
+def server_of(cfg: str) -> str:
+    """The MCP server id behind a binding `bind_mcp` made."""
+    return cfg.removesuffix("-cfg")
+
+
+def bind_model(h, sid, name):
+    model = _id("model")
+
+    def fn(s):
+        s.add(LLModel(id=model, tenant_id=T1, name=name, model_name=name, provider_id=_provider(s)))
+        s.flush()
+        s.execute(resource_group_llm_models.insert().values(
+            id=_id("b"), resource_group_id=sid, llm_model_id=model))
+    h.seed(fn)
+    return model
+
+
+def bind_skill(h, sid, *, gateway_config=None, governance=None):
     skill = _id("skill")
 
     def fn(s):
         s.add(AgentSkill(id=skill, tenant_id=T1, name=skill, description="x",
-                         skill_md_content="# skill", skill_md_hash="h", skill_metadata=metadata or {}))
+                         skill_md_content="# skill", skill_md_hash="h", gateway_config=gateway_config or {}))
         s.flush()
         s.execute(resource_group_agent_skills.insert().values(
             id=_id("b"), resource_group_id=sid, agent_skill_id=skill, governance=governance or {}))
@@ -88,7 +114,7 @@ def grant(h, sid, action, target, effect, *, expires_at=None):
     return agent
 
 
-def policy(h, sid, *, surface="mcp_input", target="submit", severity="deny", rules=None, enabled=True):
+def policy(h, sid, *, surface="mcp_input", target="*/submit", severity="deny", rules=None, enabled=True):
     pid = _id("pol")
 
     def fn(s):
@@ -138,55 +164,90 @@ class TestWhatIsAGate:
     def test_an_mcp_grant_is_placed_on_the_server_that_offers_the_tool(self, h):
         sid = system(h, _id("sys"))
         offers, other = bind_mcp(h, sid, "submit", "read"), bind_mcp(h, sid, "search")
-        grant(h, sid, "mcp_tool", "submit", "approval_required")
+        # Another server offering a tool of the same name: the grant names
+        # the server first, so it is not placed there.
+        same_name = bind_mcp(h, sid, "submit")
+        grant(h, sid, "mcp_tool", f"{server_of(offers)}/submit", "approval_required")
         [g] = gates(h, sid)
         assert g["source"] == "agent_grant"
         assert g["scope"] == "always"
         assert g["lane"] == "mcp"
         assert g["resource_ids"] == [offers]
         assert other not in g["resource_ids"]
+        assert same_name not in g["resource_ids"]
+
+    def test_a_grant_on_every_tool_of_a_server_is_placed_on_that_server_only(self, h):
+        sid = system(h, _id("sys"))
+        a, b = bind_mcp(h, sid), bind_mcp(h, sid, "submit")
+        grant(h, sid, "mcp_tool", f"{server_of(a)}/*", "approval_required")
+        [g] = gates(h, sid)
+        assert g["resource_ids"] == [a], "a server that reports no tool is still the one named"
+        assert b not in g["resource_ids"]
 
     def test_a_glob_reaches_every_server_with_a_match(self, h):
         sid = system(h, _id("sys"))
         a, b = bind_mcp(h, sid, "write_a"), bind_mcp(h, sid, "write_b")
         c = bind_mcp(h, sid, "read_c")
-        grant(h, sid, "mcp_tool", "write_*", "approval_required")
+        grant(h, sid, "mcp_tool", "*/write_*", "approval_required")
         assert gates(h, sid)[0]["resource_ids"] == sorted([a, b])
         assert c not in gates(h, sid)[0]["resource_ids"]
 
     def test_a_tool_no_server_reports_is_kept_rather_than_dropped(self, h):
         sid = system(h, _id("sys"))
-        bind_mcp(h, sid, "search")
-        grant(h, sid, "mcp_tool", "ghost_tool", "approval_required")
+        cfg = bind_mcp(h, sid, "search")
+        grant(h, sid, "mcp_tool", f"{server_of(cfg)}/ghost_tool", "approval_required")
         [g] = gates(h, sid)
-        assert g["target"] == "ghost_tool"
+        assert g["target"] == f"{server_of(cfg)}/ghost_tool"
         assert g["resource_ids"] == []
 
     def test_an_allow_or_deny_grant_is_no_gate(self, h):
         sid = system(h, _id("sys"))
         bind_mcp(h, sid, "submit")
-        grant(h, sid, "mcp_tool", "submit", "allow")
-        grant(h, sid, "mcp_tool", "submit", "deny")
+        grant(h, sid, "mcp_tool", "*/submit", "allow")
+        grant(h, sid, "mcp_tool", "*/submit", "deny")
         assert gates(h, sid) == []
 
-    def test_an_llm_grant_is_no_gate_because_inference_refuses_instead_of_holding(self, h):
-        # llm_preflight: `outcome.decision != Allow` is a refusal. Drawing a
-        # person in the loop here would claim a control that does not exist.
+    def test_an_llm_grant_is_a_gate_because_a_model_call_is_held_for_approval(self, h):
+        # A model call an `approval_required` llm_call grant matches is held
+        # through approvals like any action; the lane is the LLM Proxy's.
         sid = system(h, _id("sys"))
         grant(h, sid, "llm_call", "*", "approval_required")
+        [g] = gates(h, sid)
+        assert g["source"] == "agent_grant"
+        assert g["scope"] == "always"
+        assert g["lane"] == "llm"
+        assert g["target"] == "*"
+        assert g["resource_ids"] == []
+
+    def test_an_llm_grant_is_placed_on_the_bound_models_it_matches(self, h):
+        sid = system(h, _id("sys"))
+        gpt, other = bind_model(h, sid, "gpt-test"), bind_model(h, sid, "claude-test")
+        grant(h, sid, "llm_call", "gpt-*", "approval_required")
+        [g] = gates(h, sid)
+        assert g["lane"] == "llm"
+        assert g["resource_ids"] == [gpt]
+        assert other not in g["resource_ids"]
+
+    def test_an_allow_or_deny_llm_grant_and_an_expired_one_are_no_gate(self, h):
+        sid = system(h, _id("sys"))
+        bind_model(h, sid, "gpt-test")
+        grant(h, sid, "llm_call", "gpt-test", "allow")
+        grant(h, sid, "llm_call", "gpt-test", "deny")
+        grant(h, sid, "llm_call", "gpt-test", "approval_required",
+              expires_at=_now() - timedelta(days=1))
         assert gates(h, sid) == []
 
     def test_an_expired_grant_is_a_contract_term_but_not_a_gate(self, h):
         sid = system(h, _id("sys"))
         bind_mcp(h, sid, "submit")
-        grant(h, sid, "mcp_tool", "submit", "approval_required",
+        grant(h, sid, "mcp_tool", "*/submit", "approval_required",
               expires_at=_now() - timedelta(minutes=1))
         assert gates(h, sid) == []
 
     def test_an_unexpired_grant_is_a_gate(self, h):
         sid = system(h, _id("sys"))
         bind_mcp(h, sid, "submit")
-        grant(h, sid, "mcp_tool", "submit", "approval_required",
+        grant(h, sid, "mcp_tool", "*/submit", "approval_required",
               expires_at=_now() + timedelta(days=1))
         assert len(gates(h, sid)) == 1
 
@@ -206,11 +267,19 @@ class TestConditionalGates:
         sid = system(h, _id("sys"))
         cfg = bind_mcp(h, sid, "submit")
         policy(h, sid, rules=[{"severity": "approval_required", "field_gt": ["amount", 100]}])
-        grant(h, sid, "mcp_tool", "submit", "approval_required")
+        grant(h, sid, "mcp_tool", "*/submit", "approval_required")
         found = {g["source"]: g for g in gates(h, sid)}
         assert found["argument_policy"]["scope"] == "conditional"
         assert found["agent_grant"]["scope"] == "always"
         assert found["argument_policy"]["resource_ids"] == [cfg]
+
+    def test_a_policy_on_one_servers_tool_is_placed_on_that_server_only(self, h):
+        sid = system(h, _id("sys"))
+        a, b = bind_mcp(h, sid, "submit"), bind_mcp(h, sid, "submit")
+        policy(h, sid, target=f"{server_of(a)}/submit", severity="approval_required")
+        [g] = gates(h, sid)
+        assert g["resource_ids"] == [a]
+        assert b not in g["resource_ids"]
 
     def test_a_whole_policy_severity_counts_too(self, h):
         sid = system(h, _id("sys"))
@@ -277,7 +346,7 @@ class TestSkillGates:
     def test_the_three_ways_a_skill_waits_for_a_person(self, h):
         # `determine_approval_required || per_skill_mode == approval_required`.
         sid = system(h, _id("sys"))
-        by_default = bind_skill(h, sid, metadata={"approval_required": True})
+        by_default = bind_skill(h, sid, gateway_config={"approval_required": True})
         by_binding = bind_skill(h, sid, governance={"execution_mode": "approval_required"})
         free = bind_skill(h, sid)
         found = {g["source"]: g["resource_ids"] for g in gates(h, sid)}

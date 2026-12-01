@@ -46,6 +46,8 @@
 //! 8. Mint signed URLs and return.
 //! 9. Log to `proxy_logs` with cost + duration.
 
+use crate::services::err_response::ErrResponse;
+use crate::services::json_body::JsonBody;
 use axum::{
     Json, Router,
     extract::State,
@@ -53,20 +55,26 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use brutor_time::UtcDateTime;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod params;
+
+use params::{ImageCall, ImageParams, ImageProvider};
+
 use crate::middleware::tenant::TenantContext;
 use crate::models::db::LlmModel;
 use crate::services::SharedState;
+use crate::services::llm_adapter::{UnsupportedParameter, rejected_parameter};
 use crate::services::llm_preflight;
+use crate::services::llm_preflight::chat_view::{MediaShape, ResponseFormat};
 use crate::services::media_storage::{MediaKind, ObjectKey, StorageError};
 use crate::services::multimodal_pipeline::{
-    MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate, multimodal_preflight,
-    record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -86,14 +94,16 @@ pub fn router() -> Router<SharedState> {
 /// OpenAI-compatible request body. We accept all the fields OpenAI
 /// does so a chosen client SDK can target this endpoint without
 /// rewriting; unknown fields are tolerated (Serde `default`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ImageGenRequest {
     model: String,
     prompt: String,
     #[serde(default = "default_n")]
     n: i32,
-    #[serde(default = "default_size")]
-    size: String,
+    /// `WIDTHxHEIGHT`, a tier (`1K`/`2K`/`4K`) or `auto`. Unset: the
+    /// gateway's default for the model ([`params::default_size`]).
+    #[serde(default)]
+    size: Option<String>,
     /// OpenAI DALL·E 3 / gpt-image-1 only — DALL·E 2 rejects this
     /// field with `unknown_parameter`. Optional so we can forward
     /// it only when the caller actually set it; the per-model
@@ -107,7 +117,8 @@ struct ImageGenRequest {
     /// HTTPS to fetch the signed URL.
     #[serde(default = "default_response_format")]
     response_format: String,
-    /// OpenAI: `"vivid"` | `"natural"`. Forwarded verbatim.
+    /// OpenAI DALL·E 3: `"vivid"` | `"natural"`; Stability: a style preset.
+    /// Refused by a model that takes none.
     #[serde(default)]
     style: Option<String>,
     /// Optional client-supplied chat id so "delete this chat"
@@ -119,11 +130,18 @@ struct ImageGenRequest {
     display_name: Option<String>,
 }
 
+/// What the policy attachments read of an image request: its prompt and
+/// the parameters that shape the images (not how they are delivered).
+impl MediaRequest for ImageGenRequest {
+    const SHAPE: MediaShape = MediaShape {
+        prompt: "prompt",
+        prompt_required: true,
+        parameters: &["n", "size", "quality", "style"],
+    };
+}
+
 fn default_n() -> i32 {
     1
-}
-fn default_size() -> String {
-    "1024x1024".into()
 }
 fn default_response_format() -> String {
     "url".into()
@@ -188,7 +206,7 @@ pub(crate) async fn enforce_media_residency(
     pre: &crate::services::multimodal_pipeline::MultimodalPreflight,
     headers: &HeaderMap,
     endpoint: &str,
-) -> Result<crate::services::multimodal_pipeline::MediaResidencyStamp, Response> {
+) -> Result<crate::services::multimodal_pipeline::MediaResidencyStamp, ErrResponse> {
     let provider_region = state
         .provider_cache
         .get(&pre.auth_ctx.tenant_id, &pre.model.provider_id)
@@ -225,7 +243,8 @@ pub(crate) async fn enforce_media_residency(
                 StatusCode::FORBIDDEN,
                 &format!("region_not_allowed: {reason}"),
             ),
-        ));
+        )
+        .into());
     }
     // Non-blocked: carry the residency outcome so the success row stamps
     // the same audit fields as the LLM path. `Some(Allowed)` → Evaluated;
@@ -241,27 +260,61 @@ pub(crate) async fn enforce_media_residency(
 // Handler
 // ---------------------------------------------------------------------------
 
+/// The route: a governed media response returns its run
+/// (`X-Brutor-Run-Id`), stamped here on whatever [`generate_in_run`] answers
+/// once its run is resolved.
 async fn generate(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Json(mut req): Json<ImageGenRequest>,
+    body: JsonBody<ImageGenRequest>,
+) -> Response {
+    let mut resolved = None;
+    let mut response = generate_in_run(
+        state.clone(),
+        client_addr,
+        headers,
+        tenant,
+        body,
+        &mut resolved,
+    )
+    .await;
+    if let Some((run, acting_group)) = resolved {
+        crate::services::run_identity::stamp(
+            &state,
+            response.headers_mut(),
+            &run,
+            acting_group.as_deref(),
+        )
+        .await;
+    }
+    response
+}
+
+/// [`generate`]'s work. Once the preflight resolves the request's run, it is
+/// left in `resolved` with the acting group, for the route to stamp.
+async fn generate_in_run(
+    state: SharedState,
+    client_addr: crate::routes::request::Caller,
+    headers: HeaderMap,
+    tenant: Option<axum::Extension<TenantContext>>,
+    JsonBody(mut req): JsonBody<ImageGenRequest>,
+    resolved: &mut Option<(crate::services::run_identity::RunResolution, Option<String>)>,
 ) -> Response {
     let started = Instant::now();
-    let client_ip = client_addr.ip();
 
     let (tenant_id, user_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip.clone(),
+        &client_addr,
         crate::routes::request::Preflight::Follows,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // Canonical pipeline: auth + model resolve + group access +
@@ -269,30 +322,35 @@ async fn generate(
     // the platform (DALL-E 3 standard = $0.04/call), so a missing
     // quota check would let a tenant burn through monthly budget
     // in minutes. `enforce_llm_quota` runs inside the helper.
+    let model_name = req.model.clone();
     let mut pre = match multimodal_preflight(
         &state,
         &headers,
         &tenant_id,
-        &req.model,
+        &model_name,
         "image_generation",
-        Some(req.prompt.as_str()),
-        client_ip.clone(),
-        |s, m| error_resp(s, m),
+        // Judged, and rewritten in place by a policy transform or an
+        // input-guardrail redaction: every upstream body below is built
+        // from it.
+        &mut req,
+        // The approval is bound to the request as forwarded.
+        None,
+        &client_addr,
+        // Of the request as forwarded (a transform's included).
+        &|m: &LlmModel, r: &ImageGenRequest| {
+            image_admission_cost(m, r.n.max(1) as usize, &r.prompt)
+        },
+        error_resp,
     )
     .await
     {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
-    // Honour the input guardrail's Redacted outcome (if any). The
-    // preflight returns `redacted_prompt = Some(...)` when a
-    // `pii_action: redact` policy fired; overwrite the request's
-    // prompt here so every downstream upstream-body builder (req.prompt
-    // is referenced many times below to construct DALL-E / Flux /
-    // Stability / Replicate payloads) picks up the redacted text.
-    if let Some(redacted) = &pre.redacted_prompt {
-        req.prompt = redacted.clone();
-    }
+    *resolved = Some((
+        pre.run.clone(),
+        pre.target_group.as_ref().map(|g| g.id.clone()),
+    ));
 
     // Data residency. Block before any upstream
     // provider call (no gate acquired yet, so nothing to abandon).
@@ -303,7 +361,7 @@ async fn generate(
             .await
         {
             Ok(d) => d,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
 
     let model = std::sync::Arc::new(pre.model.clone());
@@ -311,7 +369,7 @@ async fn generate(
     // Step 5: resilience gate.
     let gate_guard = match acquire_gate(&state, &pre).await {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let mut gate_guard = Some(gate_guard);
 
@@ -322,17 +380,18 @@ async fn generate(
     // caller sent (legacy/back-compat path while seeds are
     // migrated).
     // ----------------------------------------------------------
-    if let Some(sizes) = jsonb_string_array(&model.supported_image_sizes) {
-        if !sizes.iter().any(|s| s == &req.size) {
-            abandon_gate(&mut gate_guard);
-            return error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "size {:?} not in this model's whitelist {:?}",
-                    req.size, sizes
-                ),
-            );
-        }
+    let size = req
+        .size
+        .clone()
+        .unwrap_or_else(|| params::default_size(&model));
+    if let Some(sizes) = jsonb_string_array(&model.supported_image_sizes)
+        && !sizes.iter().any(|s| s == &size)
+    {
+        abandon_gate(&mut gate_guard);
+        return error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!("size {:?} not in this model's whitelist {:?}", size, sizes),
+        );
     }
     // Only validate `quality` when the caller actually sent one.
     // Forwarding our own default into the whitelist check would
@@ -342,17 +401,16 @@ async fn generate(
     if let (Some(qualities), Some(q)) = (
         jsonb_string_array(&model.supported_image_qualities),
         req.quality.as_deref(),
-    ) {
-        if !qualities.iter().any(|allowed| allowed == q) {
-            abandon_gate(&mut gate_guard);
-            return error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "quality {:?} not in this model's whitelist {:?}",
-                    q, qualities
-                ),
-            );
-        }
+    ) && !qualities.iter().any(|allowed| allowed == q)
+    {
+        abandon_gate(&mut gate_guard);
+        return error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "quality {:?} not in this model's whitelist {:?}",
+                q, qualities
+            ),
+        );
     }
     let max_n = model
         .max_images_per_request
@@ -384,6 +442,26 @@ async fn generate(
         );
     }
 
+    // Each parameter the caller set is sent, translated or refused: a
+    // parameter the model cannot take is answered here, before any quota is
+    // reserved or the provider is called.
+    let image_params = |m: &LlmModel| {
+        ImageParams::for_model(
+            m,
+            &req.prompt,
+            req.n,
+            req.size.as_deref(),
+            req.quality.as_deref(),
+            req.style.as_deref(),
+        )
+    };
+    if let Some(provider) = ImageProvider::of(&model.provider)
+        && let Err(refused) = params::image_call(provider, &model, &image_params(&model))
+    {
+        abandon_gate(&mut gate_guard);
+        return ImageFailure::Refused(refused).response();
+    }
+
     // Per-RG media governance for image_generation — size /
     // quality / style whitelists, n cap, prompt length cap.
     {
@@ -406,7 +484,7 @@ async fn generate(
         };
         let mode_gov = governance_for_mode(effective_media_gov.as_ref(), "image_generation");
         let check = ImageGenerationRequest {
-            size: Some(req.size.as_str()),
+            size: Some(size.as_str()),
             quality: req.quality.as_deref(),
             style: req.style.as_deref(),
             n: req.n.max(1) as u32,
@@ -449,7 +527,7 @@ async fn generate(
                     &state,
                     &headers,
                     "/v1/proxy/llm/images/generations",
-                    &format!("quota: {reason}"),
+                    &reason,
                     error_resp,
                 );
             }
@@ -480,31 +558,58 @@ async fn generate(
     image_candidates.extend(fb_chain);
 
     let n_img = image_candidates.len();
-    let mut provider_result: Result<ProviderImages, String> =
-        Err("no image candidates".to_string());
+    let mut provider_result: Result<ProviderImages, ImageFailure> =
+        Err(ImageFailure::Upstream("no image candidates".to_string()));
     let mut serving_model: LlmModel = (*model).clone();
     for (idx, cand) in image_candidates.iter().enumerate() {
-        let r = match cand.provider.to_lowercase().as_str() {
-            "openai" => call_openai_images(&state, cand, &req).await,
-            "fal" | "fal_ai" | "fal-ai" => call_fal_images(&state, cand, &req)
-                .await
-                .map(ProviderImages::without_usage),
-            "replicate" => call_replicate_images(&state, cand, &req)
-                .await
-                .map(ProviderImages::without_usage),
-            "stability" | "stability_ai" | "stability-ai" => {
-                call_stability_images(&state, cand, &req)
-                    .await
-                    .map(ProviderImages::without_usage)
+        let Some(provider) = ImageProvider::of(&cand.provider) else {
+            provider_result = Err(ImageFailure::Upstream(format!(
+                "provider {:?} is not an image-generation provider",
+                cand.provider
+            )));
+            serving_model = cand.clone();
+            continue;
+        };
+        let call = match params::image_call(provider, cand, &image_params(cand)) {
+            Ok(call) => call,
+            // A fallback that cannot take a parameter the caller set cannot
+            // serve this request; the primary was checked above.
+            Err(refused) => {
+                tracing::info!(
+                    model = %cand.model_name,
+                    param = %refused.param,
+                    "images: fallback model skipped, it cannot take a parameter of the request"
+                );
+                continue;
             }
-            "gemini" | "google" | "google_ai" => call_google_images(&state, cand, &req)
+        };
+        let r = match provider {
+            ImageProvider::OpenAi => call_openai_images(&state, cand, &call).await,
+            ImageProvider::Fal => call_fal_images(&state, cand, &call)
                 .await
-                .map(ProviderImages::without_usage),
-            other => Err(format!(
-                "provider {other:?} is not an image-generation provider"
-            )),
+                .map(ProviderImages::without_usage)
+                .map_err(ImageFailure::Upstream),
+            ImageProvider::Replicate => call_replicate_images(&state, cand, &call)
+                .await
+                .map(ProviderImages::without_usage)
+                .map_err(ImageFailure::Upstream),
+            ImageProvider::Stability => call_stability_images(&state, cand, &call)
+                .await
+                .map(ProviderImages::without_usage)
+                .map_err(ImageFailure::Upstream),
+            ImageProvider::Google => call_google_images(&state, cand, &call)
+                .await
+                .map(ProviderImages::without_usage)
+                .map_err(ImageFailure::Upstream),
         };
         serving_model = cand.clone();
+        // The provider refused a parameter it was sent: the caller's to fix,
+        // answered 400 naming it, and no fault of the model's (no failover,
+        // no failure recorded against it).
+        if matches!(r, Err(ImageFailure::Refused(_))) {
+            provider_result = r;
+            break;
+        }
         if r.is_ok() {
             if idx > 0 {
                 tracing::info!(model = %cand.model_name, "images: served via model-level fallback");
@@ -527,7 +632,7 @@ async fn generate(
         pre.served_model = Some((*model).clone());
     }
     let ProviderImages {
-        images: provider_images,
+        images: mut provider_images,
         usage: provider_usage,
     } = match provider_result {
         Ok(items) => items,
@@ -542,7 +647,7 @@ async fn generate(
                 &state,
                 &pre,
                 &MultimodalOutcome {
-                    status_code: image_error_status(&err).as_u16(),
+                    status_code: err.status().as_u16(),
                     duration_ms: elapsed_ms,
                     success: false,
                     // Keep the operator-side context (proxy_logs
@@ -568,15 +673,69 @@ async fn generate(
             // our safety system. …" rather than "OpenAI 400 Bad
             // Request: { …json… }". The "upstream error: " prefix
             // would just be operator jargon at this point.
-            return error_resp(image_error_status(&err), &err);
+            return err.response();
         }
     };
+
+    // The policy attachments judge the answer before anything is stored:
+    // one view per image, its revised prompt the text. A refused answer
+    // stores no image; a rewritten revised prompt is what the output
+    // guardrails then judge and the caller receives.
+    let mut answer = json!({
+        "data": provider_images
+            .iter()
+            .map(|img| json!({"revised_prompt": img.revised_prompt}))
+            .collect::<Vec<_>>(),
+    });
+    if let Err(resp) = llm_preflight::judge_model_response(
+        &state,
+        &pre.refusal_scope(&headers, "/v1/proxy/llm/images/generations"),
+        pre.attachments.as_ref(),
+        ResponseFormat::Images,
+        &mut answer,
+        error_resp,
+    )
+    .await
+    {
+        record_multimodal_outcome(
+            &state,
+            &pre,
+            &MultimodalOutcome {
+                // The refusal row itself was written by the judgement; this
+                // row carries what the provider billed.
+                status_code: resp.status().as_u16(),
+                duration_ms: started.elapsed().as_millis() as f64,
+                success: false,
+                error: Some("policy attachment refusal"),
+                cost_usd: image_cost(&model, provider_images.len(), provider_usage.as_ref()),
+                endpoint: "/v1/proxy/llm/images/generations",
+                request_summary: None,
+                media_units: MediaUnitCounters {
+                    images_generated: Some(provider_images.len() as i32),
+                    ..Default::default()
+                },
+                pii_detected: false,
+                residency: Some(&residency),
+            },
+            &headers,
+            gate_guard.take(),
+        );
+        return resp.into();
+    }
+    for (img, judged) in provider_images.iter_mut().zip(
+        answer["data"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    ) {
+        img.revised_prompt = judged["revised_prompt"].as_str().map(str::to_owned);
+    }
 
     // ----------------------------------------------------------
     // Persist bytes + insert media_files rows + collect response.
     // ----------------------------------------------------------
-    let now = Utc::now();
-    let expires_at = now + ChronoDuration::days(DEFAULT_RETENTION_DAYS);
+    let now = UtcDateTime::now();
+    let expires_at = now + brutor_time::days(DEFAULT_RETENTION_DAYS);
     let signed_url_ttl = state.config.media_signed_url_ttl_secs.max(60);
     let mut data: Vec<ImageDataItem> = Vec::with_capacity(provider_images.len());
 
@@ -709,11 +868,9 @@ async fn generate(
     // redact in place on Redact, leave the cost on the audit row
     // either way since the upstream already billed for the image.
     let cost = image_cost(&model, data.len(), provider_usage.as_ref());
-    let concatenated_revised = data
-        .iter()
-        .filter_map(|d| d.revised_prompt.as_deref())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let concatenated_revised = crate::services::guardrails::write_back::join(
+        data.iter().filter_map(|d| d.revised_prompt.as_deref()),
+    );
     // Set when an output guardrail redacts a PII category from the
     // revised_prompt — threaded into the success outcome so the audit
     // row carries pii_detected (GDPR/HIPAA tagging).
@@ -758,20 +915,28 @@ async fn generate(
                     &headers,
                     gate_guard.take(),
                 );
-                return resp;
+                return resp.into();
             }
             Ok(llm_preflight::OutputCheckResult::Redacted {
                 content: new_text,
                 pii,
             }) => {
-                // Splice the redacted, line-separated text back
-                // across the per-image entries in input order so
-                // the caller's `revised_prompt` field reflects the
-                // policy outcome.
-                let mut iter = new_text.split('\n');
-                for d in data.iter_mut() {
-                    if d.revised_prompt.is_some() {
-                        d.revised_prompt = iter.next().map(str::to_string);
+                // Splice the redacted text back across the per-image
+                // `revised_prompt`s in order (`write_back::splice`, the
+                // inverse of the join above: a multi-line prompt stays one).
+                // One that cannot be written back withholds every prompt:
+                // the caller never receives the original in its place.
+                let slots = data
+                    .iter_mut()
+                    .filter_map(|d| d.revised_prompt.as_mut())
+                    .collect();
+                if !crate::services::guardrails::write_back::splice(
+                    slots,
+                    &new_text,
+                    "image_gen_output",
+                ) {
+                    for d in data.iter_mut() {
+                        d.revised_prompt = None;
                     }
                 }
                 output_pii_redacted = pii;
@@ -780,7 +945,7 @@ async fn generate(
         }
     }
     let body = ImageGenResponse {
-        created: now.timestamp(),
+        created: now.unix_seconds(),
         data,
         brutor_cost_usd: cost,
         brutor_model_id: model.id.clone(),
@@ -813,7 +978,7 @@ async fn generate(
             endpoint: "/v1/proxy/llm/images/generations",
             request_summary: Some(serde_json::json!({
                 "n": body.data.len(),
-                "size": req.size,
+                "size": size,
                 "quality": req.quality,
             })),
             media_units: MediaUnitCounters {
@@ -977,11 +1142,53 @@ fn image_error_status(err: &str) -> StatusCode {
     }
 }
 
+/// Why a provider call produced no images.
+#[derive(Debug)]
+enum ImageFailure {
+    /// The provider failed, timed out or answered what cannot be read.
+    Upstream(String),
+    /// The provider refused a parameter it was sent.
+    Refused(UnsupportedParameter),
+}
+
+impl From<String> for ImageFailure {
+    fn from(e: String) -> Self {
+        Self::Upstream(e)
+    }
+}
+
+impl std::fmt::Display for ImageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upstream(e) => f.write_str(e),
+            Self::Refused(p) => f.write_str(&p.message),
+        }
+    }
+}
+
+impl ImageFailure {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Upstream(e) => image_error_status(e),
+            Self::Refused(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    /// The answer: the provider's message (already peeled of its envelope
+    /// by `parse_provider_error_message`), or `400 unsupported_parameter`.
+    fn response(&self) -> Response {
+        match self {
+            Self::Upstream(e) => error_resp(image_error_status(e), e),
+            Self::Refused(p) => (StatusCode::BAD_REQUEST, Json(p.body())).into_response(),
+        }
+    }
+}
+
 async fn call_openai_images(
     state: &SharedState,
     model: &LlmModel,
-    req: &ImageGenRequest,
-) -> Result<ProviderImages, String> {
+    call: &ImageCall,
+) -> Result<ProviderImages, ImageFailure> {
     let api_key = model
         .api_key
         .clone()
@@ -992,55 +1199,14 @@ async fn call_openai_images(
     )?;
     let url = crate::services::providers::join_api_url(&base_url, "/v1/images/generations");
 
-    // Build the full DALL·E-shaped body (the OpenAI family that's
-    // been around longest). Per-model parameter pruning happens
-    // below via `drop_unsupported_params` — driven by the model
-    // row's `additional_drop_params` (and the OpenAI provider's
-    // seeded list). This is the same mechanism the chat-completions
-    // path uses, so adding a NEW image model family (e.g. the next
-    // gpt-image-N or a third-party image API) is configured via
-    // data in the admin UI, not code edits here.
-    //
-    // Known model-row drop_params for the current OpenAI image
-    // catalog:
-    //   * dall-e-2:         []
-    //   * dall-e-3:         []
-    //   * gpt-image-1:      ["response_format", "style"]
-    //   * gpt-image-1-mini: ["response_format", "style"]
-    //
-    // `response_format`: gpt-image-1 family rejects it with
-    //   `unknown_parameter`; it returns b64_json natively so we
-    //   still get the bytes we want.
-    // `style`: DALL·E 3 only; DALL·E 2 and gpt-image-1 reject it.
-    let mut body = json!({
-        "model": model.model_name,
-        "prompt": req.prompt,
-        "n": req.n,
-        "size": req.size,
-        // We force b64_json upstream so we get the bytes directly
-        // instead of having to fetch OpenAI's short-lived URL —
-        // their TTL is shorter than our retention. `additional_drop_params`
-        // strips this on models that don't accept it.
-        "response_format": "b64_json",
-    });
-    if let Some(quality) = &req.quality {
-        body["quality"] = json!(quality);
-    }
-    if let Some(style) = &req.style {
-        body["style"] = json!(style);
-    }
-
-    // Drop per-model and per-provider unsupported params (e.g.
-    // `response_format` on gpt-image-1, `style` on DALL·E 2).
-    // Same call shape as the chat-completion adapter — see
-    // `services::providers::drop_unsupported_params`.
-    crate::services::providers::drop_unsupported_params(&mut body, model);
+    // The body is the request as `params::image_call` translated it.
+    let body = &call.body;
 
     let resp = state
         .http_client
         .post(&url)
         .bearer_auth(api_key)
-        .json(&body)
+        .json(body)
         .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
         .send()
         .await
@@ -1049,14 +1215,24 @@ async fn call_openai_images(
     let status = resp.status();
     let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
     if !status.is_success() {
+        // A parameter the provider refuses (`unknown_parameter`, …) is the
+        // caller's to remove: 400 unsupported_parameter naming it.
+        if let Some((param, message)) = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| rejected_parameter(status.as_u16(), &v))
+        {
+            return Err(ImageFailure::Refused(
+                UnsupportedParameter::rejected_by_provider(&param, model, &message),
+            ));
+        }
         // Surface the inner safety / validation message verbatim
         // when OpenAI gives us one. Falls back to the raw body
         // (with status prefix) so we don't lose any signal when
         // the provider returns an unexpected shape.
         if let Some(msg) = parse_provider_error_message(&raw) {
-            return Err(msg);
+            return Err(msg.into());
         }
-        return Err(format!("OpenAI {status}: {raw}"));
+        return Err(format!("OpenAI {status}: {raw}").into());
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse OpenAI body: {e}"))?;
@@ -1064,30 +1240,41 @@ async fn call_openai_images(
     let mut out = Vec::new();
     if let Some(arr) = parsed.get("data").and_then(|d| d.as_array()) {
         for item in arr {
-            let b64 = item
-                .get("b64_json")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "OpenAI response missing b64_json".to_string())?;
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| format!("base64 decode: {e}"))?;
+            // Base64 as asked; a server that answers its own short-lived
+            // URL instead has the image fetched from it.
+            let bytes: Vec<u8> = match (
+                item.get("b64_json").and_then(Value::as_str),
+                item.get("url").and_then(Value::as_str),
+            ) {
+                (Some(b64), _) => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("base64 decode: {e}"))?
+                }
+                (None, Some(url)) => fetch_image_bytes(url).await?.0.to_vec(),
+                (None, None) => {
+                    return Err("OpenAI response item has neither b64_json nor url"
+                        .to_string()
+                        .into());
+                }
+            };
             let revised_prompt = item
                 .get("revised_prompt")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            // OpenAI does not say the type (gpt-image models answer PNG,
+            // JPEG or WebP, per `output_format`): it is read from the bytes.
+            let mime_type = image_mime(&bytes, None)?;
             out.push(GeneratedImage {
                 bytes: Bytes::from(bytes),
-                // OpenAI doesn't echo the mime type; we know
-                // from the model metadata that DALL-E 3 returns
-                // PNG, DALL-E 2 PNG too. Hardcode for now.
-                mime_type: "image/png".to_string(),
+                mime_type,
                 revised_prompt,
             });
         }
     }
     if out.is_empty() {
-        return Err("OpenAI response had no data items".into());
+        return Err("OpenAI response had no data items".to_string().into());
     }
     Ok(ProviderImages {
         images: out,
@@ -1116,7 +1303,7 @@ async fn call_openai_images(
 async fn call_fal_images(
     state: &SharedState,
     model: &LlmModel,
-    req: &ImageGenRequest,
+    call: &ImageCall,
 ) -> Result<Vec<GeneratedImage>, String> {
     let api_key = model
         .api_key
@@ -1131,28 +1318,19 @@ async fn call_fal_images(
         &format!("/{}", model.model_name.trim_start_matches('/')),
     );
 
-    // fal accepts a few different size shapes depending on the
-    // model — `image_size` can be `"square_hd"`/`"landscape_4_3"`
-    // etc., or `{ "width": N, "height": N }`. We forward the
-    // OpenAI-style "WxH" string to the {width, height} object,
-    // which every text-to-image model on fal accepts. Free-form
-    // size aliases (e.g. "square_hd") flow through unchanged so a
-    // tenant can put them straight into the model whitelist.
-    let image_size = parse_size_for_fal(&req.size);
-    let body = json!({
-        "prompt": req.prompt,
-        "image_size": image_size,
-        "num_images": req.n,
-        // Sync mode — we want the response synchronously, not a
-        // queued request id.
-        "sync_mode": true,
-    });
+    // The body `params::image_call` built: `image_size` as `{width, height}`
+    // or one of fal's named sizes, `resolution` for a tiered model.
+    let body = &call.body;
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     let resp = state
         .http_client
         .post(&url)
         .header("Authorization", format!("Key {api_key}"))
-        .json(&body)
+        .json(body)
         .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
         .send()
         .await
@@ -1208,6 +1386,7 @@ async fn call_fal_images(
         } else {
             fetch_image_bytes(url_str).await?
         };
+        let mime_type = image_mime(&bytes, Some(&mime_type))?;
         out.push(GeneratedImage {
             bytes,
             mime_type,
@@ -1217,7 +1396,7 @@ async fn call_fal_images(
             revised_prompt: parsed
                 .get("prompt")
                 .and_then(|v| v.as_str())
-                .filter(|p| *p != req.prompt)
+                .filter(|p| *p != prompt)
                 .map(String::from),
         });
     }
@@ -1225,10 +1404,10 @@ async fn call_fal_images(
 }
 
 fn parse_size_for_fal(size: &str) -> Value {
-    if let Some((w, h)) = size.split_once('x') {
-        if let (Ok(width), Ok(height)) = (w.parse::<i64>(), h.parse::<i64>()) {
-            return json!({ "width": width, "height": height });
-        }
+    if let Some((w, h)) = size.split_once('x')
+        && let (Ok(width), Ok(height)) = (w.parse::<i64>(), h.parse::<i64>())
+    {
+        return json!({ "width": width, "height": height });
     }
     // Pass through fal's preset aliases ("square_hd",
     // "landscape_4_3", etc.) untouched.
@@ -1257,7 +1436,7 @@ fn parse_size_for_fal(size: &str) -> Value {
 async fn call_replicate_images(
     state: &SharedState,
     model: &LlmModel,
-    req: &ImageGenRequest,
+    call: &ImageCall,
 ) -> Result<Vec<GeneratedImage>, String> {
     let api_key = model
         .api_key
@@ -1275,21 +1454,8 @@ async fn call_replicate_images(
         ),
     );
 
-    let (width, height) = parse_size_wh(&req.size);
-    let mut input = json!({
-        "prompt": req.prompt,
-        "num_outputs": req.n,
-    });
-    // Most text-to-image models on Replicate accept these keys;
-    // models that don't (e.g. flux-schnell takes `aspect_ratio`)
-    // simply ignore unknowns. We don't try to enumerate every
-    // schema — operators can use the model's fal/OpenAI variant
-    // for tighter control if needed.
-    if let (Some(w), Some(h)) = (width, height) {
-        input["width"] = json!(w);
-        input["height"] = json!(h);
-    }
-    let body = json!({ "input": input });
+    // `{ "input": … }` as `params::image_call` built it.
+    let body = &call.body;
 
     let timeout_secs = model.timeout.unwrap_or(120.0).max(5.0) as u64;
     let initial = state
@@ -1297,7 +1463,7 @@ async fn call_replicate_images(
         .post(&endpoint)
         .bearer_auth(&api_key)
         .header("Prefer", "wait=60")
-        .json(&body)
+        .json(body)
         .timeout(Duration::from_secs(timeout_secs.min(75)))
         .send()
         .await
@@ -1376,6 +1542,7 @@ async fn call_replicate_images(
     let mut out = Vec::with_capacity(urls.len());
     for url in urls {
         let (bytes, mime_type) = fetch_image_bytes(&url).await?;
+        let mime_type = image_mime(&bytes, Some(&mime_type))?;
         out.push(GeneratedImage {
             bytes,
             mime_type,
@@ -1407,7 +1574,7 @@ async fn call_replicate_images(
 async fn call_stability_images(
     state: &SharedState,
     model: &LlmModel,
-    req: &ImageGenRequest,
+    call: &ImageCall,
 ) -> Result<Vec<GeneratedImage>, String> {
     let api_key = model
         .api_key
@@ -1427,19 +1594,17 @@ async fn call_stability_images(
         &format!("/v2beta/stable-image/generate/{engine}"),
     );
 
-    let aspect = aspect_for_size(&req.size);
     let timeout_secs = model.timeout.unwrap_or(120.0) as u64;
 
-    let mut out = Vec::with_capacity(req.n as usize);
-    for _ in 0..req.n {
-        let mut form = reqwest::multipart::Form::new()
-            .text("prompt", req.prompt.clone())
-            .text("output_format", "png");
-        if let Some(a) = aspect.clone() {
-            form = form.text("aspect_ratio", a);
-        }
-        if let Some(style) = &req.style {
-            form = form.text("style_preset", style.clone());
+    let mut out = Vec::with_capacity(call.calls as usize);
+    for _ in 0..call.calls {
+        // The form fields `params::image_call` built, one image per call.
+        let mut form = reqwest::multipart::Form::new();
+        for (field, value) in &call.body {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), String::from);
+            form = form.text(field.clone(), text);
         }
 
         let resp = state
@@ -1466,10 +1631,10 @@ async fn call_stability_images(
 
         // Some engines surface a content-policy block instead of
         // image bytes — surface that as a clear error.
-        if let Some(reason) = parsed.get("finish_reason").and_then(|v| v.as_str()) {
-            if reason.eq_ignore_ascii_case("CONTENT_FILTERED") {
-                return Err("Stability blocked the prompt (content filter)".into());
-            }
+        if let Some(reason) = parsed.get("finish_reason").and_then(|v| v.as_str())
+            && reason.eq_ignore_ascii_case("CONTENT_FILTERED")
+        {
+            return Err("Stability blocked the prompt (content filter)".into());
         }
         let b64 = parsed
             .get("image")
@@ -1479,9 +1644,10 @@ async fn call_stability_images(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| format!("Stability base64: {e}"))?;
+        let mime_type = image_mime(&bytes, None)?;
         out.push(GeneratedImage {
             bytes: Bytes::from(bytes),
-            mime_type: "image/png".to_string(),
+            mime_type,
             revised_prompt: None,
         });
     }
@@ -1549,12 +1715,8 @@ fn decode_data_url(rest: &str) -> Result<(Bytes, String), String> {
     if !meta.contains(";base64") {
         return Err("data url is not base64-encoded".into());
     }
-    let mime = meta
-        .split(';')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image/png")
-        .to_string();
+    // The label only; the type stored is read from the bytes (`image_mime`).
+    let mime = meta.split(';').next().unwrap_or("").to_string();
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
@@ -1590,7 +1752,7 @@ async fn fetch_image_bytes(url: &str) -> Result<(Bytes, String), String> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-        .unwrap_or_else(|| "image/png".to_string());
+        .unwrap_or_default();
     let bytes = resp.bytes().await.map_err(|e| format!("read {url}: {e}"))?;
     if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
         return Err(format!(
@@ -1602,12 +1764,49 @@ async fn fetch_image_bytes(url: &str) -> Result<(Bytes, String), String> {
     Ok((bytes, mime))
 }
 
+/// The type of an image, read from its bytes (the signature every format
+/// starts with). A provider's own label is used only for bytes of a format
+/// not recognised here, and only when it names an image type; otherwise the
+/// image is refused rather than stored and served under a type it is not.
+fn image_mime(bytes: &[u8], claimed: Option<&str>) -> Result<String, String> {
+    let sniffed = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis")
+    {
+        Some("image/avif")
+    } else {
+        None
+    };
+    if let Some(mime) = sniffed {
+        return Ok(mime.to_string());
+    }
+    match claimed
+        .map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase())
+        .filter(|c| c.starts_with("image/"))
+    {
+        Some(mime) => Ok(mime),
+        None => Err(format!(
+            "the provider returned image data of an unknown type ({})",
+            claimed.unwrap_or("no type given")
+        )),
+    }
+}
+
 fn ext_for_mime(mime: &str) -> String {
     match mime.to_ascii_lowercase().as_str() {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
+        "image/avif" => "avif",
         _ => "bin",
     }
     .to_string()
@@ -1729,7 +1928,7 @@ fn gemini_image_config(size: &str) -> Value {
 async fn call_google_images(
     state: &SharedState,
     model: &LlmModel,
-    req: &ImageGenRequest,
+    call: &ImageCall,
 ) -> Result<Vec<GeneratedImage>, String> {
     let api_key = model
         .api_key
@@ -1753,16 +1952,16 @@ async fn call_google_images(
         &format!("/v1beta/models/{model_id}:generateContent"),
     );
 
-    let body = gemini_image_body(&req.prompt, &req.size);
+    let body = &call.body;
     // Gemini returns one image per call and has no count parameter,
     // so `n` images are `n` calls.
     let mut out = Vec::new();
-    for _ in 0..req.n.max(1) {
+    for _ in 0..call.calls {
         let resp = state
             .http_client
             .post(&url)
             .header("x-goog-api-key", &api_key)
-            .json(&body)
+            .json(body)
             .timeout(Duration::from_secs(model.timeout.unwrap_or(120.0) as u64))
             .send()
             .await
@@ -1803,11 +2002,8 @@ async fn call_google_images(
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(b64)
                         .map_err(|e| format!("base64 decode: {e}"))?;
-                    let mime_type = inline
-                        .get("mimeType")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("image/png")
-                        .to_string();
+                    let mime_type =
+                        image_mime(&bytes, inline.get("mimeType").and_then(|m| m.as_str()))?;
                     out.push(GeneratedImage {
                         bytes: Bytes::from(bytes),
                         mime_type,
@@ -1941,6 +2137,32 @@ mod tests {
     #[test]
     fn jsonb_string_array_returns_none_on_null() {
         assert_eq!(jsonb_string_array(&None), None);
+    }
+
+    #[test]
+    fn the_image_type_comes_from_the_bytes_not_a_guess() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF";
+        let webp = b"RIFF\x24\0\0\0WEBPVP8 ";
+        let gif = b"GIF89a\x01\0\x01\0";
+        let avif = b"\0\0\0\x1cftypavif\0\0\0\0";
+        assert_eq!(image_mime(png, None).unwrap(), "image/png");
+        assert_eq!(image_mime(jpeg, None).unwrap(), "image/jpeg");
+        assert_eq!(
+            image_mime(webp, Some("image/png")).unwrap(),
+            "image/webp",
+            "the bytes win"
+        );
+        assert_eq!(image_mime(gif, None).unwrap(), "image/gif");
+        assert_eq!(image_mime(avif, None).unwrap(), "image/avif");
+        // Bytes of no known type: the provider's own image type, else refused.
+        assert_eq!(
+            image_mime(b"????", Some("image/heic")).unwrap(),
+            "image/heic"
+        );
+        assert!(image_mime(b"????", None).is_err());
+        assert!(image_mime(b"????", Some("application/octet-stream")).is_err());
+        assert_eq!(ext_for_mime("image/avif"), "avif");
     }
 
     #[test]

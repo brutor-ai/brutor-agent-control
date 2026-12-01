@@ -56,10 +56,7 @@ async fn a_gateway_built_with_no_extensions_is_a_community_composition(pool: PgP
         "extension state: {:?}",
         state.extensions.type_names()
     );
-    assert_eq!(
-        state.credential_verifiers.token_types(),
-        ["admin", "gateway"]
-    );
+    assert_eq!(state.credential_verifiers.token_types(), ["admin"]);
     assert_eq!(
         state.credential_verifiers.admin_types(),
         ["tenant"],
@@ -98,36 +95,70 @@ async fn a_gateway_built_with_no_extensions_is_a_community_composition(pool: PgP
     assert!(!gateway.allows_multiple_instances());
 }
 
-/// `GET /v1/version` on `app`: the answer.
-async fn version_answer(app: axum::Router) -> serde_json::Value {
+/// `GET path` on `app`, with `bearer` when given: the status and the JSON
+/// answer.
+async fn answer(
+    app: axum::Router,
+    path: &str,
+    bearer: Option<&str>,
+) -> (axum::http::StatusCode, serde_json::Value) {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let response = app
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/v1/version")
-                .body(axum::body::Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("router");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut request = axum::http::Request::builder().uri(path);
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let mut request = request.body(axum::body::Body::empty()).expect("request");
+    let peer: std::net::SocketAddr = "127.0.0.1:55555".parse().expect("peer");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let response = app.oneshot(request).await.expect("router");
+    let status = response.status();
     let bytes = response
         .into_body()
         .collect()
         .await
         .expect("body")
         .to_bytes();
-    serde_json::from_slice(&bytes).expect("JSON")
+    (status, serde_json::from_slice(&bytes).expect("JSON"))
 }
 
-/// A client can tell which edition it talks to: a
-/// gateway composed of no extension answers `community`, without a
-/// credential and without a tenant.
+/// The platform service key of a tenant of the test's own: a credential
+/// `GET /v1/version` answers.
+async fn platform_key(pool: &PgPool) -> String {
+    let tenant = format!("tenant-edition-{}", ulid::Ulid::new()).to_lowercase();
+    crate::common::seed_tenant(pool, &tenant).await;
+    crate::common::seed_key(pool, &tenant, None, true, "edition-reader").await
+}
+
+/// What `app` says its edition is: before a credential (`GET
+/// /v1/auth/info`, the edition alone) and to one (`GET /v1/version`); both
+/// answers name the same edition, and the version names the service.
+async fn edition_answers(app: axum::Router, key: &str) -> serde_json::Value {
+    let (status, info) = answer(app.clone(), "/v1/auth/info", None).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{info}");
+    let (status, version) = answer(app.clone(), "/v1/version", None).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::UNAUTHORIZED,
+        "the version answers a credential: {version}"
+    );
+    let (status, version) = answer(app, "/v1/version", Some(key)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{version}");
+    assert_eq!(info, serde_json::json!({"edition": version["edition"]}));
+    version
+}
+
+/// A client can tell which edition it talks to: a gateway composed of no
+/// extension answers `community`, without a credential and without a
+/// tenant (`GET /v1/auth/info`), and to a credential with the service
+/// (`GET /v1/version`).
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_community_gateway_says_it_is_the_community_edition(pool: PgPool) {
+    let key = platform_key(&pool).await;
     let gateway = crate::common::compose(crate::common::new_state(pool), Vec::new());
-    let answer = version_answer(gateway.app).await;
+    let answer = edition_answers(gateway.app, &key).await;
     assert_eq!(answer["edition"], "community", "{answer}");
     assert_eq!(answer["service"], "brutor-gateway-core", "{answer}");
 }
@@ -136,9 +167,10 @@ async fn a_community_gateway_says_it_is_the_community_edition(pool: PgPool) {
 /// same binary, with one Enterprise piece on its state, answers `enterprise`.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn the_edition_answer_follows_the_composition(pool: PgPool) {
+    let key = platform_key(&pool).await;
     let mut state = crate::common::new_state(pool);
     state.composition.enterprise_piece("portal");
     let gateway = crate::common::compose(state, Vec::new());
-    let answer = version_answer(gateway.app).await;
+    let answer = edition_answers(gateway.app, &key).await;
     assert_eq!(answer["edition"], "enterprise", "{answer}");
 }

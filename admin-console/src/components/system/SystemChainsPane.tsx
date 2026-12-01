@@ -8,6 +8,8 @@ import { ShieldCheck, ShieldAlert, ShieldQuestion, Loader2 } from 'lucide-react'
 
 import { useGateway } from '../../hooks/useGateway';
 import type { AuditChainReport } from '../../lib/types';
+import { displayVerdict, type DisplayVerdict } from './chainVerdict';
+import { Pagination } from '../ui/Pagination';
 
 /**
  * Audit hash-chain verification.
@@ -24,7 +26,7 @@ import type { AuditChainReport } from '../../lib/types';
 
 /** How each verdict should read. `verified` is the only one asserting integrity. */
 const VERDICTS: Record<
-    AuditChainReport['verdict'],
+    DisplayVerdict,
     { label: string; tone: string; icon: React.ElementType; blurb: string }
 > = {
     verified: {
@@ -42,11 +44,39 @@ const VERDICTS: Record<
             'consistent and could still have been rewritten wholesale. Configure ' +
             'BRUTOR_AUDIT_SIGNING_KEY on the proxy to close this.',
     },
-    gap: {
+    pruned: {
+        label: 'Pruned by retention',
+        tone: 'text-secondary bg-surface border-default',
+        icon: ShieldQuestion,
+        blurb:
+            'Rows are missing, and every missing row was removed by the retention sweep or ' +
+            'an erasure, which declared it. The rows that remain still link.',
+    },
+    interrupted: {
+        label: 'Interrupted calls',
+        tone: 'text-yellow-700 bg-yellow-50 border-yellow-200',
+        icon: ShieldAlert,
+        blurb:
+            'Some rows record calls that were in flight when a gateway process stopped: the ' +
+            'call was admitted and may have reached its upstream, and its outcome was not ' +
+            'recorded. Nothing is missing from the chain.',
+    },
+    unwritten: {
+        label: 'Declared unwritten',
+        tone: 'text-orange-700 bg-orange-50 border-orange-200',
+        icon: ShieldAlert,
+        blurb:
+            'Rows are missing that the gateway declared it could not write (the database ' +
+            'refused them, or they were lost). Nothing was deleted, but this evidence is not ' +
+            'in the chain.',
+    },
+    deleted: {
         label: 'Rows deleted',
         tone: 'text-orange-700 bg-orange-50 border-orange-200',
         icon: ShieldAlert,
-        blurb: 'Sequence numbers are missing. Rows that were written are no longer present.',
+        blurb:
+            'Sequence numbers are missing that nobody declared: rows that were written are ' +
+            'no longer present, and no policy removed them.',
     },
     broken: {
         label: 'Tampered',
@@ -72,19 +102,41 @@ const VERDICTS: Record<
     },
 };
 
+/**
+ * The same table, read as what it is at run time: a newer core can answer a
+ * verdict this console was built without.
+ */
+const KNOWN: Partial<Record<string, (typeof VERDICTS)[DisplayVerdict]>> = VERDICTS;
+
+/** How a verdict this console has no words for reads: as it is, never as nothing. */
+const unknownVerdict = (verdict: string) => ({
+    label: `Verdict: ${verdict}`,
+    tone: 'text-secondary bg-surface border-default',
+    icon: ShieldQuestion,
+    blurb: 'This console does not know this verdict. Read the verify answer for what it means.',
+});
+
+const pairs = (g: Array<[number, number]>) => g.map(([a, b]) => `${a}→${b}`).join(', ');
+
+/** Chains per page; the server pages the list (`limit` + `offset` against `total`). */
+const PAGE_SIZE = 50;
+
 const SystemChainsPane: React.FC = () => {
     const { gatewayClient } = useGateway();
 
     const [chains, setChains] = useState<string[] | null>(null);
+    const [offset, setOffset] = useState(0);
+    const [total, setTotal] = useState(0);
     const [listError, setListError] = useState<string | null>(null);
     const [busy, setBusy] = useState<string | null>(null);
     const [reports, setReports] = useState<Record<string, AuditChainReport>>({});
     const [errors, setErrors] = useState<Record<string, string>>({});
 
-    const load = useCallback(async () => {
+    const load = useCallback(async (at: number) => {
         try {
-            const res = await gatewayClient.listAuditChains(100);
+            const res = await gatewayClient.listAuditChains(at, PAGE_SIZE);
             setChains(res.chains);
+            setTotal(res.total);
             setListError(null);
         } catch (e) {
             setListError(e instanceof Error ? e.message : String(e));
@@ -93,13 +145,13 @@ const SystemChainsPane: React.FC = () => {
     }, [gatewayClient]);
 
     useEffect(() => {
-        void load();
-        // Mount-only, matching the other System panes. The chain list is
-        // refreshed by explicit operator action, and `gatewayClient` identity
-        // is not guaranteed stable across renders — depending on it here would
-        // re-fetch on every render.
+        void load(offset);
+        // On mount and on a page change, matching the other System panes. The
+        // chain list is otherwise refreshed by explicit operator action, and
+        // `gatewayClient` identity is not guaranteed stable across renders —
+        // depending on it here would re-fetch on every render.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    }, [offset]);
 
     const verify = async (chainId: string) => {
         setBusy(chainId);
@@ -167,7 +219,9 @@ const SystemChainsPane: React.FC = () => {
                 {chains?.map(chainId => {
                     const report = reports[chainId];
                     const err = errors[chainId];
-                    const meta = report ? VERDICTS[report.verdict] : null;
+                    const meta = report
+                        ? (KNOWN[displayVerdict(report)] ?? unknownVerdict(report.verdict))
+                        : null;
                     const Icon = meta?.icon;
 
                     return (
@@ -232,14 +286,40 @@ const SystemChainsPane: React.FC = () => {
                                                 </span>
                                             </>
                                         )}
+                                        {(report.undeclared_gaps?.length ?? 0) > 0 && (
+                                            <>
+                                                <span>deleted</span>
+                                                <span className="text-right">
+                                                    {pairs(report.undeclared_gaps ?? [])}
+                                                </span>
+                                            </>
+                                        )}
+                                        {(report.unwritten_gaps?.length ?? 0) > 0 && (
+                                            <>
+                                                <span>declared unwritten</span>
+                                                <span className="text-right">
+                                                    {pairs(report.unwritten_gaps ?? [])}
+                                                </span>
+                                            </>
+                                        )}
+                                        {(report.pruned_rows ?? 0) > 0 && (
+                                            <>
+                                                <span>pruned rows</span>
+                                                <span className="text-right">{report.pruned_rows}</span>
+                                            </>
+                                        )}
+                                        {(report.interrupted_rows ?? 0) > 0 && (
+                                            <>
+                                                <span>interrupted calls</span>
+                                                <span className="text-right">
+                                                    {report.interrupted_rows}
+                                                </span>
+                                            </>
+                                        )}
                                         {report.gaps.length > 0 && (
                                             <>
                                                 <span>gaps</span>
-                                                <span className="text-right">
-                                                    {report.gaps
-                                                        .map(([a, b]) => `${a}→${b}`)
-                                                        .join(', ')}
-                                                </span>
+                                                <span className="text-right">{pairs(report.gaps)}</span>
                                             </>
                                         )}
                                     </div>
@@ -256,6 +336,17 @@ const SystemChainsPane: React.FC = () => {
                     );
                 })}
             </div>
+
+            {chains !== null && total > 0 && (
+                <Pagination
+                    offset={offset}
+                    pageSize={PAGE_SIZE}
+                    total={total}
+                    onChange={setOffset}
+                    testIdPrefix="chains"
+                    noun="chains"
+                />
+            )}
         </div>
     );
 };

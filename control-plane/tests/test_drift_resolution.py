@@ -39,7 +39,6 @@ from itertools import count
 from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -160,7 +159,7 @@ def run(h, sid, *, at, state="completed", **extra):
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
         started_at=at, ended_at=at + timedelta(seconds=10), terminal_state=state,
-        finalized_by="explicit", is_replay=False, action_count=3, llm_call_count=1,
+        finalized_by="explicit", action_count=3, llm_call_count=1,
         chain_integrity="intact", **extra,
     )))
     return rid
@@ -485,6 +484,41 @@ class TestEachKindHasOneEffect:
         epochs = h.client.get(f"/v1/admin/ai-systems/{sid}/baseline-epochs",
                               headers=h.headers(T1)).json()
         assert epochs["total"] == 1
+
+    def test_every_route_serving_an_epoch_serves_all_of_it(self, h):
+        """The epoch list, a baseline's epoch, a resolution's epoch and the
+        live Assurance Report's exclusions each carry every member of the
+        row's `to_dict()`: no response model drops one."""
+        from app.database.models.ai_system_drift import AISystemBaseline
+        from app.database.models.ai_system_drift_resolution import AISystemBaselineEpoch
+
+        sid = system(h)
+        h.seed(lambda s: s.add(AISystemBaseline(
+            id=f"base-{next(_n)}", tenant_id=T1, ai_system_id=sid, metric_key="action_count",
+            bucket="all", actor_id="all", basis="runs", caller_system_id="all",
+            median=1.0, mad=0.1, sample_count=3, state="learning",
+        )))
+        eid = finding(h, sid, change_point=_now() - timedelta(days=1))
+        resolution = close(h, eid, "accepted_change")
+        assert resolution.status_code == 200, resolution.text
+        s = h.Factory()
+        try:
+            (row,) = s.query(AISystemBaselineEpoch).filter_by(ai_system_id=sid).all()
+            expected = row.to_dict()
+        finally:
+            s.close()
+        assert expected["record_id"] and expected["drift_event_id"] == eid
+
+        def served(path):
+            r = h.client.get(path, headers=h.headers(T1))
+            assert r.status_code == 200, r.text
+            return r.json()
+
+        (listed,) = served(f"/v1/admin/ai-systems/{sid}/baseline-epochs")["epochs"]
+        (baseline,) = served(f"/v1/admin/ai-systems/{sid}/baselines")["baselines"]
+        (reported,) = served(f"/v1/admin/ai-systems/{sid}/assurance")["judgement_exclusions"]["baseline_epochs"]
+        for answer in (listed, baseline["epoch"], resolution.json()["baseline_epoch"], reported):
+            assert answer == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1116,7 @@ class TestReport:
             report = build_report(s, s.get(ResourceGroup, sid))
         finally:
             s.close()
-        assert REPORT_SPEC_VERSION == "1.10"  # 1.10 judgement_exclusions.excluded_approval_requests
+        assert REPORT_SPEC_VERSION == "1.17"  # 1.10 judgement_exclusions.excluded_approval_requests; 1.11 identity_assurance; 1.12 tool_spend; 1.13 identity findings; 1.14 delegate outcome basis; 1.15 run_policies; 1.16 consumptions; 1.17 runtime_coverage
         ex = report["judgement_exclusions"]
         (win,) = ex["incident_windows"]
         assert (win["id"], win["runs_excluded"], win["declared_by"], win["reason"]) == (

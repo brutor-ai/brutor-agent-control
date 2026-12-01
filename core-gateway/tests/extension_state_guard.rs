@@ -53,6 +53,10 @@ const EXTENSION_MODULES: &[&str] = &[
     // The name an instance replies under in the statistics
     // fan-out.
     "enterprise/src/clustering.rs",
+    // The runtime hooks' settings, coverage and ACS seams (editions.yaml
+    // `extensions_built.runtime_hooks.module`); its other modules reach
+    // them through this one.
+    "enterprise/src/runtime_hooks/mod.rs",
 ];
 
 // (The system administrators' session verifier is an extension that keeps
@@ -103,17 +107,8 @@ fn nothing_built_in_inserts_into_or_reads_the_extension_state() {
             continue; // an extension's own state
         }
         let text = fs::read_to_string(path).expect("read file");
-        for (i, line) in text.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if line.contains("extensions.insert")
-                || line.contains("extensions.get::<")
-                || line.contains("extensions.contains::<")
-            {
-                offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
-            }
+        for (line, reach) in extension_state_reaches(&text) {
+            offenders.push(format!("{}:{line}: {reach}", path.display()));
         }
     }
     assert!(
@@ -147,11 +142,111 @@ fn app_state_carries_exactly_one_extension_state_field() {
     );
 }
 
+/// The methods of a map that put state in it or read state from it.
+const MAP_METHODS: &[&str] = &["insert", "get", "get_mut", "contains", "remove"];
+
+/// The source without its comments (line comments and doc comments), line
+/// numbers kept.
+fn without_comments(text: &str) -> String {
+    text.lines()
+        .map(|line| match line.find("//") {
+            Some(at) if !line[..at].contains('"') => &line[..at],
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The names `text` binds to an HTTP request's or response's `Parts`
+/// (`parts: &mut Parts`, `head: http::request::Parts`, `let (parts, body) =
+/// request.into_parts()`): their `.extensions` is the message's own
+/// `http::Extensions`, not `AppState.extensions`.
+fn parts_bindings(text: &str) -> Vec<String> {
+    let typed = regex_lite::Regex::new(
+        r"\b([a-z_][a-z0-9_]*)\s*:\s*&?\s*(?:mut\s+)?(?:[A-Za-z_][A-Za-z0-9_]*::)*Parts\b",
+    )
+    .expect("regex");
+    let split = regex_lite::Regex::new(
+        r"let\s*\(\s*(?:mut\s+)?([a-z_][a-z0-9_]*)\s*,[^)]*\)\s*=\s*[A-Za-z0-9_.()]+\.into_parts\(\)",
+    )
+    .expect("regex");
+    typed
+        .captures_iter(text)
+        .chain(split.captures_iter(text))
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
+/// `(line, what)` of every reach into a map named `extensions` with one of
+/// [`MAP_METHODS`] (across lines and whitespace, with or without a
+/// turbofish) whose receiver is not an HTTP message's `Parts` binding of
+/// the same file. `request.extensions()` / `extensions_mut()` (the HTTP
+/// message's accessors) are not a field and never match.
+fn extension_state_reaches(text: &str) -> Vec<(usize, String)> {
+    let code = without_comments(text);
+    let parts = parts_bindings(&code);
+    let reach = regex_lite::Regex::new(r"\.\s*extensions\s*\.\s*([a-z_]+)\b").expect("regex");
+    let mut found = Vec::new();
+    for m in reach.captures_iter(&code) {
+        let method = m.get(1).expect("method").as_str();
+        if !MAP_METHODS.contains(&method) {
+            continue;
+        }
+        let start = m.get(0).expect("match").start();
+        let before = code[..start].trim_end();
+        let receiver: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !receiver.is_empty() && parts.contains(&receiver) {
+            continue;
+        }
+        let line = code[..start].matches('\n').count() + 1;
+        let end = m.get(0).expect("match").end();
+        let shown = format!(
+            "{receiver}{}",
+            code[start..end].split_whitespace().collect::<String>()
+        );
+        found.push((line, shown));
+    }
+    found
+}
+
 #[test]
-fn the_guard_above_sees_an_insertion() {
-    // the same predicate, on a line a built-in module could contain
-    let line = "        app_state.extensions.insert(Reports::default())?;";
-    assert!(line.contains("extensions.insert"));
-    let comment = "        // app_state.extensions.insert(...) is for extensions";
-    assert!(comment.trim_start().starts_with("//"));
+fn the_guard_sees_every_reach_into_the_extension_state_and_nothing_else() {
+    for reach in [
+        "        app_state.extensions.insert(Reports::default())?;",
+        "    let r = state.extensions.get::<Reports>();",
+        "    let r: Option<&Reports> = state.extensions.get();",
+        "    let r = state\n        .extensions\n        .get::<Reports>();",
+        "    if self.state.extensions.contains::<Reports>() {}",
+        "    let r = (*state).extensions.get_mut::<Reports>();",
+    ] {
+        assert_eq!(extension_state_reaches(reach).len(), 1, "{reach}");
+    }
+    for not_a_reach in [
+        "        // app_state.extensions.insert(...) is for extensions",
+        "    /// `state.extensions.get::<T>()` is an extension's",
+        "    req.extensions_mut().insert(ctx);",
+        "    let c = request.extensions().get::<ConnectInfo<SocketAddr>>();",
+        "    let e = tbs.extensions.as_deref();",
+        "fn f(parts: &mut Parts) { let c = parts\n    .extensions\n    .get::<ConnectInfo<SocketAddr>>(); }",
+        "fn f(head: &http::request::Parts) { let c = head.extensions.get::<OriginalUri>(); }",
+        "fn f(r: Request) { let (mut parts, body) = r.into_parts(); parts.extensions.insert(x); }",
+    ] {
+        assert!(
+            extension_state_reaches(not_a_reach).is_empty(),
+            "{not_a_reach}: {:?}",
+            extension_state_reaches(not_a_reach)
+        );
+    }
+    // A `parts` that is not an HTTP message's is not exempt.
+    assert_eq!(
+        extension_state_reaches("fn f(parts: &SharedState) { parts.extensions.get::<R>(); }").len(),
+        1
+    );
 }

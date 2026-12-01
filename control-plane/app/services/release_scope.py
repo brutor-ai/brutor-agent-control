@@ -55,13 +55,12 @@ def mcp_limits_problem(limits: Any) -> Optional[str]:
 # --- Media limits and governance -----------------------------------------------------------------
 
 MEDIA_MODES = ("audio_speech", "audio_transcription", "image_generation", "video_generation", "embedding")
-MEDIA_WARNING_KEYS = ("daily_warning_percent", "monthly_warning_percent")
 
 
 def media_limits_problem(limits: Any) -> Optional[str]:
-    """`media_global_limits`: the monthly keys of every mode, the warning
-    percentages, `hard_stop: false`, and every key of the `embedding` mode
-    (embeddings are held by the group's LLM limits)."""
+    """`media_global_limits`: `hard_stop: false`, and every key of the
+    `embedding` mode (embeddings are held by the group's LLM limits). The
+    daily and monthly caps and their warning percentages are enforced."""
     if not isinstance(limits, dict):
         return None
     for mode, block in limits.items():
@@ -73,11 +72,6 @@ def media_limits_problem(limits: Any) -> Optional[str]:
                 f"Media limit embedding.{sorted(set_keys)[0]}",
                 why="embeddings are counted against the group's LLM limits, not media limits",
             )
-        for key in sorted(set_keys):
-            if key.startswith("monthly_") and key != "monthly_warning_percent":
-                return not_available(f"Media limit {mode}.{key}", why="media limits are counted per day")
-            if key in MEDIA_WARNING_KEYS:
-                return not_available(f"Media limit {mode}.{key}", why="no alert is raised for media usage")
         if block.get("hard_stop") is False:
             return not_available(
                 f"Media limit {mode}.hard_stop: false",
@@ -140,9 +134,6 @@ def a2a_limits_problem(limits: Any) -> Optional[str]:
     invocations = limits.get("invocations") if isinstance(limits, dict) else None
     if not isinstance(invocations, dict):
         return None
-    for key in MEDIA_WARNING_KEYS:
-        if invocations.get(key) is not None:
-            return not_available(f"A2A limit invocations.{key}", why="no alert is raised for A2A invocations")
     if invocations.get("hard_stop") is False:
         return not_available(
             "A2A limit invocations.hard_stop: false",

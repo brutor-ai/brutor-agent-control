@@ -55,7 +55,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
@@ -95,7 +96,7 @@ HEALTH_RANK = {"suspended": 0, "silent": 1, "drifting": 1, "stalled": 1, "failin
                "degraded": 2, "unknown": 3, "learning": 4, "healthy": 5}
 
 
-class UnattributedGroup(BaseModel):
+class UnattributedGroup(BrutorModel):
     """One row of the Unattributed card's to-do list: the group its runs
     started in (`resource_group_id`); None = not recorded."""
     group_id: Optional[str] = None
@@ -110,7 +111,7 @@ SYSTEM_GROUP_PURPOSE: Dict[str, str] = {
 }
 
 
-class Card(BaseModel):
+class Card(BrutorModel):
     id: str
     name: str
     group_type: str
@@ -186,7 +187,7 @@ class Card(BaseModel):
     )
 
 
-class CardsResponse(BaseModel):
+class CardsResponse(BrutorModel):
     cards: List[Card]
     total: int
     window: str
@@ -276,7 +277,6 @@ def _build_estate(db: Session, tenant_id: str, window: str) -> Dict[str, Any]:
 
     run_filters = [
         AISystemRun.tenant_id == tenant_id,
-        AISystemRun.is_replay.is_(False),
         AISystemRun.terminal_state.isnot(None),
     ]
     if since is not None:

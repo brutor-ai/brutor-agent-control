@@ -30,11 +30,13 @@ import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationM
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import InfoBanner from '../common/InfoBanner';
 import type {
+    CheckSurfaceVocabulary,
     GuardrailConfigResponse,
     GuardrailProviderInfo,
 } from '../../lib/guardrailTypes';
 import {
     getActionConfig,
+    checkSurfaceVocabularyOf,
     surfaceGroupLabels,
 } from '../../lib/guardrailTypes';
 import { errorKind, errorMessage } from '../../lib/narrow';
@@ -134,6 +136,9 @@ const GuardrailsTab: React.FC = () => {
     // Data state
     const [configs, setConfigs] = useState<GuardrailConfigResponse[]>([]);
     const [providers, setProviders] = useState<GuardrailProviderInfo[]>([]);
+    // The surfaces a check may name and a save may add, answered with the
+    // configurations; null when the answer did not say (nothing is edited then).
+    const [checkSurfaces, setCheckSurfaces] = useState<CheckSurfaceVocabulary | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
 
@@ -163,6 +168,7 @@ const GuardrailsTab: React.FC = () => {
                 fetchGuardrailProviders(),
             ]);
             setConfigs(configsResp.configs);
+            setCheckSurfaces(checkSurfaceVocabularyOf(configsResp));
             setProviders(providerResp.providers);
         } catch (err) {
             console.error('Failed to load guardrail configs:', errorKind(err));
@@ -186,6 +192,7 @@ const GuardrailsTab: React.FC = () => {
         const b = config.builtin;
         try {
             await updateGuardrailConfigById(config.id, {
+                revision: config.revision,
                 enabled: !config.enabled,
                 surfaces: config.surfaces,
                 // `builtin` is a full replacement on the server: a field left
@@ -399,13 +406,22 @@ const GuardrailsTab: React.FC = () => {
                     </button>
                     <button
                         onClick={() => setShowCreateForm(true)}
-                        className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
+                        disabled={!checkSurfaces}
+                        data-testid="guardrails-new-config"
+                        className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50"
                     >
                         <Plus className="w-4 h-4" />
                         <span>New Config</span>
                     </button>
                 </div>
             </div>
+
+            {!loading && !error && !checkSurfaces && (
+                <p className="text-sm text-red-700" data-testid="guardrails-surfaces-unknown">
+                    The Control Plane did not say which surfaces a check may run on, so configurations cannot be created or
+                    edited here. Refresh to ask again.
+                </p>
+            )}
 
             {/* ============ HOW GUARDRAILS WORK — before the table ============ */}
             <InfoBanner title="How guardrail configurations work">
@@ -452,7 +468,8 @@ const GuardrailsTab: React.FC = () => {
                             </p>
                             <button
                                 onClick={() => setShowCreateForm(true)}
-                                className="inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
+                                disabled={!checkSurfaces}
+                                className="disabled:opacity-50 inline-flex items-center space-x-2 px-5 py-2.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                             >
                                 <Plus className="w-4 h-4" />
                                 <span>Create First Config</span>
@@ -622,6 +639,7 @@ const GuardrailsTab: React.FC = () => {
                                             </button>
                                             <button
                                                 onClick={() => setEditingConfig(config)}
+                                                disabled={!checkSurfaces}
                                                 className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
                                                 title="Edit configuration"
                                             >
@@ -649,19 +667,21 @@ const GuardrailsTab: React.FC = () => {
 
             {/* ============ MODALS ============ */}
 
-            {showCreateForm && (
+            {showCreateForm && checkSurfaces && (
                 <GuardrailForm
                     config={null}
                     providers={providers}
+                    checkSurfaces={checkSurfaces}
                     onClose={() => setShowCreateForm(false)}
                     onSave={handleFormSaved}
                 />
             )}
 
-            {editingConfig && (
+            {editingConfig && checkSurfaces && (
                 <GuardrailForm
                     config={editingConfig}
                     providers={providers}
+                    checkSurfaces={checkSurfaces}
                     onClose={() => setEditingConfig(null)}
                     onSave={handleFormSaved}
                 />

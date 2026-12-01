@@ -48,10 +48,8 @@ KB_PATHS = (
 )
 # Provider keys the Traffic Data Import feature has an adapter for, and the
 # import API of each.
-IMPORTABLE = {
-    "anthropic": "anthropic_enterprise_analytics",
-    "openai": "openai_usage_costs",
-}
+#: Catalog keys an Enterprise import adapter serves.
+IMPORTABLE = ("anthropic", "openai", "vertex_ai", "azure")
 
 
 @pytest.fixture()
@@ -86,7 +84,6 @@ class TestTheFullComposition:
         rows = _seed(db)
         for key in ("openai_compatible", "routing_group"):
             assert not rows[key].supports_usage_import, key
-            assert rows[key].import_api is None, key
 
 
 class TestTheCommunityComposition:
@@ -96,8 +93,6 @@ class TestTheCommunityComposition:
         assert len(rows) == len(PROVIDER_SEED_CATALOG)
         for key, row in rows.items():
             assert not row.supports_usage_import, key
-            assert row.import_api is None, key
-            assert not row.import_capabilities, key
 
     def test_no_hook_is_registered_at_the_provider_point(self):
         with community_composition():
@@ -174,7 +169,7 @@ def _names(rel: str) -> set:
 @pytest.mark.parametrize(
     "module, gone",
     [
-        ("database/init_llm_providers.py", {"traffic_import", "usage_import", "catalog_seed_descriptors", "_DEFAULT_IMPORT_API"}),
+        ("database/init_llm_providers.py", {"traffic_import", "usage_import", "apis_for_provider_key"}),
         ("services/llm/router/llm_router_service.py", {"RouterCacheConfig", "router_cache_config", "get_router_cache_config", "update_router_cache_config"}),
         ("api/v1/endpoints/admin/resource_groups.py", {"kb_collections", "kb_connectors", "get_effective_kb_collections", "get_effective_kb_connectors", "KbCollection", "KbConnector"}),
         ("core/admin_user/services/session_revocation.py", {"SystemAdmin", "SystemAdminSession", "TenantAdminSession"}),

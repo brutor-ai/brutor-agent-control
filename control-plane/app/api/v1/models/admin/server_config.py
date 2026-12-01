@@ -7,8 +7,10 @@ Pydantic models for server configuration requests and responses with multi-group
 Supports both OAuth-protected servers and non-OAuth servers
 """
 
+import re
 from datetime import datetime
-from pydantic import BaseModel, Field, validator, ConfigDict
+from pydantic import Field, validator, ConfigDict
+from app.core.model_base import BrutorModel
 from typing import Optional, List, Dict, Any
 from app.constants.oauth import ClientType, GrantType
 from app.api.v1.models.admin.resource_fields import ResourceAuthorshipFields
@@ -17,11 +19,14 @@ from app.api.v1.models.admin.resource_fields import ResourceAuthorshipFields
 # Admin Models
 # ============================================================================
 
-class ServerConfigCreate(BaseModel):
+class ServerConfigCreate(BrutorModel):
     """Schema for creating a new server configuration.
 
     Exactly ONE of `mcp_server_id` or `virtual_server_id` must be set.
     """
+
+    model_config = ConfigDict(extra="forbid")
+
     mcp_server_id: Optional[str] = Field(
         None,
         description=(
@@ -45,7 +50,7 @@ class ServerConfigCreate(BaseModel):
             "delegate per-call auth to the underlying MCPs)."
         ),
     )
-    group_ids: Optional[List[str]] = Field(None, description="Resource group IDs (empty/null = available to all users)")
+    group_ids: Optional[List[str]] = Field(None, description="Resource groups granted this server. MCP servers are denied by default: a config bound to no group reaches no one")
     name: str = Field(..., description="Configuration name", min_length=1, max_length=255)
     description: Optional[str] = Field(None, description="Optional description")
     priority: int = Field(100, description="Priority for selection (lower = higher priority)", ge=1)
@@ -83,7 +88,7 @@ class ServerConfigCreate(BaseModel):
         return v
 
 
-class ServerConfigUpdate(BaseModel):
+class ServerConfigUpdate(BrutorModel):
     """Schema for updating a server configuration"""
 
     model_config = ConfigDict(extra="forbid")
@@ -105,7 +110,7 @@ class ServerConfigUpdate(BaseModel):
         return v
 
 
-class ResourceGroupInfo(BaseModel):
+class ResourceGroupInfo(BrutorModel):
     """Nested user group information"""
     id: str
     name: str
@@ -115,7 +120,7 @@ class ResourceGroupInfo(BaseModel):
     parent_group_id: Optional[str] = None
 
 
-class MCPServerInfo(BaseModel):
+class MCPServerInfo(BrutorModel):
     """Nested MCP server information"""
     id: str
     name: str
@@ -130,7 +135,14 @@ class MCPServerInfo(BaseModel):
     # try to render the iframe). Default True. Surfacing here so
     # admin / portal UIs can show the toggle and its effective state.
     mcp_apps_enabled: bool = True
+    # Whether run policies may rely on this server's results as facts, and
+    # its per-tool overrides ([{tool_name, trusted}]).
+    trusted_fact_source: bool = False
+    tool_fact_trust: List[Dict[str, Any]] = Field(default_factory=list)
     idp_id: Optional[str] = None
+    # auth_type oauth_client_credentials: the OAuth App Client the gateway
+    # obtains the server's service token with.
+    service_oauth_client_id: Optional[str] = None
     icon: Optional[Dict[str, Any]] = None  # Icon information
     capabilities: Optional[Dict[str, Any]] = None  # Discovered capabilities
     discovered_at: Optional[str] = None  # When capabilities were discovered
@@ -143,16 +155,19 @@ class MCPServerInfo(BaseModel):
     # rows that haven't been re-probed behave as before.
     wants_listener: bool = True
     health_status: Optional[Dict[str, Any]] = None  # Health check status
+    # Declared prices of the server's tools, resource reads and prompt gets
+    # (normalised form; None = nothing on it is priced).
+    tool_pricing: Optional[Dict[str, Any]] = None
 
 
-class UserOAuthStatus(BaseModel):
+class UserOAuthStatus(BrutorModel):
     """User's OAuth status for this server"""
     has_valid_token: bool
     needs_authorization: bool
     token_expires_at: Optional[datetime] = None
 
 
-class IdPInfo(BaseModel):
+class IdPInfo(BrutorModel):
     """Identity Provider metadata"""
     id: str = Field(..., description="IdP ID")
     name: str = Field(..., description="IdP name")
@@ -165,7 +180,7 @@ class IdPInfo(BaseModel):
     supports_refresh_tokens: bool = Field(..., description="Whether IdP supports refresh tokens")
 
 
-class OAuthClientInfo(BaseModel):
+class OAuthClientInfo(BrutorModel):
     """Nested OAuth client information"""
     id: str
     name: str
@@ -182,7 +197,7 @@ class OAuthClientInfo(BaseModel):
     openid_config_endpoint: Optional[str] = None
 
 
-class VirtualServerInfo(BaseModel):
+class VirtualServerInfo(BrutorModel):
     """Nested VMCP info for VMCP-backed server configs."""
     id: str
     name: str
@@ -233,13 +248,13 @@ class ServerConfigResponse(ResourceAuthorshipFields):
         from_attributes = True
 
 
-class ServerConfigListResponse(BaseModel):
+class ServerConfigListResponse(BrutorModel):
     """Schema for list of server configurations"""
     configs: List[Dict[str, Any]]
     total: int
 
 
-class ServerConfigStatsResponse(BaseModel):
+class ServerConfigStatsResponse(BrutorModel):
     """Schema for server config statistics"""
     total_configs: int
     enabled_configs: int
@@ -248,7 +263,7 @@ class ServerConfigStatsResponse(BaseModel):
     active_last_30_days: int
     never_used: int
     configs_with_groups: int = Field(0, description="Number of configs with at least one group")
-    global_configs: int = Field(0, description="Number of configs with no groups (global)")
+    unassigned_configs: int = Field(0, description="Number of configs bound to no group (they reach no one)")
     oauth_configs: int = Field(0, description="Number of OAuth-protected configs")
     open_configs: int = Field(0, description="Number of non-OAuth configs")
 
@@ -257,14 +272,14 @@ class ServerConfigStatsResponse(BaseModel):
 # User Portal Models
 # ============================================================================
 
-class OAuthStatusInfo(BaseModel):
+class OAuthStatusInfo(BrutorModel):
     """User's OAuth status for a server"""
     has_valid_token: bool = Field(..., description="Whether user has a valid OAuth token")
     needs_authorization: bool = Field(..., description="Whether user needs to authorize")
     token_expires_at: Optional[str] = Field(None, description="When the current token expires")
 
 
-class OAuthEndpointsInfo(BaseModel):
+class OAuthEndpointsInfo(BrutorModel):
     """OAuth/OIDC endpoints for authorization"""
     authorization_endpoint: Optional[str] = Field(None, description="OAuth authorization endpoint URL")
     token_endpoint: Optional[str] = Field(None, description="OAuth token endpoint URL")
@@ -274,7 +289,7 @@ class OAuthEndpointsInfo(BaseModel):
     issuer: Optional[str] = Field(None, description="OAuth/OIDC issuer URL")
 
 
-class ServerIconInfo(BaseModel):
+class ServerIconInfo(BrutorModel):
     """Server icon information"""
     type: str = Field(..., description="Icon type: 'file' or 'url'")
     mime_type: Optional[str] = Field(None, description="MIME type for file-based icons")
@@ -284,14 +299,14 @@ class ServerIconInfo(BaseModel):
     url: str = Field(..., description="URL to fetch the icon")
 
 
-class ServerCapabilitiesInfo(BaseModel):
+class ServerCapabilitiesInfo(BrutorModel):
     """Server capabilities information"""
     tools: Optional[List[str]] = Field(None, description="Available tools")
     resources: Optional[List[str]] = Field(None, description="Available resources")
     prompts: Optional[List[str]] = Field(None, description="Available prompts")
 
 
-class UserPortalServerConfigResponse(BaseModel):
+class UserPortalServerConfigResponse(BrutorModel):
     """
     Server configuration response for user portal
 
@@ -329,7 +344,7 @@ class UserPortalServerConfigResponse(BaseModel):
         from_attributes = True
 
 
-class UserPortalServerListItem(BaseModel):
+class UserPortalServerListItem(BrutorModel):
     """Schema for server config in user portal list"""
     id: str
     mcp_server_id: str
@@ -349,7 +364,7 @@ class UserPortalServerListItem(BaseModel):
     )
 
 
-class UserPortalServerConfigListResponse(BaseModel):
+class UserPortalServerConfigListResponse(BrutorModel):
     """List of server configurations available to user"""
     servers: List[UserPortalServerConfigResponse]
     total: int
@@ -359,8 +374,60 @@ class UserPortalServerConfigListResponse(BaseModel):
 # OAuth App Client Models (for completeness)
 # ============================================================================
 
-class OAuthAppClientCreate(BaseModel):
+GRANT_TYPES_DESCRIPTION = (
+    "Allowed OAuth grant types, each one of: "
+    + ", ".join(g.value for g in GrantType)
+    + ". client_credentials (the gateway obtains an MCP server's service token with this client) needs "
+    "a confidential client with a secret."
+)
+
+TOKEN_AUDIENCE_DESCRIPTION = (
+    "The resource indicator (RFC 8707 `resource`) the gateway sends with the client credentials grant: "
+    "an absolute URI without a fragment (https://api.example/mcp, urn:example:api). Empty or null sends none."
+)
+
+_URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+
+def _known_grant_types(value: List[str]) -> List[str]:
+    known = [g.value for g in GrantType]
+    unknown = [g for g in value if g not in known]
+    if unknown:
+        raise ValueError(f"unknown grant type(s) {unknown}; each must be one of: {', '.join(known)}")
+    return list(dict.fromkeys(value))
+
+
+def _token_audience(value: Optional[str]) -> Optional[str]:
+    """An absolute URI without a fragment (RFC 8707 section 2), or None for
+    none (an empty string included)."""
+    if value is None or not value.strip():
+        return None
+    from urllib.parse import urlsplit
+
+    text = value.strip()
+    problem = None
+    if any(c.isspace() for c in text):
+        problem = "contains white space"
+    else:
+        parts = urlsplit(text)
+        if not parts.scheme or not _URI_SCHEME.fullmatch(parts.scheme):
+            problem = "has no scheme"
+        elif parts.fragment or "#" in text:
+            problem = "has a fragment"
+        elif parts.scheme.lower() in ("http", "https") and not parts.netloc:
+            problem = "has no host"
+        elif not (parts.netloc or parts.path):
+            problem = "has nothing after its scheme"
+    if problem:
+        raise ValueError(f"token_audience must be an absolute URI without a fragment: {value!r} {problem}")
+    return text
+
+
+class OAuthAppClientCreate(BrutorModel):
     """Schema for creating a new OAuth app client"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., description="Friendly name", min_length=1, max_length=255)
     app_type: str = Field(..., description="Application type: webapp, mobile, desktop, cli, service")
     idp_id: str = Field(..., description="Identity Provider ID")
@@ -372,9 +439,18 @@ class OAuthAppClientCreate(BaseModel):
     supports_pkce: bool = Field(True, description="Whether this client uses PKCE")
     allowed_grant_types: List[str] = Field(
         default_factory=lambda: [GrantType.AUTHORIZATION_CODE.value],
-        description="Allowed OAuth grant types"
+        description=GRANT_TYPES_DESCRIPTION,
     )
+    token_audience: Optional[str] = Field(None, description=TOKEN_AUDIENCE_DESCRIPTION)
     description: Optional[str] = Field(None, description="Optional description")
+
+    @validator('allowed_grant_types')
+    def validate_grant_types(cls, v):
+        return _known_grant_types(v)
+
+    @validator('token_audience')
+    def validate_token_audience(cls, v):
+        return _token_audience(v)
 
     @validator('app_type')
     def validate_app_type(cls, v):
@@ -391,7 +467,7 @@ class OAuthAppClientCreate(BaseModel):
         return v
 
 
-class OAuthAppClientUpdate(BaseModel):
+class OAuthAppClientUpdate(BrutorModel):
     """Schema for updating an OAuth app client"""
 
     model_config = ConfigDict(extra="forbid")
@@ -401,12 +477,24 @@ class OAuthAppClientUpdate(BaseModel):
     redirect_uri: Optional[str] = None
     scopes: Optional[List[str]] = None
     supports_pkce: Optional[bool] = None
-    allowed_grant_types: Optional[List[str]] = None
+    allowed_grant_types: Optional[List[str]] = Field(None, description=GRANT_TYPES_DESCRIPTION)
+    token_audience: Optional[str] = Field(
+        None, description=TOKEN_AUDIENCE_DESCRIPTION + " Leave it out to keep it; send an empty string to remove it."
+    )
     description: Optional[str] = None
     is_active: Optional[bool] = None
 
+    @validator('allowed_grant_types')
+    def validate_grant_types(cls, v):
+        return None if v is None else _known_grant_types(v)
 
-class OAuthAppClientResponse(BaseModel):
+    @validator('token_audience')
+    def validate_token_audience(cls, v):
+        # Named (even empty) is a change: the empty string removes it.
+        return v if v is None else (_token_audience(v) or "")
+
+
+class OAuthAppClientResponse(BrutorModel):
     """Schema for OAuth app client response (excludes secret)"""
     id: str
     name: str
@@ -418,6 +506,7 @@ class OAuthAppClientResponse(BaseModel):
     client_type: str
     supports_pkce: bool
     allowed_grant_types: List[str]
+    token_audience: Optional[str] = Field(None, description=TOKEN_AUDIENCE_DESCRIPTION)
     description: Optional[str]
     registered_at: str
     registered_by: Optional[str]
@@ -432,14 +521,17 @@ class OAuthAppClientResponse(BaseModel):
         from_attributes = True
 
 
-class OAuthAppClientListResponse(BaseModel):
+class OAuthAppClientListResponse(BrutorModel):
     """Schema for list of OAuth app clients"""
     clients: List[OAuthAppClientResponse]
     total: int
 
 
-class AutoRegisterOAuthAppClientRequest(BaseModel):
+class AutoRegisterOAuthAppClientRequest(BrutorModel):
     """Request model for auto-registering an OAuth client via RFC 7591 Dynamic Client Registration"""
+
+    model_config = ConfigDict(extra="forbid")
+
     idp_id: str = Field(..., description="Identity Provider ID (must support DCR)")
     client_name: str = Field(..., description="Human-readable name for the client", min_length=1, max_length=255)
     app_type: str = Field("webapp", description="Application type: webapp, mobile, desktop, cli, service")

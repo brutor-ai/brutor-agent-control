@@ -84,7 +84,7 @@ def third_party_imports(roots: Iterable[str]) -> Dict[str, List[str]]:
 _DISTRIBUTION_OF = {
     "yaml": "pyyaml", "jwt": "pyjwt", "nacl": "pynacl", "Crypto": "pycryptodome", "PIL": "pillow",
     "dotenv": "python-dotenv", "ulid": "python-ulid",
-    "dateutil": "python-dateutil", "qdrant_client": "qdrant-client",
+    "dateutil": "python-dateutil", "qdrant_client": "qdrant-client", "pkcs11": "python-pkcs11",
 }
 
 

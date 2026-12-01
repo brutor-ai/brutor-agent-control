@@ -30,7 +30,6 @@ Run: pytest tests/test_router_mode_validation.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import asyncio
@@ -607,8 +606,8 @@ def test_unsupported_mode_result_lands_in_history(db, service, monkeypatch):
         )
     )
 
-    history = service.get_test_history(tenant_id=TENANT_ID, routing_group_id=g.id)
-    assert len(history) == 1
+    history, total = service.get_test_history(tenant_id=TENANT_ID, routing_group_id=g.id)
+    assert len(history) == 1 and total == 1
     assert history[0]["error"] is not None
     assert "image_generation" in history[0]["error"]
 

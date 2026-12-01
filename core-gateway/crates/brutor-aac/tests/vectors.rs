@@ -451,8 +451,10 @@ fn bundle_builder_declares_closure_and_verifies() {
         Some(json!({"parent_capsule_id": pid, "relation": "confirms"})),
     );
     let cid = child["capsule_id"].as_str().unwrap().to_string();
-    let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
-    let env = brutor_aac::sign_producer_envelope(&cid, &key).unwrap();
+    let key = brutor_cose::LocalKey::ed25519(&[5u8; 32]);
+    let env = brutor_cose::key::ready(brutor_aac::sign_producer_envelope(&cid, &key))
+        .unwrap()
+        .unwrap();
 
     // Parent withheld → declared, not dropped.
     let mut input = BundleInput {

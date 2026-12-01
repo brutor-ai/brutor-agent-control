@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 
 from sqlalchemy import (
-    Column, String, Integer, Float, DateTime, Text,
+    Column, String, Integer, Float, DateTime, Text, FetchedValue,
     Index, ForeignKey, JSON, Enum as SQLEnum
 )
 from sqlalchemy.orm import relationship
@@ -100,6 +100,15 @@ class AgentSkillExecution(Base):
         String(50),
         nullable=True,
         comment="Skill version at execution time (denormalized for history)"
+    )
+
+    skill_content_hash = Column(
+        String(64),
+        nullable=True,
+        server_default=FetchedValue(),
+        comment="Content hash of the skill version that ran, recorded by the database "
+                "from agent_skills.content_hash on insert (a different stated value is "
+                "refused). NULL only for a draft or a deleted skill.",
     )
 
     group_name = Column(
@@ -509,6 +518,7 @@ class AgentSkillExecution(Base):
             "skill_id": self.skill_id,
             "skill_name": self.skill_name,
             "skill_version": self.skill_version,
+            "skill_content_hash": self.skill_content_hash,
             "group_id": self.group_id,
             "group_name": self.group_name,
             "user_id": self.user_id,
@@ -555,6 +565,7 @@ class AgentSkillExecution(Base):
             "id": self.id,
             "skill_name": self.skill_name,
             "skill_version": self.skill_version,
+            "skill_content_hash": self.skill_content_hash,
             "group_name": self.group_name,
             "username": self.username,
             "execution_status": (

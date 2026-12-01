@@ -3,9 +3,12 @@
 
 //! Running a suite.
 //!
-//! Orchestration around [`super::executor`]: load the suite's cases,
-//! re-decide each one, write the run. Kept separate from the executor so
-//! the per-case judgement stays testable without a suite around it.
+//! Orchestration around [`super::executor`]: load the contract the run
+//! names (or the change-preview side it names instead,
+//! [`contract::Named`]) and the suite's cases, re-decide each case under
+//! it, write the run. A preview's run takes this path end to end: one
+//! loader, one executor. Kept separate from the executor so the per-case judgement
+//! stays testable without a suite around it.
 //!
 //! ## A replay run is a claim, so it is written honestly
 //!
@@ -15,16 +18,18 @@
 //! `completed` as a non-pass, so a crashed replay can never be mistaken for
 //! a clean one.
 //!
-//! A suite marked `replayable = false`, or one with no enabled cases, is
-//! **failed with a reason** rather than completed at 100%. An empty suite
+//! A suite marked `replayable = false`, one with no enabled cases, and a
+//! contract that cannot be evaluated (another AI System's, or one minted
+//! before its closure stated every term a replay reads) are each **failed
+//! with a reason** rather than completed at 100%. An empty suite
 //! that reports a perfect score is the single most dangerous thing this
 //! module could produce: it would satisfy the gate while demonstrating
 //! nothing.
 
-use chrono::Utc;
+use brutor_time::UtcDateTime;
 use sqlx::{FromRow, PgPool};
 
-use super::{executor, status, trigger};
+use super::{contract, executor, status};
 use crate::services::db_errors::DbResultExt;
 
 /// A suite as the runner needs it.
@@ -46,6 +51,17 @@ pub struct CaseRow {
     pub recorded_trajectory: serde_json::Value,
     pub criticality: String,
     pub side_effect_policy: String,
+}
+
+/// What a requested run names: its suite, and the contract or the change
+/// preview side it evaluates (exactly one, `ck_replay_runs_one_closure`).
+#[derive(Debug, Clone, FromRow)]
+struct RunNames {
+    tenant_id: String,
+    suite_id: String,
+    contract_id: Option<String>,
+    preview_id: Option<String>,
+    preview_side: Option<String>,
 }
 
 /// A database error is returned, not read as "the suite is gone".
@@ -92,9 +108,13 @@ pub async fn load_cases(
 /// closed loop uses and for the same reason: neither side goes down with
 /// the other, and a request written while this process was restarting is
 /// picked up on the next sweep instead of being lost.
-pub async fn execute_run(db: &PgPool, run_id: &str) -> Result<(), sqlx::Error> {
-    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT tenant_id, suite_id, ai_system_id, contract_id \
+pub async fn execute_run(
+    db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
+    run_id: &str,
+) -> Result<(), sqlx::Error> {
+    let row: Option<RunNames> = sqlx::query_as(
+        "SELECT tenant_id, suite_id, contract_id, preview_id, preview_side \
            FROM ai_system_replay_runs WHERE id = $1 AND status = $2",
     )
     .bind(run_id)
@@ -102,7 +122,14 @@ pub async fn execute_run(db: &PgPool, run_id: &str) -> Result<(), sqlx::Error> {
     .fetch_optional(db)
     .await?;
 
-    let Some((tenant_id, suite_id, _system, _contract)) = row else {
+    let Some(RunNames {
+        tenant_id,
+        suite_id,
+        contract_id,
+        preview_id,
+        preview_side,
+    }) = row
+    else {
         // Already finished, or gone. Not an error: two sweepers racing must
         // not turn a completed run into a failed one.
         return Ok(());
@@ -112,18 +139,28 @@ pub async fn execute_run(db: &PgPool, run_id: &str) -> Result<(), sqlx::Error> {
         return finish_failed(db, run_id, "suite no longer exists").await;
     };
 
-    execute_into(db, &tenant_id, &suite, run_id).await
+    // The schema holds exactly one of the two (`ck_replay_runs_one_closure`).
+    let named = match (
+        contract_id.as_deref(),
+        preview_id.as_deref(),
+        preview_side.as_deref(),
+    ) {
+        (Some(id), None, None) => contract::Named::Contract(id),
+        (None, Some(id), Some(side)) => contract::Named::Preview { id, side },
+        _ => return finish_failed(db, run_id, "the run names no closure to evaluate").await,
+    };
+    execute_into(db, keyring, &tenant_id, &suite, named, run_id).await
 }
 
 /// Advisory-lock key for one replay run.
 ///
 /// Replay runs were claimed by nobody: `run_suite` inserted
-/// the row as `running` and executed it inline for minutes, while
-/// `sweep_pending` selected every `running` row every 15 seconds with no claim
-/// and no age filter and executed it again — in the same process, and once
-/// more on every replica. The suite's cases dispatch judge and LLM work, so a
-/// duplicate run costs real money and races two writers onto the same result
-/// row.
+/// the row as `running` and executed it inline, while `sweep_pending`
+/// selected every `running` row every 15 seconds with no claim and no age
+/// filter and executed it again: in the same process, and once more on
+/// every replica. Two executors of one run race two writers onto the same
+/// result row (the second can turn a completed run into a failed one), and
+/// every duplicate repeats the whole suite's work for nothing.
 // `pub` so the integration tests can take the same lock a rival executor
 // would, which is the only way to prove the skip from outside the module.
 pub fn run_lock_key(run_id: &str) -> i64 {
@@ -178,7 +215,11 @@ where
 /// replay sit untouched for ten minutes while the console said "running".
 /// `run_suite` now claims before it inserts, so the advisory lock alone
 /// separates "being executed" from "abandoned".
-pub async fn sweep_pending(db: &PgPool, limit: i64) -> usize {
+pub async fn sweep_pending(
+    db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
+    limit: i64,
+) -> usize {
     let ids: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM ai_system_replay_runs \
           WHERE status = $1 AND finished_at IS NULL \
@@ -195,7 +236,7 @@ pub async fn sweep_pending(db: &PgPool, limit: i64) -> usize {
     for (id,) in ids {
         // One failure must not stop the batch: a single malformed suite
         // should not wedge replay for the whole fleet.
-        match with_run_claim(db, &id, || execute_run(db, &id)).await {
+        match with_run_claim(db, &id, || execute_run(db, keyring, &id)).await {
             Ok(true) => ran += 1,
             Ok(false) => {} // another executor has it
             Err(e) => tracing::warn!(error = %e, run_id = %id, "replay run failed"),
@@ -204,15 +245,44 @@ pub async fn sweep_pending(db: &PgPool, limit: i64) -> usize {
     ran
 }
 
-/// Execute a suite and persist the result. Returns the replay-run id.
+/// Execute a suite against a contract and persist the result. Returns the
+/// replay-run id.
 pub async fn run_suite(
     db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
     tenant_id: &str,
     suite_id: &str,
-    contract_id: Option<&str>,
+    contract_id: &str,
     triggered_by: &str,
     actor: Option<&str>,
 ) -> Result<String, sqlx::Error> {
+    run_named(
+        db,
+        keyring,
+        tenant_id,
+        suite_id,
+        contract::Named::Contract(contract_id),
+        triggered_by,
+        actor,
+    )
+    .await
+}
+
+/// Execute a suite against what `named` names (a contract, or a change
+/// preview side) and persist the result. Returns the replay-run id.
+pub async fn run_named(
+    db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
+    tenant_id: &str,
+    suite_id: &str,
+    named: contract::Named<'_>,
+    triggered_by: &str,
+    actor: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    let (contract_id, preview_id, preview_side) = match named {
+        contract::Named::Contract(id) => (Some(id), None, None),
+        contract::Named::Preview { id, side } => (None, Some(id), Some(side)),
+    };
     let Some(suite) = load_suite(db, tenant_id, suite_id).await? else {
         return Err(sqlx::Error::RowNotFound);
     };
@@ -228,21 +298,23 @@ pub async fn run_suite(
     let claimed = with_run_claim(db, &run_id, || async {
         sqlx::query(
             "INSERT INTO ai_system_replay_runs \
-             (id, tenant_id, suite_id, ai_system_id, contract_id, status, triggered_by, \
-              triggered_by_actor) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (id, tenant_id, suite_id, ai_system_id, contract_id, preview_id, preview_side, \
+              status, triggered_by, triggered_by_actor) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&run_id)
         .bind(tenant_id)
         .bind(&suite.id)
         .bind(&suite.ai_system_id)
         .bind(contract_id)
+        .bind(preview_id)
+        .bind(preview_side)
         .bind(status::RUNNING)
         .bind(triggered_by)
         .bind(actor)
         .execute(db)
         .await?;
-        execute_into(db, tenant_id, &suite, &run_id).await
+        execute_into(db, keyring, tenant_id, &suite, named, &run_id).await
     })
     .await?;
     debug_assert!(
@@ -252,11 +324,14 @@ pub async fn run_suite(
     Ok(run_id)
 }
 
-/// The shared body: evaluate a suite's cases into an existing run row.
+/// The shared body: evaluate a suite's cases under what the run names, into
+/// an existing run row.
 async fn execute_into(
     db: &PgPool,
+    keyring: &crate::services::encryption::EncryptionService,
     tenant_id: &str,
     suite: &SuiteRow,
+    named: contract::Named<'_>,
     run_id: &str,
 ) -> Result<(), sqlx::Error> {
     // Refusals that must never look like a pass.
@@ -271,6 +346,13 @@ async fn execute_into(
         return finish_failed(db, run_id, &reason).await;
     }
 
+    // The contract decides every step; one that cannot be evaluated fails
+    // the run with its reason, never falls back to anything live.
+    let contract = match contract::load_named(db, tenant_id, &suite.ai_system_id, named).await? {
+        Ok(c) => c,
+        Err(reason) => return finish_failed(db, run_id, &reason).await,
+    };
+
     let cases = load_cases(db, tenant_id, &suite.id).await?;
     if cases.is_empty() {
         // An empty suite reporting 100% would satisfy the gate while
@@ -284,8 +366,9 @@ async fn execute_into(
         outcomes.push(
             executor::replay_case(
                 db,
+                keyring,
                 tenant_id,
-                &suite.ai_system_id,
+                &contract,
                 &case.id,
                 case.source_root_task_id.as_deref(),
                 &recorded,
@@ -302,17 +385,16 @@ async fn execute_into(
     sqlx::query(
         "UPDATE ai_system_replay_runs SET \
             status = $2, finished_at = $3, total_cases = $4, matched = $5, \
-            shape_changed = $6, policy_changed = $7, outcome_changed = $8, \
-            failed = $9, skipped = $10, pass_rate = $11, \
-            critical_outcome_changed = $12, case_results = $13 \
+            policy_changed = $6, outcome_changed = $7, \
+            failed = $8, skipped = $9, pass_rate = $10, \
+            critical_outcome_changed = $11, case_results = $12 \
           WHERE id = $1",
     )
     .bind(run_id)
     .bind(status::COMPLETED)
-    .bind(Utc::now())
+    .bind(UtcDateTime::now())
     .bind(summary.total_cases as i32)
     .bind(summary.matched as i32)
-    .bind(summary.shape_changed as i32)
     .bind(summary.policy_changed as i32)
     .bind(summary.outcome_changed as i32)
     .bind(summary.failed as i32)
@@ -326,6 +408,7 @@ async fn execute_into(
     tracing::info!(
         suite = %suite.name,
         run_id = %run_id,
+        contract = %contract.id,
         pass_rate = ?summary.pass_rate,
         critical_outcome_changed = summary.critical_outcome_changed,
         "replay run completed"
@@ -341,47 +424,16 @@ async fn finish_failed(db: &PgPool, run_id: &str, reason: &str) -> Result<(), sq
     )
     .bind(run_id)
     .bind(status::FAILED)
-    .bind(Utc::now())
+    .bind(UtcDateTime::now())
     .bind(reason)
     .execute(db)
     .await?;
     Ok(())
 }
 
-/// Convenience for the promotion gate: run the suite bound to a system.
-pub async fn run_for_system(
-    db: &PgPool,
-    tenant_id: &str,
-    ai_system_id: &str,
-    contract_id: Option<&str>,
-) -> Result<Option<String>, sqlx::Error> {
-    let suite_id: Option<String> = sqlx::query_scalar(
-        "SELECT replay_suite_id FROM resource_groups WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(ai_system_id)
-    .bind(tenant_id)
-    .fetch_optional(db)
-    .await?
-    .flatten();
-
-    let Some(suite_id) = suite_id else {
-        return Ok(None);
-    };
-    run_suite(
-        db,
-        tenant_id,
-        &suite_id,
-        contract_id,
-        trigger::PROMOTION_GATE,
-        None,
-    )
-    .await
-    .map(Some)
-}
-
-/// How often to pick up requested runs. Replay is operator-initiated and
-/// gate-initiated, so a request is worth acting on quickly — but it is never
-/// so urgent that a tighter poll earns anything.
+/// How often to pick up requested runs. A run is requested by an operator,
+/// so a request is worth acting on quickly, but it is never so urgent that a
+/// tighter poll earns anything.
 pub const SWEEP_INTERVAL_SECONDS: u64 = 15;
 
 /// Bounded per tick so a backlog drains steadily rather than executing four
@@ -392,6 +444,7 @@ pub const MAX_PER_SWEEP: i64 = 5;
 /// reports healthy rather than looking like a dead scheduler.
 pub async fn run_replay_loop(
     db: PgPool,
+    keyring: crate::services::encryption::EncryptionService,
     interval_secs: u64,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -411,7 +464,7 @@ pub async fn run_replay_loop(
                 ).await {
                     tracing::warn!(error = %e, "replay beacon write failed");
                 }
-                let ran = sweep_pending(&db, MAX_PER_SWEEP).await;
+                let ran = sweep_pending(&db, &keyring, MAX_PER_SWEEP).await;
                 if ran > 0 {
                     tracing::info!(count = ran, "replay runs executed");
                 }
@@ -440,6 +493,7 @@ mod tests {
 
     #[test]
     fn triggers_match_the_control_plane_vocabulary() {
+        use crate::services::replay::trigger;
         assert_eq!(trigger::PROMOTION_GATE, "promotion_gate");
         assert_eq!(trigger::MANUAL, "manual");
         assert_eq!(status::RUNNING, "running");

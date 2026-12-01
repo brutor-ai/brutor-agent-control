@@ -15,6 +15,10 @@ pub mod bedrock;
 pub mod body_redact;
 pub mod custom;
 pub mod detector;
+#[cfg(test)]
+mod differential_oracle;
+#[cfg(test)]
+mod differential_tests;
 pub mod flags;
 pub mod jailbreak;
 pub mod orchestrator;
@@ -25,7 +29,9 @@ pub mod prompt_injection;
 pub mod resilience;
 pub mod secrets;
 pub mod signal_ensemble;
+pub mod test_run;
 pub mod toxic;
+pub mod write_back;
 
 pub use detector::{Action, CheckOutcome, Detection, Detector, DetectorError, Span};
 pub use orchestrator::{BuildWarning, GuardrailOrchestrator, SurfaceKind};
@@ -98,6 +104,10 @@ pub fn configs_unavailable(surface: &str, error: &sqlx::Error) -> axum::response
 pub(crate) const BEDROCK_ENCRYPTED_CONFIG_FIELDS: [&str; 2] =
     ["aws_secret_access_key", "aws_session_token"];
 
+/// The statement of [`GuardrailsCache::config_by_id`].
+pub const SELECT_CONFIG_BY_ID: &str =
+    "SELECT gc.* FROM guardrail_configs gc WHERE gc.tenant_id = $1 AND gc.id = $2";
+
 #[derive(Clone)]
 pub struct GuardrailsCache {
     /// `pub(crate)` so the dispatcher tests in
@@ -154,17 +164,33 @@ impl GuardrailsCache {
             let Some(serde_json::Value::Array(entries)) = cfg.providers.as_mut() else {
                 continue;
             };
-            for entry in entries.iter_mut() {
+            for (index, entry) in entries.iter_mut().enumerate() {
                 let Some(obj) = entry.as_object_mut() else {
                     continue;
                 };
-                let mut unreadable = self.open_field(obj, "api_key").err();
-                if obj.get("provider").and_then(|v| v.as_str()) == Some("bedrock") {
-                    if let Some(config) = obj.get_mut("config").and_then(|v| v.as_object_mut()) {
-                        for field in BEDROCK_ENCRYPTED_CONFIG_FIELDS {
-                            if let Err(field) = self.open_field(config, field) {
-                                unreadable.get_or_insert(field);
-                            }
+                // Each secret is sealed for its row and its place in the
+                // list (`/<index>/api_key`, `/<index>/config/<field>`).
+                let row = crate::services::encryption::Row::new(
+                    "guardrail_configs",
+                    "providers",
+                    &cfg.id,
+                    Some(&cfg.tenant_id),
+                );
+                let index = index.to_string();
+                let key_path =
+                    crate::services::encryption::keyring::json_pointer([index.as_str(), "api_key"]);
+                let mut unreadable = self.open_field(row.at(&key_path), obj, "api_key").err();
+                if obj.get("provider").and_then(|v| v.as_str()) == Some("bedrock")
+                    && let Some(config) = obj.get_mut("config").and_then(|v| v.as_object_mut())
+                {
+                    for field in BEDROCK_ENCRYPTED_CONFIG_FIELDS {
+                        let path = crate::services::encryption::keyring::json_pointer([
+                            index.as_str(),
+                            "config",
+                            field,
+                        ]);
+                        if let Err(field) = self.open_field(row.at(&path), config, field) {
+                            unreadable.get_or_insert(field);
                         }
                     }
                 }
@@ -189,6 +215,38 @@ impl GuardrailsCache {
         }
     }
 
+    /// Give each config its tenant's PII placeholder key: the encrypting
+    /// version's `pii-placeholder` key for the tenant (one derivation per
+    /// tenant). A tenant whose key cannot be derived gets none and is
+    /// logged: its PII checks then find PII without replacing it, so a
+    /// redaction blocks rather than writing a weaker placeholder.
+    fn attach_placeholder_keys(&self, configs: &mut [GuardrailConfig]) {
+        let mut derived: HashMap<String, Option<pii::PlaceholderKey>> = HashMap::new();
+        for cfg in configs.iter_mut() {
+            let key = derived
+                .entry(cfg.tenant_id.clone())
+                .or_insert_with(|| {
+                    match self.encryption.derive(
+                        brutor_keyring::Purpose::PiiPlaceholder,
+                        cfg.tenant_id.as_bytes(),
+                    ) {
+                        Ok(k) => Some(Arc::new(k)),
+                        Err(e) => {
+                            tracing::error!(
+                                tenant_id = %cfg.tenant_id,
+                                error = %e,
+                                "the tenant's PII placeholder key cannot be derived; \
+                                 PII redaction blocks until it can"
+                            );
+                            None
+                        }
+                    }
+                })
+                .clone();
+            cfg.placeholder_key = key;
+        }
+    }
+
     /// Open `obj[field]` when it is a non-empty string: replaced with its
     /// plaintext, and REMOVED with `Err(field)` when it is not a ciphertext
     /// the gateway can open (one that does not decrypt, or a value that is
@@ -196,6 +254,7 @@ impl GuardrailsCache {
     /// Called on configs as they are loaded, once.
     fn open_field(
         &self,
+        row: crate::services::encryption::Row<'_>,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         field: &'static str,
     ) -> Result<(), &'static str> {
@@ -205,7 +264,7 @@ impl GuardrailsCache {
         if current.is_empty() {
             return Ok(());
         }
-        match self.encryption.decrypt(current) {
+        match self.encryption.decrypt_row(row, current) {
             Ok(plain) => {
                 obj.insert(field.to_string(), serde_json::Value::String(plain));
                 Ok(())
@@ -215,6 +274,31 @@ impl GuardrailsCache {
                 Err(field)
             }
         }
+    }
+
+    /// One of the tenant's configurations by id, enabled or not, read from
+    /// the database with its provider secrets opened as [`Self::get_configs`]
+    /// opens them (one rule for every reader: a stored value that does not
+    /// open is removed and its entry marked). `None` when the tenant has no
+    /// configuration of that id; another tenant's id is `None` too.
+    ///
+    /// Not kept in this cache, which is keyed by the identity a call runs
+    /// as: a caller that names a configuration by id keeps its own copy.
+    pub async fn config_by_id(
+        &self,
+        tenant_id: &str,
+        config_id: &str,
+        db: &PgPool,
+    ) -> Result<Option<GuardrailConfig>, sqlx::Error> {
+        let mut config: Option<GuardrailConfig> = sqlx::query_as(SELECT_CONFIG_BY_ID)
+            .bind(tenant_id)
+            .bind(config_id)
+            .fetch_optional(db)
+            .await?;
+        if let Some(config) = config.as_mut() {
+            self.decrypt_provider_secrets(std::slice::from_mut(config));
+        }
+        Ok(config)
     }
 
     /// Get guardrail configs for a tenant+user or tenant+group combination.
@@ -244,10 +328,10 @@ impl GuardrailsCache {
         // Fast path: check cache with read lock
         {
             let cache = self.cache.read().await;
-            if let Some(entry) = cache.get(&cache_key) {
-                if entry.loaded_at.elapsed().as_secs() < self.ttl_secs {
-                    return Ok(GuardrailConfigs(entry.configs.clone()));
-                }
+            if let Some(entry) = cache.get(&cache_key)
+                && entry.loaded_at.elapsed().as_secs() < self.ttl_secs
+            {
+                return Ok(GuardrailConfigs(entry.configs.clone()));
             }
         }
 
@@ -302,6 +386,7 @@ impl GuardrailsCache {
         // detectors that read them) see plaintext, while Postgres keeps the
         // encrypted-at-rest value.
         self.decrypt_provider_secrets(&mut configs);
+        self.attach_placeholder_keys(&mut configs);
 
         {
             let mut cache = self.cache.write().await;
@@ -486,6 +571,30 @@ impl GuardrailsCache {
         Ok(configs)
     }
 
+    /// One configuration of `tenant_id`, by id, enabled or not, with its
+    /// provider secrets opened as for enforcement: what the administrator's
+    /// Test runs. Not cached. `Ok(None)` when the tenant has no such config.
+    pub async fn load_for_test(
+        &self,
+        tenant_id: &str,
+        config_id: &str,
+        db: &PgPool,
+    ) -> Result<Option<GuardrailConfig>, sqlx::Error> {
+        let row: Option<GuardrailConfig> =
+            sqlx::query_as("SELECT * FROM guardrail_configs WHERE id = $1 AND tenant_id = $2")
+                .bind(config_id)
+                .bind(tenant_id)
+                .fetch_optional(db)
+                .await?;
+        Ok(row.map(|config| {
+            let mut configs = [config];
+            self.decrypt_provider_secrets(&mut configs);
+            self.attach_placeholder_keys(&mut configs);
+            let [config] = configs;
+            config
+        }))
+    }
+
     /// Invalidate cache for a tenant (called when admin updates guardrails).
     pub async fn invalidate(&self, tenant_id: Option<&str>) {
         let mut cache = self.cache.write().await;
@@ -589,10 +698,10 @@ const BREAK_GLASS_TTL_SECS: u64 = 10;
 /// Expiry is evaluated in SQL rather than by a sweeper: a background job that
 /// fails to run must never be the reason a tenant stays unguarded.
 pub async fn refresh_break_glass(tenant_id: &str, db: &PgPool) -> bool {
-    if let Some(e) = break_glass_cache().get(tenant_id) {
-        if e.loaded_at.elapsed().as_secs() < BREAK_GLASS_TTL_SECS {
-            return e.active;
-        }
+    if let Some(e) = break_glass_cache().get(tenant_id)
+        && e.loaded_at.elapsed().as_secs() < BREAK_GLASS_TTL_SECS
+    {
+        return e.active;
     }
     let active = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM guardrail_break_glass \
@@ -624,11 +733,36 @@ pub async fn refresh_break_glass(tenant_id: &str, db: &PgPool) -> bool {
     active
 }
 
-fn break_glass_active(tenant_id: &str) -> bool {
+pub(crate) fn break_glass_active(tenant_id: &str) -> bool {
     break_glass_cache()
         .get(tenant_id)
         .map(|e| e.active)
         .unwrap_or(false)
+}
+
+/// The first config whose output checks would run on `surface`: enabled for
+/// the surface, with at least one check built, and not under break-glass.
+/// `None` when no output guardrail would judge an answer there. A caller
+/// that cannot read an answer refuses it when this is `Some` (an answer the
+/// guardrails did not read is never relayed as if they had).
+pub fn output_judge<'a>(
+    configs: &'a [GuardrailConfig],
+    surface: &str,
+    http_client: &reqwest::Client,
+) -> Option<&'a GuardrailConfig> {
+    let token = surface_token(surface, SurfaceKind::Output);
+    configs.iter().find(|config| {
+        surface_enabled(config, surface, SurfaceKind::Output)
+            && !break_glass_active(&config.tenant_id)
+            && !GuardrailOrchestrator::from_config(
+                config,
+                http_client.clone(),
+                SurfaceKind::Output,
+                token,
+            )
+            .0
+            .is_empty()
+    })
 }
 
 async fn evaluate(
@@ -709,11 +843,17 @@ async fn evaluate(
 }
 
 /// Per-config surface gate. Callers pass a per-mode token (e.g.
-/// `"chat_input"`, `"embeddings_input"`) or one of the non-LLM
+/// `"chat_input"`, `"embeddings_input"`), one of the non-LLM
 /// surface kinds (`"mcp"`, `"skill"`, `"a2a_inbound"`,
-/// `"a2a_outbound"`). Direction is only consulted for the non-LLM
-/// surface kinds — per-mode tokens encode direction in the name.
-fn surface_enabled(config: &GuardrailConfig, surface: &str, direction: SurfaceKind) -> bool {
+/// `"a2a_outbound"`), or an extension's surface of the shared vocabulary
+/// (`per_surface::extension_surface`, enabled where a check lists it).
+/// Direction is only consulted for the non-LLM surface kinds — per-mode
+/// and extension tokens encode direction in the name.
+pub(crate) fn surface_enabled(
+    config: &GuardrailConfig,
+    surface: &str,
+    direction: SurfaceKind,
+) -> bool {
     match (surface, direction) {
         // Per-mode LLM surfaces. Direction is implicit in the token.
         ("chat_input", _) => config.chat_input_enabled.unwrap_or(false),
@@ -737,7 +877,10 @@ fn surface_enabled(config: &GuardrailConfig, surface: &str, direction: SurfaceKi
         ("skill", SurfaceKind::Output) => config.skill_output_enabled.unwrap_or(false),
         ("a2a_inbound", _) => config.a2a_inbound_enabled.unwrap_or(false),
         ("a2a_outbound", _) => config.a2a_outbound_enabled.unwrap_or(false),
-        _ => false,
+        // An extension's surface of the shared vocabulary: on where a check
+        // lists it (it has no switch of its own). Anything else is unknown.
+        _ => per_surface::extension_surface(surface)
+            .is_some_and(|token| per_surface::listed_by_a_check(config, token)),
     }
 }
 
@@ -774,7 +917,8 @@ pub(crate) fn surface_token(surface: &str, direction: SurfaceKind) -> Option<&'s
         ("skill", SurfaceKind::Output) => Some("skill_output"),
         ("a2a_inbound", _) => Some("a2a_inbound"),
         ("a2a_outbound", _) => Some("a2a_outbound"),
-        _ => None,
+        // An extension's surface of the shared vocabulary is its own token.
+        _ => per_surface::extension_surface(surface),
     }
 }
 
@@ -912,10 +1056,21 @@ pub struct GuardrailViolation {
 mod tests {
     use super::*;
 
+    /// The row `make_guardrail_config`'s secrets are sealed for.
+    const GC_ROW: crate::services::encryption::Row<'static> = crate::services::encryption::Row {
+        table: "guardrail_configs",
+        column: "providers",
+        key: "gc-test",
+        tenant: Some("ten-test"),
+        path: None,
+    };
+
     fn make_guardrail_config() -> GuardrailConfig {
         GuardrailConfig {
-            id: String::new(),
-            tenant_id: String::new(),
+            id: GC_ROW.key.into(),
+            placeholder_key: Some(crate::services::guardrails::pii::test_placeholder_key()),
+            tenant_id: "ten-test".into(),
+            revision: 1,
             name: String::new(),
             enabled: false,
             is_default: false,
@@ -938,7 +1093,6 @@ mod tests {
             moderation_input_enabled: Some(false),
             mcp_input_enabled: Some(false),
             mcp_output_enabled: Some(false),
-            mcp_registration_enabled: Some(false),
             skill_input_enabled: Some(false),
             skill_output_enabled: Some(false),
             a2a_inbound_enabled: Some(false),
@@ -1196,7 +1350,7 @@ mod tests {
         .await
         {
             CheckOutcome::Redacted { content, .. } => {
-                assert!(content.contains("[REDACTED-EMAIL]"));
+                assert!(content.contains("[REDACTED-EMAIL:"));
                 assert!(!content.contains("alice@example.com"));
             }
             other => panic!("expected Redacted, got {other:?}"),
@@ -1232,8 +1386,8 @@ mod tests {
         .await
         {
             CheckOutcome::Redacted { content, .. } => {
-                assert!(content.contains("[REDACTED-EMAIL]"));
-                assert!(content.contains("[REDACTED-PHONE]"));
+                assert!(content.contains("[REDACTED-EMAIL:"));
+                assert!(content.contains("[REDACTED-PHONE:"));
             }
             other => panic!("expected Redacted, got {other:?}"),
         }
@@ -1252,10 +1406,93 @@ mod tests {
         assert_eq!(cache.ttl_secs, 300);
     }
 
+    /// A secret sealed for another guardrail config (or tenant) is not this
+    /// config's: copied into it, it does not open, and the entry is marked.
+    #[test]
+    fn decrypt_provider_secrets_refuses_a_secret_sealed_for_another_row() {
+        let enc = crate::services::encryption::EncryptionService::new("k");
+        for other in [
+            crate::services::encryption::Row {
+                key: "gc-other",
+                ..GC_ROW
+            },
+            crate::services::encryption::Row {
+                tenant: Some("ten-other"),
+                ..GC_ROW
+            },
+        ] {
+            let copied = enc
+                .encrypt_row(other.at("/0/api_key"), "sk-secret-123")
+                .unwrap();
+            let cache = GuardrailsCache::new(
+                300,
+                crate::services::encryption::EncryptionService::new("k"),
+            );
+            let mut cfg = make_guardrail_config();
+            cfg.providers = Some(serde_json::json!([
+                {"provider": "openai_moderation", "enabled": true, "api_key": copied},
+            ]));
+            let mut configs = vec![cfg];
+            cache.decrypt_provider_secrets(&mut configs);
+            let providers = configs[0].providers.as_ref().unwrap().as_array().unwrap();
+            assert!(providers[0].get("api_key").is_none(), "{}", providers[0]);
+            assert_eq!(
+                providers[0][detector::UNREADABLE_SECRET_KEY],
+                serde_json::json!("api_key")
+            );
+        }
+    }
+
+    /// Two secrets of one config swapped (the first entry's key moved to the
+    /// second entry, and back) are not the entries' keys: each is sealed for
+    /// its place in the list, so neither opens and both entries are marked.
+    #[test]
+    fn decrypt_provider_secrets_refuses_secrets_swapped_within_the_document() {
+        let enc = crate::services::encryption::EncryptionService::new("k");
+        let first = enc
+            .encrypt_row(GC_ROW.at("/0/api_key"), "sk-first")
+            .unwrap();
+        let second = enc
+            .encrypt_row(GC_ROW.at("/1/api_key"), "sk-second")
+            .unwrap();
+        let cache = GuardrailsCache::new(
+            300,
+            crate::services::encryption::EncryptionService::new("k"),
+        );
+        let mut cfg = make_guardrail_config();
+        cfg.providers = Some(serde_json::json!([
+            {"provider": "openai_moderation", "enabled": true, "api_key": second},
+            {"provider": "lakera_guard", "enabled": true, "api_key": first},
+        ]));
+        let mut configs = vec![cfg];
+        cache.decrypt_provider_secrets(&mut configs);
+        let providers = configs[0].providers.as_ref().unwrap().as_array().unwrap();
+        for entry in providers {
+            assert!(entry.get("api_key").is_none(), "{entry}");
+            assert_eq!(
+                entry[detector::UNREADABLE_SECRET_KEY],
+                serde_json::json!("api_key")
+            );
+        }
+        // In their own places they open.
+        let mut cfg = make_guardrail_config();
+        cfg.providers = Some(serde_json::json!([
+            {"provider": "openai_moderation", "enabled": true, "api_key": first},
+            {"provider": "lakera_guard", "enabled": true, "api_key": second},
+        ]));
+        let mut configs = vec![cfg];
+        cache.decrypt_provider_secrets(&mut configs);
+        let providers = configs[0].providers.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(providers[0]["api_key"], serde_json::json!("sk-first"));
+        assert_eq!(providers[1]["api_key"], serde_json::json!("sk-second"));
+    }
+
     #[test]
     fn decrypt_provider_secrets_replaces_encrypted_api_key_with_plaintext() {
         let enc = crate::services::encryption::EncryptionService::new("k");
-        let cipher = enc.encrypt("sk-secret-123").unwrap();
+        let cipher = enc
+            .encrypt_row(GC_ROW.at("/0/api_key"), "sk-secret-123")
+            .unwrap();
         // Sanity: it's actually encrypted (not the plaintext).
         assert_ne!(cipher, "sk-secret-123");
 
@@ -1307,8 +1544,18 @@ mod tests {
     #[test]
     fn decrypt_provider_secrets_decrypts_a_bedrock_entrys_aws_secrets() {
         let enc = crate::services::encryption::EncryptionService::new("k");
-        let secret = enc.encrypt("made-up-signing-secret").unwrap();
-        let token = enc.encrypt("made-up-session-token").unwrap();
+        let secret = enc
+            .encrypt_row(
+                GC_ROW.at("/0/config/aws_secret_access_key"),
+                "made-up-signing-secret",
+            )
+            .unwrap();
+        let token = enc
+            .encrypt_row(
+                GC_ROW.at("/0/config/aws_session_token"),
+                "made-up-session-token",
+            )
+            .unwrap();
         let cache = GuardrailsCache::new(
             300,
             crate::services::encryption::EncryptionService::new("k"),
@@ -1360,13 +1607,12 @@ mod tests {
     fn decrypt_provider_secrets_never_leaves_a_ciphertext_that_does_not_decrypt() {
         use base64::Engine as _;
         let other = crate::services::encryption::EncryptionService::new("another-master-key");
-        let token = other.encrypt("made-up-secret").unwrap();
+        let token = other.encrypt_row(GC_ROW, "made-up-secret").unwrap();
         let data_key = [7u8; 32];
-        let inner = crate::services::encryption::EncryptionService::from_fernet_key_b64(
+        let inner = crate::services::encryption::EncryptionService::new(
             &base64::engine::general_purpose::URL_SAFE.encode(data_key),
         )
-        .unwrap()
-        .encrypt("made-up-secret")
+        .encrypt_row(GC_ROW, "made-up-secret")
         .unwrap();
         let local_envelope = format!(
             "BAEv1:local:{}:{inner}",
@@ -1459,14 +1705,18 @@ mod tests {
     }
 
     /// A fixed vector for the Control Plane's side: what it must
-    /// store, as the gateway's own `EncryptionService::encrypt` wrote it
+    /// store, sealed by the gateway's `EncryptionService::encrypt_row` for
+    /// the config `gc-test` of tenant `ten-test`, each secret at its place
+    /// (`/0/config/aws_secret_access_key`, `/0/config/aws_session_token`),
     /// under `ENCRYPTION_KEY = made-up-master-key-for-the-f1027-vector`
-    /// (a Fernet token, base64url without padding). Every value here is made up.
+    /// (keyring envelopes under its bootstrap version; the Control Plane's
+    /// `tests/test_guardrail_bedrock_entry.py` opens the same secret). Every
+    /// value here is made up.
     #[test]
     fn decrypt_provider_secrets_reads_the_fixed_bedrock_vector() {
         const MASTER_KEY: &str = "made-up-master-key-for-the-f1027-vector";
-        const SECRET: &str = "gAAAAABq9mnXjZTZMpv3ftzNUergmKFi_cVaabbwXpQ7XnD-8MFRVMY5XrFhM-WeWVqD0tasmqOEHQ1hosBB6D2HOCuS-JbtDN9Wjf3qLZQ4dLsZxmfH4siyC-WQXeQU20UlZOYbM38_";
-        const TOKEN: &str = "gAAAAABq9mnXXzjh3daDrQeAfV29FpzHdxoNPoqBeaAFRDvVi1V8LdJ6KZgzDrUg8ymdz0prsWwNCNk5hBy1LAUyMt4xyt4cMaezYahy4IS8XtnQsyD_9Ec";
+        const SECRET: &str = "bk1.ARBib290LTI5ODA5ZmE2OGFjADz6LiAUZsm_1M940fiPUUxWXYitEc-Vhgq7H4oHGBaPY9TOlSzGpWnq-SPZneijJlmChuDid8rnZNJPdKXaKr1Cg4jgxX7-FRG0BNKr90vyjV_5oeCQeQsUkBnm6CimdYForoJ1fGv57RANvI6kHdI5tPVyL5kW4kblPDg";
+        const TOKEN: &str = "bk1.ARBib290LTI5ODA5ZmE2OGFjADxnEbBgFq195GeNLBEisp86oVnYIB45cjxofUHJLSylvMPkil1GqHsKN69UDDYvgzErkFLL7NomiWLb2SPFW3eNgJLhgBdrm-aGbgfCopOdR-fl9veY4xZiz8LeNqKkDUwNUtOBHs_oVUK5Uqd4B7JAqOfd";
         let cache = GuardrailsCache::new(
             300,
             crate::services::encryption::EncryptionService::new(MASTER_KEY),
@@ -1972,7 +2222,6 @@ mod tests {
             "moderation_input",
             "mcp_input",
             "mcp_output",
-            "mcp_registration",
             "skill_input",
             "skill_output",
             "a2a_inbound",

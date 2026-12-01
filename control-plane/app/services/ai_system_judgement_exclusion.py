@@ -384,7 +384,6 @@ def window_run_count(db: Session, window: Any, ai_system_id: Optional[str] = Non
 
     q = db.query(func.count(AISystemRun.id)).filter(
         AISystemRun.tenant_id == window.tenant_id,
-        AISystemRun.is_replay.is_(False),
         AISystemRun.started_at >= window.starts_at,
         AISystemRun.started_at < window.ends_at,
     )
@@ -450,9 +449,10 @@ def evidence_exclusion(
     return None
 
 
-#: Drift classes whose findings are FACTS (declared vs observed), not rates:
-#: an incident window never excuses them; only their own epoch does.
-FACT_DRIFT_CLASSES = frozenset({"agent", "conformance"})
+#: Drift classes whose findings are FACTS (declared vs observed, or a
+#: credential used where it was not before), not rates: an incident window
+#: never excuses them; only their own epoch does.
+FACT_DRIFT_CLASSES = frozenset({"agent", "conformance", "identity"})
 
 
 def finding_exclusion(db: Session, event: Any) -> Optional[Dict[str, Any]]:
@@ -544,7 +544,6 @@ def exclusion_summary(
     base_runs = db.query(func.count(AISystemRun.id)).filter(
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
     )
     out_windows: List[Dict[str, Any]] = []
     clipped: List[Tuple[datetime, datetime]] = []

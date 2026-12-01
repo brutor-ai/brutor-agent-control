@@ -28,16 +28,19 @@ import json
 from typing import Any, List
 
 import pytest
+from pydantic import ValidationError
 
 from app.services.system_ops import (
     CHANNEL_CACHE_INVALIDATE,
     CHANNEL_COUNTERS_RESET,
     CHANNEL_LOG_LEVEL,
     CHANNEL_MAINTENANCE,
+    CHANNEL_REDIS_RECYCLE,
     CHANNEL_SCHEDULER_PAUSE,
     CHANNEL_SCHEDULER_RESUME,
     CHANNEL_SCHEDULER_TRIGGER,
     CHANNEL_SESSION_REVOKE,
+    CHANNEL_SYSTEM_ACK,
     PAYLOAD_BYTE_LIMIT,
     PayloadTooLargeError,
     PayloadValidationError,
@@ -52,10 +55,12 @@ from app.services.system_ops.notify import (
     CountersResetPayload,
     LogLevelPayload,
     MaintenancePayload,
+    RedisRecyclePayload,
     SchedulerPausePayload,
     SchedulerResumePayload,
     SchedulerTriggerPayload,
     SessionRevokePayload,
+    SystemAckPayload,
 )
 
 
@@ -102,6 +107,8 @@ class TestChannelRegistry:
             (CHANNEL_SESSION_REVOKE, "brutor:session:revoke"),
             (CHANNEL_LOG_LEVEL, "brutor:log_level"),
             (CHANNEL_MAINTENANCE, "brutor:maintenance"),
+            (CHANNEL_REDIS_RECYCLE, "brutor:redis:recycle"),
+            (CHANNEL_SYSTEM_ACK, "brutor:system:ack"),
         ],
     )
     def test_channel_wire_format(self, constant: str, wire: str):
@@ -110,9 +117,10 @@ class TestChannelRegistry:
     def test_registered_channels_count(self):
         # The base channels (pause + resume share a payload but are
         # separate channel strings → 8 entries) plus the two cache stats
-        # request/reply channels of the stats collector
-        # → 10 registered channels.
-        assert len(registered_channels()) == 10
+        # request/reply channels of the stats collector, plus the Redis
+        # recycle and the replicas' acknowledgement channel
+        # → 12 registered channels.
+        assert len(registered_channels()) == 12
 
     def test_registered_channels_includes_all_constants(self):
         # Every CHANNEL_* constant declared at module scope must show up
@@ -128,6 +136,8 @@ class TestChannelRegistry:
             CHANNEL_LOG_LEVEL,
             CHANNEL_MAINTENANCE,
             CHANNEL_CACHE_STATS_REQUEST,
+            CHANNEL_REDIS_RECYCLE,
+            CHANNEL_SYSTEM_ACK,
             CHANNEL_CACHE_STATS_REPLY,
         }
         assert set(registered_channels()) == expected
@@ -145,10 +155,30 @@ class TestPayloadHappyPath:
     it before deploy."""
 
     def test_counters_reset(self):
-        CountersResetPayload(scope="group", id="rg-1")
+        CountersResetPayload(correlation_id="c0ffee00", scope="group", id="rg-1", tenant_id="t1")
         CountersResetPayload(
-            scope="user", id="user-1", limit_types=["rpm"], tenant_id="t1"
+            correlation_id="c0ffee00", scope="model", id="m-1",
+            limit_types=["llm_request_rate"], tenant_id="t1",
         )
+        CountersResetPayload(
+            correlation_id="c0ffee00", scope="model", id="m-1", tenant_id="t1",
+            release_cooldown=True,
+        )
+        # The action's id and its tenant are required: without them there is
+        # nothing to acknowledge and nothing to confine the reset to.
+        with pytest.raises(ValidationError):
+            CountersResetPayload(scope="group", id="rg-1", tenant_id="t1")
+        with pytest.raises(ValidationError):
+            CountersResetPayload(correlation_id="c0ffee00", scope="group", id="rg-1")
+
+    def test_redis_recycle_and_acknowledgement(self):
+        RedisRecyclePayload(correlation_id="c0ffee00")
+        SystemAckPayload(
+            correlation_id="c0ffee00", action="counters_reset", instance_id="abc",
+            applied=True, shared={"outcome": "already_applied", "removed": 4}, local_removed=0,
+        )
+        with pytest.raises(ValidationError):
+            SystemAckPayload(correlation_id="c", action="other", instance_id="a", applied=True)
 
     def test_cache_invalidate(self):
         CacheInvalidatePayload(layer="semantic", scope="tenant", id="t1")
@@ -218,7 +248,7 @@ class TestPublisher:
         publish_system_notify(
             session,
             CHANNEL_COUNTERS_RESET,
-            {"scope": "group", "id": "rg-1", "tenant_id": "t1"},
+            {"correlation_id": "c0ffee00", "scope": "group", "id": "rg-1", "tenant_id": "t1"},
         )
         assert len(session.calls) == 1
         sql, params = session.calls[0]
@@ -249,14 +279,16 @@ class TestPublisher:
             session,
             CHANNEL_COUNTERS_RESET,
             {
-                "scope": "group", "id": "rg-1",
-                "limit_types": None, "tenant_id": None,
+                "correlation_id": "c0ffee00", "scope": "group", "id": "rg-1",
+                "limit_types": None, "release_cooldown": None, "tenant_id": "t1",
             },
         )
         # Both nulls are excluded from the emitted JSON.
         assert "limit_types" not in wire
-        assert "tenant_id" not in wire
-        assert json.loads(wire) == {"scope": "group", "id": "rg-1"}
+        assert "release_cooldown" not in wire
+        assert json.loads(wire) == {
+            "correlation_id": "c0ffee00", "scope": "group", "id": "rg-1", "tenant_id": "t1",
+        }
 
     def test_returned_string_matches_params(self, session: RecordingSession):
         # The return value IS the wire payload — endpoint tests assert
@@ -322,7 +354,8 @@ class TestPayloadValidationGuard:
             publish_system_notify(
                 session,
                 CHANNEL_COUNTERS_RESET,
-                {"scope": "group", "id": "rg-1", "typo": "oops"},
+                {"correlation_id": "c0ffee00", "scope": "group", "id": "rg-1",
+                 "tenant_id": "t1", "typo": "oops"},
             )
 
     def test_validation_failure_emits_no_sql(
@@ -348,7 +381,8 @@ class TestSizeCapGuard:
             publish_system_notify(
                 session,
                 CHANNEL_COUNTERS_RESET,
-                {"scope": "group", "id": "rg-1", "limit_types": many_strings},
+                {"correlation_id": "c0ffee00", "scope": "group", "id": "rg-1",
+                 "tenant_id": "t1", "limit_types": many_strings},
             )
         # Useful error: tells the operator the byte count.
         assert "byte" in str(exc.value).lower()
@@ -359,7 +393,7 @@ class TestSizeCapGuard:
         publish_system_notify(
             session,
             CHANNEL_COUNTERS_RESET,
-            {"scope": "group", "id": "rg-1"},
+            {"correlation_id": "c0ffee00", "scope": "group", "id": "rg-1", "tenant_id": "t1"},
         )
         assert len(session.calls) == 1
 
@@ -386,7 +420,13 @@ class TestEveryChannelPublishes:
         [
             (
                 CHANNEL_COUNTERS_RESET,
-                {"scope": "group", "id": "rg-1", "tenant_id": "t1"},
+                {"correlation_id": "c0ffee00", "scope": "group", "id": "rg-1", "tenant_id": "t1"},
+            ),
+            (CHANNEL_REDIS_RECYCLE, {"correlation_id": "c0ffee00"}),
+            (
+                CHANNEL_SYSTEM_ACK,
+                {"correlation_id": "c0ffee00", "action": "redis_recycle", "instance_id": "a",
+                 "applied": True, "recycle": {"previous_client_id": 1, "client_id": 2}},
             ),
             (
                 CHANNEL_CACHE_INVALIDATE,

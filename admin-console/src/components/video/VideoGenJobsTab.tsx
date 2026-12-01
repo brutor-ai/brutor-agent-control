@@ -124,9 +124,10 @@ const VideoGenJobsTab: React.FC = () => {
             title: 'Cancel video generation job?',
             message: (
                 <>
-                    Cancelling marks the job as <code>cancelled</code> in the gateway and stops the
-                    poll loop. The upstream provider (fal / Sora) may still finish the render and
-                    bill for the clip — this is a client-side disconnect, not a provider-side cancel.
+                    A job not yet sent to the provider is cancelled at once. A job the provider
+                    has becomes <code>cancelling</code>: the gateway cancels it at the provider,
+                    and it ends <code>cancelled</code>, or <code>succeeded</code> if the provider
+                    had already made the clip (it was billed and is kept).
                 </>
             ),
             confirmLabel: 'Cancel job',
@@ -136,7 +137,7 @@ const VideoGenJobsTab: React.FC = () => {
         if (!ok) return;
         try {
             await gatewayClient.cancelVideoGenJob(jobId);
-            toast.success('Job cancelled');
+            toast.success('Cancel requested');
             await loadJobs();
             await loadStats();
         } catch (err) {
@@ -324,7 +325,7 @@ const VideoGenJobsTab: React.FC = () => {
                                         <td className="px-3 py-2">{fmtCost(job.cost_usd)}</td>
                                         <td className="px-3 py-2 text-xs text-secondary">{fmtTime(job.created_at)}</td>
                                         <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                                            {!isTerminal && (
+                                            {!isTerminal && job.status !== 'cancelling' && (
                                                 <button
                                                     onClick={asyncHandler(() => handleCancel(job.id), 'click')}
                                                     className="text-amber-600 hover:bg-amber-50 px-2 py-1 rounded text-xs inline-flex items-center gap-1"

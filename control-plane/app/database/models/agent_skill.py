@@ -5,8 +5,10 @@
 Agent Skill Model
 Primary registry for Agent Skills following the agentskills.io specification.
 
-Stores the parsed SKILL.md content (name, description, body) alongside
-gateway-specific extensions in the metadata JSON field. Supports the spec's
+Stores the parsed SKILL.md (its six Agent Skills fields and its body), the
+canonical SKILL.md rendered from them (`skill_md`), and the version's gateway
+settings (`gateway_config`), which are never keys of the specification's
+`metadata` map (`app/services/agent_skill_format/`). Supports the spec's
 progressive disclosure pattern: catalog returns frontmatter only, activation
 loads the full SKILL.md body, deep context loads references/scripts on demand.
 
@@ -19,22 +21,29 @@ Integration points:
 - AgentSkillDependency (self-referential many-to-many: skill composition)
 """
 
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
 from sqlalchemy import (
     text,
-    Table, Column, String, Boolean, Integer, DateTime, Text,
-    Index, UniqueConstraint, ForeignKey, JSON, Enum as SQLEnum
+    Table, Column, String, Boolean, Integer, DateTime, Text, FetchedValue,
+    Index, UniqueConstraint, ForeignKey, JSON, CheckConstraint, Enum as SQLEnum
 )
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import event, inspect as sa_inspect
 from sqlalchemy.orm import relationship, validates, Mapped
 from sqlalchemy.sql import func
 
 from app.database.models.resource_mixins import ResourceAuthorshipMixin, ResourceVersionMixin
 from app.database import Base
+from app.database import skill_admission_ddl, skill_distribution_ddl, skill_lifecycle_ddl, skill_version_lock
 from app.constants.agent_skill import SkillStatus, SkillDisclosureMode
+from app.services.agent_skill_format import gateway as skill_gateway
+from app.services.agent_skill_format import names as skill_names
+from app.services.agent_skill_format import sidecar as skill_sidecar
+from app.services.agent_skill_format import skill_md as skill_md_format
+from app.services.agent_skill_format.diagnostics import FormatRefused
 
 if TYPE_CHECKING:
     # Relationship annotations only (`Mapped[List["X"]]`): SQLAlchemy resolves
@@ -81,7 +90,20 @@ resource_group_agent_skills = Table(
     Column('created_by', String(255)),
     Column('limits', JSON(none_as_null=True), nullable=True, comment="Per-skill limits (execution). Effective = min(global, per_item)"),
     Column('governance', JSON(none_as_null=True), nullable=True, comment="Per-skill governance (execution_mode, approval_timeout). Effective = restrictive_merge(global, per_item)"),
-    UniqueConstraint('resource_group_id', 'agent_skill_id', name='uq_group_agent_skill')
+    # Version pinning: a pinned assignment is the version a caller in the
+    # group (and in the groups that inherit from it) reaches by the skill's
+    # name, whatever else is assigned or selected. `pinned_skill_name` is the
+    # pinned version's name, filled by the database (`skill_lifecycle_ddl`),
+    # so one group pins at most one version of a name.
+    Column('version_pinned', Boolean, nullable=False, default=False, server_default=text('false'),
+           comment="This assignment pins its version: the group reaches the skill's name as exactly this version"),
+    Column('pinned_skill_name', String(255), nullable=True,
+           comment="The pinned version's skill name (set by the database); NULL unless version_pinned"),
+    UniqueConstraint('resource_group_id', 'agent_skill_id', name='uq_group_agent_skill'),
+    CheckConstraint('version_pinned = (pinned_skill_name IS NOT NULL)', name='ck_rgas_pinned_name'),
+    Index('uix_rgas_one_pin_per_name', 'resource_group_id', 'pinned_skill_name', unique=True,
+          postgresql_where=text('pinned_skill_name IS NOT NULL'),
+          sqlite_where=text('pinned_skill_name IS NOT NULL')),
 )
 
 
@@ -93,30 +115,33 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     """
     Agent Skill registry entry
 
-    Represents one version of one skill within a tenant. Follows the
-    Agent Skills specification (agentskills.io) for field names and
-    constraints, with gateway-specific extensions in the metadata JSON.
+    Represents one version of one skill within a tenant. The six fields of
+    the Agent Skills specification (agentskills/agentskills at
+    83021e2be457a9b6679148719c1f6074f0ad975e) are columns, each checked on
+    assignment by the one rule of the format (`agent_skill_format`):
 
-    Spec compliance:
-    - name: 1-64 chars, lowercase a-z and hyphens, matches directory name
+    - name: 1-64 chars of a-z, 0-9 and '-', no '-' first or last, no '--'
     - description: 1-1024 chars
-    - license, compatibility, allowed_tools: optional spec fields
-    - metadata: arbitrary key-value (spec's extensibility mechanism)
+    - license (1-1024 chars), compatibility (1-500 chars), allowed_tools (a
+      space-separated string, verbatim): optional strings
+    - metadata: the specification's string-to-string map, the author's own
 
-    Gateway extensions (stored in metadata JSON):
-    - required_mcp_servers: list of ServerConfig IDs needed
-    - required_llm_models: list of LLModel/RoutingGroup IDs needed
-    - oauth_scopes_required: list of OAuth scopes needed
-    - rate_limit_tier: "standard" | "premium" | "enterprise"
-    - approval_required: default approval requirement
-    - cost_estimate_usd: estimated cost per execution
-    - tags: list of categorization tags for catalog filtering
-    - icon_name: Lucide icon name for UI display
-    - category: skill category for catalog grouping
+    `skill_md` is the canonical SKILL.md of those fields and the body,
+    rendered on every write (`render_skill_md`): the bytes the export, the
+    Portal and the content identity use.
+
+    The gateway settings (`gateway_config`, schema in
+    `agent_skill_format/gateway.py`): approval_required,
+    required_mcp_servers, required_llm_models, oauth_scopes_required,
+    rate_limit_tier, tags, category, icon_name, input_schema, parameters.
 
     Publishing lifecycle:
         DRAFT → VALIDATED → PUBLISHED → DEPRECATED → ARCHIVED
-        Published skills are immutable; changes require a new version.
+        A draft's or a validated version's content may change (an edit of a
+        validated one returns it to draft). Leaving draft records the content
+        manifest and hash; publishing fixes the content, and the database
+        refuses any later change to the row's content or its files. A change
+        is then a new version (a new row, copied from this one).
     """
     __tablename__ = "agent_skills"
 
@@ -150,21 +175,21 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     )
 
     license = Column(
-        String(100),
+        String(1024),
         nullable=True,
-        comment="License identifier (spec: optional, e.g. 'Apache-2.0', 'MIT', 'proprietary')"
+        comment="License name or the name of a bundled licence file (spec: optional; 1-1024 chars)"
     )
 
     compatibility = Column(
-        JSON,
+        Text,
         nullable=True,
-        comment="List of compatible agent identifiers (spec: optional)"
+        comment="Environment requirements (spec: optional string, 1-500 chars, checked on every write)"
     )
 
     allowed_tools = Column(
-        JSON,
+        Text,
         nullable=True,
-        comment="Pre-approved tool names the skill may invoke (spec: space-delimited in YAML)"
+        comment="Pre-approved tools, space-separated, as the author wrote them (spec: optional, experimental)"
     )
 
     # Tenant-wide default limit/policy posture for this skill (min-wins with each
@@ -175,6 +200,18 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     tenant_limits = Column(JSON(none_as_null=True), nullable=True)
     tenant_governance = Column(JSON(none_as_null=True), nullable=True)
 
+    # The operator's declared price per invocation of this skill. A property
+    # of the skill, not of a published version: a price change never
+    # republishes the skill. Normalised by the control plane.
+    pricing = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "Declared price per invocation of this skill, in US dollars as normalised by the "
+            "control plane (with the declared currency and amount beside it); NULL = unpriced"
+        ),
+    )
+
     # =========================================================================
     # SKILL.MD CONTENT (Progressive Disclosure Level 2)
     # =========================================================================
@@ -182,7 +219,27 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     skill_md_content = Column(
         Text,
         nullable=False,
-        comment="Full SKILL.md body below the YAML frontmatter (spec recommends <5000 tokens)"
+        comment="The SKILL.md body: what follows the frontmatter's closing line, unchanged "
+                "(spec recommends <5000 tokens)"
+    )
+
+    skill_md = Column(
+        Text,
+        nullable=True,
+        comment="The canonical SKILL.md (frontmatter of the six spec fields, then the body), "
+                "rendered by app/services/agent_skill_format/skill_md.py on every write: the bytes "
+                "every export, the Portal and the content identity read. NULL only for a row of "
+                "an earlier format that does not conform: a draft or archived, never served "
+                "(ck_agent_skills_skill_md_when_servable).",
+    )
+
+    skill_sidecar = Column(
+        Text,
+        nullable=True,
+        comment="The version's brutor.skill.yaml (its product settings), rendered by "
+                "app/services/agent_skill_format/sidecar.py on every write, without the bundle_digest "
+                "line an export appends. In the content identity. NULL only beside a NULL skill_md "
+                "(ck_agent_skills_sidecar_when_servable).",
     )
 
     skill_md_hash = Column(
@@ -197,20 +254,21 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     skill_metadata = Column(
         "metadata",  # Actual column name in the database (matches spec field name)
-        JSON,
+        JSON(none_as_null=True),
         nullable=True,
-        comment="""Spec's metadata field — arbitrary key-value. Gateway extensions:
-        {
-            "required_mcp_servers": ["sc-01J...", "sc-01J..."],
-            "required_llm_models": ["llm-01J...", "rg-01J..."],
-            "oauth_scopes_required": ["read:data", "write:reports"],
-            "rate_limit_tier": "standard",
-            "approval_required": false,
-            "cost_estimate_usd": 0.05,
-            "tags": ["finance", "reporting", "sql"],
-            "icon_name": "BarChart3",
-            "category": "data-analysis"
-        }"""
+        comment="The spec's metadata: a map of string keys to string values, the author's own. "
+                "Never product policy (that is gateway_config). NULL: none.",
+    )
+
+    gateway_config = Column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+        comment="The version's gateway settings (approval_required, required_mcp_servers, "
+                "required_llm_models, oauth_scopes_required, rate_limit_tier, tags, category, "
+                "icon_name, input_schema, parameters), canonical "
+                "(app/services/agent_skill_format/gateway.py). Part of the content.",
     )
 
     # =========================================================================
@@ -238,14 +296,22 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         comment="Master switch — disabled skills are invisible to the catalog API"
     )
 
-    allow_local_export = Column(
+    # Whether run policies may rely on this skill's outputs as facts.
+    trusted_fact_source = Column(
+        Boolean, nullable=False, default=False, server_default="false",
+        comment="The operator trusts this skill's outputs as facts run policies may rely on",
+    )
+
+    distribution_enabled = Column(
         Boolean,
         nullable=False,
         default=False,
         server_default="false",
-        comment="When true, a group member may download this skill's "
-                "bundle for install into a local agent (brutor skills install). "
-                "Default off: server-side progressive disclosure stays the norm."
+        comment="Standard distribution: when true, and while admission clears the version "
+                "(agent_skill_distribution_clearances), callers who may use the skill may "
+                "retrieve its complete files to run on their own host (the MCP Skills "
+                "extension, the Portal's local install). Default off: governed remote "
+                "execution only."
     )
 
     # =========================================================================
@@ -266,6 +332,83 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # =========================================================================
     # PUBLISHING AUDIT
     # =========================================================================
+
+    # =========================================================================
+    # CONTENT ADDRESSING (filled by the database: app/database/skill_version_lock.py)
+    # =========================================================================
+
+    egress_allowlist = Column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="Where this version's scripts may connect: a list of {host|cidr, ports}, "
+                "canonical (app/services/agent_skill_egress.py). Empty: no network at all. "
+                "Part of the content: fixed once the version is not a draft.",
+    )
+
+    risk_classes = Column(
+        # None is SQL NULL (not declared), never the JSON value null.
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment="The version's declared tool-risk classes: NULL is not declared (unknown); "
+                "otherwise a sorted list without duplicates of destructive, idempotent, "
+                "open_world, read_only ([] is declared: none). Part of the content.",
+    )
+
+    content_manifest = Column(
+        Text,
+        nullable=True,
+        server_default=FetchedValue(),
+        server_onupdate=FetchedValue(),
+        comment="The version's content manifest (brutor-skill-manifest 2, app/services/agent_skill_identity.py), computed by the "
+                "database when the row leaves draft. NULL while a draft.",
+    )
+
+    content_hash = Column(
+        String(64),
+        nullable=True,
+        server_default=FetchedValue(),
+        server_onupdate=FetchedValue(),
+        comment="SHA-256 (hex) of content_manifest: the version's identity, verified by the "
+                "skill runner before it runs anything. NULL exactly while a draft.",
+    )
+
+    bundle_digest = Column(
+        String(71),
+        nullable=True,
+        server_default=FetchedValue(),
+        server_onupdate=FetchedValue(),
+        comment="sha256:<hex> of the version's bundle listing (SKILL.md and every file, raw bytes): "
+                "the portable digest every export and distribution of the version carries, and the "
+                "manifest's bundle line. Computed by the database with content_hash; NULL exactly "
+                "while a draft.",
+    )
+
+    # How the version was made (app/constants/agent_skill_admission.py):
+    # manual, zip, git or new_version (a copy; its lineage's origin is
+    # agent_skill_provenance.lineage_origin), set by the write path that made
+    # the row. The admission policy's rules are per lineage origin; the
+    # database refuses any row but a `manual` one changing its origin
+    # (app/database/skill_admission_ddl.py).
+    origin_type = Column(
+        String(16),
+        nullable=False,
+        default="manual",
+        server_default="manual",
+        comment="manual, zip, git or new_version (mcp reserved)",
+    )
+
+    # Every principal who wrote the version's content (its row or a file),
+    # kept by app/services/agent_skill_admission/authorship.py: separation
+    # of duties holds the publisher to none of them.
+    content_authors = Column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="Who wrote the version's content (sorted names); a publisher under separation of duties is none of them",
+    )
 
     published_at = Column(
         DateTime(timezone=True),
@@ -289,6 +432,27 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         Text,
         nullable=True,
         comment="Why this skill was deprecated (e.g. 'Superseded by query-sales-data v2.0.0')"
+    )
+
+    # Revocation (status REVOKED): why, by whom and when. Set together, once,
+    # by the revocation; fixed afterwards (`skill_lifecycle_ddl`).
+    revoked_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When this version was revoked (status → REVOKED); NULL unless revoked"
+    )
+
+    revoked_by = Column(
+        String(255),
+        nullable=True,
+        comment="Who revoked this version; NULL unless revoked"
+    )
+
+    revocation_reason = Column(
+        Text,
+        nullable=True,
+        comment="Why this version was revoked (required, shown to operators and on refusals); "
+                "NULL unless revoked"
     )
 
     # =========================================================================
@@ -397,6 +561,42 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     )
 
     # =========================================================================
+    # PROVENANCE (app/services/agent_skill_provenance.py)
+    # =========================================================================
+
+    parent_version_id = Column(
+        String(255),
+        ForeignKey("agent_skills.id", ondelete="SET NULL", name="fk_agent_skills_parent_version_id"),
+        nullable=True,
+        comment="The version this one was made from (a new version); NULL for an original or when "
+                "the parent was deleted. Fixed with the content.",
+    )
+
+    source_digest = Column(
+        String(1200),
+        nullable=True,
+        comment="What the lineage was imported from: sha256:<hex> of the zip archive, or "
+                "git:<commit>:<path of SKILL.md>. NULL for content written here. Integrity evidence, "
+                "never publisher authentication. Fixed with the content.",
+    )
+
+    source_locator = Column(
+        String(2048),
+        nullable=True,
+        comment="Where it was imported from, redacted (no credentials, no query, no fragment): "
+                "zip:<file name> or the repository URL. Fixed with the content.",
+    )
+
+    verification_status = Column(
+        String(16),
+        nullable=False,
+        default="unsigned",
+        server_default="unsigned",
+        comment="Whether a publisher signature was verified: unsigned (written here) or unknown "
+                "(imported, publisher not verified); verified and invalid are reserved.",
+    )
+
+    # =========================================================================
     # RELATIONSHIPS
     # =========================================================================
 
@@ -420,6 +620,10 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         "AgentSkillResource",
         back_populates="skill",
         cascade="all, delete-orphan",
+        # The database deletes a skill's files (ON DELETE CASCADE): the
+        # version lock refuses deleting them one by one from a version
+        # that is not a draft.
+        passive_deletes=True,
         lazy="dynamic"
     )
 
@@ -428,6 +632,10 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         "AgentSkillScript",
         back_populates="skill",
         cascade="all, delete-orphan",
+        # The database deletes a skill's files (ON DELETE CASCADE): the
+        # version lock refuses deleting them one by one from a version
+        # that is not a draft.
+        passive_deletes=True,
         lazy="dynamic"
     )
 
@@ -436,6 +644,10 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         "AgentSkillAsset",
         back_populates="skill",
         cascade="all, delete-orphan",
+        # The database deletes a skill's files (ON DELETE CASCADE): the
+        # version lock refuses deleting them one by one from a version
+        # that is not a draft.
+        passive_deletes=True,
         lazy="dynamic"
     )
 
@@ -477,6 +689,9 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         # Fan-out lookup by source repo, the same index the migration creates.
         Index('ix_agent_skills_source_repo_id', 'source_repo_id'),
 
+        # A version's children (new versions made from it).
+        Index('ix_agent_skills_parent_version_id', 'parent_version_id'),
+
         # Unique skill name per tenant (enforces one active name, version-independent)
         UniqueConstraint('tenant_id', 'name', 'version',
                          name='uix_agent_skills_tenant_name_version'),
@@ -497,6 +712,27 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         # Execution tracking
         Index('ix_agent_skills_tenant_last_executed', 'tenant_id', 'last_executed_at'),
 
+        CheckConstraint(
+            "origin_type IN ('manual', 'zip', 'git', 'new_version')",
+            name='ck_agent_skills_origin_type',
+        ),
+        CheckConstraint(
+            "pricing IS NULL OR jsonb_typeof(pricing) = 'object'",
+            name='ck_agent_skills_pricing',
+        ).ddl_if(dialect='postgresql'),
+
+        # A revoked version states why, by whom and when; no other carries
+        # a revocation.
+        CheckConstraint(
+            "(status::text = 'REVOKED') = (revoked_at IS NOT NULL)",
+            name='ck_agent_skills_revoked_when',
+        ).ddl_if(dialect='postgresql'),
+        CheckConstraint(
+            "(revoked_at IS NULL) = (revoked_by IS NULL) AND (revoked_at IS NULL) = (revocation_reason IS NULL) "
+            "AND (revocation_reason IS NULL OR btrim(revocation_reason) <> '')",
+            name='ck_agent_skills_revocation_stated',
+        ).ddl_if(dialect='postgresql'),
+
         {
             'comment': 'Agent Skills registry following agentskills.io specification'
         }
@@ -508,39 +744,112 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     @validates('name')
     def validate_name(self, key, value):
-        """Validate skill name follows the Agent Skills spec convention"""
-        if not value:
-            raise ValueError("Skill name is required")
-        if len(value) > 64:
-            raise ValueError("Skill name must be 1-64 characters")
-        if not re.match(r'^[a-z][a-z0-9-]*[a-z0-9]$', value) and len(value) > 1:
-            raise ValueError(
-                "Skill name must be lowercase a-z, digits, and hyphens, "
-                "starting with a letter and ending with a letter or digit"
-            )
-        if len(value) == 1 and not re.match(r'^[a-z]$', value):
-            raise ValueError("Single-character skill name must be a lowercase letter")
+        """The one name rule (`agent_skill_format/names.py`)."""
+        return skill_names.validate_name(value)
+
+    @validates('description', 'license', 'compatibility', 'allowed_tools')
+    def validate_spec_text(self, key, value):
+        """The specification's rules for a text field; None is absent
+        (description is required)."""
+        if value is None and key != 'description':
+            return None
+        field = 'allowed-tools' if key == 'allowed_tools' else key
+        found = [d for d in skill_md_format.field_diagnostics(self._fields_with(**{key: value}))
+                 if d.field == field]
+        if found:
+            raise ValueError(" ".join(d.message for d in found))
         return value
 
-    @validates('description')
-    def validate_description(self, key, value):
-        """Validate description follows spec constraints"""
-        if not value:
-            raise ValueError("Skill description is required")
-        if len(value) > 1024:
-            raise ValueError("Skill description must be 1-1024 characters")
+    @validates('skill_metadata')
+    def validate_metadata(self, key, value):
+        """The specification's metadata: a string-to-string map ({} is none)."""
+        if value is None or value == {}:
+            return None
+        found = [d for d in skill_md_format.field_diagnostics(self._fields_with(metadata=value))
+                 if d.field == 'metadata']
+        if found:
+            raise ValueError(" ".join(d.message for d in found))
+        return dict(value)
+
+    @validates('gateway_config')
+    def validate_gateway_config(self, key, value):
+        try:
+            return skill_gateway.canonical(value)
+        except skill_gateway.GatewayConfigRefused as e:
+            raise ValueError(str(e)) from None
+
+    @validates('skill_md_content')
+    def validate_body(self, key, value):
+        found = skill_md_format.body_diagnostics(value)
+        if found:
+            raise ValueError(" ".join(d.message for d in found))
         return value
 
     @validates('version')
     def validate_version(self, key, value):
-        """Validate semantic version format"""
+        """major.minor.patch (`agent_skill_format/sidecar.py`)."""
         if not value:
-            return "1.0.0"
-        if not re.match(r'^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$', value):
-            raise ValueError(
-                "Version must follow semantic versioning (e.g. '1.0.0', '2.1.0-beta.1')"
-            )
-        return value
+            return skill_sidecar.DEFAULT_VERSION
+        return skill_sidecar.validate_version(value)
+
+    def _fields_with(self, **override) -> "skill_md_format.SkillFields":
+        """The six fields as they are, with `override` (one field being set);
+        an unset required field reads as a valid placeholder, so a check of
+        one field reports that field only."""
+        values = {
+            'name': self.__dict__.get('name') or 'x',
+            'description': self.__dict__.get('description') or 'x',
+            'license': self.__dict__.get('license'),
+            'compatibility': self.__dict__.get('compatibility'),
+            'metadata': self.__dict__.get('skill_metadata'),
+            'allowed_tools': self.__dict__.get('allowed_tools'),
+        }
+        for k, v in override.items():
+            values['metadata' if k == 'skill_metadata' else k] = v
+        return skill_md_format.SkillFields(**values)
+
+    def spec_fields(self) -> "skill_md_format.SkillFields":
+        """The row's six Agent Skills fields."""
+        return skill_md_format.SkillFields(
+            name=self.name,
+            description=self.description,
+            license=self.license,
+            compatibility=self.compatibility,
+            metadata=self.skill_metadata or None,
+            allowed_tools=self.allowed_tools,
+        )
+
+    def render_skill_md(self) -> Optional[str]:
+        """The canonical SKILL.md of the row's fields and body, or None when
+        they do not conform (a row of an earlier format)."""
+        try:
+            return skill_md_format.render_skill_md(self.spec_fields(), self.skill_md_content)
+        except (FormatRefused, TypeError, AttributeError):
+            return None
+
+    def render_sidecar(self) -> Optional[str]:
+        """The stored `brutor.skill.yaml` of the row's settings, or None when
+        the row has no canonical SKILL.md (a row of an earlier format) or its
+        settings do not render."""
+        if self.render_skill_md() is None:
+            return None
+        try:
+            return skill_sidecar.render_sidecar(self.settings())
+        except (FormatRefused, ValueError, TypeError, AttributeError, KeyError):
+            return None
+
+    def settings(self) -> "skill_sidecar.SkillSettings":
+        """The version's product settings, as `brutor.skill.yaml` carries them."""
+        mode = self.disclosure_mode
+        if not isinstance(mode, SkillDisclosureMode):
+            mode = SkillDisclosureMode(mode) if mode else SkillDisclosureMode.PROGRESSIVE
+        return skill_sidecar.SkillSettings(
+            version=self.version,
+            disclosure_mode=mode,
+            risk_classes=None if self.risk_classes is None else list(self.risk_classes),
+            egress_allowlist=list(self.egress_allowlist or []),
+            gateway=dict(self.gateway_config or {}),
+        )
 
     # =========================================================================
     # LIFECYCLE METHODS
@@ -548,57 +857,69 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
     def validate_for_publishing(self) -> List[str]:
         """
-        Validate skill is ready for publishing
+        Validate skill is ready for publishing: the Agent Skills format's
+        every rule (`agent_skill_format`), the version and the canonical
+        SKILL.md.
 
         Returns:
             List of validation error strings (empty = valid)
         """
-        errors = []
-
-        if not self.name:
-            errors.append("Skill name is required")
-
-        if not self.description:
-            errors.append("Skill description is required")
-
-        if not self.skill_md_content:
-            errors.append("SKILL.md content is required")
-
+        errors = [d.message for d in skill_md_format.field_diagnostics(self.spec_fields())]
+        errors += [d.message for d in skill_md_format.body_diagnostics(self.skill_md_content)]
         if not self.skill_md_hash:
             errors.append("SKILL.md content hash is required")
-
-        if not self.version:
-            errors.append("Version is required")
-
-        # Validate name format
-        if self.name and not re.match(r'^[a-z][a-z0-9-]*[a-z0-9]$', self.name):
-            errors.append(f"Skill name '{self.name}' does not follow spec convention")
-
-        # Validate allowed_tools format (spec: list of tool name strings)
-        if self.allowed_tools:
-            if not isinstance(self.allowed_tools, list):
-                errors.append("allowed_tools must be a list of tool name strings")
-            elif not all(isinstance(t, str) for t in self.allowed_tools):
-                errors.append("Each allowed_tool must be a string")
-
-        # Validate compatibility format
-        if self.compatibility:
-            if not isinstance(self.compatibility, list):
-                errors.append("compatibility must be a list of agent identifiers")
-
+        problem = skill_sidecar.version_problem(self.version)
+        if problem:
+            errors.append(problem[0].upper() + problem[1:])
+        try:
+            skill_gateway.canonical(self.gateway_config)
+        except skill_gateway.GatewayConfigRefused as e:
+            errors.append(str(e))
+        if not errors and self.render_skill_md() != self.skill_md:
+            errors.append("The canonical SKILL.md is not current; save the skill again")
+        if not errors and self.render_sidecar() != self.skill_sidecar:
+            errors.append("The canonical brutor.skill.yaml is not current; save the skill again")
         return errors
 
+    @property
+    def is_fixed(self) -> bool:
+        """A published, deprecated or archived version's content (row and
+        files) is fixed: a change is a new version. The database refuses the
+        change too (app/database/skill_version_lock.py)."""
+        return self.status in (SkillStatus.PUBLISHED, SkillStatus.DEPRECATED, SkillStatus.ARCHIVED,
+                               SkillStatus.REVOKED)
+
+    def content_edited(self) -> bool:
+        """An edit of a validated version's content returns it to draft (its
+        validation was of the content it had). True when it did."""
+        if self.status != SkillStatus.VALIDATED:
+            return False
+        self.status = SkillStatus.DRAFT
+        self.validation_errors = None
+        self.last_validated_at = None
+        return True
+
     def publish(self, published_by: str) -> None:
-        """Transition skill to PUBLISHED status"""
+        """Transition skill to PUBLISHED status. `enabled` is kept as the
+        administrator set it: a skill published disabled is not served
+        until it is turned on."""
         if self.status not in (SkillStatus.DRAFT, SkillStatus.VALIDATED):
             raise ValueError(
                 f"Cannot publish skill in '{self.status.value}' status. "
                 f"Must be 'draft' or 'validated'."
             )
+        if self.status == SkillStatus.DRAFT:
+            # What is published is what was validated: a draft is validated
+            # in the same step (a validated one was, and the database checks
+            # its content still has the hash it was validated with).
+            errors = self.validate_for_publishing()
+            if errors:
+                raise ValueError("Cannot publish: " + "; ".join(errors))
+            self.validation_errors = None
+            self.last_validated_at = datetime.now(timezone.utc)
         self.status = SkillStatus.PUBLISHED
         self.published_at = datetime.now(timezone.utc)
         self.published_by = published_by
-        self.enabled = True
 
     def deprecate(self, reason: str, deprecated_by: str) -> None:
         """Transition skill to DEPRECATED status"""
@@ -610,9 +931,35 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         self.updated_by = deprecated_by
 
     def archive(self) -> None:
-        """Transition skill to ARCHIVED status (fully disabled)"""
+        """Transition skill to ARCHIVED status (fully disabled). A revoked
+        version stays revoked."""
+        if self.status == SkillStatus.REVOKED:
+            raise ValueError("A revoked version cannot be archived: revocation is final")
         self.status = SkillStatus.ARCHIVED
         self.enabled = False
+
+    def revoke(self, reason: str, revoked_by: str) -> None:
+        """Transition a version that was served (published, deprecated or
+        archived) to REVOKED, with its reason. Final: nothing leaves REVOKED
+        (the database refuses it too, `skill_lifecycle_ddl`)."""
+        from app.constants.agent_skill import REVOCABLE_STATUSES, REVOCATION_REASON_MAX_LENGTH
+
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("A revocation states its reason")
+        if len(reason) > REVOCATION_REASON_MAX_LENGTH:
+            raise ValueError(f"The reason is longer than {REVOCATION_REASON_MAX_LENGTH} characters")
+        if self.status == SkillStatus.REVOKED:
+            raise ValueError("This version is already revoked")
+        if self.status not in REVOCABLE_STATUSES:
+            raise ValueError(
+                f"Cannot revoke a version in '{self.status.value}' status: only a published, deprecated "
+                "or archived version was served. Edit or delete a draft instead."
+            )
+        self.status = SkillStatus.REVOKED
+        self.revoked_at = datetime.now(timezone.utc)
+        self.revoked_by = revoked_by
+        self.revocation_reason = reason
 
     def record_execution(self) -> None:
         """Increment execution counter"""
@@ -623,37 +970,25 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     # METADATA HELPERS
     # =========================================================================
 
-    def get_metadata_value(self, key: str, default: Any = None) -> Any:
-        """Get a value from the metadata JSON"""
-        if not self.skill_metadata:
-            return default
-        return self.skill_metadata.get(key, default)
-
-    def set_metadata_value(self, key: str, value: Any) -> None:
-        """Set a value in the metadata JSON"""
-        if not self.skill_metadata:
-            self.skill_metadata = {}
-        self.skill_metadata[key] = value
+    def get_gateway_value(self, key: str, default: Any = None) -> Any:
+        """A gateway setting of this version (`gateway_config`)."""
+        return (self.gateway_config or {}).get(key, default)
 
     def get_required_mcp_servers(self) -> List[str]:
         """Get list of required MCP server config IDs"""
-        return self.get_metadata_value("required_mcp_servers", [])
+        return self.get_gateway_value("required_mcp_servers", [])
 
     def get_required_llm_models(self) -> List[str]:
         """Get list of required LLM model/routing group IDs"""
-        return self.get_metadata_value("required_llm_models", [])
+        return self.get_gateway_value("required_llm_models", [])
 
     def get_tags(self) -> List[str]:
         """Get categorization tags"""
-        return self.get_metadata_value("tags", [])
-
-    def get_cost_estimate(self) -> Optional[float]:
-        """Get estimated cost per execution in USD"""
-        return self.get_metadata_value("cost_estimate_usd")
+        return self.get_gateway_value("tags", [])
 
     def is_approval_required(self) -> bool:
         """Check if this skill requires approval by default"""
-        return self.get_metadata_value("approval_required", False)
+        return bool(self.get_gateway_value("approval_required", False))
 
     # =========================================================================
     # WORKFLOW HELPERS
@@ -772,9 +1107,8 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "status": self.status.value if isinstance(self.status, SkillStatus) else self.status,
             "license": self.license,
             "tags": self.get_tags(),
-            "category": self.get_metadata_value("category"),
-            "icon_name": self.get_metadata_value("icon_name"),
-            "cost_estimate_usd": self.get_cost_estimate(),
+            "category": self.get_gateway_value("category"),
+            "icon_name": self.get_gateway_value("icon_name"),
             "approval_required": self.is_approval_required(),
             "compatibility": self.compatibility,
             "execution_count": self.execution_count,
@@ -804,6 +1138,12 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         })
         return data
 
+    def pricing_fields(self) -> Dict[str, Any]:
+        """The price as declared (`pricing`) and as stored (`pricing_normalised`)."""
+        from app.services.pricing import skill_pricing, table_fields
+
+        return table_fields("pricing", self.pricing, skill_pricing.declared_view)
+
     def to_dict(self, include_content: bool = False) -> Dict[str, Any]:
         """
         Full dictionary for admin API responses
@@ -819,7 +1159,8 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "version": self.version,
             "status": self.status.value if isinstance(self.status, SkillStatus) else self.status,
             "enabled": self.enabled,
-            "allow_local_export": self.allow_local_export,
+            "distribution_enabled": self.distribution_enabled,
+            "trusted_fact_source": bool(self.trusted_fact_source),
             "disclosure_mode": (
                 self.disclosure_mode.value
                 if isinstance(self.disclosure_mode, SkillDisclosureMode)
@@ -830,12 +1171,27 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "allowed_tools": self.allowed_tools,
             "tenant_limits": self.tenant_limits,
             "tenant_governance": self.tenant_governance,
+            **self.pricing_fields(),
             "metadata": self.skill_metadata,
+            "gateway_config": dict(self.gateway_config or {}),
             "skill_md_hash": self.skill_md_hash,
+            "egress_allowlist": list(self.egress_allowlist or []),
+            "risk_classes": None if self.risk_classes is None else list(self.risk_classes),
+            "content_hash": self.content_hash,
+            "bundle_digest": self.bundle_digest,
+            "parent_version_id": self.parent_version_id,
+            "source_digest": self.source_digest,
+            "source_locator": self.source_locator,
+            "verification_status": self.verification_status,
+            "origin_type": self.origin_type,
+            "content_authors": list(self.content_authors or []),
             "published_at": self.published_at.isoformat() if self.published_at else None,
             "published_by": self.published_by,
             "deprecated_at": self.deprecated_at.isoformat() if self.deprecated_at else None,
             "deprecation_reason": self.deprecation_reason,
+            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "revoked_by": self.revoked_by,
+            "revocation_reason": self.revocation_reason,
             "validation_errors": self.validation_errors,
             "last_validated_at": self.last_validated_at.isoformat() if self.last_validated_at else None,
             "execution_count": self.execution_count,
@@ -854,6 +1210,9 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
 
         if include_content:
             data["skill_md_content"] = self.skill_md_content
+            data["skill_md"] = self.skill_md
+            data["skill_sidecar"] = self.skill_sidecar
+            data["content_manifest"] = self.content_manifest
 
         return data
 
@@ -875,3 +1234,43 @@ class AgentSkill(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             f"<AgentSkill(id='{self.id}', name='{self.name}', "
             f"version='{self.version}', status='{self.status}')>"
         )
+
+
+# The canonical SKILL.md follows the fields and the body on every write: one
+# renderer (`agent_skill_format/skill_md.py`), the bytes every reader serves.
+# (`skill_md` itself too: nothing sets it but the renderer.)
+_SKILL_MD_SOURCES = ("name", "description", "license", "compatibility", "skill_metadata",
+                     "allowed_tools", "skill_md_content", "skill_md")
+
+
+# The sidecar likewise follows the settings (and SKILL.md, whose absence it shares).
+_SIDECAR_SOURCES = _SKILL_MD_SOURCES + ("version", "disclosure_mode", "risk_classes", "egress_allowlist",
+                                        "gateway_config", "skill_sidecar")
+
+
+def _render_on_insert(_mapper, _connection, target: AgentSkill) -> None:
+    target.skill_md = target.render_skill_md()
+    target.skill_sidecar = target.render_sidecar()
+
+
+def _render_on_update(_mapper, _connection, target: AgentSkill) -> None:
+    state = sa_inspect(target)
+    if any(state.attrs[attr].history.has_changes() for attr in _SKILL_MD_SOURCES):
+        target.skill_md = target.render_skill_md()
+    if any(state.attrs[attr].history.has_changes() for attr in _SIDECAR_SOURCES):
+        target.skill_sidecar = target.render_sidecar()
+
+
+event.listen(AgentSkill, "before_insert", _render_on_insert)
+event.listen(AgentSkill, "before_update", _render_on_update)
+
+
+# The version lock: the content of a version that is not a draft is fixed by
+# the database, in a schema built from the models as in one built from the
+# revisions.
+skill_version_lock.install_on_create(Base.metadata)
+skill_admission_ddl.install_on_create(Base.metadata)
+# Revocation, version pins and the active version (`skill_lifecycle_ddl`).
+skill_lifecycle_ddl.install_on_create(Base.metadata)
+# Distribution clearances forgotten when their inputs change (`skill_distribution_ddl`).
+skill_distribution_ddl.install_on_create(Base.metadata)

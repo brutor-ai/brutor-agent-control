@@ -1,21 +1,26 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The trust set: which Ed25519 keys (kids) a relying party accepts.
+//! The trust set: which evidence keys (kids) a relying party accepts.
+//!
+//! A `kid` is the key itself in one normal form per algorithm
+//! (`brutor_cose::key`): an Ed25519 key as the 64-hex raw key, an ES256
+//! (P-256) key as the 182-hex DER `SubjectPublicKeyInfo`.
 //!
 //! Sources, combinable:
 //!
 //! * a `/.well-known/brutor-evidence-keys.json` document —
-//!   `{"issuer", "keys": [{"kid": <64 hex>, "kty": "OKP", "crv": "Ed25519",
-//!   "x": <base64url of the same 32 bytes>, "status": "active"|"retired",
-//!   "scope": "deployment"|"tenant", "log_id"?}]}`; `kid` is the lowercase
-//!   hex of the raw public key, and `x`, when present, must be the same key;
-//! * raw keys as 64-hex strings (`--key`).
+//!   `{"issuer", "keys": [{"kid", "kty", "crv", "x", "y"?, "alg",
+//!   "status": "active"|"retired", "scope": "deployment"|"tenant",
+//!   "log_id"?}]}` with Ed25519 keys as OKP JWKs (RFC 8037) and P-256 keys
+//!   as EC JWKs (RFC 7518 §6.2); every JWK member present must describe the
+//!   key the `kid` is;
+//! * raw kids as hex strings (`--key`).
 //!
 //! Retired keys stay trusted (they signed what they signed); reports note
 //! them with `kid_retired`. An empty source list means *unpinned*.
 
-use base64::Engine as _;
+use brutor_cose::key::PublicKey;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -54,21 +59,40 @@ impl std::fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-fn hex32(s: &str) -> Result<String, KeyError> {
-    let k = s.trim().to_ascii_lowercase();
-    let ok = k.len() == 64 && hex::decode(&k).is_ok();
-    if !ok {
-        return Err(KeyError(format!(
-            "{s:?} is not a 32-byte Ed25519 public key in hex"
-        )));
+/// The key a hex `kid` is, refused unless it is an Ed25519 raw key or a
+/// P-256 SPKI with a valid point.
+fn parse_kid(s: &str) -> Result<PublicKey, KeyError> {
+    PublicKey::from_kid_hex(&s.trim().to_ascii_lowercase()).map_err(|_| {
+        KeyError(format!(
+            "{s:?} is not an evidence key: an Ed25519 public key (64 hex) or a P-256 \
+             SubjectPublicKeyInfo (182 hex)"
+        ))
+    })
+}
+
+/// Every JWK member `k` carries must describe `key`.
+fn check_jwk(i: usize, k: &Value, key: &PublicKey) -> Result<(), KeyError> {
+    for (name, want) in key.jwk_members() {
+        if name == "kid" {
+            continue;
+        }
+        if let Some(got) = k.get(name).and_then(Value::as_str) {
+            let got = if matches!(name, "x" | "y") {
+                got.trim_end_matches('=')
+            } else {
+                got
+            };
+            if got != want {
+                return Err(KeyError(format!(
+                    "keys[{i}]: {name} {got:?} does not describe the key its kid names ({want:?})"
+                )));
+            }
+        }
     }
-    let raw: [u8; 32] = hex::decode(&k)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| KeyError(format!("{s:?} is not 32 bytes")))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&raw)
-        .map_err(|_| KeyError(format!("{s:?} is not a valid Ed25519 point")))?;
-    Ok(k)
+    if matches!(key, PublicKey::Ed25519(_)) && k.get("y").is_some() {
+        return Err(KeyError(format!("keys[{i}]: an OKP key has no y")));
+    }
+    Ok(())
 }
 
 impl TrustedKeys {
@@ -86,10 +110,10 @@ impl TrustedKeys {
         self.kids.get_or_insert_with(BTreeMap::new)
     }
 
-    /// Add raw keys (64 hex each).
+    /// Add raw kids (hex each).
     pub fn add_hex<S: AsRef<str>>(&mut self, keys: &[S]) -> Result<(), KeyError> {
         for k in keys {
-            let kid = hex32(k.as_ref())?;
+            let kid = parse_kid(k.as_ref())?.kid_hex();
             self.map().entry(kid).or_insert(KeyInfo {
                 status: "active".into(),
                 scope: None,
@@ -110,27 +134,9 @@ impl TrustedKeys {
                 .get("kid")
                 .and_then(Value::as_str)
                 .ok_or_else(|| KeyError(format!("keys[{i}] has no kid")))?;
-            let kid = hex32(kid).map_err(|e| KeyError(format!("keys[{i}]: {e}")))?;
-            if let Some(kty) = k.get("kty").and_then(Value::as_str)
-                && kty != "OKP"
-            {
-                return Err(KeyError(format!("keys[{i}]: kty {kty:?} is not OKP")));
-            }
-            if let Some(crv) = k.get("crv").and_then(Value::as_str)
-                && crv != "Ed25519"
-            {
-                return Err(KeyError(format!("keys[{i}]: crv {crv:?} is not Ed25519")));
-            }
-            if let Some(x) = k.get("x").and_then(Value::as_str) {
-                let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(x.trim_end_matches('='))
-                    .map_err(|e| KeyError(format!("keys[{i}]: x is not base64url: {e}")))?;
-                if hex::encode(raw) != kid {
-                    return Err(KeyError(format!(
-                        "keys[{i}]: x and kid name different keys"
-                    )));
-                }
-            }
+            let key = parse_kid(kid).map_err(|e| KeyError(format!("keys[{i}]: {e}")))?;
+            check_jwk(i, k, &key)?;
+            let kid = key.kid_hex();
             let info = KeyInfo {
                 status: k
                     .get("status")
@@ -224,6 +230,7 @@ impl TrustedKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use serde_json::json;
 
     fn kid(seed: u8) -> String {
@@ -263,5 +270,42 @@ mod tests {
         assert!(TrustedKeys::parse("abcd").is_err());
         let k = TrustedKeys::parse(&json!([kid(4)]).to_string()).unwrap();
         assert!(k.is_pinned());
+    }
+
+    #[test]
+    fn p256_keys_are_trusted_by_their_spki_kid_and_ec_jwk() {
+        let p = brutor_cose::LocalKey::p256(&[9u8; 32]).unwrap();
+        let members: BTreeMap<_, _> = p.public_key().jwk_members().into_iter().collect();
+        let kid = p.public_key().kid_hex();
+        assert_eq!(kid.len(), 182);
+        let doc = json!({"keys": [{
+            "kid": kid, "kty": "EC", "crv": "P-256", "alg": "ES256",
+            "x": members["x"], "y": members["y"], "status": "active"
+        }]});
+        let k = TrustedKeys::parse(&doc.to_string()).unwrap();
+        assert_eq!(k.status(&kid), KidStatus::Trusted { retired: false });
+        // A raw hex kid works too, in either case.
+        let k = TrustedKeys::parse(&kid.to_uppercase()).unwrap();
+        assert_eq!(k.status(&kid), KidStatus::Trusted { retired: false });
+        // y of another key, a curve or kty that is not the key's: refused.
+        let other = brutor_cose::LocalKey::p256(&[10u8; 32]).unwrap();
+        let om: BTreeMap<_, _> = other.public_key().jwk_members().into_iter().collect();
+        for bad in [
+            json!({"kid": kid, "y": om["y"]}),
+            json!({"kid": kid, "crv": "P-384"}),
+            json!({"kid": kid, "kty": "OKP"}),
+            json!({"kid": kid, "alg": "EdDSA"}),
+        ] {
+            assert!(
+                TrustedKeys::parse(&json!({"keys": [bad]}).to_string()).is_err(),
+                "{bad}"
+            );
+        }
+        // A compressed point is not a kid.
+        let PublicKey::P256(vk) = p.public_key() else {
+            unreachable!()
+        };
+        let compressed = hex::encode(vk.to_sec1_point(true).as_bytes());
+        assert!(TrustedKeys::parse(&compressed).is_err());
     }
 }

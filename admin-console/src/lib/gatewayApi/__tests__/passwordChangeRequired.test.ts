@@ -16,8 +16,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GatewayApiClient } from '../../gatewayApiClient';
-import { GatewayAPIError, GATEWAY_AUTH_TOKEN_KEY, PASSWORD_CHANGE_REQUIRED_EVENT, isPasswordChangeRequired } from '../base';
-import { TENANT_ADMIN, TOKEN } from '../../../test/controlPlane';
+import { forgetSession, GatewayAPIError, hasSession, holdSession, PASSWORD_CHANGE_REQUIRED_EVENT, isPasswordChangeRequired } from '../base';
+import { CSRF, TENANT_ADMIN } from '../../../test/controlPlane';
 
 const MESSAGE = "This account's password was generated for it and must be changed first: POST /v1/admin/users/me/change-password.";
 
@@ -34,16 +34,17 @@ describe('a route refused until the password is changed', () => {
         announced = 0;
         window.addEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, listen);
         client = new GatewayApiClient('http://control.test', () => undefined);
-        client.setAuthToken(TOKEN);
+        holdSession(CSRF, null);
     });
 
     afterEach(() => {
         window.removeEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, listen);
         vi.restoreAllMocks();
+        forgetSession();
     });
 
     it('is announced, thrown with its code and sentence, and keeps the session', async () => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ detail: { code: 'password_change_required', message: MESSAGE } }, 403));
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ detail: { code: 'password_change_required', message: MESSAGE } }, 403));
         const refused = await client.request<unknown>('/v1/admin/tenants/current').catch((e: unknown) => e);
         expect(refused).toBeInstanceOf(GatewayAPIError);
         expect((refused as GatewayAPIError).status).toBe(403);
@@ -51,11 +52,11 @@ describe('a route refused until the password is changed', () => {
         expect((refused as GatewayAPIError).message).toBe(MESSAGE);
         expect(isPasswordChangeRequired(refused)).toBe(true);
         expect(announced).toBe(1);
-        expect(localStorage.getItem(GATEWAY_AUTH_TOKEN_KEY)).toBe(TOKEN);
+        expect(hasSession()).toBe(true);
     });
 
     it('another 403 is not announced', async () => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ detail: 'Permission denied' }, 403));
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ detail: 'Permission denied' }, 403));
         const refused = await client.request<unknown>('/v1/admin/tenants/current').catch((e: unknown) => e);
         expect(isPasswordChangeRequired(refused)).toBe(false);
         expect(announced).toBe(0);
@@ -65,13 +66,13 @@ describe('a route refused until the password is changed', () => {
         ['at the top of the answer', { password_change_required: true, admin: TENANT_ADMIN }],
         ['in its admin', { admin: { ...TENANT_ADMIN, password_change_required: true } }],
     ])('a sign-in answer that says so %s hands the flag on', async (_where, answer) => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ access_token: TOKEN, tenant_id: 'acme', ...answer }));
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ csrf_token: CSRF, tenant_id: 'acme', ...answer }));
         const signedIn = await client.login({ username: 'admin', password: 'x', tenant_id: 'acme' });
         expect(signedIn.password_change_required).toBe(true);
     });
 
     it('a sign-in answer that does not say so hands on false', async () => {
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ access_token: TOKEN, tenant_id: 'acme', admin: TENANT_ADMIN }));
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json({ csrf_token: CSRF, tenant_id: 'acme', admin: TENANT_ADMIN }));
         const signedIn = await client.login({ username: 'admin', password: 'x', tenant_id: 'acme' });
         expect(signedIn.password_change_required).toBe(false);
     });

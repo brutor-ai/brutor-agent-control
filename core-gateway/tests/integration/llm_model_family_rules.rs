@@ -158,8 +158,7 @@ async fn gpt6_gets_max_completion_tokens_and_no_sampling_by_name(pool: PgPool) {
     // No capabilities on the row: the name is the fallback.
     let mock = openai_mock().await;
     let key = seed(&pool, "openai", "gpt-6-luna", &mock.uri(), None).await;
-    let (status, answer, sent) =
-        call(pool, &mock, &key, json!({"max_tokens": 64, "top_p": 0.9})).await;
+    let (status, answer, sent) = call(pool, &mock, &key, json!({"max_tokens": 64})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let body = only(&sent);
     assert_eq!(body["max_completion_tokens"], json!(64), "{body}");
@@ -184,18 +183,79 @@ async fn a_reasoning_row_needs_no_name_the_gateway_knows(pool: PgPool) {
         Some(json!({"supports_reasoning": true})),
     )
     .await;
-    let (status, answer, sent) = call(
-        pool,
-        &mock,
-        &key,
-        json!({"max_tokens": 64, "temperature": 0.2}),
-    )
-    .await;
+    let (status, answer, sent) = call(pool, &mock, &key, json!({"max_tokens": 64})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let body = only(&sent);
     assert_eq!(body["max_completion_tokens"], json!(64), "{body}");
     assert!(body.get("max_tokens").is_none(), "{body}");
-    assert!(body.get("temperature").is_none(), "{body}");
+    assert!(
+        body.get("temperature").is_none(),
+        "the default is left out: {body}"
+    );
+}
+
+/// A sampling parameter the caller sends to a model that cannot take it is
+/// refused (`400 unsupported_parameter`, naming it), not dropped; nothing
+/// reaches the provider.
+async fn assert_refused(pool: PgPool, mock: &MockServer, key: &str, request: Value, param: &str) {
+    let (status, answer, sent) = call(pool, mock, key, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(
+        answer["error"]["code"],
+        json!("unsupported_parameter"),
+        "{answer}"
+    );
+    assert_eq!(answer["error"]["param"], json!(param), "{answer}");
+    assert!(sent.is_empty(), "nothing is sent: {sent:?}");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_callers_sampling_parameter_a_reasoning_model_cannot_take_is_refused(pool: PgPool) {
+    let mock = openai_mock().await;
+    let key = seed(&pool, "openai", "gpt-6-luna", &mock.uri(), None).await;
+    assert_refused(pool.clone(), &mock, &key, json!({"top_p": 0.9}), "top_p").await;
+    assert_refused(
+        pool,
+        &mock,
+        &key,
+        json!({"temperature": 0.2}),
+        "temperature",
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_callers_sampling_parameter_claude_55_cannot_take_is_refused(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_fixture()))
+        .mount(&mock)
+        .await;
+    let key = seed(&pool, "anthropic", "claude-haiku-5-5", &mock.uri(), None).await;
+    assert_refused(
+        pool,
+        &mock,
+        &key,
+        json!({"temperature": 0.3}),
+        "temperature",
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_callers_sampling_parameter_is_refused_on_the_bedrock_claude_bridge(pool: PgPool) {
+    let mock = bedrock_mock().await;
+    let key = seed(
+        &pool,
+        "bedrock",
+        "bedrock/global.anthropic.claude-sonnet-5-5",
+        &mock.uri(),
+        None,
+    )
+    .await;
+    set_made_up_aws_credential(&pool).await;
+    assert_refused(pool, &mock, &key, json!({"top_p": 0.9}), "top_p").await;
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -350,8 +410,7 @@ async fn a_seeded_azure_id_meets_the_family_rules(pool: PgPool) {
         Some(json!({"supports_reasoning": true})),
     )
     .await;
-    let (status, answer, sent) =
-        call(pool, &mock, &key, json!({"max_tokens": 64, "top_p": 0.5})).await;
+    let (status, answer, sent) = call(pool, &mock, &key, json!({"max_tokens": 64})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let body = only(&sent);
     assert_eq!(body["max_completion_tokens"], json!(64), "{body}");
@@ -398,13 +457,7 @@ async fn claude_haiku_55_gets_no_sampling_parameters(pool: PgPool) {
         .mount(&mock)
         .await;
     let key = seed(&pool, "anthropic", "claude-haiku-5-5", &mock.uri(), None).await;
-    let (status, answer, sent) = call(
-        pool,
-        &mock,
-        &key,
-        json!({"temperature": 0.3, "top_p": 0.8, "max_tokens": 32}),
-    )
-    .await;
+    let (status, answer, sent) = call(pool, &mock, &key, json!({"max_tokens": 32})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let body = only(&sent);
     assert!(body.get("temperature").is_none(), "{body}");
@@ -475,7 +528,15 @@ async fn bedrock_mock() -> MockServer {
 async fn set_cloud_credential(pool: &PgPool, auth_type: &str, config: Value) {
     use brutor_gateway_core::services::encryption::EncryptionService;
     let encrypted = EncryptionService::new("test-encryption-key-32-chars-ok!")
-        .encrypt(&config.to_string())
+        .encrypt_row(
+            brutor_gateway_core::services::encryption::Row::new(
+                "llm_model",
+                "provider_config",
+                "m-fam",
+                Some("tenant-1"),
+            ),
+            &config.to_string(),
+        )
         .expect("encrypt provider_config");
     sqlx::query(
         "UPDATE llm_model SET api_key = NULL, auth_type = $1, provider_config = $2 \
@@ -532,11 +593,9 @@ async fn bedrock_sonnet_55(pool: PgPool, request: Value) -> (String, Value) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn bedrock_claude_55_gets_no_sampling_parameters(pool: PgPool) {
-    let (path, body) = bedrock_sonnet_55(
-        pool,
-        json!({"temperature": 0.2, "top_p": 0.9, "max_tokens": 64}),
-    )
-    .await;
+    // The row's default temperature (0.7) is left out; the caller's own is
+    // refused (`a_callers_sampling_parameter_is_refused_on_the_bedrock_claude_bridge`).
+    let (path, body) = bedrock_sonnet_55(pool, json!({"max_tokens": 64})).await;
     assert!(
         body.get("temperature").is_none() && body.get("top_p").is_none(),
         "Claude 5.5 refuses sampling parameters: {body}"
@@ -604,11 +663,7 @@ async fn bedrock_converse_sonnet_55(pool: PgPool, request: Value) -> (StatusCode
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_bedrock_converse_claude_55_row_gets_no_sampling_parameters(pool: PgPool) {
-    let (status, path, body) = bedrock_converse_sonnet_55(
-        pool,
-        json!({"temperature": 0.2, "top_p": 0.9, "max_tokens": 64}),
-    )
-    .await;
+    let (status, path, body) = bedrock_converse_sonnet_55(pool, json!({"max_tokens": 64})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         path, "/model/us.anthropic.claude-sonnet-5-5/invoke",
@@ -713,11 +768,7 @@ async fn vertex_sonnet_55(pool: PgPool, request: Value) -> (String, Value) {
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn vertex_claude_55_gets_no_sampling_parameters(pool: PgPool) {
-    let (path, body) = vertex_sonnet_55(
-        pool,
-        json!({"temperature": 0.2, "top_p": 0.9, "max_tokens": 64}),
-    )
-    .await;
+    let (path, body) = vertex_sonnet_55(pool, json!({"max_tokens": 64})).await;
     assert!(
         body.get("temperature").is_none() && body.get("top_p").is_none(),
         "Claude 5.5 refuses sampling parameters: {path} {body}"

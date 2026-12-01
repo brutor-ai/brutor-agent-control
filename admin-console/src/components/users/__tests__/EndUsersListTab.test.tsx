@@ -116,9 +116,11 @@ describe('EndUsersListTab', () => {
     it('sends the search to the server instead of filtering the page', async () => {
         render(<EndUsersListTab />);
         await waitFor(() => expect(mockFetchEndUsers).toHaveBeenCalled());
+        // The search box renders only once the first page has loaded.
+        const search = await screen.findByPlaceholderText(/Search by username/i);
 
         fireEvent.change(
-            screen.getByPlaceholderText(/Search by username/i),
+            search,
             { target: { value: 'user137' } },
         );
 
@@ -136,9 +138,10 @@ describe('EndUsersListTab', () => {
     it('debounces the search rather than querying per keystroke', async () => {
         render(<EndUsersListTab />);
         await waitFor(() => expect(mockFetchEndUsers).toHaveBeenCalled());
+        // The search box renders only once the first page has loaded.
+        const box = await screen.findByPlaceholderText(/Search by username/i);
         const before = mockFetchEndUsers.mock.calls.length;
 
-        const box = screen.getByPlaceholderText(/Search by username/i);
         for (const v of ['u', 'us', 'use', 'user']) {
             fireEvent.change(box, { target: { value: v } });
         }
@@ -168,6 +171,8 @@ describe('EndUsersListTab', () => {
 
         // Searching from page 2 would otherwise ask for rows 100-199 of a
         // result set that may hold three, and render an empty table.
+        // The search box is gone while page 2 loads.
+        await screen.findByText(/Showing 101–200 of 240/);
         mockFetchEndUsers.mockResolvedValue(page(3, 3));
         fireEvent.change(
             screen.getByPlaceholderText(/Search by username/i),
@@ -187,7 +192,8 @@ describe('EndUsersListTab', () => {
         render(<EndUsersListTab />);
         await waitFor(() => expect(mockFetchEndUsers).toHaveBeenCalled());
 
-        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'active' } });
+        // The filter renders only once the first page has loaded.
+        fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'active' } });
 
         await waitFor(() =>
             expect(mockFetchEndUsers).toHaveBeenLastCalledWith(

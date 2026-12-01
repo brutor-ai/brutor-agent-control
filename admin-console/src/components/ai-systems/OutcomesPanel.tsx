@@ -22,9 +22,18 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 
 import { HelpTip } from '../ui/HelpTip';
+import ReadFailureNotice from '../common/ReadFailureNotice';
+import { useReadFailures } from '../../hooks/useRead';
 import { useGateway } from '../../hooks/useGateway';
-import { errorMessage } from '../../lib/narrow';
+import { errorMessage, getBoolean } from '../../lib/narrow';
+import { ENFORCE_DECLARED_SKILLS_HELP } from '../../lib/skillAdmission';
 import {
+    BASIS_FIELDS,
+    BASIS_FIELD_LABELS,
+    BASIS_HELP,
+    BASIS_SIGNATURE_HELP,
+    BASIS_MAX_VALIDITY_SECONDS,
+    DELEGATE_BASIS_HEALTH_HELP,
     catalogueIdChanges,
     catalogueServerErrors,
     catalogueToDrafts,
@@ -36,6 +45,7 @@ import {
     validateCatalogueDraft,
     MAX_OUTCOMES,
     MAX_VARIANTS,
+    type BasisDraft,
     type CatalogueErrors,
     type ExpectDraft,
     type OutcomeDraft,
@@ -62,7 +72,7 @@ function FieldError({ message, testId }: { message?: string; testId?: string }) 
 }
 
 export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
-    const { fetchAISystemOutcomes, putAISystemOutcomes } = useGateway();
+    const { fetchAISystemOutcomes, putAISystemOutcomes, fetchResourceGroup, setDelegateBasisHealth, setEnforceDeclaredSkills } = useGateway();
 
     const [data, setData] = useState<OutcomesResponse | null>(null);
     const [drafts, setDrafts] = useState<OutcomeDraft[]>([]);
@@ -72,6 +82,69 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const [serverErrors, setServerErrors] = useState<CatalogueErrors>({});
+    // The opt-in health signal belongs to the AI System, not to the catalogue:
+    // it is read from and saved through the AI System itself.
+    const [basisHealth, setBasisHealth] = useState(false);
+    const [basisHealthBusy, setBasisHealthBusy] = useState(false);
+    const [basisHealthError, setBasisHealthError] = useState('');
+    const [basisHealthNotice, setBasisHealthNotice] = useState('');
+    const [enforceSkills, setEnforceSkills] = useState(false);
+    const [enforceSkillsBusy, setEnforceSkillsBusy] = useState(false);
+    const [enforceSkillsError, setEnforceSkillsError] = useState('');
+
+    const [groupFailure, reads] = useReadFailures<'group'>();
+    const [groupAsked, setGroupAsked] = useState(0);
+    useEffect(() => {
+        let cancelled = false;
+        fetchResourceGroup(aiSystemId).then(
+            (group) => {
+                if (cancelled) return;
+                setBasisHealth(getBoolean(group, 'delegate_basis_health') === true);
+                setEnforceSkills(getBoolean(group, 'enforce_declared_skills') === true);
+                reads.loaded('group');
+            },
+            (e: unknown) => {
+                if (!cancelled) reads.failed('group', 'Failed to load the AI System’s settings; the switches below may not show what is saved', e);
+            },
+        );
+        return () => {
+            cancelled = true;
+        };
+    }, [aiSystemId, fetchResourceGroup, groupAsked, reads]);
+
+    const toggleBasisHealth = async (next: boolean) => {
+        const before = basisHealth;
+        setBasisHealth(next);
+        setBasisHealthBusy(true);
+        setBasisHealthError('');
+        setBasisHealthNotice('');
+        try {
+            const saved = await setDelegateBasisHealth(aiSystemId, next);
+            setBasisHealth(getBoolean(saved, 'delegate_basis_health') ?? next);
+            setBasisHealthNotice('Saved. It takes effect at the next health computation.');
+        } catch (e: unknown) {
+            setBasisHealth(before);
+            setBasisHealthError(errorMessage(e, 'Failed to save the setting'));
+        } finally {
+            setBasisHealthBusy(false);
+        }
+    };
+
+    const toggleEnforceSkills = async (next: boolean) => {
+        const before = enforceSkills;
+        setEnforceSkills(next);
+        setEnforceSkillsBusy(true);
+        setEnforceSkillsError('');
+        try {
+            const saved = await setEnforceDeclaredSkills(aiSystemId, next);
+            setEnforceSkills(getBoolean(saved, 'enforce_declared_skills') ?? next);
+        } catch (e: unknown) {
+            setEnforceSkills(before);
+            setEnforceSkillsError(errorMessage(e, 'Failed to save the setting'));
+        } finally {
+            setEnforceSkillsBusy(false);
+        }
+    };
 
     const accept = (resp: OutcomesResponse) => {
         setData(resp);
@@ -218,6 +291,56 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
 
             {data && (
                 <>
+                    <div className="p-3 border border-default rounded-lg bg-surface" data-testid="delegate-basis-health-block">
+                        <ReadFailureNotice failure={groupFailure('group')} onRetry={() => setGroupAsked((n) => n + 1)} compact />
+                        <label className="flex items-center gap-2 text-sm text-default">
+                            <input
+                                type="checkbox"
+                                role="switch"
+                                checked={basisHealth}
+                                disabled={basisHealthBusy}
+                                onChange={(e) => void toggleBasisHealth(e.target.checked)}
+                                data-testid="delegate-basis-health"
+                            />
+                            Count basis deviations in this system’s health
+                        </label>
+                        <p className="mt-1 ml-6 text-[11px] text-muted" data-testid="delegate-basis-health-help">
+                            {DELEGATE_BASIS_HEALTH_HELP}
+                        </p>
+                        {basisHealthNotice && !basisHealthError && (
+                            <p className="mt-1 ml-6 text-xs text-muted" data-testid="delegate-basis-health-notice">
+                                {basisHealthNotice}
+                            </p>
+                        )}
+                        {basisHealthError && (
+                            <p className="mt-1 ml-6 text-xs text-red-700" data-testid="delegate-basis-health-error">
+                                {basisHealthError}
+                            </p>
+                        )}
+                    </div>
+
+                    <div className="p-3 border border-default rounded-lg bg-surface" data-testid="enforce-declared-skills-block">
+                        <label className="flex items-center gap-2 text-sm text-default">
+                            <input
+                                type="checkbox"
+                                role="switch"
+                                checked={enforceSkills}
+                                disabled={enforceSkillsBusy}
+                                onChange={(e) => void toggleEnforceSkills(e.target.checked)}
+                                data-testid="enforce-declared-skills"
+                            />
+                            Refuse undeclared skill versions
+                        </label>
+                        <p className="mt-1 ml-6 text-[11px] text-muted" data-testid="enforce-declared-skills-help">
+                            {ENFORCE_DECLARED_SKILLS_HELP}
+                        </p>
+                        {enforceSkillsError && (
+                            <p className="mt-1 ml-6 text-xs text-red-700" data-testid="enforce-declared-skills-error">
+                                {enforceSkillsError}
+                            </p>
+                        )}
+                    </div>
+
                     <JudgedAgainst version={data.active_contract_version ?? null} ids={reportableIds(active)} />
 
                     {differs && (
@@ -285,6 +408,93 @@ export function OutcomesPanel({ aiSystemId, onChanged }: OutcomesPanelProps) {
                                 The agent may report: <span className="font-mono">{typedIds.join(' · ')}</span>
                             </p>
                         )}
+                    </div>
+                </>
+            )}
+        </div>
+    );
+}
+
+/** The basis a delegate must report with this outcome: four fields and how
+ *  long the basis may be valid. Off = the outcome asks for none. */
+function BasisEditor({
+    basis,
+    path,
+    testId,
+    err,
+    onChange,
+}: {
+    basis: BasisDraft;
+    path: string;
+    testId: string;
+    err: (path: string) => string | undefined;
+    onChange: (basis: BasisDraft) => void;
+}) {
+    return (
+        <div className="border-t border-default pt-3 space-y-2" data-testid={testId}>
+            <div className="flex items-center gap-2">
+                <label className="flex items-center gap-2 text-sm text-default">
+                    <input
+                        type="checkbox"
+                        checked={basis.enabled}
+                        onChange={(e) => onChange({ ...basis, enabled: e.target.checked })}
+                        data-testid={`${testId}-enabled`}
+                    />
+                    Basis the delegate must report
+                </label>
+            </div>
+            <p className="text-[11px] text-muted" data-testid={`${testId}-help`}>
+                {BASIS_HELP}
+            </p>
+            {basis.enabled && (
+                <>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                        {BASIS_FIELDS.map((f) => (
+                            <label key={f} className="flex items-center gap-1.5 text-sm text-default">
+                                <input
+                                    type="checkbox"
+                                    checked={basis.require[f]}
+                                    onChange={(e) => onChange({ ...basis, require: { ...basis.require, [f]: e.target.checked } })}
+                                    data-testid={`${testId}-${f}`}
+                                />
+                                {BASIS_FIELD_LABELS[f]}
+                            </label>
+                        ))}
+                    </div>
+                    <FieldError message={err(`${path}.require`)} testId={`${testId.replace(/-basis$/, '')}-error-basis-require`} />
+                    <div>
+                        <label className="flex items-center gap-1.5 text-sm text-default">
+                            <input
+                                type="checkbox"
+                                checked={basis.requireSignature}
+                                onChange={(e) => onChange({ ...basis, requireSignature: e.target.checked })}
+                                data-testid={`${testId}-require-signature`}
+                            />
+                            The delegate must sign its basis
+                        </label>
+                        <p className="mt-0.5 ml-6 text-[11px] text-muted" data-testid={`${testId}-signature-help`}>
+                            {BASIS_SIGNATURE_HELP}
+                        </p>
+                    </div>
+                    <div>
+                        <label className={SMALL_LABEL} htmlFor={`${testId}-max`}>
+                            Valid for at most … seconds (1–{BASIS_MAX_VALIDITY_SECONDS.toLocaleString('en-US').replace(',', ' ')})
+                        </label>
+                        <input
+                            id={`${testId}-max`}
+                            type="number"
+                            min={1}
+                            max={BASIS_MAX_VALIDITY_SECONDS}
+                            className={`${INPUT} w-40`}
+                            value={basis.max_validity_seconds}
+                            onChange={(e) => onChange({ ...basis, max_validity_seconds: e.target.value })}
+                            aria-invalid={Boolean(err(`${path}.max_validity_seconds`))}
+                            data-testid={`${testId}-max`}
+                        />
+                        <FieldError
+                            message={err(`${path}.max_validity_seconds`)}
+                            testId={`${testId.replace(/-basis$/, '')}-error-basis-max`}
+                        />
                     </div>
                 </>
             )}
@@ -418,6 +628,14 @@ function OutcomeCard({
                 )}
                 <FieldError message={err(`${path}.counts_toward_baseline`)} />
             </div>
+
+            <BasisEditor
+                basis={outcome.basis}
+                path={`${path}.basis`}
+                testId={`${tid}-basis`}
+                err={err}
+                onChange={(basis) => onChange({ basis })}
+            />
 
             <ExpectEditor
                 expect={outcome.expect}

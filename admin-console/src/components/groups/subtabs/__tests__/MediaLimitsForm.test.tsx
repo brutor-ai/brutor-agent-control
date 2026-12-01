@@ -66,7 +66,7 @@ describe('MediaLimitsForm — each modality gets its own billing axis', () => {
     it('image generation counts images', () => {
         renderForm('image_generation');
         expect(screen.getByText('Daily images')).toBeInTheDocument();
-        expect(screen.queryByText('Monthly images')).toBeNull();
+        expect(screen.getByText('Monthly images')).toBeInTheDocument();
     });
 
     it('video generation counts seconds of video', () => {
@@ -80,11 +80,13 @@ describe('MediaLimitsForm — each modality gets its own billing axis', () => {
         expect(screen.queryAllByPlaceholderText('(unset)')).toHaveLength(0);
     });
 
-    it('every modality but embeddings carries a daily dollar budget, and none a monthly one', () => {
+    it('every modality but embeddings carries a daily and a monthly dollar budget and their warnings', () => {
         for (const mode of MEDIA_MODES.filter((m) => m !== 'embedding')) {
             const { unmount } = renderForm(mode);
             expect(screen.getByText('Daily budget (USD)')).toBeInTheDocument();
-            expect(screen.queryByText('Monthly budget (USD)')).toBeNull();
+            expect(screen.getByText('Monthly budget (USD)')).toBeInTheDocument();
+            expect(screen.getByText('Daily warning (%)')).toBeInTheDocument();
+            expect(screen.getByText('Monthly warning (%)')).toBeInTheDocument();
             unmount();
         }
     });

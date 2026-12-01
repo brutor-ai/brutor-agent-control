@@ -117,14 +117,14 @@ def test_relaxing_cannot_remove_the_high_risk_floor():
     property that makes it safe to let tenants relax requirements at all.
     """
     from app.database.models.resource_group import GroupType, ResourceGroup
-    from app.services.ai_system_lifecycle_gate import RISK_TIER_HIGH, required_keys
+    from app.services.ai_system_lifecycle_gate import required_keys
 
     system = ResourceGroup(
         id="g1", tenant_id="t1", name="s", group_type=GroupType.AI_SYSTEM,
-        lifecycle_stage="proposed", eu_ai_act_risk_tier=RISK_TIER_HIGH,
+        lifecycle_stage="proposed", eu_ai_act_risk_tier="high",
     )
     keys = required_keys(
-        system, "approved", tenant_policy={"proposed->approved": []},
+        system, "approved", frameworks={}, tenant_policy={"proposed->approved": []},
     )
     assert REQ_HUMAN_APPROVAL in keys, (
         "a tenant policy must not be able to relax a high-risk system out of "

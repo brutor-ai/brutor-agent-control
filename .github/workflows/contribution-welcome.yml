@@ -1,0 +1,49 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# derived-from: none
+#
+# A contribution's pull request gets the label `contribution` and one comment that explains how it
+# is brought in (.github/contribution-comment.md, from the base branch). pull_request_target gives the
+# token the right to label and comment on a pull request from a fork; this workflow therefore never
+# checks out or runs anything of the pull request: it reads only the base branch. A pull request from
+# a branch of this repository (a maintainer's sync) gets neither.
+
+name: Contribution welcome
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  welcome:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    timeout-minutes: 5
+    name: Label and explain the flow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch (never the pull request)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # adapted: new; one comment per pull request, found again by its first line
+      - name: Label the pull request and explain the flow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          MARKER: "<!-- brutor-contribution -->"
+        run: |
+          gh label create contribution --repo "$REPO" --color 0e8a16 --force \
+            --description "A contribution: the maintainers import it, a sync merges it upstream"
+          gh pr edit "$PR" --repo "$REPO" --add-label contribution
+          if gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[].body' | grep -qF "$MARKER"; then
+            echo "the comment is there already"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file .github/contribution-comment.md
+          fi

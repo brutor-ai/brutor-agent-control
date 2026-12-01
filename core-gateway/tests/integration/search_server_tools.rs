@@ -34,15 +34,36 @@ async fn configure(
     pool: &PgPool,
     provider: &str,
     base: Option<&str>,
-    key: Option<String>,
+    clear_key: Option<String>,
     safe: bool,
     allowed: Option<Value>,
     blocked: Option<Value>,
 ) {
+    // The key given in clear is sealed for the row it is stored in, as the
+    // control plane stores it: the row's id is taken first.
+    let id: i32 = sqlx::query_scalar(
+        "SELECT nextval(pg_get_serial_sequence('search_provider_configs', 'id'))::int",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let key = clear_key.map(|k| {
+        enc()
+            .encrypt_row(
+                brutor_gateway_core::services::encryption::Row::new(
+                    "search_provider_configs",
+                    "api_key_encrypted",
+                    &id.to_string(),
+                    Some(T),
+                ),
+                &k,
+            )
+            .unwrap()
+    });
     sqlx::query(
-        "INSERT INTO search_provider_configs (tenant_id, provider, enabled, api_key_encrypted, \
+        "INSERT INTO search_provider_configs (id, tenant_id, provider, enabled, api_key_encrypted, \
          searxng_base_url, max_results_per_query, safe_search, allowed_domains, blocked_domains) \
-         VALUES ($1, $2, true, $3, $4, 10, $5, $6, $7)",
+         VALUES ($8, $1, $2, true, $3, $4, 10, $5, $6, $7)",
     )
     .bind(T)
     .bind(provider)
@@ -51,6 +72,7 @@ async fn configure(
     .bind(safe)
     .bind(allowed)
     .bind(blocked)
+    .bind(id)
     .execute(pool)
     .await
     .unwrap();
@@ -372,8 +394,16 @@ async fn a_tool_call_cannot_turn_off_the_tenants_safe_search(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_stored_api_key_is_decrypted_and_a_disabled_config_is_ignored(pool: PgPool) {
     let srv = server(&pool).await;
-    let ct = enc().encrypt("the-real-key").unwrap();
-    configure(&pool, "brave", None, Some(ct), true, None, None).await;
+    configure(
+        &pool,
+        "brave",
+        None,
+        Some("the-real-key".into()),
+        true,
+        None,
+        None,
+    )
+    .await;
     // With a key the brave path passes the "not configured" check; there is no
     // network here, so it fails later, at the request. That difference is what
     // proves the key was read.

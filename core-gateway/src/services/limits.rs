@@ -99,6 +99,13 @@ pub struct Admitted {
     pub out_tokens: i64,
     /// The hold it reserved under, when it was asked to hold.
     pub hold: Option<Held>,
+    /// What each dimension held before this admission, in the order the
+    /// dimensions were given (a repeated cooldown counted once): the state
+    /// the decision was taken against.
+    pub observed: Vec<f64>,
+    /// The answer of the step's history append, when the admission had a
+    /// history dimension (`run_history::parse_append_answer` reads it).
+    pub history: Vec<String>,
 }
 
 /// A hold a gate asks an admission for, and what came of it: handed to the
@@ -224,6 +231,10 @@ pub enum DimRefusal {
     Session { term: &'static str, limit: i64 },
     /// An accounting-only dimension: it never refuses.
     Accounting,
+    /// The step's run history (`DimKind::History`): the history the step was
+    /// judged on moved, the policy set changed, a published limit, the hot
+    /// copy behind its compaction. [`Refused::history`] holds the answer.
+    History,
 }
 
 /// A refused admission: which limit, and the state it refused at.
@@ -232,6 +243,8 @@ pub struct Refused {
     pub refusal: DimRefusal,
     pub current: f64,
     pub retry_after_ms: u64,
+    /// A [`DimRefusal::History`] refusal's answer; empty otherwise.
+    pub history: Vec<String>,
 }
 
 impl Refused {
@@ -364,6 +377,21 @@ impl Refused {
                 String::new(),
                 "an accounting dimension refused (it has no limit)".to_string(),
             ),
+            // Never answered as a quota: the run controls answer a history
+            // refusal as the run policy's (re-judged, or a 503).
+            DimRefusal::History => {
+                let mut r = blocked(
+                    "",
+                    "",
+                    LIMITS_UNAVAILABLE,
+                    String::new(),
+                    String::new(),
+                    "Refused: this step's run history moved while it was decided".to_string(),
+                );
+                r.group_id = None;
+                r.group_name = None;
+                r
+            }
         }
     }
 }
@@ -398,30 +426,186 @@ pub async fn admit(
         shape,
     };
     Ok(match us.admit(&adm).await? {
-        Verdict::Admitted { out_tokens } => Ok(Admitted {
+        Verdict::Admitted {
+            out_tokens,
+            observed,
+            history,
+        } => Ok(Admitted {
             out_tokens,
             hold: hold_id.map(|h| Held(h.as_str().to_string())),
+            observed,
+            history,
         }),
         Verdict::Refused {
             dim,
             current,
             retry_after_ms,
+            history,
         } => Err(Refused {
             refusal: refusals.get(dim).cloned().unwrap_or(DimRefusal::Accounting),
             current,
             retry_after_ms,
+            history,
         }),
     })
 }
 
+/// What [`admit`] would answer for one unit against `dims`, charging
+/// nothing: the evaluation of a step (`action_gate::GateEffect::Evaluate`),
+/// which decides nothing it enforces and writes nothing. Never a check before
+/// an admission: an enforced step is admitted (`tests/limits_guard.rs` pins
+/// the one caller).
+///
+/// Only counter dimensions can be judged without acting (a bucket refills,
+/// a slot or a set is entered); any other is an error, as is a store that
+/// cannot be read: the evaluation cannot decide.
+pub async fn would_admit(
+    us: &UsageState,
+    dims: &[LimitDim],
+) -> Result<Result<Vec<f64>, Refused>, redis::RedisError> {
+    use crate::services::cache::usage_state::DimKind;
+    let mut keys = Vec::with_capacity(dims.len());
+    for d in dims {
+        match &d.dim.kind {
+            DimKind::Counter { key, .. } => keys.push(key.as_str()),
+            _ => {
+                return Err(redis::RedisError::from((
+                    redis::ErrorKind::ClientError,
+                    "only a counter dimension can be judged without admitting",
+                )));
+            }
+        }
+    }
+    let values = us.peek_counters(&keys).await?;
+    for (d, v) in dims.iter().zip(&values) {
+        if let DimKind::Counter {
+            limit: Some(limit), ..
+        } = &d.dim.kind
+            && v.saturating_add(1) > *limit
+        {
+            return Ok(Err(Refused {
+                refusal: d.refusal.clone(),
+                current: *v as f64,
+                retry_after_ms: 0,
+                history: Vec::new(),
+            }));
+        }
+    }
+    Ok(Ok(values.into_iter().map(|v| v as f64).collect()))
+}
+
+/// Spend admitted now and settled over hours, on any replica (a batch job:
+/// admitted at its submission, its results arriving after restarts and
+/// midnights): what [`admit_durable`] reserved, under its record in the
+/// store (`usage_state::durable`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DurableReservation {
+    /// The record's key: settle its parts and release it by this.
+    pub record: String,
+    /// The exact counter keys reserved on, window index included.
+    pub keys: Vec<crate::services::cache::usage_state::ReservedKey>,
+    /// What was reserved on each key: the sum of the parts' shares,
+    /// micro-USD.
+    pub reserved_micros: i64,
+}
+
+/// Admit `dims` (cost counters only: a budget, a run's cost, a
+/// conversation's ceiling) for the sum of `shares` (each part's maximum,
+/// micro-USD), in ONE atomic admission, as a durable reservation under
+/// `record`: each part is settled exactly once to its actual
+/// (`UsageState::durable_settle`), on the keys of the window it was
+/// admitted in, and whatever is not settled is given back when the work
+/// ends (`UsageState::durable_release`).
+///
+/// The record is written before the admission and marked held after it: a
+/// replica that dies in between leaves the counters charged and nothing to
+/// give back (an over-count until their windows end), never a give-back of
+/// what was not reserved. `Ok(Err)`: refused, nothing reserved. `Err`: the
+/// store cannot be reached (or a dimension is not a cost counter); the
+/// caller refuses (fail closed).
+pub async fn admit_durable(
+    us: &UsageState,
+    record: &str,
+    dims: Vec<LimitDim>,
+    shares: &[(String, i64)],
+) -> Result<Result<DurableReservation, Refused>, redis::RedisError> {
+    use crate::services::cache::usage_state::{DimKind, ReservedKey};
+    let shares: Vec<(String, i64)> = shares
+        .iter()
+        .map(|(part, share)| (part.clone(), (*share).max(0)))
+        .collect();
+    let total: i64 = shares.iter().map(|(_, s)| s).sum();
+    let mut keys = Vec::with_capacity(dims.len());
+    for d in &dims {
+        match (&d.dim.kind, d.dim.measure) {
+            (DimKind::Counter { key, ttl_secs, .. }, Measure::CostMicros) => {
+                keys.push(ReservedKey {
+                    key: key.clone(),
+                    ttl_secs: *ttl_secs,
+                });
+            }
+            _ => {
+                return Err(redis::RedisError::from((
+                    redis::ErrorKind::ClientError,
+                    "a durable reservation holds micro-USD counters only",
+                )));
+            }
+        }
+    }
+    let ttl = keys.iter().map(|k| k.ttl_secs).max().unwrap_or(0).max(1);
+    us.durable_prepare(record, &keys, &shares, ttl).await?;
+    match admit(us, None, dims, Shape::count().priced(total)).await {
+        Ok(Ok(_)) => {
+            us.durable_hold(record).await?;
+            Ok(Ok(DurableReservation {
+                record: record.to_owned(),
+                keys,
+                reserved_micros: total,
+            }))
+        }
+        Ok(Err(refused)) => {
+            us.durable_release(record).await?;
+            Ok(Err(refused))
+        }
+        Err(e) => {
+            // A pending record reserved nothing; it goes if it can.
+            let _ = us.durable_release(record).await;
+            Err(e)
+        }
+    }
+}
+
+/// The `limit_type` of a request refused because its limits cannot be
+/// checked (the counters or their configuration cannot be read).
+pub const LIMITS_UNAVAILABLE: &str = "limits_unavailable";
+
+/// Whether a refusal of `limit_type` says the limits cannot be checked, as
+/// opposed to reached: the counters or their configuration cannot be read,
+/// or a run's ceilings cannot.
+pub fn is_unavailable(limit_type: &str) -> bool {
+    limit_type == LIMITS_UNAVAILABLE
+        || limit_type == crate::services::run_budget::TERM_RUN_USAGE_UNAVAILABLE
+}
+
+/// The HTTP status of a limit refusal of `limit_type`: `503` when the limits
+/// cannot be checked (the gateway, not the caller, is short of something;
+/// the caller may retry, on another replica too), `429` when a limit was
+/// reached.
+pub fn refusal_status(limit_type: Option<&str>) -> axum::http::StatusCode {
+    match limit_type {
+        Some(t) if is_unavailable(t) => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        _ => axum::http::StatusCode::TOO_MANY_REQUESTS,
+    }
+}
+
 /// The block for a request refused because its limits could not be checked
 /// (the counter store is unreachable). Fail closed: a limit nobody can read
-/// is not a limit nobody set.
+/// is not a limit nobody set. Answered `503` ([`refusal_status`]).
 pub fn unavailable_block(e: &redis::RedisError) -> McpRateLimitBlock {
     tracing::error!(error = %e, "limit counters unreachable; refusing (fail closed)");
     McpRateLimitBlock {
         scope: "limits",
-        limit_type: "limits_unavailable",
+        limit_type: LIMITS_UNAVAILABLE,
         message: "Refused: the usage limits for this request cannot be checked right now".into(),
         retry_after_secs: 5,
     }
@@ -877,6 +1061,59 @@ pub fn execution_dims(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_durable_reservation_is_one_admission_settled_per_part() {
+        let us = UsageState::new(None);
+        let budget = |key: &str| LimitDim {
+            dim: Dim::counter(key.into(), Some(1_000_000), 3600, Measure::CostMicros),
+            refusal: DimRefusal::Quota {
+                owner_id: "g".into(),
+                owner_name: "G".into(),
+                limit_type: "daily_budget".into(),
+                limit: 1_000_000,
+                unit: Unit::Micros,
+            },
+        };
+        let shares = |a: i64, b: i64| vec![("a".to_string(), a), ("b".to_string(), b)];
+        let res = admit_durable(
+            &us,
+            "job-1",
+            vec![budget("cost:x")],
+            &shares(300_000, 400_000),
+        )
+        .await
+        .unwrap()
+        .expect("700k fits under 1M");
+        assert_eq!(res.reserved_micros, 700_000);
+        // A second job that does not fit reserves nothing, and leaves no record.
+        let refused = admit_durable(
+            &us,
+            "job-2",
+            vec![budget("cost:x")],
+            &shares(200_000, 200_000),
+        )
+        .await
+        .unwrap()
+        .expect_err("400k over the 300k left");
+        assert_eq!(refused.current, 700_000.0);
+        assert!(us.durable_state("job-2").await.unwrap().is_none());
+        // Part a cost 100k: 200k back; the rest comes back at the end.
+        us.durable_settle("job-1", "a", 100_000).await.unwrap();
+        assert_eq!(us.peek_counters(&["cost:x"]).await.unwrap(), vec![500_000]);
+        assert_eq!(us.durable_release("job-1").await.unwrap(), Some(400_000));
+        assert_eq!(us.peek_counters(&["cost:x"]).await.unwrap(), vec![100_000]);
+        // Only micro-USD counters can be held for hours.
+        let slot = LimitDim {
+            dim: Dim::slot("s".into(), 1),
+            refusal: DimRefusal::Accounting,
+        };
+        assert!(
+            admit_durable(&us, "job-3", vec![slot], &shares(1, 1))
+                .await
+                .is_err()
+        );
+    }
     use serde_json::json;
 
     #[test]
@@ -1014,6 +1251,7 @@ mod tests {
             },
             current: 5.0,
             retry_after_ms: 0,
+            history: Vec::new(),
         };
         let b = r.rate_block().unwrap();
         assert_eq!(b.message, "MCP hourly quota exceeded at group scope (5/5)");

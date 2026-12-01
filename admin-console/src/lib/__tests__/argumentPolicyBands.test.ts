@@ -206,20 +206,34 @@ describe('the Control Plane\'s refusal of a policy without a presence guard', ()
 });
 
 describe('shadowedRules', () => {
-    it('flags a low upper threshold placed above a higher one', () => {
-        const found = shadowedRules([gt('amount', 1000), gt('amount', 10000)]);
+    it('flags a later rule of equal strictness that an earlier one covers', () => {
+        const found = shadowedRules([gt('amount', 1000), gt('amount', 10000)], 'deny');
         expect(found).toHaveLength(1);
         expect(found[0]).toMatchObject({ index: 1, shadowedBy: 0, field: 'amount' });
-        expect(found[0].message).toContain('Rule 2 can never run');
+        expect(found[0].message).toContain('Rule 2 never decides');
         expect(found[0].message).toContain('rule 1');
     });
 
-    it('accepts the tighter threshold placed first', () => {
-        expect(shadowedRules([gt('amount', 10000), gt('amount', 1000)])).toEqual([]);
+    it('flags an earlier rule a stricter later one covers', () => {
+        // Order does not save the warning: the deny matches every amount it
+        // would and wins.
+        const found = shadowedRules([gt('amount', 10000, 'warn'), gt('amount', 1000, 'deny')], 'deny');
+        expect(found.map((f) => [f.index, f.shadowedBy])).toEqual([[0, 1]]);
     });
 
-    it('treats an equal threshold as swallowing the later rule', () => {
-        expect(shadowedRules([gt('amount', 1000), gt('amount', 1000)])).toHaveLength(1);
+    it('is quiet on a band, in either order', () => {
+        const band = [gt('amount', 10000, 'deny'), gt('amount', 1000, 'approval_required')];
+        expect(shadowedRules(band, 'deny')).toEqual([]);
+        expect(shadowedRules([...band].reverse(), 'deny')).toEqual([]);
+    });
+
+    it('treats an equal threshold of equal strictness as covering the later rule', () => {
+        expect(shadowedRules([gt('amount', 1000), gt('amount', 1000)], 'deny')).toHaveLength(1);
+    });
+
+    it('reads a rule without a severity as the policy severity', () => {
+        expect(shadowedRules([gt('amount', 10000), gt('amount', 1000, 'deny')], 'warn')).toHaveLength(1);
+        expect(shadowedRules([gt('amount', 10000), gt('amount', 1000, 'warn')], 'deny')).toEqual([]);
     });
 
     it('inverts the direction for the lower-bound predicates', () => {
@@ -228,29 +242,34 @@ describe('shadowedRules', () => {
             field: 'amount',
             value,
         });
-        // A HIGHER `field_lt` bound matches more often, so it shadows.
-        expect(shadowedRules([lt(100), lt(10)])).toHaveLength(1);
-        expect(shadowedRules([lt(10), lt(100)])).toEqual([]);
+        // A HIGHER `field_lt` bound matches more often, so it covers.
+        expect(shadowedRules([lt(100), lt(10)], 'deny')).toHaveLength(1);
     });
 
     it('never crosses fields or directions', () => {
-        expect(shadowedRules([gt('amount', 1), gt('fee', 100)])).toEqual([]);
+        expect(shadowedRules([gt('amount', 1), gt('fee', 100)], 'deny')).toEqual([]);
         expect(
-            shadowedRules([
-                { deny_if: 'field_lt', field: 'amount', value: 1 },
-                gt('amount', 100),
-            ]),
+            shadowedRules(
+                [
+                    { deny_if: 'field_lt', field: 'amount', value: 1 },
+                    gt('amount', 100),
+                ],
+                'deny',
+            ),
         ).toEqual([]);
     });
 
     it('ignores rules whose operand is not a number', () => {
         expect(
-            shadowedRules([gt('amount', 1000), { deny_if: 'field_gt', field: 'amount', value: 'big' }]),
+            shadowedRules(
+                [gt('amount', 1000), { deny_if: 'field_gt', field: 'amount', value: 'big' }],
+                'deny',
+            ),
         ).toEqual([]);
     });
 
-    it('reports each shadowed rule once, against its first shadower', () => {
-        const found = shadowedRules([gt('amount', 100), gt('amount', 1000), gt('amount', 10000)]);
+    it('reports each covered rule once, against the first rule that covers it', () => {
+        const found = shadowedRules([gt('amount', 100), gt('amount', 1000), gt('amount', 10000)], 'deny');
         expect(found.map((f) => [f.index, f.shadowedBy])).toEqual([
             [1, 0],
             [2, 0],
@@ -259,10 +278,13 @@ describe('shadowedRules', () => {
 
     it('reads allow_only_if as well as deny_if', () => {
         expect(
-            shadowedRules([
-                { allow_only_if: 'field_gt', field: 'amount', value: 10 },
-                { allow_only_if: 'field_gt', field: 'amount', value: 100 },
-            ]),
+            shadowedRules(
+                [
+                    { allow_only_if: 'field_gt', field: 'amount', value: 10 },
+                    { allow_only_if: 'field_gt', field: 'amount', value: 100 },
+                ],
+                'deny',
+            ),
         ).toHaveLength(1);
     });
 });

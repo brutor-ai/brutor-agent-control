@@ -1,0 +1,6 @@
+# The hashed lock of build-constraints.txt, written by
+#   python3 scripts/hash_pins.py write witness/build-constraints.txt
+# Do not edit: change the constraints file and write this again. Installed with
+#   pip install --no-deps --require-hashes -r <this file>
+setuptools==83.0.0 --hash=sha256:025bccbbf0fa05b6192bc64ae1e7b16e001fd6d6d4d5de03c97b1c1ade523bef --hash=sha256:29b23c360f22f414dc7336bb39178cc7bcbf6021ed2733cde173f09dba19abb3
+wheel==0.48.0 --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab --hash=sha256:94800765601e9171bf5d58d066e640662842bcedcbab982b2c90787a2c987322

@@ -49,10 +49,14 @@ from app.services.compliance.resolvers import (
 )
 from tests.admin_endpoint_harness import throwaway_installed_pg_database
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("BRUTOR_PG_TESTS") != "1",
-    reason="needs Postgres; set BRUTOR_PG_TESTS=1 and BRUTOR_PG_TEST_URL",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.environ.get("BRUTOR_PG_TESTS") != "1",
+        reason="needs Postgres; set BRUTOR_PG_TESTS=1 and BRUTOR_PG_TEST_URL",
+    ),
+    # Prunes are sealed by the Core Gateway; here a fake gateway seals.
+    pytest.mark.usefixtures("fake_prune_sealer"),
+]
 
 TENANT = "compliance-resolvers"
 LOG_ID = "c" * 64
@@ -220,6 +224,7 @@ def approval(db, sid: str, *, status: str, at: datetime, resolved_by: Optional[s
     aid = uid("apr")
     ins(db, "tool_approval_requests", id=aid, tenant_id=TENANT, capability_type="tool", capability_name="t",
         requester_type="api_key", requester_group_id=sid, status=status, timeout_seconds=3600,
+        originating_delegation_depth=0,
         expires_at=expires or at + timedelta(hours=1), resolved_by=resolved_by,
         resolved_at=(at + timedelta(minutes=5)) if resolved_by else None, created_at=at)
     return aid
@@ -573,7 +578,7 @@ def admin(db, *, perms=("run:abort",), totp=False) -> str:
         ins(db, "tenant_role_permissions", id=uid("rp"), role_id=role, permission=p)
     aid = uid("adm")
     ins(db, "tenant_admins", id=aid, tenant_id=TENANT, role_id=role, username=aid, email=f"{aid}@x.invalid",
-        password_hash="x", is_active=True, is_locked=False, failed_login_attempts=0, totp_enabled=totp)
+        password_hash="x", is_active=True, failed_login_attempts=0, totp_enabled=totp)
     return aid
 
 

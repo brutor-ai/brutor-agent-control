@@ -35,6 +35,8 @@ import { HelpTip } from '../ui/HelpTip';
 import { useGateway } from '../../hooks/useGateway';
 import { useAISystemNames } from '../../hooks/useAISystemNames';
 import AISystemNamesNotice from './AISystemNamesNotice';
+import ProposePolicyDialog from './ProposePolicyDialog';
+import type { RunPolicyRule } from '../../lib/runPolicies';
 import {
     ALL_CALLERS,
     Baseline,
@@ -72,9 +74,16 @@ interface DriftPanelProps {
     onChanged?: () => void;
     /** Open another page (App tab id) — a dependency finding's dependency. */
     setActiveTab?: (tab: string) => void;
+    /** The viewer may propose a run policy (`run_policy:manage`): the baselines list offers "Propose a policy". */
+    canPropose?: boolean;
+    /** Opens what a proposal drafted: a run policy in the editor, or an envelope ceiling in the envelope form. */
+    onOpenProposal?: (proposal: { rule: RunPolicyRule } | { envelope: Record<string, string> }) => void;
 }
 
-export function DriftPanel({ aiSystemId, onChanged, setActiveTab }: DriftPanelProps) {
+/** The baseline metrics a policy can be proposed from. */
+const PROPOSABLE_METRICS: readonly string[] = ['tool_call_count', 'tool_mix', 'cost_per_run'];
+
+export function DriftPanel({ aiSystemId, onChanged, setActiveTab, canPropose = false, onOpenProposal }: DriftPanelProps) {
     const [readFailure, reads] = useReadFailures<'epochs' | 'windows'>();
     const {
         fetchAISystemDrift,
@@ -93,6 +102,8 @@ export function DriftPanel({ aiSystemId, onChanged, setActiveTab }: DriftPanelPr
     const [epochs, setEpochs] = useState<BaselineEpoch[]>([]);
     const [windows, setWindows] = useState<IncidentWindow[]>([]);
     const [loading, setLoading] = useState(true);
+    // The metric a policy is being proposed from.
+    const [proposing, setProposing] = useState<string | null>(null);
     const [busy, setBusy] = useState('');
     const [error, setError] = useState('');
     const [closing, setClosing] = useState<{
@@ -235,6 +246,18 @@ export function DriftPanel({ aiSystemId, onChanged, setActiveTab }: DriftPanelPr
             (b.caller_system_id ?? ALL_CALLERS) === ALL_CALLERS,
     );
 
+    // The aggregate baselines a policy can be proposed from, one row per metric.
+    const proposable = PROPOSABLE_METRICS.flatMap((metric) => {
+        const b = baselines.find(
+            (x) =>
+                x.metric_key === metric &&
+                x.bucket === 'all' &&
+                (x.actor_id ?? ALL_CALLERS) === ALL_CALLERS &&
+                (x.caller_system_id ?? ALL_CALLERS) === ALL_CALLERS,
+        );
+        return b ? [b] : [];
+    });
+
     const stillLearning = baselines.length > 0 && learning === baselines.length;
     // Per-caller findings on a shared service name the caller.
     const systemNames = useAISystemNames(
@@ -336,6 +359,49 @@ export function DriftPanel({ aiSystemId, onChanged, setActiveTab }: DriftPanelPr
                         ))}
                     </ul>
                 </div>
+            )}
+
+            {proposable.length > 0 && !error && (
+                <div className="p-3 border border-default rounded-lg bg-surface-subtle space-y-2" data-testid="drift-baselines">
+                    <p className="text-sm text-default font-medium">What this system usually does</p>
+                    <ul className="space-y-1">
+                        {proposable.map((b) => (
+                            <li key={b.id} className="flex items-center justify-between gap-3 text-xs text-secondary" data-testid={`baseline-row-${b.metric_key}`}>
+                                <span>
+                                    <span className="text-default">{driftMetricLabel(b.metric_key, b.basis)}</span>
+                                    {' — '}
+                                    {b.is_ready ? `${b.sample_count} samples` : `still learning (${b.sample_count} samples)`}
+                                </span>
+                                {canPropose && onOpenProposal && (
+                                    <button
+                                        type="button"
+                                        data-testid={`propose-${b.metric_key}`}
+                                        onClick={() => setProposing(b.metric_key)}
+                                        className="px-2 py-1 border border-strong rounded-lg hover:bg-surface-hover text-default"
+                                    >
+                                        Propose a policy
+                                    </button>
+                                )}
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+            {proposing && onOpenProposal && (
+                <ProposePolicyDialog
+                    aiSystemId={aiSystemId}
+                    metricKey={proposing}
+                    metricLabel={driftMetricLabel(proposing)}
+                    onUseRule={(rule) => {
+                        setProposing(null);
+                        onOpenProposal({ rule });
+                    }}
+                    onUseEnvelope={(term, value) => {
+                        setProposing(null);
+                        onOpenProposal({ envelope: { [term]: value } });
+                    }}
+                    onClose={() => setProposing(null)}
+                />
             )}
 
             <AISystemNamesNotice names={systemNames} className="block" />

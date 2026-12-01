@@ -75,9 +75,24 @@ describe('AISystemComplianceTab', () => {
         render(<AISystemComplianceTab aiSystemId="sys-1" />);
         expect(screen.getByTestId('system-compliance-panel-stub')).toHaveTextContent('sys-1');
         await screen.findByTestId('system-compliance-sealed');
-        expect(listSystemComplianceReports).toHaveBeenCalledWith('sys-1', { limit: 100 });
+        expect(listSystemComplianceReports).toHaveBeenCalledWith('sys-1', { limit: 500, offset: 0 });
         expect(getEffectiveNoticeConfig).toHaveBeenCalledWith('sys-1');
         expect(exportSystemDocumentation).not.toHaveBeenCalled();
+    });
+
+    it('reads every page of the reports, so a framework whose latest is past page 1 is shown', async () => {
+        // 500 EU AI Act reports fill page 1; the only ISO 42001 one is on page 2.
+        const all = [
+            ...Array.from({ length: 500 }, (_, i) => report(`eu-${i}`, 'eu-ai-act', '2026-09-01')),
+            report('iso-late', 'iso-42001', '2026-01-01', { record_id: null }),
+        ];
+        listSystemComplianceReports.mockImplementation((_id: string, q: { limit: number; offset: number }) =>
+            Promise.resolve({ items: all.slice(q.offset, q.offset + q.limit), total: all.length, limit: q.limit, offset: q.offset }),
+        );
+        render(<AISystemComplianceTab aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('system-report-iso-42001')).toHaveTextContent('not sealed');
+        expect(listSystemComplianceReports).toHaveBeenLastCalledWith('sys-1', { limit: 500, offset: 500 });
+        expect(listSystemComplianceReports).toHaveBeenCalledTimes(2);
     });
 
     it('shows the latest report per framework with seal and countersignature state', async () => {

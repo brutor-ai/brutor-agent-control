@@ -1,0 +1,17 @@
+{
+  "consistency_proof": null,
+  "description": "the ES256 head with its header rewritten to EdDSA (-8): a P-256 kid is not an EdDSA key",
+  "expect": {
+    "codes": [
+      "kid_invalid"
+    ],
+    "consistent_with_previous": null,
+    "log_id": null,
+    "ok": false,
+    "root": null,
+    "tree_size": null
+  },
+  "keys": "keys/well-known.json",
+  "previous_b64": null,
+  "statement_b64": "0oRZAROkAScDeCVhcHBsaWNhdGlvbi92bmQuYnJ1dG9yLnRyZWUtaGVhZCtjYm9yBFhbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZJVHdWTEVDOIwZMxkoCOM7bMAg8jXp5yjwbG3Eh1oPn+svh+7WmaXFij/oi1sm3WfglcgiHsKnLgsL3p/jnunw+iAXhAMGRkNDFmMGY3YzI3NGZhZDI4NDkyMTQyZDcxNzZmNmE0MTIxMTQxN2Y2OTUwOTk4NDRmYjdlOWZiNzQ5NDJlNQJ4QjBkZDQxZjBmN2MyNzRmYWQyODQ5MjE0MmQ3MTc2ZjZhNDEyMTE0MTdmNjk1MDk5ODQ0ZmI3ZTlmYjc0OTQyZTUjNKBYyadkcm9vdFgg2BUSVVE3uuG54/3+8S0KYlBkomKhqjg7KeugMYr5MoxmbG9nX2lkeEAwZGQ0MWYwZjdjMjc0ZmFkMjg0OTIxNDJkNzE3NmY2YTQxMjExNDE3ZjY5NTA5OTg0NGZiN2U5ZmI3NDk0MmU1aWlzc3VlZF9hdHgYMjAyNi0wOS0xOVQxMDowNTowMC4wMDBaaXByZXZfcm9vdEBpcHJldl9zaXplAGl0cmVlX3NpemUEcWNvbnNpc3RlbmN5X3Byb29mgFhAlB6Ocr5bIZXSQwdBqZgXjcC2X/sLk4K/+OoCbXnxsPEgEpSF7O11LILL8ICZy4Rmyqsa6ZMx8rs+seI+b63ugA=="
+}

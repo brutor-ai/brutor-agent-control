@@ -211,12 +211,12 @@ class TestPydanticRequestBodies:
         req = CounterResetRequest(
             scope="group",
             id="rg-123",
-            limit_types=["rpm", "itpm"],
+            limit_types=["llm_request_rate", "llm_input_tokens"],
             reason="rehearsal reset",
         )
         assert req.scope == "group"
         assert req.id == "rg-123"
-        assert req.limit_types == ["rpm", "itpm"]
+        assert req.limit_types == ["llm_request_rate", "llm_input_tokens"]
 
     def test_counter_reset_rejects_unknown_scope(self):
         from pydantic import ValidationError
@@ -226,7 +226,7 @@ class TestPydanticRequestBodies:
     def test_counter_reset_rejects_empty_id(self):
         from pydantic import ValidationError
         with pytest.raises(ValidationError):
-            CounterResetRequest(scope="user", id="")
+            CounterResetRequest(scope="group", id="")
 
     def test_cache_flush_round_trips(self):
         req = CacheFlushRequest(

@@ -15,7 +15,6 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use jsonwebtoken::{EncodingKey, Header, encode};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
@@ -26,7 +25,7 @@ use brutor_gateway_core::routes;
 use brutor_gateway_core::services::SharedState;
 use brutor_gateway_core::services::auth::clear_admin_session_cache;
 
-use super::common::{build_test_state, seed_end_user, seed_resource_group, seed_tenant};
+use super::common::{self, build_test_state, seed_end_user, seed_resource_group, seed_tenant};
 
 const TENANT: &str = "svc-auth-tenant";
 const OTHER_TENANT: &str = "svc-auth-other";
@@ -40,10 +39,6 @@ fn build_app(state: SharedState) -> Router {
         .with_state(state)
 }
 
-fn jwt_secret(state: &SharedState) -> String {
-    state.config.jwt_secret.clone()
-}
-
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -51,13 +46,8 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn mint(state: &SharedState, claims: &GatewayJwtClaims) -> String {
-    encode(
-        &Header::default(),
-        claims,
-        &EncodingKey::from_secret(jwt_secret(state).as_bytes()),
-    )
-    .unwrap()
+fn mint(_state: &SharedState, claims: &GatewayJwtClaims) -> String {
+    common::session_keys::mint(claims)
 }
 
 /// A system admin with an active session row, exactly as the control
@@ -66,9 +56,9 @@ async fn seed_system_admin_session(pool: &PgPool, state: &SharedState, active: b
     let admin_id = format!("sysadm-{}", uuid::Uuid::new_v4().simple());
     let jti = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO system_admins (id, username, email, password_hash, is_active, is_locked, \
+        "INSERT INTO system_admins (id, username, email, password_hash, is_active, \
          failed_login_attempts, permissions, totp_enabled) \
-         VALUES ($1, $1, $1 || '@test.local', 'x', true, false, 0, '[]'::json, false)",
+         VALUES ($1, $1, $1 || '@test.local', 'x', true, 0, '[]'::json, false)",
     )
     .bind(&admin_id)
     .execute(pool)
@@ -112,8 +102,8 @@ async fn seed_tenant_admin_session(pool: &PgPool, state: &SharedState, tenant: &
     .unwrap();
     sqlx::query(
         "INSERT INTO tenant_admins (id, tenant_id, role_id, username, email, password_hash, \
-         is_active, is_locked, failed_login_attempts, totp_enabled) \
-         VALUES ($1, $2, $3, $1, $1 || '@test.local', 'x', true, false, 0, false)",
+         is_active, failed_login_attempts, totp_enabled) \
+         VALUES ($1, $2, $3, $1, $1 || '@test.local', 'x', true, 0, false)",
     )
     .bind(&admin_id)
     .bind(tenant)
@@ -512,19 +502,16 @@ async fn a_2fa_challenge_token_is_not_a_credential_anywhere(pool: PgPool) {
         iat: u64,
         exp: u64,
     }
-    let challenge = encode(
-        &Header::default(),
-        &Challenge {
-            kind: "2fa_challenge",
-            admin_id: "adm-1",
-            tenant_id: None,
-            admin_type: "system",
-            iat: now(),
-            exp: now() + 300,
-        },
-        &EncodingKey::from_secret(jwt_secret(&state).as_bytes()),
-    )
-    .unwrap();
+    // Signed with the administrators' issuer key itself: a challenge is
+    // refused for what it is, not for its key.
+    let challenge = common::session_keys::mint(Challenge {
+        kind: "2fa_challenge",
+        admin_id: "adm-1",
+        tenant_id: None,
+        admin_type: "system",
+        iat: now(),
+        exp: now() + 300,
+    });
 
     assert_eq!(
         call(

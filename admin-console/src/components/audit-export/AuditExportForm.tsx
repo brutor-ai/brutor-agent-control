@@ -24,12 +24,19 @@
  *   An update's `config` replaces the stored configuration except its
  *   secrets, so the keys the form has no field for are sent back as they
  *   were read.
+ *
+ * Preset: "Abuse detection (metadata only)" decides the columns itself (the
+ *   allow-list is then disabled, and what is never exported is listed); it
+ *   may hash client addresses with a key the Control Plane generates and
+ *   never shows (`client_ip_hmac`). Turning hashing off deletes the key, and
+ *   rotating it ends linkability across the rotation: both are said before
+ *   saving.
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AlertCircle, Info, Database, Loader } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
-import { AuditExportDestination } from '../../lib/types';
+import { AuditExportDestination, type AuditExportPreset } from '../../lib/types';
 import { asyncHandler } from '../../lib/asyncSafe';
 import StoredTokenField from '../common/StoredTokenField';
 
@@ -43,6 +50,22 @@ interface AuditExportFormProps {
 /** The configuration keys of a destination type the form has no field for. An update sends them back as read. */
 /** Column names shown as examples under the allow-list. The Control Plane holds the list and refuses a name that is not in it. */
 const EXAMPLE_PROXY_LOG_COLUMNS = ['id', 'timestamp', 'proxy_type', 'success', 'duration_ms'];
+
+/** What the abuse-detection preset never exports, as the Control Plane states it. */
+export const ABUSE_PRESET_EXCLUDED: readonly { what: string; columns?: string }[] = [
+    { what: 'The client address', columns: 'client_ip (with hashing on, client_ip_hmac instead)' },
+    { what: 'The user agent', columns: 'user_agent' },
+    { what: 'E-mail addresses and user names', columns: 'idp_user_email, idp_user_username, gateway_user_username' },
+    { what: 'Request and response headers, bodies and previews' },
+    { what: 'Free text', columns: 'error_message and the other free-text columns' },
+    { what: 'Labels', columns: 'api_key_name' },
+    { what: 'Caller-asserted correlation ids' },
+    { what: 'The request shape columns' },
+];
+
+/** What the preset does export. */
+export const ABUSE_PRESET_INCLUDED =
+    'Every column the audit chain seals, the chain columns and each row\'s chain block (rows stay verifiable), the metering columns (tokens, cost, sizes, latency), and source_network, network_class, network_label.';
 
 const CARRIED_CONFIG_KEYS: Record<AuditExportDestination['destination_type'], readonly string[]> = {
     s3: ['endpoint_url', 'sse', 'sse_kms_key_id'],
@@ -96,12 +119,16 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
         splunk_host: '',
         // Shared
         field_allowlist: '',  // CSV; empty = no filter
+        preset: '' as '' | AuditExportPreset,
+        address_hmac: false,
     });
 
     const [formData, setFormData] = useState(initialFormState.current);
     const [errors, setErrors] = useState<Record<string, string>>({});
     // Whether removing the stored bearer token of a webhook is asked for.
     const [removeBearerToken, setRemoveBearerToken] = useState(false);
+    // Whether replacing the stored address key is asked for (edit only).
+    const [rotateHmacKey, setRotateHmacKey] = useState(false);
     const loadedDestIdRef = useRef<string | null>(null);
 
     // Preload from an existing destination on edit. Only fires when
@@ -135,8 +162,11 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                 field_allowlist: Array.isArray(destination.field_allowlist)
                     ? destination.field_allowlist.join(', ')
                     : '',
+                preset: destination.preset === 'abuse_detection' ? 'abuse_detection' : '',
+                address_hmac: destination.has_address_hmac_key === true,
             });
             setRemoveBearerToken(false);
+            setRotateHmacKey(false);
             loadedDestIdRef.current = destId;
         } else if (!destination && loadedDestIdRef.current !== null) {
             setFormData(initialFormState.current);
@@ -246,6 +276,8 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
     };
 
     const buildAllowlist = (): string[] | null => {
+        // A preset decides the columns: it is sent without an allow-list.
+        if (formData.preset) return null;
         const tokens = formData.field_allowlist
             .split(',').map(s => s.trim()).filter(Boolean);
         return tokens.length ? tokens : null;
@@ -262,12 +294,20 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                 config: buildConfigPayload(),
                 field_allowlist: buildAllowlist(),
             };
+            const preset = formData.preset || null;
+            const hashing = preset !== null && formData.address_hmac;
             if (isEdit && destination?.id) {
-                await updateAuditExportDestination(destination.id, payload);
+                await updateAuditExportDestination(destination.id, payload, {
+                    preset,
+                    address_hmac: hashing,
+                    ...(hashing && rotateHmacKey && destination.has_address_hmac_key ? { rotate_address_hmac_key: true } : {}),
+                });
             } else {
                 await createAuditExportDestination({
                     ...payload,
                     destination_type: formData.destination_type,
+                    preset,
+                    address_hmac: hashing,
                 });
             }
             if (onSuccess) onSuccess();
@@ -614,15 +654,101 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
         </div>
     );
 
-    function renderFieldAllowlist() {
+    function renderPreset() {
+        const preset = formData.preset;
+        const hadKey = isEdit && destination?.has_address_hmac_key === true;
         return (
+            <div className="mb-4 mt-6 pt-4 border-t border-default space-y-2" data-testid="audit-export-preset">
+                <label htmlFor="audit-export-preset-select" className="block text-sm font-medium text-secondary">
+                    Preset
+                </label>
+                <select
+                    id="audit-export-preset-select"
+                    value={preset}
+                    onChange={(e) => {
+                        const value = e.target.value === 'abuse_detection' ? 'abuse_detection' : '';
+                        setFormData((prev) => ({ ...prev, preset: value, address_hmac: value ? prev.address_hmac : false }));
+                        setRotateHmacKey(false);
+                    }}
+                    className="px-3 py-2 border border-strong rounded-md text-sm"
+                >
+                    <option value="">None (the allow-list below applies)</option>
+                    <option value="abuse_detection">Abuse detection (metadata only)</option>
+                </select>
+                {preset === 'abuse_detection' && (
+                    <div className="text-xs text-secondary space-y-2" data-testid="audit-export-preset-fields">
+                        <p>{ABUSE_PRESET_INCLUDED}</p>
+                        <p className="font-medium">Never exported:</p>
+                        <ul className="list-disc ml-5 space-y-0.5" data-testid="audit-export-preset-excluded">
+                            {ABUSE_PRESET_EXCLUDED.map((x) => (
+                                <li key={x.what}>
+                                    {x.what}
+                                    {x.columns && <span className="text-muted"> ({x.columns})</span>}
+                                </li>
+                            ))}
+                        </ul>
+                        <label className="flex items-start gap-2 text-sm text-secondary">
+                            <input
+                                type="checkbox"
+                                className="mt-1"
+                                checked={formData.address_hmac}
+                                onChange={(e) => {
+                                    const on = e.target.checked;
+                                    setFormData((prev) => ({ ...prev, address_hmac: on }));
+                                    if (!on) setRotateHmacKey(false);
+                                }}
+                                aria-label="Hash client addresses (HMAC)"
+                            />
+                            <span>
+                                <span className="block">Hash client addresses (HMAC)</span>
+                                <span className="block text-xs text-muted">
+                                    Each row adds client_ip_hmac, the HMAC-SHA256 of the client address under a key the Control Plane generates
+                                    for this destination and never shows: rows of one address can be linked without the address.
+                                </span>
+                            </span>
+                        </label>
+                        {hadKey && !formData.address_hmac && (
+                            <p className="text-amber-800" data-testid="audit-export-hmac-off">
+                                Saving deletes this destination&apos;s address key: rows exported later carry no client_ip_hmac, and turning hashing on
+                                again makes a new key, unlinkable to the old one.
+                            </p>
+                        )}
+                        {hadKey && formData.address_hmac && (
+                            <label className="flex items-start gap-2 text-sm text-secondary">
+                                <input
+                                    type="checkbox"
+                                    className="mt-1"
+                                    checked={rotateHmacKey}
+                                    onChange={(e) => setRotateHmacKey(e.target.checked)}
+                                    aria-label="Rotate HMAC key"
+                                />
+                                <span>
+                                    <span className="block">Rotate HMAC key</span>
+                                    <span className="block text-xs text-amber-800" data-testid="audit-export-hmac-rotate-consequence">
+                                        Rows exported before and after the rotation can no longer be linked by address.
+                                    </span>
+                                </span>
+                            </label>
+                        )}
+                    </div>
+                )}
+            </div>
+        );
+    }
+
+    function renderFieldAllowlist() {
+        const preset = formData.preset !== '';
+        return (
+            <>
+            {renderPreset()}
             <div className="mb-4 mt-6 pt-4 border-t border-default">
                 <label htmlFor="audit-export-field-allowlist" className="block text-sm font-medium text-secondary mb-1">
                     Field Allowlist (optional)
                 </label>
                 <textarea
                     id="audit-export-field-allowlist"
-                    name="field_allowlist" value={formData.field_allowlist}
+                    name="field_allowlist" value={preset ? '' : formData.field_allowlist}
+                    disabled={preset}
                     onChange={handleChange}
                     placeholder="Empty = ship every column. To redact, list specific columns comma-separated."
                     rows={3}
@@ -632,8 +758,10 @@ const AuditExportForm: React.FC<AuditExportFormProps> = ({
                     Proxy-log column names, for example {EXAMPLE_PROXY_LOG_COLUMNS.join(', ')}.
                     Every name must be a column that exists: a list that names one that does not is refused, and the refusal lists the columns.
                     Include <code className="bg-surface-raised px-1 rounded">chain</code> to keep each row verifiable.
+                    {preset && ' The preset decides the columns: the allow-list is not used with it.'}
                 </p>
             </div>
+            </>
         );
     }
 };

@@ -50,8 +50,9 @@ import type {
     AgentCardDetailResponse,
     AgentCardListItem,
     AgentCardListResponse,
-    TenantA2APublicKeyResponse,
 } from '../../lib/a2aTypes';
+import A2ATenantKeyTab from './A2ATenantKeyTab';
+import UnsignedCardNotice from './UnsignedCardNotice';
 import type { GroupHierarchyTree } from '../../lib/groupTypes';
 import AgentCardCreateDialog from './AgentCardCreateDialog';
 import AgentCardEditDialog from './AgentCardEditDialog';
@@ -61,7 +62,8 @@ import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import { formatDate, trustTierBadge } from './a2aFormatters';
 import { errorMessage } from '../../lib/narrow';
 import { useReadFailures } from '../../hooks/useRead';
-import { asyncHandler, runBackground, runUserAction } from '../../lib/asyncSafe';
+import ReadFailureNotice from '../common/ReadFailureNotice';
+import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 
 type ViewMode = 'list' | 'detail';
 /** Edit dialog target — only ever an existing card. The "Add" path
@@ -83,10 +85,32 @@ const AgentCardsTab: React.FC = () => {
 
     const [view, setView] = useState<ViewMode>('list');
     const [activeCard, setActiveCard] = useState<AgentCardDetailResponse | null>(null);
+    // The name of the agent identity that serves the card shown.
+    const [servingAgent, setServingAgent] = useState<{ id: string; name: string | null; error: string | null } | null>(null);
+    const servingAgentId = activeCard?.serving_agent_id ?? null;
+    useEffect(() => {
+        if (!servingAgentId) return;
+        let cancelled = false;
+        void Promise.resolve()
+            .then(() => gatewayClient.getAgentIdentity(servingAgentId))
+            .then(
+                (agent) => {
+                    if (!cancelled) setServingAgent({ id: servingAgentId, name: agent.name, error: null });
+                },
+                (err: unknown) => {
+                    // The id is shown on its own, with why the name is not.
+                    if (!cancelled) setServingAgent({ id: servingAgentId, name: null, error: errorMessage(err, 'its name could not be read') });
+                },
+            );
+        return () => {
+            cancelled = true;
+        };
+    }, [gatewayClient, servingAgentId]);
     const [editing, setEditing] = useState<EditTarget>(null);
-    const [tenantKey, setTenantKey] = useState<TenantA2APublicKeyResponse | null>(null);
     const [tenantKeyOpen, setTenantKeyOpen] = useState(false);
-    const [tenantKeyLoading, setTenantKeyLoading] = useState(false);
+    // The tenant's rule for an unsigned card; unknown (unreadable) counts as not required,
+    // so the warning is never hidden by a failed read.
+    const [tenantRequires, setTenantRequires] = useState(false);
     const [importOpen, setImportOpen] = useState(false);
     const [creating, setCreating] = useState(false);
     const [endpointTarget, setEndpointTarget] = useState<AgentCardListItem | null>(null);
@@ -106,7 +130,7 @@ const AgentCardsTab: React.FC = () => {
     // the loading flag would refetch in a tight loop for as long as the view is open.
     const groupsRequested = useRef(false);
     const [groupsAsked, setGroupsAsked] = useState(0);
-    const [readFailure, reads] = useReadFailures<'groups'>();
+    const [readFailure, reads] = useReadFailures<'groups' | 'settings'>();
     useEffect(() => {
         if (view === 'list' && editing === null) return;
         if (groupsRequested.current) return;
@@ -133,10 +157,18 @@ const AgentCardsTab: React.FC = () => {
                 enabled_only: enabledOnly || undefined,
             });
             setCards(res.cards);
+            try {
+                const settings = await gatewayClient.getA2ASettings();
+                setTenantRequires(settings?.require_signed_cards === true);
+                reads.loaded('settings');
+            } catch (e) {
+                setTenantRequires(false);
+                reads.lost('settings', 'Failed to read whether the tenant requires signed cards; the notice of an unsigned card may be missing', e);
+            }
         } catch (e) {
             setError(errorMessage(e) ?? 'Failed to load agent cards');
         }
-    }, [gatewayClient, enabledOnly]);
+    }, [gatewayClient, enabledOnly, reads]);
 
     useEffect(() => {
         setLoading(true);
@@ -223,7 +255,7 @@ const AgentCardsTab: React.FC = () => {
     async function handleSign(card: CardLike) {
         const ok = await confirm({
             title: 'Sign agent card',
-            message: `Sign ${card.name}@${card.version} with the tenant\u2019s Ed25519 key?`,
+            message: `Sign ${card.name}@${card.version} with the tenant\u2019s card signing keys? Partners verify it with the tenant\u2019s JWK Set.`,
             confirmLabel: 'Sign',
             variant: 'info',
         });
@@ -302,20 +334,6 @@ const AgentCardsTab: React.FC = () => {
         }
     }
 
-    async function openTenantKey() {
-        setTenantKeyOpen(true);
-        if (tenantKey) return;
-        setTenantKeyLoading(true);
-        try {
-            const resp = await gatewayClient.getA2ATenantPublicKey();
-            setTenantKey(resp);
-        } catch (e) {
-            toast.error('Load failed', errorMessage(e) ?? 'Failed to load tenant key');
-            setTenantKeyOpen(false);
-        } finally {
-            setTenantKeyLoading(false);
-        }
-    }
 
     const totalEnabled = cards.filter(c => c.enabled).length;
 
@@ -361,11 +379,11 @@ const AgentCardsTab: React.FC = () => {
                         <span>{healthChecking ? 'Checking…' : 'Health Check'}</span>
                     </button>
                     <button
-                        onClick={asyncHandler(openTenantKey, 'click')}
+                        onClick={() => setTenantKeyOpen(true)}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
                     >
                         <KeyRound className="w-4 h-4" />
-                        <span>Tenant Public Key</span>
+                        <span>Signing Keys</span>
                     </button>
                     <button
                         onClick={() => setImportOpen(true)}
@@ -394,12 +412,13 @@ const AgentCardsTab: React.FC = () => {
                     publishes the card at{' '}
                     <code>.well-known/agent-card/&lt;tenant&gt;/&lt;name&gt;.json</code>{' '}
                     for external discovery. Bind each capability to a local{' '}
-                    <strong>handler</strong> (a skill, or <code>noop</code> for a
-                    non-executing acknowledgement) so inbound calls dispatch correctly.{' '}
-                    <strong>Sign</strong> a card with this tenant's Ed25519 key to
-                    move it from <em>unsigned</em> to <em>tenant_signed</em> — only
-                    signed cards are trusted under production policy. Verifiers use the
-                    tenant public key (top-right) to validate signatures offline.{' '}
+                    <strong>handler</strong> (a skill) so inbound calls dispatch; the
+                    gateway refuses an inbound call to a capability bound to no handler.{' '}
+                    <strong>Sign</strong> a card with this tenant&apos;s card keys to move it
+                    from <em>unsigned</em> to <em>tenant_signed</em>; partners verify it with
+                    the tenant&apos;s JWK Set (Signing Keys, top-right). An unsigned card is
+                    published and routed to like a signed one unless the tenant or the card
+                    requires a verified signature (Signing Keys → Unsigned cards).{' '}
                     <strong>Revocation</strong> is terminal; replace a revoked card by
                     creating a new one.
                 </p>
@@ -410,6 +429,7 @@ const AgentCardsTab: React.FC = () => {
                     <p>{error}</p>
                 </InfoBanner>
             )}
+            <ReadFailureNotice failure={readFailure('settings')} onRetry={() => runBackground(load(), 'load')} />
 
             {/* ============ DETAIL ============ */}
             {view === 'detail' && (
@@ -475,7 +495,12 @@ const AgentCardsTab: React.FC = () => {
                                 Loading card…
                             </div>
                         ) : (
-                            <AgentCardDetailSection card={activeCard} />
+                            <AgentCardDetailSection
+                                card={activeCard}
+                                servingAgent={servingAgent?.id === activeCard.serving_agent_id ? servingAgent : null}
+                                tenantRequires={tenantRequires}
+                                onOpenSetting={() => setTenantKeyOpen(true)}
+                            />
                         )}
                     </div>
                 </div>
@@ -619,6 +644,12 @@ const AgentCardsTab: React.FC = () => {
                                                         >
                                                             {tier.label}
                                                         </span>
+                                                        <UnsignedCardNotice
+                                                            compact
+                                                            card={card}
+                                                            tenantRequires={tenantRequires}
+                                                            onOpenSetting={() => setTenantKeyOpen(true)}
+                                                        />
                                                     </td>
                                                     {/* Capabilities */}
                                                     <td className="px-6 py-4 whitespace-nowrap text-xs text-secondary">
@@ -666,9 +697,11 @@ const AgentCardsTab: React.FC = () => {
 
             {tenantKeyOpen && (
                 <TenantKeyModal
-                    loading={tenantKeyLoading}
-                    data={tenantKey}
-                    onClose={() => setTenantKeyOpen(false)}
+                    onClose={() => {
+                        setTenantKeyOpen(false);
+                        // The rule may have changed there; the warnings follow it.
+                        runBackground(load(), 'reload');
+                    }}
                 />
             )}
 
@@ -883,19 +916,24 @@ const HealthBadge: React.FC<HealthBadgeProps> = ({ status, error, checkedAt }) =
 
 interface DetailProps {
     card: AgentCardDetailResponse;
+    /** The identity that serves the card as it was read: its name, or why it could not be. */
+    servingAgent?: { name: string | null; error: string | null } | null;
+    tenantRequires: boolean;
+    onOpenSetting: () => void;
 }
 
 /**
  * Read-only summary of a card. Edits open the modal; there is no inline
  * editing, so there's only one source of truth for a card's shape on-screen.
  */
-const AgentCardDetailSection: React.FC<DetailProps> = ({ card }) => {
+const AgentCardDetailSection: React.FC<DetailProps> = ({ card, servingAgent, tenantRequires, onOpenSetting }) => {
     const tier = trustTierBadge(card.trust_tier);
     const interfaces = Array.isArray((card.card_json as any)?.supportedInterfaces)
         ? ((card.card_json as any).supportedInterfaces as Array<Record<string, unknown>>)
         : [];
     return (
         <div className="space-y-5">
+            <UnsignedCardNotice card={card} tenantRequires={tenantRequires} onOpenSetting={onOpenSetting} />
             <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex items-start gap-3">
                     <CardIcon src={card.icon_url} alt={card.name} size={48} />
@@ -935,6 +973,24 @@ const AgentCardDetailSection: React.FC<DetailProps> = ({ card }) => {
                     )}
                 </div>
             </div>
+
+            <section data-testid="card-serving-agent">
+                <h4 className="text-xs font-semibold uppercase text-muted tracking-wider mb-2">
+                    Serving agent identity
+                </h4>
+                {card.serving_agent_id ? (
+                    <p className="text-sm text-default">
+                        {servingAgent?.name && <span className="font-medium">{servingAgent.name} </span>}
+                        <code className="font-mono text-xs text-muted">{card.serving_agent_id}</code>
+                        {servingAgent?.error && <span className="block text-xs text-muted">The identity&apos;s name could not be read: {servingAgent.error}</span>}
+                    </p>
+                ) : (
+                    <p className="text-sm text-amber-700">
+                        None: a delegation to this card is refused wherever a delegation depth limit applies, because the
+                        gateway cannot hold an agent it does not know to the depth it was called at. Name it in Edit → General.
+                    </p>
+                )}
+            </section>
 
             <section>
                 <h4 className="text-xs font-semibold uppercase text-muted tracking-wider mb-2">
@@ -977,8 +1033,14 @@ const AgentCardDetailSection: React.FC<DetailProps> = ({ card }) => {
                             >
                                 <span className="font-mono">{cap.capability_name}</span>
                                 <span className="text-muted">
-                                    {cap.handler_type || 'noop'}
+                                    {cap.handler_type || 'no handler (inbound calls refused)'}
                                     {cap.handler_ref ? ` → ${cap.handler_ref}` : ''}
+                                    {' · risk: '}
+                                    {cap.risk_classes == null
+                                        ? 'not declared'
+                                        : cap.risk_classes.length === 0
+                                          ? 'none'
+                                          : cap.risk_classes.join(', ')}
                                 </span>
                             </li>
                         ))}
@@ -1009,93 +1071,25 @@ const AgentCardDetailSection: React.FC<DetailProps> = ({ card }) => {
 };
 
 interface TenantKeyModalProps {
-    loading: boolean;
-    data: TenantA2APublicKeyResponse | null;
     onClose: () => void;
 }
 
-const TenantKeyModal: React.FC<TenantKeyModalProps> = ({ loading, data, onClose }) => {
-    const [copied, setCopied] = useState(false);
-    function copy() {
-        if (!data) return;
-        runUserAction(navigator.clipboard?.writeText(data.public_key).then(() => {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-        }), 'write text');
-    }
-    return (
+/** The tenant's signing keys and trust rule (the same screen as A2A → Signing Keys), in a dialog. */
+const TenantKeyModal: React.FC<TenantKeyModalProps> = ({ onClose }) => (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
         <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-            onClick={onClose}
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-surface border border-default rounded-xl shadow-xl"
+            onClick={e => e.stopPropagation()}
         >
-            <div
-                className="w-full max-w-lg bg-surface border border-default rounded-xl shadow-xl"
-                onClick={e => e.stopPropagation()}
-            >
-                <div className="border-b border-default px-5 py-4 flex items-center space-x-2">
-                    <KeyRound className="w-5 h-5 text-primary-600" />
-                    <h3 className="text-base font-semibold text-default">
-                        Tenant A2A public key
-                    </h3>
-                </div>
-                <div className="p-5 space-y-4">
-                    <p className="text-sm text-secondary">
-                        External verifiers use this Ed25519 public key to check signatures on
-                        signed agent cards.
-                    </p>
-                    {loading && (
-                        <div className="flex items-center text-secondary">
-                            <Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading…
-                        </div>
-                    )}
-                    {data && (
-                        <>
-                            <dl className="grid grid-cols-[auto,1fr] gap-x-4 gap-y-1.5 text-sm">
-                                <dt className="text-muted">Tenant</dt>
-                                <dd className="text-default font-mono">{data.tenant_id}</dd>
-                                <dt className="text-muted">Algorithm</dt>
-                                <dd className="text-default">{data.key_algorithm}</dd>
-                                <dt className="text-muted">Created</dt>
-                                <dd className="text-default">{formatDate(data.created_at)}</dd>
-                                {data.rotated_at && (
-                                    <>
-                                        <dt className="text-muted">Rotated</dt>
-                                        <dd className="text-default">{formatDate(data.rotated_at)}</dd>
-                                    </>
-                                )}
-                            </dl>
-                            <div>
-                                <label className="block text-xs font-medium text-secondary mb-1">
-                                    Public key (base64url)
-                                </label>
-                                <textarea
-                                    readOnly
-                                    rows={3}
-                                    value={data.public_key}
-                                    className="w-full px-3 py-2 rounded-lg border border-strong bg-surface-alt font-mono text-xs text-default"
-                                />
-                            </div>
-                        </>
-                    )}
-                </div>
-                <div className="border-t border-default px-5 py-3 flex justify-end space-x-2">
-                    {data && (
-                        <button
-                            onClick={copy}
-                            className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-medium text-secondary border border-strong rounded-lg hover:bg-surface-alt transition-colors"
-                        >
-                            <Copy className="w-4 h-4" />
-                            <span>{copied ? 'Copied' : 'Copy'}</span>
-                        </button>
-                    )}
-                    <button
-                        onClick={onClose}
-                        className="px-4 py-1.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
-                    >
-                        Close
-                    </button>
-                </div>
+            <A2ATenantKeyTab />
+            <div className="border-t border-default px-5 py-3 flex justify-end">
+                <button
+                    onClick={onClose}
+                    className="px-4 py-1.5 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
+                >
+                    Close
+                </button>
             </div>
         </div>
-    );
-};
+    </div>
+);

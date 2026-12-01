@@ -29,10 +29,10 @@ use crate::canon::{self, CanonError};
 use crate::record::{compute_record_id, is_hex64};
 use crate::statement::{self, parse_statement};
 use base64::Engine as _;
+use brutor_cose::key::PublicKey;
 use brutor_cose::merkle::{self, Hash};
 use brutor_cose::sign1::CoseSign1;
 use brutor_ctlog::TreeHead;
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -313,16 +313,28 @@ fn parse_hashes(path: &[String]) -> Option<Vec<Hash>> {
         .collect()
 }
 
-/// Resolve the key a statement names, subject to the trust set.
-fn key_for(kid: &[u8], opts: &VerifyOptions) -> Result<VerifyingKey, &'static str> {
-    let kid_hex = hex::encode(kid);
+/// Whether the trust set admits `kid`.
+fn check_trusted(kid: &[u8], opts: &VerifyOptions) -> Result<(), &'static str> {
     if let Some(trusted) = &opts.trusted_kids
-        && !trusted.contains(&kid_hex)
+        && !trusted.contains(&hex::encode(kid))
     {
         return Err("untrusted_kid");
     }
-    let arr: [u8; 32] = kid.try_into().map_err(|_| "bad_kid")?;
-    VerifyingKey::from_bytes(&arr).map_err(|_| "bad_kid")
+    Ok(())
+}
+
+/// Resolve the key a statement names, subject to the trust set: the `kid`
+/// must be trusted and be the normal form of a key of the algorithm the
+/// protected header declares (EdDSA or ES256).
+fn key_for(s: &CoseSign1, opts: &VerifyOptions) -> Result<PublicKey, &'static str> {
+    let kid = s.kid().ok_or("bad_kid")?;
+    check_trusted(kid, opts)?;
+    s.kid_key().map_err(|e| match e {
+        brutor_cose::CoseError::UnsupportedAlg(_) | brutor_cose::CoseError::MissingAlg => {
+            "unsupported_alg"
+        }
+        _ => "bad_kid",
+    })
 }
 
 /// Verify a bundle. Fixed order, structured result, never panics.
@@ -459,12 +471,9 @@ pub fn verify(bundle: &Value, opts: &VerifyOptions) -> BundleVerification {
                 continue;
             }
         };
-        let key = match CoseSign1::decode(&raw)
-            .ok()
-            .and_then(|s| s.kid().map(<[u8]>::to_vec))
-        {
-            Some(kid) => key_for(&kid, opts),
-            None => Err("bad_kid"),
+        let key = match CoseSign1::decode(&raw) {
+            Ok(s) => key_for(&s, opts),
+            Err(_) => Err("bad_kid"),
         };
         let key = match key {
             Ok(k) => k,
@@ -601,7 +610,7 @@ pub fn verify(bundle: &Value, opts: &VerifyOptions) -> BundleVerification {
             }
         };
         let key = match parse_statement(&raw) {
-            Ok((info, _)) => key_for(&info.kid, opts),
+            Ok((info, _)) => check_trusted(&info.kid, opts).map(|()| info.key),
             Err(e) => {
                 cx.push_rec(
                     "record_statement_invalid",
@@ -868,15 +877,15 @@ mod tests {
     use super::*;
     use crate::record::{Chain, Disposition, RecordBuilder, relation, verdict};
     use crate::statement::seal_record;
+    use brutor_cose::key::{LocalKey, ready};
     use brutor_ctlog::{Log, MemoryStore};
-    use ed25519_dalek::SigningKey;
 
     fn enc(b: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(b)
     }
 
     struct Fixture {
-        key: SigningKey,
+        key: LocalKey,
         input: BundleInput,
         records: Vec<(Value, Vec<u8>)>,
     }
@@ -905,7 +914,10 @@ mod tests {
     /// Five records in a log of seven leaves (two heads' stamps are
     /// leaves too), heads at sizes 3 and 7, record 4 chained to record 1.
     fn fixture() -> Fixture {
-        let key = SigningKey::from_bytes(&[21u8; 32]);
+        fixture_with(LocalKey::ed25519(&[21u8; 32]))
+    }
+
+    fn fixture_with(key: LocalKey) -> Fixture {
         let log_id = "log-bundle-test".to_string();
         let mut store = MemoryStore::default();
         let mut log = Log::open(&mut store, 0);
@@ -914,11 +926,18 @@ mod tests {
         fn append_record(
             log: &mut Log<'_, MemoryStore>,
             records: &mut Vec<(Value, Vec<u8>, u64)>,
-            key: &SigningKey,
+            key: &LocalKey,
             parent: Option<&str>,
         ) {
             let r = record(records.len(), parent);
-            let st = seal_record(&r, "urn:brutor:deployment:test", "tenant:tenant-a", key).unwrap();
+            let st = ready(seal_record(
+                &r,
+                "urn:brutor:deployment:test",
+                "tenant:tenant-a",
+                key,
+            ))
+            .unwrap()
+            .unwrap();
             let seq = log.append(merkle::leaf_hash(&st)).unwrap();
             records.push((r, st, seq));
         }
@@ -934,7 +953,7 @@ mod tests {
             issued_at: "2026-09-19T10:00:00.000Z".into(),
             consistency_proof: vec![],
         };
-        let h1s = h1.sign(&key).unwrap();
+        let h1s = ready(h1.sign(&key)).unwrap().unwrap();
         log.append(merkle::leaf_hash(&h1s)).unwrap();
         heads.push((h1.clone(), h1s));
         let parent = records[1].0["record_id"].as_str().unwrap().to_string();
@@ -950,7 +969,7 @@ mod tests {
             issued_at: "2026-09-19T10:15:00.000Z".into(),
             consistency_proof: log.consistency_proof(3, size).unwrap(),
         };
-        let h2s = h2.sign(&key).unwrap();
+        let h2s = ready(h2.sign(&key)).unwrap().unwrap();
         heads.push((h2.clone(), h2s));
         let proofs = records
             .iter()
@@ -1018,11 +1037,7 @@ mod tests {
 
     fn trusted(f: &Fixture) -> VerifyOptions {
         VerifyOptions {
-            trusted_kids: Some(
-                [hex::encode(f.key.verifying_key().to_bytes())]
-                    .into_iter()
-                    .collect(),
-            ),
+            trusted_kids: Some([f.key.public_key().kid_hex()].into_iter().collect()),
             expected_digest: None,
         }
     }
@@ -1142,15 +1157,62 @@ mod tests {
         assert!(codes(&v).contains(&"head_invalid"));
         // A head re-signed by a stranger is untrusted.
         let (mut bundle, _) = build(f.input.clone()).unwrap();
-        let stranger = SigningKey::from_bytes(&[99u8; 32]);
+        let stranger = LocalKey::ed25519(&[99u8; 32]);
         let (head, _) = TreeHead::verify(
             &b64(bundle["tree_heads"][1]["statement_b64"].as_str().unwrap()).unwrap(),
-            &f.key.verifying_key(),
+            f.key.public_key(),
         )
         .unwrap();
-        bundle["tree_heads"][1]["statement_b64"] = json!(enc(&head.sign(&stranger).unwrap()));
+        bundle["tree_heads"][1]["statement_b64"] =
+            json!(enc(&ready(head.sign(&stranger)).unwrap().unwrap()));
         let v = verify(&bundle, &trusted(&f));
         assert!(codes(&v).contains(&"untrusted_kid"));
+    }
+
+    #[test]
+    fn es256_bundles_verify_and_follow_the_kid_rules() {
+        let f = fixture_with(LocalKey::p256(&[22u8; 32]).unwrap());
+        let (bundle, _) = build(f.input.clone()).unwrap();
+        let v = verify(&bundle, &trusted(&f));
+        assert!(v.ok, "{:?}", v.findings);
+        assert_eq!(v.records_verified, 5);
+        // Trust in the Ed25519 key of another deployment admits nothing.
+        let other = VerifyOptions {
+            trusted_kids: Some(
+                [LocalKey::ed25519(&[21u8; 32]).public_key().kid_hex()]
+                    .into_iter()
+                    .collect(),
+            ),
+            expected_digest: None,
+        };
+        let v = verify(&bundle, &other);
+        assert!(!v.ok);
+        assert!(codes(&v).contains(&"untrusted_kid"));
+        // A head whose header claims EdDSA over the trusted P-256 kid is refused
+        // before any signature check: the kid is not an EdDSA key.
+        let (mut bundle, _) = build(f.input.clone()).unwrap();
+        let raw = b64(bundle["tree_heads"][0]["statement_b64"].as_str().unwrap()).unwrap();
+        let s = CoseSign1::decode(&raw).unwrap();
+        let mut entries = match s.protected.clone() {
+            brutor_cose::Value::Map(e) => e,
+            _ => unreachable!(),
+        };
+        for (k, val) in entries.iter_mut() {
+            if brutor_cose::cbor::as_i64(k) == Some(brutor_cose::sign1::label::ALG) {
+                *val = brutor_cose::cbor::int(brutor_cose::sign1::alg::EDDSA);
+            }
+        }
+        let protected_bytes =
+            brutor_cose::cbor::encode(&brutor_cose::Value::Map(entries.clone())).unwrap();
+        let forged = CoseSign1 {
+            protected_bytes,
+            protected: brutor_cose::Value::Map(entries),
+            ..s
+        };
+        bundle["tree_heads"][0]["statement_b64"] = json!(enc(&forged.encode().unwrap()));
+        let v = verify(&bundle, &trusted(&f));
+        assert!(!v.ok);
+        assert!(codes(&v).contains(&"head_invalid"), "{:?}", codes(&v));
     }
 
     #[test]

@@ -32,6 +32,17 @@ NEW_KEY = "sk-new-api-key-SENTINEL"
 class Cipher:
     """Stands for the encryption service: what it returns is what is stored."""
 
+    # The row-bound surface of the service: the row is not part of this
+    # stand-in's output (the row binding is tested on the service itself).
+    def seal_row(self, row, value):
+        return self.encrypt(value)
+
+    def open_row(self, row, value):
+        return self.decrypt(value)
+
+    def reseal_row(self, source, destination, value):
+        return self.encrypt(self.decrypt(value))
+
     def encrypt(self, value: str) -> str:
         return "enc:" + value[::-1]
 
@@ -72,7 +83,8 @@ def test_the_update_record_holds_neither_credential(h):
             "name": "m", "provider_id": "prov-t1", "model_name": "gpt-5", "mode": "chat",
             "api_url": "https://acme.openai.azure.com",
             "api_key": OLD_KEY,
-            "provider_config": {"azure_client_id": "AKIAOLD", "azure_client_secret": OLD_SECRET},
+            "provider_config": {"azure_auth_method": "client_secret", "azure_tenant_id": "11111111-2222-3333-4444-555555555555", "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-000000000001",
+                                "azure_client_secret": OLD_SECRET},
         },
         headers=headers,
     )
@@ -82,7 +94,7 @@ def test_the_update_record_holds_neither_credential(h):
         json={
             "description": "changed",
             "api_key": NEW_KEY,
-            "provider_config": {"azure_client_id": "AKIANEW", "azure_client_secret": NEW_SECRET},
+            "provider_config": {"azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-000000000002", "azure_client_secret": NEW_SECRET},
         },
         headers=headers,
     )

@@ -33,7 +33,12 @@
 //! - [`ChainVerdict::Unattested`] — hashes link, but nothing signed them. The
 //!   rows are internally consistent and could still have been rewritten
 //!   wholesale. This is what a deployment with no signing key gets.
-//! - [`ChainVerdict::Gap`] — sequence numbers are missing: rows were deleted.
+//! - [`ChainVerdict::Gap`] — sequence numbers are missing and no retention
+//!   or erasure policy accounts for them: rows were deleted, or the writer
+//!   declared it could not write them (`unwritten_gaps`). Every missing
+//!   number counts: before the first row read (from the sequence the scan
+//!   starts at), between rows, and after the last row up to the chain's
+//!   known extent (its latest checkpoint or declaration).
 //! - [`ChainVerdict::Broken`] — a hash does not match. Something changed.
 //! - [`ChainVerdict::Unchained`] — no chain columns at all (rows written
 //!   before the chain existed). **Not** a failure, and explicitly not a pass.
@@ -48,6 +53,7 @@ use sqlx::PgPool;
 use crate::services::audit_chain::{
     self, COVERED_SELECT, ChainRange, CoveredFields, SignedCheckpoint,
 };
+use brutor_verify::audit::{self, DeclaredRun, GapClass, PruneRecord, PruneSeal, SealStatus};
 
 /// Rows examined per call unless the caller says otherwise. Bounded because
 /// this walks `proxy_logs`, and an unbounded verify would be a table scan
@@ -67,8 +73,11 @@ pub enum ChainVerdict {
     /// records are intact — some are gone — but a statement that nothing
     /// went missing without a record of who removed it and why.
     Pruned,
-    /// Sequence numbers are missing and at least one was NOT declared —
-    /// rows were deleted by something other than a policy.
+    /// Sequence numbers are missing and at least one is not accounted for
+    /// by a retention or erasure policy: either nobody declared it (rows
+    /// were deleted by something other than a policy), or the writer
+    /// declared that it could not write it (evidence that was never
+    /// recorded).
     Gap,
     /// A hash does not match its contents or its predecessor.
     Broken,
@@ -116,12 +125,32 @@ pub struct ChainReport {
     /// `(after, before)` pairs for runs containing at least one sequence no
     /// prune record declared. Empty when every gap is a declared prune.
     pub undeclared_gaps: Vec<(i64, i64)>,
+    /// `(after, before)` pairs for runs the audit writer declared it could
+    /// not write (the database refused the rows, kept on a dead list; or
+    /// they were lost). Declared, so not a deletion; missing evidence all
+    /// the same, so the verdict is `Gap`.
+    pub unwritten_gaps: Vec<(i64, i64)>,
+    /// Missing sequences the writer's declarations account for.
+    pub unwritten_rows: i64,
+    /// Rows, among those read, that record a call the gateway was handling
+    /// when its process stopped (`error_type` `interrupted`): the call was
+    /// admitted, its outcome is not known. Not a gap and not a verdict: the
+    /// chain holds a row for the call.
+    pub interrupted_rows: i64,
     pub checkpoints_checked: i64,
     pub checkpoints_valid: i64,
     /// Checkpoints whose signature verifies against a key this deployment does
     /// not trust. Counted separately because it is not a weaker form of valid
     /// — it is the signature of a forged attestation.
     pub checkpoints_untrusted: i64,
+    /// Prune records over the gaps whose seal fails, whose key is not
+    /// trusted or whose fields contradict themselves: their ids. Any makes
+    /// the verdict `Forged`, and none of them declares anything.
+    pub forged_prunes: Vec<String>,
+    /// Prune records over the gaps that carry no seal (stored while no audit
+    /// key was configured): they declare nothing, so their gaps are
+    /// undeclared.
+    pub unsealed_prunes: i64,
     /// How many of the scanned rows a valid signature
     /// actually covers, counted from `seq_start`. `Verified` requires this to
     /// span the whole scan; anything less reports `Unattested` and this number
@@ -154,7 +183,8 @@ pub async fn verify_chain(
          LIMIT $3"
     );
 
-    let rows: Vec<ScannedRow> = sqlx::query_as::<_, ChainRow>(&sql)
+    // The text is built from constants only; every value is bound.
+    let rows: Vec<ScannedRow> = sqlx::query_as::<_, ChainRow>(sqlx::AssertSqlSafe(&*sql))
         .bind(chain_id)
         .bind(from_seq)
         .bind(limit + 1) // one extra to detect truncation
@@ -185,9 +215,14 @@ pub async fn verify_chain(
         gaps: Vec::new(),
         pruned_rows: 0,
         undeclared_gaps: Vec::new(),
+        unwritten_gaps: Vec::new(),
+        unwritten_rows: 0,
+        interrupted_rows: 0,
         checkpoints_checked: 0,
         checkpoints_valid: 0,
         checkpoints_untrusted: 0,
+        forged_prunes: Vec::new(),
+        unsealed_prunes: 0,
         attested_rows: 0,
         truncated,
     };
@@ -198,7 +233,10 @@ pub async fn verify_chain(
 
     // --- walk the chain ---------------------------------------------------
     let mut prev_row_hash: Option<&str> = None;
-    let mut prev_seq: Option<i64> = None;
+    // The scan starts at `from_seq`: a first row after it means the rows
+    // before it are missing, and that is a gap like any other. (A chain
+    // starts at 0; a scan of a whole chain starts there.)
+    let mut prev_seq: Option<i64> = Some(from_seq.max(0) - 1);
     // For each gap, the prev_hash the first survivor carries: a declared
     // prune must end in exactly that hash for the survivors to be trusted.
     let mut survivor_prev: Vec<Option<String>> = Vec::new();
@@ -208,12 +246,12 @@ pub async fn verify_chain(
         // reporting it as a hash failure would send an operator hunting for a
         // tamper that did not happen.
         let mut follows_a_gap = false;
-        if let Some(p) = prev_seq {
-            if *seq != p + 1 {
-                report.gaps.push((p, *seq));
-                survivor_prev.push(prev_hash.clone());
-                follows_a_gap = true;
-            }
+        if let Some(p) = prev_seq
+            && *seq != p + 1
+        {
+            report.gaps.push((p, *seq));
+            survivor_prev.push(prev_hash.clone());
+            follows_a_gap = true;
         }
         prev_seq = Some(*seq);
 
@@ -246,13 +284,28 @@ pub async fn verify_chain(
         // independent evidence of an edit. Reporting it as `Broken` would bury
         // the fact an operator actually needs ("rows were deleted") under one
         // that is merely its consequence.
-        if let Some(expected) = prev_row_hash {
-            if !follows_a_gap && stored_prev != expected {
-                report.verdict = ChainVerdict::Broken;
-                report.first_bad_seq.get_or_insert(*seq);
-            }
+        if let Some(expected) = prev_row_hash
+            && !follows_a_gap
+            && stored_prev != expected
+        {
+            report.verdict = ChainVerdict::Broken;
+            report.first_bad_seq.get_or_insert(*seq);
         }
         prev_row_hash = Some(stored_hash);
+    }
+
+    // Calls recorded as interrupted, among the rows read.
+    if let (Some(a), Some(b)) = (report.seq_start, report.seq_end) {
+        report.interrupted_rows = sqlx::query_scalar(
+            "SELECT count(*) FROM proxy_logs \
+             WHERE chain_id = $1 AND chain_seq BETWEEN $2 AND $3 AND error_type = $4",
+        )
+        .bind(chain_id)
+        .bind(a)
+        .bind(b)
+        .bind(crate::services::background_writer::INTERRUPTED)
+        .fetch_one(pool)
+        .await?;
     }
 
     // --- checkpoints ------------------------------------------------------
@@ -330,33 +383,65 @@ pub async fn verify_chain(
     // A checkpoint signed by a key we never trusted outranks everything,
     // including a hash break: broken hashes can be corruption, but an
     // unauthorised signature is deliberate.
-    // Reconcile gaps against declared prunes.
+    // Rows missing after the last one read: the chain's known extent is
+    // the furthest sequence a checkpoint or a declaration names. Only for a
+    // scan that read to the end (a truncated one stopped short on purpose).
+    let last_read = report.seq_end.unwrap_or(from_seq - 1);
+    let mut trailing: Option<(i64, i64)> = None;
+    if !truncated
+        && let Some(extent) = chain_extent(pool, chain_id).await?
+        && extent > last_read
+    {
+        trailing = Some((last_read, extent + 1));
+        report.gaps.push((last_read, extent + 1));
+    }
+
+    // Reconcile gaps against declarations: a retention or erasure prune
+    // accounts for a gap (`pruned`); the writer's own declaration says the
+    // rows were never written (`unwritten`, still a gap); anything else is
+    // undeclared.
     if !report.gaps.is_empty() {
-        let prunes = load_prunes(
-            pool,
-            chain_id,
-            report.seq_start.unwrap_or(0),
-            report.seq_end.unwrap_or(0),
-        )
-        .await?;
+        let lo = report.gaps.iter().map(|(a, _)| *a + 1).min().unwrap_or(0);
+        let hi = report.gaps.iter().map(|(_, b)| *b - 1).max().unwrap_or(0);
+        let mut declared: Vec<DeclaredRun> = Vec::new();
+        for (record, seal) in load_prunes(pool, chain_id, lo, hi).await? {
+            match audit::verify_prune(&record, seal.as_ref(), &|k| audit_chain::is_trusted_key(k)) {
+                SealStatus::Trusted => declared.extend(audit::declared_runs(&record)),
+                SealStatus::Unsealed => report.unsealed_prunes += 1,
+                _ => report.forged_prunes.push(record.id),
+            }
+        }
         for (i, (after, before)) in report.gaps.iter().enumerate() {
-            let declared = declared_span(&prunes, *after, *before);
-            let survivor = survivor_prev.get(i).cloned().flatten();
-            match declared {
-                // The survivor must link to the declared tail. A survivor with
-                // no prev_hash at all is already reported as Broken above.
-                Some(tail) if survivor.as_deref() == Some(tail.as_str()) => {
-                    report.pruned_rows += before - after - 1;
+            let is_trailing = trailing == Some((*after, *before));
+            // The survivor after a hole must link to the declared tail. A
+            // hole at the end of the chain has no survivor to check.
+            let gap = audit::ChainGap {
+                after: *after,
+                before: *before,
+                survivor_prev: if is_trailing {
+                    None
+                } else {
+                    survivor_prev.get(i).cloned().flatten()
+                },
+                trailing: is_trailing,
+            };
+            let missing = before - after - 1;
+            match audit::classify_gap(&gap, &declared) {
+                GapClass::Pruned => report.pruned_rows += missing,
+                GapClass::Unwritten => {
+                    report.unwritten_gaps.push((*after, *before));
+                    report.unwritten_rows += missing;
                 }
-                _ => report.undeclared_gaps.push((*after, *before)),
+                GapClass::Undeclared => report.undeclared_gaps.push((*after, *before)),
             }
         }
     }
 
-    if report.checkpoints_untrusted > 0 {
+    if report.checkpoints_untrusted > 0 || !report.forged_prunes.is_empty() {
         report.verdict = ChainVerdict::Forged;
     } else if report.verdict != ChainVerdict::Broken {
-        report.verdict = if !report.undeclared_gaps.is_empty() {
+        report.verdict = if !report.undeclared_gaps.is_empty() || !report.unwritten_gaps.is_empty()
+        {
             ChainVerdict::Gap
         } else if !report.gaps.is_empty() {
             ChainVerdict::Pruned
@@ -373,98 +458,234 @@ pub async fn verify_chain(
     Ok(report)
 }
 
-/// Chains present in `proxy_logs`, most recent first.
-pub async fn list_chains(pool: &PgPool, limit: i64) -> Result<Vec<String>, sqlx::Error> {
+/// The most chains one page of `GET /v1/audit/chains` holds.
+pub const CHAIN_PAGE_MAX: i64 = 1000;
+/// The page size when the caller names none.
+pub const CHAIN_PAGE_DEFAULT: i64 = 100;
+
+/// One page of the chains present in `proxy_logs`, with the count of all.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChainPage {
+    pub chains: Vec<String>,
+    /// Every chain present, not only this page's.
+    pub total: i64,
+}
+
+/// The chains present in `proxy_logs`, most recent first, `limit` of them
+/// from `offset`. The caller has checked both against their range
+/// (`1..=CHAIN_PAGE_MAX`, `>= 0`); nothing here narrows them.
+pub async fn list_chains(pool: &PgPool, limit: i64, offset: i64) -> Result<ChainPage, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT chain_id FROM proxy_logs \
-         WHERE chain_id IS NOT NULL ORDER BY chain_id DESC LIMIT $1",
+         WHERE chain_id IS NOT NULL ORDER BY chain_id DESC LIMIT $1 OFFSET $2",
     )
-    .bind(limit.clamp(1, 1000))
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|(c,)| c).collect())
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT chain_id) FROM proxy_logs WHERE chain_id IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(ChainPage {
+        chains: rows.into_iter().map(|(c,)| c).collect(),
+        total,
+    })
 }
 
-/// One contiguous removed run from `audit_chain_prunes.runs`.
-#[derive(Debug, Clone, Deserialize)]
-struct PruneRun {
-    from: i64,
-    to: i64,
-    #[serde(default)]
-    tail_hash: String,
+/// The actor the audit writer declares its unwritten rows as.
+pub const WRITER_ACTOR: &str = audit::WRITER_ACTOR;
+
+/// The furthest sequence of a chain that a checkpoint or a declaration
+/// names: rows up to it existed. `None` when nothing names one.
+async fn chain_extent(pool: &PgPool, chain_id: &str) -> Result<Option<i64>, sqlx::Error> {
+    let (extent,): (Option<i64>,) = sqlx::query_as(
+        "SELECT GREATEST(             (SELECT max(seq_end) FROM audit_chain_checkpoints WHERE chain_id = $1),             (SELECT max(seq_max) FROM audit_chain_prunes WHERE chain_id = $1))",
+    )
+    .bind(chain_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(extent)
 }
 
-/// Prune records overlapping `[seq_start, seq_end]`, flattened to runs.
-async fn load_prunes(
+/// Prune records overlapping `[seq_start, seq_end]`, each with its seal.
+pub async fn load_prunes(
     pool: &PgPool,
     chain_id: &str,
     seq_start: i64,
     seq_end: i64,
-) -> Result<Vec<PruneRun>, sqlx::Error> {
-    let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT runs FROM audit_chain_prunes \
-         WHERE chain_id = $1 AND seq_max >= $2 AND seq_min <= $3",
+) -> Result<Vec<(PruneRecord, Option<PruneSeal>)>, sqlx::Error> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i32,
+        serde_json::Value,
+        String,
+        Option<String>,
+        brutor_time::UtcDateTime,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, chain_id, tenant_id, seq_min, seq_max, row_count, runs, reason, actor, \
+                pruned_at, signature, public_key \
+         FROM audit_chain_prunes \
+         WHERE chain_id = $1 AND seq_max >= $2 AND seq_min <= $3 \
+         ORDER BY seq_min, id",
     )
     .bind(chain_id)
     .bind(seq_start)
     .bind(seq_end)
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::new();
-    for (raw,) in rows {
-        if let Ok(runs) = serde_json::from_value::<Vec<PruneRun>>(raw) {
-            out.extend(runs);
-        }
-    }
-    Ok(out)
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                chain_id,
+                tenant_id,
+                seq_min,
+                seq_max,
+                row_count,
+                runs,
+                reason,
+                actor,
+                at,
+                sig,
+                pk,
+            )| {
+                // Runs that do not parse are kept as no runs: the record is
+                // then malformed, and a sealed malformed record is forged.
+                let runs = serde_json::from_value(runs).unwrap_or_default();
+                let record = PruneRecord {
+                    id,
+                    chain_id,
+                    tenant_id,
+                    seq_min,
+                    seq_max,
+                    row_count: i64::from(row_count),
+                    runs,
+                    reason,
+                    actor: actor.unwrap_or_default(),
+                    pruned_at: audit_chain::seal_time(at),
+                };
+                let seal = match (sig, pk) {
+                    (Some(signature), Some(public_key)) => Some(PruneSeal {
+                        signature,
+                        public_key,
+                    }),
+                    _ => None,
+                };
+                (record, seal)
+            },
+        )
+        .collect())
 }
 
-/// Is every sequence strictly between `after` and `before` covered by some
-/// declared run? Returns the tail hash of the run that ends at `before - 1`
-/// (what the first survivor must link to), or `None` if any sequence is
-/// undeclared. Runs from several prune records may together cover one gap —
-/// a tenant-scoped prune and a later erasure can both bite the same chain.
-fn declared_span(runs: &[PruneRun], after: i64, before: i64) -> Option<String> {
-    // Interval coverage, not a walk over every number.
-    //
-    // This used to iterate every missing sequence in the gap and do a linear
-    // scan of the declared runs for each one. A retention pass that removes a
-    // month of a busy tenant's rows leaves a gap of millions, so verifying one
-    // such chain turned into millions of scans — on the path an operator hits
-    // when they are already asking whether their audit trail is intact.
-    //
-    // Same answer, computed as coverage: sort the runs, merge the ones that
-    // touch, then check the gap is inside one merged span. The tail hash still
-    // comes from the run covering `before - 1`, because that is what the
-    // survivor must link to.
-    if before <= after + 1 {
-        return None; // no missing sequences — nothing to declare
-    }
-    let (first, last) = (after + 1, before - 1);
-
-    let mut spans: Vec<(i64, i64, &str)> = runs
-        .iter()
-        .map(|r| (r.from, r.to, r.tail_hash.as_str()))
-        .collect();
-    spans.sort_unstable_by_key(|(from, _, _)| *from);
-
-    let mut cursor = first;
-    let mut tail: Option<String> = None;
-    for (from, to, hash) in spans {
-        if from > cursor {
-            break; // a hole the declarations do not cover
+/// Whether every row a prune record declares still exists on its chain
+/// (and, for a tenant prune, is the tenant's), with each run's tail hash
+/// the stored `row_hash` of its last row. `None` when they all do; else
+/// what does not match. The gateway seals only a record this accepts.
+pub async fn declared_rows_exist(
+    pool: &PgPool,
+    record: &PruneRecord,
+) -> Result<Option<String>, sqlx::Error> {
+    let froms: Vec<i64> = record.runs.iter().map(|r| r.from).collect();
+    let tos: Vec<i64> = record.runs.iter().map(|r| r.to).collect();
+    let rows: Vec<(i64, i64, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT r.f, r.t, COUNT(p.chain_seq), \
+                COUNT(p.chain_seq) FILTER (WHERE $4::text IS NULL OR p.tenant_id = $4), \
+                (SELECT row_hash FROM proxy_logs WHERE chain_id = $1 AND chain_seq = r.t) \
+         FROM unnest($2::bigint[], $3::bigint[]) AS r(f, t) \
+         LEFT JOIN proxy_logs p ON p.chain_id = $1 AND p.chain_seq BETWEEN r.f AND r.t \
+         GROUP BY r.f, r.t ORDER BY r.f",
+    )
+    .bind(&record.chain_id)
+    .bind(&froms)
+    .bind(&tos)
+    .bind(&record.tenant_id)
+    .fetch_all(pool)
+    .await?;
+    for (run, (from, to, present, owned, tail)) in record.runs.iter().zip(rows) {
+        let want = to - from + 1;
+        if present != want {
+            return Ok(Some(format!(
+                "{from}..{to}: {present} of {want} rows exist"
+            )));
         }
-        if to >= cursor {
-            if (from..=to).contains(&last) {
-                tail = Some(hash.to_string());
+        if owned != want {
+            return Ok(Some(format!("{from}..{to}: rows of another tenant")));
+        }
+        if tail.as_deref() != Some(run.tail_hash.as_str()) {
+            return Ok(Some(format!(
+                "{from}..{to}: the tail hash is not the row hash of {to}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// One chain as the offline verifier reads it
+/// ([`brutor_verify::audit::verify_audit_chain`]): the rows' sequences and
+/// hashes from `from_seq` (at most `limit`), the checkpoints and prune
+/// records over them, and the chain's known end. No row contents.
+pub async fn export_chain(
+    pool: &PgPool,
+    chain_id: &str,
+    from_seq: i64,
+    limit: i64,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let limit = limit.clamp(1, DEFAULT_SCAN_LIMIT);
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT chain_seq, prev_hash, row_hash FROM proxy_logs \
+         WHERE chain_id = $1 AND chain_seq >= $2 ORDER BY chain_seq LIMIT $3",
+    )
+    .bind(chain_id)
+    .bind(from_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let (lo, hi) = (
+        rows.first().map(|r| r.0).unwrap_or(from_seq),
+        rows.last().map(|r| r.0).unwrap_or(from_seq),
+    );
+    let extent = chain_extent(pool, chain_id).await?;
+    let end = if rows.len() as i64 >= limit {
+        hi
+    } else {
+        extent.unwrap_or(hi).max(hi)
+    };
+    let checkpoints = load_checkpoints(pool, chain_id, lo, end).await?;
+    let prunes = load_prunes(pool, chain_id, lo, end).await?;
+    Ok(serde_json::json!({
+        "chain_id": chain_id,
+        "rows": rows.iter().map(|(seq, prev, hash)| serde_json::json!({
+            "seq": seq,
+            "prev_hash": prev.clone().unwrap_or_default(),
+            "row_hash": hash.clone().unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+        "checkpoints": checkpoints.iter().map(|c| serde_json::json!({
+            "seq_start": c.range.seq_start,
+            "seq_end": c.range.seq_end,
+            "head_hash": c.range.head_hash,
+            "signature": c.signature,
+            "public_key": c.public_key,
+        })).collect::<Vec<_>>(),
+        "prunes": prunes.iter().map(|(record, seal)| {
+            let mut v = serde_json::to_value(record).unwrap_or_default();
+            if let Some(seal) = seal {
+                v["signature"] = seal.signature.clone().into();
+                v["public_key"] = seal.public_key.clone().into();
             }
-            cursor = to + 1;
-        }
-        if cursor > last {
-            break;
-        }
-    }
-    if cursor > last { tail } else { None }
+            v
+        }).collect::<Vec<_>>(),
+        "extent": if (rows.len() as i64) < limit { extent } else { None },
+    }))
 }
 
 async fn load_checkpoints(

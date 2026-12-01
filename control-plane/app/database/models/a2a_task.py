@@ -69,7 +69,23 @@ class A2aTask(Base):
         nullable=False,
     )
 
+    # The caller of the task, as the gateway resolved it when the task was
+    # created: the identifiers a data-subject erasure finds a person's tasks
+    # by (the same ones `proxy_logs` carries).
+    api_key_id = Column(String(255), nullable=True, comment="The API key the task was created with")
+    gateway_user_id = Column(String(255), nullable=True, comment="The gateway user the call resolved to")
+    idp_user_id = Column(String(255), nullable=True,
+                         comment="The identity provider subject the call resolved to")
+    subject_id = Column(String(255), nullable=True,
+                        comment="The person an agent acted for (the API key's user)")
+    actor_agent_id = Column(String(255), nullable=True, comment="The agent identity that made the call")
+
     __table_args__ = (
+        Index("ix_a2a_tasks_tenant_api_key_id", "tenant_id", "api_key_id"),
+        Index("ix_a2a_tasks_tenant_gateway_user_id", "tenant_id", "gateway_user_id"),
+        Index("ix_a2a_tasks_tenant_idp_user_id", "tenant_id", "idp_user_id"),
+        Index("ix_a2a_tasks_tenant_subject_id", "tenant_id", "subject_id"),
+        Index("ix_a2a_tasks_tenant_actor_agent_id", "tenant_id", "actor_agent_id"),
         Index("ix_a2a_tasks_tenant_status_ts", "tenant_id", "status_timestamp"),
         Index("ix_a2a_tasks_tenant_context", "tenant_id", "context_id", "status_timestamp"),
         Index("ix_a2a_tasks_tenant_state", "tenant_id", "state", "status_timestamp"),

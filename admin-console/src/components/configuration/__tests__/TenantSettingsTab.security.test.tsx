@@ -103,7 +103,9 @@ describe('TenantSettingsTab — Security (two-factor policy)', () => {
         await waitFor(() => expect(toast.success).toHaveBeenCalled());
         expect(screen.getByTestId('mfa-policy-select')).toHaveValue('required_admins');
 
-        // Saved: a second save does not send it again.
+        // Saved: a second save does not send it again. The button stays
+        // disabled until the first save has finished and been rendered.
+        await waitFor(() => expect(screen.getByText('Save changes').closest('button')).toBeEnabled());
         fireEvent.click(screen.getByText('Save changes'));
         await waitFor(() => expect(patchBodies()).toHaveLength(2));
         expect(patchBodies()[1]).not.toHaveProperty('mfa_policy');

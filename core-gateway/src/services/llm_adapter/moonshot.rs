@@ -56,7 +56,7 @@ mod tests {
         let original = obj.clone();
 
         let model = crate::services::llm_adapter::make_test_model("moonshot", "kimi-k2.6");
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj, original, "default adapter must be passthrough");
     }

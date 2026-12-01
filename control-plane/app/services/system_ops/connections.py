@@ -48,10 +48,11 @@ Recycle:
     case is "the DB was bounced, some connections are stuck idle, the
     pool isn't recovering on its own".
 
-  * **Redis.** No-op for now — the per-call client doesn't have a
-    pool to drop. The endpoint returns `status='noop'` with a
-    `detail` line explaining why so the operator UI shows it
-    instead of silently doing nothing.
+  * **Redis.** The Control Plane opens a client per call and holds no
+    connection to drop. What holds connections is each gateway replica:
+    the endpoint sends `brutor:redis:recycle`, every live replica closes
+    its connection on the server and opens a new one and acknowledges, and
+    the audit row is written after, with the count (`replica_ack.py`).
 
 Authorisation is enforced at the endpoint layer; this module trusts
 the caller. Every recycle returns `{status, detail}` so the endpoint
@@ -107,30 +108,18 @@ def recycle_pool(
 
     Returns `{status, detail}`. `status` is one of:
       * `recycled` — pool was disposed; next checkout will open fresh.
-      * `noop`     — pool kind has no pool to dispose (Redis today).
-      * `error`    — dispose itself raised; detail carries the message.
+      * `error`    — dispose itself raised; detail names the exception class (the text is logged).
 
-    `kind` must be `'postgres'` or `'redis'` — anything else raises
-    ValueError so the endpoint wrapper can map it to a 422 instead of
-    silently no-op'ing.
+    `kind` must be `'postgres'`; the gateway replicas' Redis connections
+    are recycled by the endpoint as an acknowledged action. Anything else
+    raises ValueError so the endpoint wrapper can map it to a 422.
     """
     if kind == "postgres":
         return _recycle_postgres(logger=logger)
-    if kind == "redis":
-        # Honest no-op: there's no pool to dispose yet. The status
-        # 'noop' (rather than 'recycled') lets the audit row show
-        # "operator tried, nothing happened" — useful in a postmortem.
-        return {
-            "status": "noop",
-            "detail": (
-                "Redis connections are opened per-call in the control "
-                "plane today — there is no shared pool to dispose. This "
-                "control will become a real recycle when the persistent "
-                "client lands; the audit row still captures the click."
-            ),
-        }
+    # `redis` is the gateway replicas' connections: an acknowledged action
+    # (`replica_ack.py`), sent by the endpoint.
     raise ValueError(
-        f"recycle_pool: unsupported kind {kind!r}. Supported: 'postgres', 'redis'."
+        f"recycle_pool: unsupported kind {kind!r}. Supported here: 'postgres'."
     )
 
 
@@ -223,9 +212,14 @@ def _recycle_postgres(logger: Optional[BrutorLogger]) -> Dict[str, str]:
                 context={"error": str(exc)},
                 exc_info=True,
             )
+        # The exception's text stays in the log: a driver's error can name
+        # the database host, the user or the DSN.
         return {
             "status": "error",
-            "detail": f"{type(exc).__name__}: {exc}",
+            "detail": (
+                f"Disposing the Postgres pool failed ({type(exc).__name__}); "
+                "the Control Plane log has the cause."
+            ),
         }
 
 
@@ -267,12 +261,12 @@ def _redis_pool() -> Dict[str, Any]:
         checked_in=None,
         checked_out=None,
         overflow=None,
-        recyclable=False,
+        recyclable=True,
         client_count=None,
         detail=(
-            "Redis client is opened per-call in the control plane — "
-            "no shared pool to introspect. Persistent-client tracking "
-            "lands with the shared-pool migration."
+            "The Control Plane opens a Redis client per call. Each gateway "
+            "replica holds one connection: Recycle reopens it on every "
+            "replica, and each acknowledges."
         ),
         most_recent_latency_ms=None,
     )

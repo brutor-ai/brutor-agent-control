@@ -9,10 +9,28 @@ Stores OAuth/OIDC identity provider configurations
 from datetime import datetime, timezone
 from typing import Dict, Any
 
-from sqlalchemy import Column, String, Boolean, Integer, Text, JSON, DateTime, Index, ForeignKey
+from sqlalchemy import (
+    CheckConstraint, Column, String, Boolean, Integer, SmallInteger, Text, JSON, DateTime, Index, ForeignKey,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import validates
 from sqlalchemy.sql import func, text
 
 from app.database import Base
+
+#: How a SPIFFE trust domain's certificates are checked for revocation.
+#: `if_published`: a certificate that names a revocation source (a CRL
+#: distribution point, an OCSP responder) needs a fresh good status;
+#: `require`: every certificate of the chain must have one.
+CERTIFICATE_REVOCATION_MODES = ("if_published", "require")
+
+
+def _iso(value):
+    """A stored instant as ISO-8601 with its offset (UTC when the database
+    returned it naive)."""
+    if value is None:
+        return None
+    return (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)).isoformat()
 
 
 class IdPServer(Base):
@@ -70,6 +88,14 @@ class IdPServer(Base):
     enabled = Column(Boolean, nullable=False, default=True)
     verified = Column(Boolean, nullable=False, default=False)  # Manually verified by admin
 
+    # Who may register a client against this provider through dynamic client
+    # registration (`app/database/models/dcr.py`): nobody until an
+    # administrator says otherwise.
+    dcr_mode = Column(
+        String(32), nullable=False, default="disabled", server_default="disabled",
+        comment="Dynamic client registration: disabled | initial_access_token | open",
+    )
+
     # Additional metadata
     description = Column(Text, nullable=True)
     logo_url = Column(String(500), nullable=True)
@@ -120,6 +146,64 @@ class IdPServer(Base):
             "Empty or null: this IdP authenticates no "
             "workloads (fail closed)."
         ),
+    )
+
+    # Workload issuer presets. `workload_kind` NULL: the row authenticates no
+    # agent, whatever its `workload_audiences` say.
+    workload_kind = Column(
+        String(32),
+        nullable=True,
+        comment="Workload issuer preset; NULL = not a workload issuer (authenticates no agent)",
+    )
+    spiffe_trust_domain = Column(
+        String(255),
+        nullable=True,
+        comment="The SPIFFE trust domain this issuer vouches for; set exactly for workload_kind spiffe",
+    )
+    max_token_lifetime_s = Column(
+        Integer,
+        nullable=True,
+        comment="This issuer's ceiling on a token's exp - iat, in seconds; NULL = the global 3600",
+    )
+    aws_server_id = Column(
+        String(255),
+        nullable=True,
+        comment="The X-Brutor-Server-Id an AWS IAM caller signs; set exactly for workload_kind aws_iam",
+    )
+
+    # A SPIFFE issuer's trust domain: how its bundle sources
+    # (`idp_trust_bundle_sources`) are combined and kept, how its
+    # certificates are checked for revocation, and its distrust state.
+    # Distrust applies to the whole trust domain, every source; the control
+    # plane's distrust and re-trust routes write it, the core reads it.
+    trust_bundle_grace_s = Column(
+        Integer, nullable=False, default=14400, server_default=text("14400"),
+        comment="Seconds an endpoint source's last good bundle stays usable after its first failed refresh; "
+                "0 fails closed at once",
+    )
+    trust_bundle_quorum = Column(
+        SmallInteger, nullable=False, default=1, server_default=text("1"),
+        comment="How many serving sources must publish an authority before it is trusted",
+    )
+    certificate_revocation_mode = Column(
+        String(16), nullable=False, default="if_published", server_default="if_published",
+        comment="if_published: a certificate that names a revocation source needs a fresh good status; "
+                "require: every certificate of the chain must have one",
+    )
+    trust_bundle_distrusted_at = Column(
+        DateTime(timezone=True), nullable=True,
+        comment="When an administrator distrusted this trust domain; set = every credential of it is refused",
+    )
+    trust_bundle_distrusted_by = Column(
+        String(255), nullable=True,
+        comment="The administrator who distrusted it (admin audit actor reference)",
+    )
+    trust_bundle_distrust_reason = Column(
+        String(500), nullable=True, comment="The reason the administrator gave",
+    )
+    trust_bundle_retrusted_at = Column(
+        DateTime(timezone=True), nullable=True,
+        comment="The last re-trust; only bundles loaded at or after it are used",
     )
 
     target_user_type = Column(
@@ -179,10 +263,92 @@ class IdPServer(Base):
             postgresql_where=text("protocol = 'oidc'"),
         ),
 
+        CheckConstraint(
+            "dcr_mode IN ('disabled', 'initial_access_token', 'open')",
+            name='ck_idp_servers_dcr_mode',
+        ),
+        CheckConstraint(
+            "workload_kind IS NULL OR workload_kind IN "
+            "('spiffe', 'kubernetes', 'github_actions', 'gcp', 'entra', 'aws_iam', 'generic_oidc')",
+            name='ck_idp_servers_workload_kind',
+        ),
+        CheckConstraint(
+            "COALESCE(workload_kind = 'spiffe', false) = (spiffe_trust_domain IS NOT NULL) "
+            "AND (spiffe_trust_domain IS NULL OR spiffe_trust_domain ~ '^[a-z0-9._-]{1,255}$')",
+            name='ck_idp_servers_spiffe_trust_domain',
+        ).ddl_if(dialect='postgresql'),
+        CheckConstraint(
+            "COALESCE(workload_kind = 'aws_iam', false) = (aws_server_id IS NOT NULL) "
+            "AND COALESCE(workload_kind = 'aws_iam', false) = COALESCE(protocol = 'aws_iam', false) "
+            "AND (aws_server_id IS NULL OR aws_server_id ~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{2,254}$')",
+            name='ck_idp_servers_aws_server_id',
+        ).ddl_if(dialect='postgresql'),
+        CheckConstraint(
+            "max_token_lifetime_s IS NULL OR (workload_kind IS DISTINCT FROM 'aws_iam' "
+            "AND (max_token_lifetime_s BETWEEN 60 AND 3600 "
+            "OR (workload_kind = 'entra' AND max_token_lifetime_s BETWEEN 60 AND 86400)))",
+            name='ck_idp_servers_max_token_lifetime',
+        ).ddl_if(dialect='postgresql'),
+
+        CheckConstraint(
+            "trust_bundle_grace_s BETWEEN 0 AND 86400",
+            name='ck_idp_servers_trust_bundle_grace',
+        ),
+        CheckConstraint(
+            "trust_bundle_quorum BETWEEN 1 AND 8",
+            name='ck_idp_servers_trust_bundle_quorum',
+        ),
+        CheckConstraint(
+            "certificate_revocation_mode IN ('if_published', 'require')",
+            name='ck_idp_servers_certificate_revocation_mode',
+        ),
+        # A distrust is all three of when, who and why, or none of them. The
+        # reason is tested for NULL on its own: char_length(NULL) is NULL, and
+        # a CHECK that evaluates to NULL admits the row.
+        CheckConstraint(
+            "(trust_bundle_distrusted_at IS NULL AND trust_bundle_distrusted_by IS NULL"
+            " AND trust_bundle_distrust_reason IS NULL)"
+            " OR (trust_bundle_distrusted_at IS NOT NULL AND trust_bundle_distrusted_by IS NOT NULL"
+            " AND trust_bundle_distrust_reason IS NOT NULL"
+            " AND char_length(trust_bundle_distrust_reason) BETWEEN 1 AND 500)",
+            name='ck_idp_servers_trust_bundle_distrust',
+        ).ddl_if(dialect='postgresql'),
+
+        # The key a row of another table names this IdP by together with its
+        # tenant (a trust bundle source): a child of another tenant's IdP
+        # cannot exist.
+        UniqueConstraint('tenant_id', 'id', name='uq_idp_servers_tenant_id'),
+
+        # One AWS IAM issuer per server id, and one SPIFFE issuer per trust
+        # domain, within a tenant: a signed request and a SPIFFE ID each name
+        # exactly one issuer.
+        Index(
+            'uq_idp_servers_tenant_aws_server_id',
+            'tenant_id',
+            'aws_server_id',
+            unique=True,
+            postgresql_where=text("aws_server_id IS NOT NULL"),
+        ),
+        Index(
+            'uq_idp_servers_tenant_trust_domain',
+            'tenant_id',
+            'spiffe_trust_domain',
+            unique=True,
+            postgresql_where=text("spiffe_trust_domain IS NOT NULL"),
+        ),
+
         {
             'comment': 'OAuth/OIDC Identity Provider configurations'
         }
     )
+
+    @validates("certificate_revocation_mode")
+    def _v_certificate_revocation_mode(self, _k, v):
+        if v not in CERTIFICATE_REVOCATION_MODES:
+            raise ValueError(
+                f"Invalid certificate_revocation_mode {v!r}; expected {list(CERTIFICATE_REVOCATION_MODES)}"
+            )
+        return v
 
     def __repr__(self) -> str:
         return f"<IdPServer(id='{self.id}', name='{self.name}', type='{self.type}')>"
@@ -266,6 +432,20 @@ class IdPServer(Base):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             # Accepted workload-token audiences ([] = none accepted).
             "workload_audiences": self.workload_audiences or [],
+            # The workload issuer preset.
+            "workload_kind": self.workload_kind,
+            "spiffe_trust_domain": self.spiffe_trust_domain,
+            "max_token_lifetime_s": self.max_token_lifetime_s,
+            "aws_server_id": self.aws_server_id,
+            # A SPIFFE issuer's trust settings and its distrust state (written
+            # only by the distrust and re-trust routes).
+            "trust_bundle_grace_s": self.trust_bundle_grace_s,
+            "trust_bundle_quorum": self.trust_bundle_quorum,
+            "certificate_revocation_mode": self.certificate_revocation_mode,
+            "trust_bundle_distrusted_at": _iso(self.trust_bundle_distrusted_at),
+            "trust_bundle_distrusted_by": self.trust_bundle_distrusted_by,
+            "trust_bundle_distrust_reason": self.trust_bundle_distrust_reason,
+            "trust_bundle_retrusted_at": _iso(self.trust_bundle_retrusted_at),
         }
 
         if include_cached:

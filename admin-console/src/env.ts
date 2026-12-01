@@ -112,6 +112,9 @@ export const isDevelopmentBuild: boolean = built.DEV === true;
 /** Whether this is a production build, as Vite says. */
 export const isProductionBuild: boolean = built.PROD === true;
 
+/** The path the console is served under (the build's base), without a trailing slash: '' at the root. */
+export const consoleBasePath: string = (typeof built.BASE_URL === 'string' ? built.BASE_URL : '/').replace(/\/+$/, '');
+
 /** The address of a Control Plane path. */
 export const apiUrl = (path: string): string => {
     const baseUrl = env.BRUTOR_CONTROL_PLANE_PUBLIC_URL.replace(/\/$/, '');

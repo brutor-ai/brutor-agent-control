@@ -12,7 +12,10 @@ use `NewPassword`; code that receives a password another way calls
 `check_password`; and the places a password becomes a stored hash call it
 again, so that a path added later cannot store one the rule refuses.
 
-A sign-in does not apply the rule: it compares what it is given.
+A sign-in does not apply the rule: it compares what it is given, through
+`password_matches`, which never lets a password longer than bcrypt reads
+match (bcrypt compares only the first 72 bytes, so the stored password
+followed by anything would).
 """
 
 from __future__ import annotations
@@ -20,10 +23,19 @@ from __future__ import annotations
 import hashlib
 from typing import Annotated, Any
 
+import bcrypt
+
 from pydantic import AfterValidator, Field
 
 MIN_PASSWORD_LENGTH = 8
-PASSWORD_RULE = f"a password has at least {MIN_PASSWORD_LENGTH} characters and is not only spaces"
+#: The most bytes of a password bcrypt reads; a longer one would be stored as
+#: its first 72 bytes, and every password with that beginning would sign in.
+MAX_PASSWORD_BYTES = 72
+PASSWORD_RULE = (
+    f"a password has at least {MIN_PASSWORD_LENGTH} characters, is not only spaces, and is at most "
+    f"{MAX_PASSWORD_BYTES} bytes long ({MAX_PASSWORD_BYTES} letters or digits; fewer with accented "
+    "letters or symbols)"
+)
 
 
 class PasswordRefused(ValueError):
@@ -42,7 +54,12 @@ def check_password(password: Any, what: str = "The password") -> str:
     """`password`, when it meets the rule; `PasswordRefused` otherwise.
 
     `what` names the password in the message (a field, a variable)."""
-    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH or not password.strip():
+    if (
+        not isinstance(password, str)
+        or len(password) < MIN_PASSWORD_LENGTH
+        or not password.strip()
+        or len(password.encode("utf-8")) > MAX_PASSWORD_BYTES
+    ):
         raise PasswordRefused(f"{what} is refused: {PASSWORD_RULE}.")
     if hashlib.sha256(password.encode("utf-8")).hexdigest() in KNOWN_PASSWORD_DIGESTS:
         raise PasswordRefused(
@@ -51,14 +68,33 @@ def check_password(password: Any, what: str = "The password") -> str:
     return password
 
 
+def password_matches(password: Any, password_hash: str) -> bool:
+    """Whether `password` is the one `password_hash` was made from.
+
+    A password longer than bcrypt reads never matches: no stored password is
+    longer (`check_password`), and bcrypt would compare only its first 72
+    bytes. It still costs one bcrypt, so the refusal takes the time a wrong
+    password takes. A malformed hash matches nothing."""
+    if not isinstance(password, str) or not isinstance(password_hash, str):
+        return False
+    candidate = password.encode("utf-8")
+    too_long = len(candidate) > MAX_PASSWORD_BYTES
+    try:
+        matched = bcrypt.checkpw(candidate[:MAX_PASSWORD_BYTES], password_hash.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+    return matched and not too_long
+
+
 # A password a request sets.
 NewPassword = Annotated[
     str,
     AfterValidator(check_password),
     Field(
         description=(
-            f"The password to set: at least {MIN_PASSWORD_LENGTH} characters, and not only spaces "
-            "(or other blank characters). Anything else is refused (422)."
+            f"The password to set: at least {MIN_PASSWORD_LENGTH} characters, not only spaces "
+            f"(or other blank characters), and at most {MAX_PASSWORD_BYTES} bytes of UTF-8. "
+            "Anything else is refused (422)."
         ),
         # The rule for a client generated from the API description. It is
         # applied by `check_password`, whose refusal never holds the password.

@@ -29,8 +29,9 @@ impl LlmAdapter for GroqAdapter {
     }
 
     /// Same alias for non-streaming responses.
-    fn normalize_response(&self, body: &mut Value) {
+    fn normalize_response(&self, body: &mut Value) -> Result<(), super::UnmappableResponse> {
         normalize_reasoning_alias_in_choices(body);
+        Ok(())
     }
 }
 
@@ -192,7 +193,7 @@ mod tests {
                 "finish_reason": "stop"
             }]
         });
-        GroqAdapter.normalize_response(&mut body);
+        GroqAdapter.normalize_response(&mut body).unwrap();
         assert_eq!(
             body["choices"][0]["message"]["reasoning_content"],
             json!("thought")

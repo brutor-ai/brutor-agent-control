@@ -149,7 +149,7 @@ describe('the proxy types of the filter', () => {
     // What the gateway writes in `proxy_logs.proxy_type`, in its order
     // (`proxy::ALL`, brutor-gateway-core `src/constants.rs`), and what the
     // control plane's filter accepts.
-    const WRITTEN = ['mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a', 'batch', 'portal'];
+    const WRITTEN = ['mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a', 'batch', 'portal', 'run'];
 
     it('are exactly the ones the gateway writes', () => {
         expect([...PROXY_TYPE_VALUES]).toEqual(WRITTEN);
@@ -171,10 +171,10 @@ describe('the proxy types of the filter', () => {
         expect(isProxyType('')).toBe(false);
     });
 
-    it('names the two only an Enterprise gateway writes: a Community gateway writes the other six', () => {
+    it('names the two only an Enterprise gateway writes: a Community gateway writes the other seven', () => {
         expect([...ENTERPRISE_GATEWAY_PROXY_TYPES]).toEqual(['batch', 'portal']);
         expect(PROXY_TYPE_VALUES.filter((type) => !(ENTERPRISE_GATEWAY_PROXY_TYPES as readonly string[]).includes(type))).toEqual([
-            'mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a',
+            'mcp', 'virtual-mcp', 'llm', 'skill', 'oauth', 'a2a', 'run',
         ]);
     });
 });

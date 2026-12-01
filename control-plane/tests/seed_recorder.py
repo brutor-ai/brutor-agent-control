@@ -71,7 +71,8 @@ _SEED_ENV = {
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _BCRYPT = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}")
-_FERNET = re.compile(r"gAAAAA[A-Za-z0-9_\-]{20,}={0,2}")
+# A keyring envelope: fresh random parts each time it is sealed.
+_ENVELOPE = re.compile(r"bk1\.[A-Za-z0-9_\-]{20,}")
 _HEX = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{10,}(?![0-9a-zA-Z])")
 _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?")
 _PEM = re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", re.S)
@@ -84,7 +85,7 @@ LONG_TEXT = 200
 def _mask_text(value: str) -> str:
     value = _PEM.sub("<pem>", value)
     value = _BCRYPT.sub("<bcrypt>", value)
-    value = _FERNET.sub("<fernet>", value)
+    value = _ENVELOPE.sub("<envelope>", value)
     value = _UUID.sub("<uuid>", value)
     value = _ULID.sub("<ulid>", value)
     value = _TIMESTAMP.sub("<timestamp>", value)
@@ -123,7 +124,10 @@ def _mask(value: Any) -> Any:
 # Columns whose value is random or a secret and has no shape `_mask` knows:
 # the value is replaced whole (a NULL stays NULL, so "was it set" is kept).
 _OPAQUE_COLUMNS = {
-    "tenant_a2a_keys": {"private_key_encrypted", "public_key"},
+    # A fresh ES256 card key per tenant: its id is its public key's thumbprint.
+    "a2a_card_signing_keys": {"private_key_encrypted", "public_jwk", "kid"},
+    # A fresh ES256 key per tenant: its id is its public key's thumbprint.
+    "brutor_token_keys": {"private_key_encrypted", "public_jwk", "kid"},
     "api_keys": {"key_prefix"},
 }
 

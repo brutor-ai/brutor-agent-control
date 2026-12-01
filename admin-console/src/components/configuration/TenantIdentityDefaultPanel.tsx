@@ -4,7 +4,9 @@
  */
 
 /**
- * Settings → Tenant → Workload Identity: the tenant identity default.
+ * Settings → Tenant → Workload Identity: the tenant identity default, and
+ * beneath it the setting that accepts network-bound keys in production
+ * (`TenantNetworkBoundKeysPanel`).
  *
  * Every group's effective identity policy is resolved from the development
  * default, this default, the explicit policies down its hierarchy and the
@@ -40,6 +42,7 @@ import {
     type PolicyField,
 } from '../../lib/identityPolicy';
 import IdentityPolicyFields, { PolicyFieldRow } from '../identity/IdentityPolicyFields';
+import TenantNetworkBoundKeysPanel from './TenantNetworkBoundKeysPanel';
 import { TABLE_TBODY } from '../ui/tableStyles';
 import { fromDraft, toDraft, type PolicyDraft } from '../identity/policyDraft';
 
@@ -180,7 +183,15 @@ const TenantIdentityDefaultPanel: React.FC<Props> = ({ tenant, onSaved }) => {
                     )}
                     {!readError && draft && (
                         <div className="space-y-4" data-testid="tenant-identity-editor">
-                            <IdentityPolicyFields draft={draft} onChange={edit} fieldError={fieldError} issuers={issuers} issuersError={issuersError} idPrefix="tenant-identity" />
+                            <IdentityPolicyFields
+                                draft={draft}
+                                onChange={edit}
+                                fieldError={fieldError}
+                                issuers={issuers}
+                                issuersError={issuersError}
+                                idPrefix="tenant-identity"
+                                floor={null}
+                            />
                             <PolicyFieldRow label="Personal key ceiling" htmlFor="tenant-identity-user-key-ttl" error={ceilingProblem} field="max_user_key_ttl_days">
                                 <input
                                     id="tenant-identity-user-key-ttl"
@@ -224,6 +235,8 @@ const TenantIdentityDefaultPanel: React.FC<Props> = ({ tenant, onSaved }) => {
                     </div>
                 </>
             )}
+
+            <TenantNetworkBoundKeysPanel tenant={tenant} />
         </div>
     );
 };

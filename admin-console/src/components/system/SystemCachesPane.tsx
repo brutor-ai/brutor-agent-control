@@ -152,7 +152,7 @@ const SystemCachesPane: React.FC<Props> = () => {
                     </h2>
                     <p className="text-xs text-secondary mt-1 max-w-2xl">
                         Stats and flush controls for the 5 cache layers the proxy maintains. Hit-rate
-                        numbers reflect the last 60 minutes of proxy traffic where available; layers held in each gateway replica's memory show a note instead of a hit rate, because no combined figure exists for them.
+                        numbers reflect the last 60 minutes of proxy traffic where available; layers held in each gateway instance's memory show a note instead of a hit rate, because no combined figure exists for them.
                     </p>
                 </div>
                 <button
@@ -364,7 +364,7 @@ const FlushModal: React.FC<FlushModalProps> = ({
 
                 <div className="px-5 py-4 space-y-4">
                     <p className="text-sm text-secondary">
-                        Flushing tells every gateway replica to drop the selected entries. The action is audited before it is sent, so it is on record even if a replica is briefly offline.
+                        Flushing tells every gateway instance to drop the selected entries. The action is audited before it is sent, so it is on record even if an instance is briefly offline.
                     </p>
 
                     <div>

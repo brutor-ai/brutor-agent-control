@@ -16,7 +16,7 @@
 #               importable; the sources are in the image; the console script
 #               runs; a first start without the administrator's password is
 #               refused and names the variable; with it (and with no licence
-#               key and no JWT_ALGORITHM) the image creates its schema,
+#               key and no token secret) the image creates its schema,
 #               answers /health, lets the tenant administrator sign in with
 #               the configured password, and serves an OpenAPI document with
 #               no Enterprise route.
@@ -84,6 +84,14 @@ say()  { printf '%s\n' "$*"; }
 ok()   { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 
+# Whether a captured text holds a fixed string (`holds`), or a line that is
+# exactly it (`has_line`). The text reaches grep as a here-string, never
+# through a pipe: grep -q stops reading at its first match, the writer of a
+# long text then dies of SIGPIPE, and under pipefail the pipeline fails
+# though the text matched (a refused start's log is long enough).
+holds()    { grep -qF -- "$2" <<<"$1"; }  # text string
+has_line() { grep -qxF -- "$2" <<<"$1"; }  # text line
+
 random_secret() { python3 -c 'import secrets; print(secrets.token_urlsafe(36))'; }
 
 # Create or drop a scratch database, using the image's own PostgreSQL driver.
@@ -149,13 +157,16 @@ start() {  # image name database, then extra -e arguments; prints the host port
     docker run -d --name "$name" "${HOST_ARGS[@]}" -p 127.0.0.1::5050 \
         -e DATABASE_URL="postgresql://$PG_USER:$PG_PASSWORD@$PG_HOST:$PG_PORT/$db" \
         -e REDIS_URL="$REDIS_URL" \
-        -e JWT_SECRET="$JWT_SECRET" -e ENCRYPTION_KEY="$ENCRYPTION_KEY" \
+        -e ENCRYPTION_KEY="$ENCRYPTION_KEY" \
+        -e BRUTOR_CORS_ORIGINS="$CORS_ORIGINS" \
         -e GUNICORN_WORKERS=1 \
         "$@" "$image" >/dev/null
-    docker port "$name" 5050/tcp | head -1 | sed 's/.*://'
+    local mapping; mapping="$(docker port "$name" 5050/tcp)"
+    mapping="${mapping%%$'\n'*}"
+    printf '%s\n' "${mapping##*:}"
 }
 
-sign_in() {  # port path json-body ; succeeds when the answer is 200 with a token
+token_of() {  # port path json-body ; prints the token of a 200 answer that has one, else fails
     local body
     body="$(curl -s --max-time 20 -X POST "http://127.0.0.1:$1$2" -H 'Content-Type: application/json' -d "$3" || true)"
     printf '%s' "$body" | python3 -c '
@@ -165,15 +176,32 @@ try:
 except ValueError:
     sys.exit(1)
 token = answer.get("access_token") or answer.get("token") or (answer.get("data") or {}).get("access_token")
-sys.exit(0 if token else 1)
+if not token:
+    sys.exit(1)
+print(token)
 '
 }
 
-openapi_paths() {  # port ; prints one path per line
-    curl -s --max-time 30 "http://127.0.0.1:$1/openapi.json" | python3 -c '
+sign_in() {  # port path json-body ; succeeds when the answer is 200 with a token (never printed)
+    token_of "$@" >/dev/null
+}
+
+# The API's description needs an administrator: the token goes in a header read
+# from stdin, never on a command line.
+openapi_paths() {  # port token ; prints one path per line, nothing when there is no document
+    printf 'Authorization: Bearer %s\n' "$2" \
+        | curl -s --max-time 30 -H @- "http://127.0.0.1:$1/openapi.json" | python3 -c '
 import json, sys
-print("\n".join(sorted(json.load(sys.stdin)["paths"])))
+try:
+    document = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+print("\n".join(sorted(document.get("paths") or {})))
 '
+}
+
+anonymous_status() {  # port path ; prints the HTTP status of a request without a session
+    curl -s --max-time 30 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1$2" || true
 }
 
 tables_in() {  # image database ; prints the number of tables in the public schema
@@ -187,8 +215,9 @@ print(cur.fetchone()[0])
 '
 }
 
-JWT_SECRET="$(random_secret)"
 ENCRYPTION_KEY="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+# Required, with no default: a start without it is refused before anything else is checked.
+CORS_ORIGINS="http://localhost:3002"
 TENANT_ADMIN_PASSWORD="$(random_secret)"
 BRUTOR_SYSTEM_ADMIN_PASSWORD="$(random_secret)"
 
@@ -229,7 +258,7 @@ smoke_community() {
     local refused="$name-refused" log
     docker run -d --name "$refused" "${HOST_ARGS[@]}" \
         -e DATABASE_URL="postgresql://$PG_USER:$PG_PASSWORD@$PG_HOST:$PG_PORT/$db" -e REDIS_URL="$REDIS_URL" \
-        -e JWT_SECRET="$JWT_SECRET" -e ENCRYPTION_KEY="$ENCRYPTION_KEY" -e GUNICORN_WORKERS=1 "$image" >/dev/null
+        -e ENCRYPTION_KEY="$ENCRYPTION_KEY" -e BRUTOR_CORS_ORIGINS="$CORS_ORIGINS" -e GUNICORN_WORKERS=1 "$image" >/dev/null
     CONTAINERS+=("$refused")
     local waited=0
     while [ "$(docker inspect -f '{{.State.Running}}' "$refused" 2>/dev/null)" = "true" ] && [ "$waited" -lt 150 ]; do
@@ -239,7 +268,7 @@ smoke_community() {
         fail "without BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD the image keeps running"
     else
         log="$(docker logs "$refused" 2>&1 || true)"
-        if printf '%s' "$log" | grep -q "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is not set"; then
+        if holds "$log" "BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is not set"; then
             ok "a first start without BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD is refused and names the variable"
         else
             fail "the refused start does not name BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD"
@@ -247,7 +276,7 @@ smoke_community() {
     fi
     docker rm -f "$refused" >/dev/null 2>&1 || true
 
-    # The real start: no licence key, no JWT_ALGORITHM, no Qdrant, no MinIO.
+    # The real start: no licence key, no token secret, no Qdrant, no MinIO.
     CONTAINERS+=("$name")
     port="$(start "$image" "$name" "$db" -e BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD="$TENANT_ADMIN_PASSWORD")"
     if wait_for_health "$name" "$port"; then
@@ -260,8 +289,9 @@ smoke_community() {
     local tables; tables="$(tables_in "$image" "$db")"
     if [ "$tables" -gt 100 ]; then ok "created its schema ($tables tables)"; else fail "schema has $tables tables"; fi
 
-    if sign_in "$port" /v1/admin/users/tenant/login \
-        "$(python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1],"tenant_id":"default"}))' "$TENANT_ADMIN_PASSWORD")"; then
+    local token
+    if token="$(token_of "$port" /v1/admin/users/tenant/login \
+        "$(python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1],"tenant_id":"default"}))' "$TENANT_ADMIN_PASSWORD")")"; then
         ok "the tenant administrator signs in with the configured password"
     else
         fail "the tenant administrator cannot sign in with the configured password"
@@ -281,10 +311,16 @@ smoke_community() {
         ok "no read-only administrator account"
     fi
 
-    paths="$(openapi_paths "$port")"
-    if [ "$(printf '%s\n' "$paths" | wc -l)" -gt 300 ]; then ok "serves its OpenAPI document"; else fail "OpenAPI document is missing or small"; fi
+    local anonymous; anonymous="$(anonymous_status "$port" /openapi.json)"
+    if [ "$anonymous" = 401 ] || [ "$anonymous" = 403 ]; then
+        ok "the OpenAPI document needs an administrator ($anonymous without a session)"
+    else
+        fail "the OpenAPI document answers $anonymous without a session"
+    fi
+    paths="$(openapi_paths "$port" "${token:-}")"
+    if [ "$(printf '%s\n' "$paths" | wc -l)" -gt 300 ]; then ok "serves its OpenAPI document to the administrator"; else fail "OpenAPI document is missing or small"; fi
     for path in $ENTERPRISE_PATHS; do
-        if printf '%s\n' "$paths" | grep -qx "$path"; then fail "Enterprise route in the Community document: $path"; else ok "no $path"; fi
+        if has_line "$paths" "$path"; then fail "Enterprise route in the Community document: $path"; else ok "no $path"; fi
     done
 }
 
@@ -314,12 +350,15 @@ smoke_enterprise() {
 
     # No valid licence, no Enterprise control plane:
     # the console script's `init` refuses before it connects to anything,
-    # exits 1 and names the variable.
-    if docker run --rm -e DATABASE_URL="$NO_DATABASE" "$image" brutor-agent-control-plane-enterprise init 2>&1 \
-        | grep -q "BRUTOR_LICENSE_KEY environment variable is not set"; then
+    # exits 1 and names the variable. The output is captured first: piped
+    # into grep under pipefail, the expected exit 1 would fail the check.
+    local refusal status=0
+    refusal="$(docker run --rm -e DATABASE_URL="$NO_DATABASE" "$image" brutor-agent-control-plane-enterprise init 2>&1)" \
+        || status=$?
+    if [ "$status" -eq 1 ] && holds "$refusal" "BRUTOR_LICENSE_KEY environment variable is not set"; then
         ok "without BRUTOR_LICENSE_KEY the start is refused and names the variable"
     else
-        fail "started, or failed for another reason, without BRUTOR_LICENSE_KEY"
+        fail "started, or failed for another reason, without BRUTOR_LICENSE_KEY (exit $status)"
     fi
     # The real start needs a licence Brutor AI signed: the smoke test is
     # given one in its environment (it is never printed) or stops here.
@@ -340,15 +379,16 @@ smoke_enterprise() {
         docker logs --tail 40 "$name" 2>&1 | sed 's/^/        /'
         return
     fi
-    if sign_in "$port" /v1/admin/users/system/login \
-        "$(python3 -c 'import json,sys; print(json.dumps({"username":"sysadmin","password":sys.argv[1]}))' "$BRUTOR_SYSTEM_ADMIN_PASSWORD")"; then
+    local token
+    if token="$(token_of "$port" /v1/admin/users/system/login \
+        "$(python3 -c 'import json,sys; print(json.dumps({"username":"sysadmin","password":sys.argv[1]}))' "$BRUTOR_SYSTEM_ADMIN_PASSWORD")")"; then
         ok "the system administrator signs in with the configured password"
     else
         fail "the system administrator cannot sign in with the configured password"
     fi
-    paths="$(openapi_paths "$port")"
+    paths="$(openapi_paths "$port" "${token:-}")"
     for path in $ENTERPRISE_PATHS; do
-        if printf '%s\n' "$paths" | grep -qx "$path"; then ok "has $path"; else fail "Enterprise route missing: $path"; fi
+        if has_line "$paths" "$path"; then ok "has $path"; else fail "Enterprise route missing: $path"; fi
     done
 }
 

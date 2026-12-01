@@ -4,21 +4,31 @@
  */
 
 /**
- * What the control plane said when it refused a request.
+ * What the Control Plane said when it refused a request: the one reader of
+ * its refusals in the console.
  *
- * A refusal with a reason is answered `{detail: {error, message, ...}}`:
- * `error` is a code for programs (`enterprise_edition_feature`,
- * `identity_protocol_unavailable`, `feature_disabled`, ...), `message` the
- * sentence for the person, and the rest says what the refusal is about
- * (`feature`, `protocol`). Other answers carry a string `detail`, or an array
- * of field errors (a validation answer).
+ * Every route of the Control Plane answers a refusal in one of three bodies:
  *
- * A page catches that as the API client's error, which keeps the response
- * body under `details`. The body itself and the bare detail are read the same
- * way, so a page shows the server's sentence whichever it was handed.
+ *     {"detail": "<a sentence>"}                                   no code
+ *     {"detail": {"code": "<code>", "message": "<a sentence>", ...context}}
+ *     {"detail": [{"loc": [...], "msg": "...", "type": "..."}]}    a validation answer
  *
- * `refusalMessage` is `errorMessage` (`narrow.ts`) for a failed request: use
- * it where the text shown is the server's reason. It never shows the code.
+ * `code` is for programs (`identity_policy_below_floor`, `in_use`,
+ * `enterprise_edition_feature`, ...), `message` the sentence for the person,
+ * and every other member of the coded detail (its context) says what the
+ * refusal is about: `problems`, `used_by`, `feature`, `agent_ids`, ...
+ *
+ * A page catches a refusal as the API client's error, which keeps the
+ * response body under `details`. The error, the body itself and the bare
+ * detail are read the same way.
+ *
+ * - `serverRefusal` is the coded refusal (its code, its sentence and its
+ *   context), or null when the value carries none. Every reader of a
+ *   particular refusal (`policyRefusal`, `licenceRefusal`, `inUseRefusalOf`,
+ *   ...) starts from it.
+ * - `refusalMessage` is `errorMessage` (`narrow.ts`) for a failed request:
+ *   use it where the text shown is the server's reason. It never shows the
+ *   code.
  */
 
 import { errorMessage, getArray, getRecord, getString, isRecord } from './narrow';
@@ -29,14 +39,12 @@ export const ENTERPRISE_EDITION_FEATURE = 'enterprise_edition_feature';
 export const IDENTITY_PROTOCOL_UNAVAILABLE = 'identity_protocol_unavailable';
 
 export interface ServerRefusal {
-    /** The `error` code of the detail. */
+    /** The refusal's code. */
     code: string;
     /** The sentence for the person, when the server sent one. */
     message?: string;
-    /** The feature the refusal is about, when it names one. */
-    feature?: string;
-    /** The identity protocol the refusal is about, when it names one. */
-    protocol?: string;
+    /** The members of the detail beside `code` and `message`: what the refusal is about. */
+    context: Readonly<Record<string, unknown>>;
 }
 
 /** The `detail` of a caught value: on the error's body, on the body, or the value itself. */
@@ -64,16 +72,19 @@ function fieldErrors(detail: readonly unknown[]): string | undefined {
 /** The coded refusal a caught value carries, or `null` when it carries none. */
 export function serverRefusal(value: unknown): ServerRefusal | null {
     const detail = detailOf(value);
-    const code = getString(detail, 'error');
+    if (!isRecord(detail)) return null;
+    const code = getString(detail, 'code');
     if (!code) return null;
-    const refusal: ServerRefusal = { code };
+    const context = Object.fromEntries(Object.entries(detail).filter(([name]) => name !== 'code' && name !== 'message'));
+    const refusal: ServerRefusal = { code, context };
     const message = getString(detail, 'message');
-    const feature = getString(detail, 'feature');
-    const protocol = getString(detail, 'protocol');
     if (message) refusal.message = message;
-    if (feature) refusal.feature = feature;
-    if (protocol) refusal.protocol = protocol;
     return refusal;
+}
+
+/** The code of the coded refusal a caught value carries, or undefined. */
+export function refusalCode(value: unknown): string | undefined {
+    return serverRefusal(value)?.code;
 }
 
 /**
@@ -85,8 +96,7 @@ export function refusalMessage(value: unknown, fallback: string): string {
     const detail = detailOf(value);
     if (typeof detail === 'string' && detail) return detail;
     if (Array.isArray(detail)) return fieldErrors(detail as unknown[]) ?? fallback;
-    const message = getString(detail, 'message');
-    if (message) return message;
-    if (getString(detail, 'error')) return fallback;
+    const refusal = serverRefusal(value);
+    if (refusal) return refusal.message ?? fallback;
     return errorMessage(value, fallback);
 }

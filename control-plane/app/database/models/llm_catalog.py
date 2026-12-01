@@ -149,6 +149,11 @@ class LlmCatalog(Base):
     supported_input_formats = Column(JSONB, nullable=True)
     supported_response_formats = Column(JSONB, nullable=True)
 
+    # The provider's batch price for the model (USD per 1M tokens), where it
+    # publishes one; copied onto an imported model.
+    batch_cost_per_input_token = Column(Float, nullable=True)
+    batch_cost_per_output_token = Column(Float, nullable=True)
+
     # Video generation (mode='video_generation')
     cost_per_video_second = Column(Float, nullable=True)
     supported_video_resolutions = Column(JSONB, nullable=True)
@@ -257,6 +262,8 @@ class LlmCatalog(Base):
             "supported_input_formats": self.supported_input_formats,
             "supported_response_formats": self.supported_response_formats,
             "max_audio_duration_seconds": self.max_audio_duration_seconds,
+            "batch_cost_per_input_token": self.batch_cost_per_input_token,
+            "batch_cost_per_output_token": self.batch_cost_per_output_token,
             "cost_per_video_second": self.cost_per_video_second,
             "supported_video_resolutions": self.supported_video_resolutions,
             "supported_video_durations": self.supported_video_durations,

@@ -16,7 +16,7 @@
  * against the core source when both repos are checked out side by side.
  */
 
-export type FactType = 'string' | 'int' | 'double' | 'bool' | 'list<string>';
+export type FactType = 'string' | 'int' | 'double' | 'bool' | 'list<string>' | 'map<string,int>';
 
 export interface RunFact {
   key: string;
@@ -111,7 +111,6 @@ export const RUN_FACT_GROUPS: RunFactGroup[] = [
       },
       { key: 'contract_present', type: 'bool', description: 'An operating contract governed the run (the one active when it started).' },
       { key: 'reopened', type: 'bool', description: 'Late steps reopened the run after it was finalized.' },
-      { key: 'is_replay', type: 'bool', description: 'The run is a replay (backtests skip replays).' },
       { key: 'feedback_score', type: 'int', description: 'Net user feedback on the run (thumbs up minus down); 0 when none.' },
     ],
   },
@@ -147,6 +146,9 @@ export const RUN_FACT_GROUPS: RunFactGroup[] = [
       { key: 'guardrail_block_count', type: 'int', description: 'Actions a guardrail blocked.' },
       { key: 'policy_denial_count', type: 'int', description: 'Tool or skill calls whose arguments an argument policy denied.' },
       { key: 'approval_request_count', type: 'int', description: 'Actions held for human approval.' },
+      { key: 'run_policy_denial_count', type: 'int', description: 'Steps an enforced run policy refused.' },
+      { key: 'run_policy_hold_count', type: 'int', description: 'Steps an enforced run policy held for approval, and no deny refused.' },
+      { key: 'run_policy_audit_hit_count', type: 'int', description: 'Verdicts of a run policy in audit mode other than a pass.' },
       { key: 'error_count', type: 'int', description: 'Failed actions of any kind, refusals included; approval holds are not errors.' },
       { key: 'tool_error_count', type: 'int', description: 'Failed tool calls.' },
       { key: 'fallback_count', type: 'int', description: 'LLM calls served by a fallback model.' },
@@ -162,6 +164,9 @@ export const RUN_FACT_GROUPS: RunFactGroup[] = [
       { key: 'prompt_tokens', type: 'int', description: 'Prompt tokens.' },
       { key: 'completion_tokens', type: 'int', description: 'Completion tokens.' },
       { key: 'total_cost_usd', type: 'double', description: 'Estimated cost in USD.' },
+      { key: 'tool_cost_usd', type: 'double', description: 'The declared tool spend in USD, every price kind; included in total_cost_usd.' },
+      { key: 'unpriced_tool_call_count', type: 'int', description: 'Dispatched tool calls with no declared price.' },
+      { key: 'unpriced_by_kind', type: 'map<string,int>', description: 'Those calls per price kind; only kinds with calls; {} when none.' },
       { key: 'cache_hit_count', type: 'int', description: 'Calls served from the semantic cache.' },
       { key: 'tokens_saved', type: 'int', description: 'Tokens the cache saved.' },
     ],
@@ -182,7 +187,7 @@ export const RUN_FACT_GROUPS: RunFactGroup[] = [
         description: 'How much the declaration is worth: from a verified token claim, or the caller’s word; "" when none.',
         values: ['verified', 'declared'],
       },
-      { key: 'implementation_fingerprint', type: 'string', description: 'Fingerprint over the first User-Agent, MCP client name/version and instruction fingerprint; "" when unknown.' },
+      { key: 'implementation_fingerprints', type: 'list<string>', description: 'Fingerprints of what the software presented, one per value of each component (User-Agent per surface, MCP client, instructions), sorted; [] when none.' },
     ],
   },
 ];

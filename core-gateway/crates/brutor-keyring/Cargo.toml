@@ -1,0 +1,75 @@
+[package]
+name = "brutor-keyring"
+version = "0.1.0"
+edition = "2024"
+description = "The installation keyring: versioned root keys under a key backend, HKDF per purpose, key-id-tagged envelope encryption, rotation and re-encryption"
+license = "Apache-2.0"
+publish = false
+authors = ["Brutor AI Ltd"]
+
+[lib]
+path = "src/lib.rs"
+
+# The base crate's dependencies are already in the gateway's graph. The
+# provider backends are features, each with what it needs: a component
+# enables those it can unwrap with (the gateway: all of them).
+[features]
+default = []
+# AWS KMS: the AWS SDK's own client and credential chain (environment,
+# profile, web identity, ECS and EC2 roles).
+aws-kms = ["dep:aws-sdk-kms", "dep:aws-config", "dep:aws-smithy-http-client", "dep:tokio"]
+# Google Cloud KMS, Azure Key Vault and HashiCorp Vault Transit: their REST
+# APIs over the component's reqwest client (one TLS stack, the
+# installation's roots, the system proxy).
+gcp-kms = ["http"]
+azure-key-vault = ["http"]
+vault-transit = ["http"]
+# A PKCS#11 token (an HSM, SoftHSM): the module is loaded at run time.
+pkcs11 = ["dep:cryptoki", "dep:tokio"]
+# Every provider backend.
+providers = ["aws-kms", "gcp-kms", "azure-key-vault", "vault-transit", "pkcs11"]
+http = ["dep:reqwest", "dep:tokio", "dep:url"]
+# A backend signing key as a COSE signer (EdDSA, ES256): the evidence key.
+cose = ["dep:brutor-cose"]
+
+[dependencies]
+brutor-cose = { path = "../brutor-cose", optional = true }
+# AES-256-GCM, HKDF-SHA256, HMAC-SHA256, the system RNG and constant-time
+# comparison from one FIPS-capable library (the one rustls and jsonwebtoken
+# already use here).
+aws-lc-rs = "1"
+async-trait = "0.1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+zeroize = { version = "1", features = ["derive"] }
+# The provider backends (features above). reqwest with the gateway's TLS
+# features (rustls, no OpenSSL); tokio for the timers of token caches and the
+# blocking PKCS#11 calls; the AWS SDK's KMS client beside the S3 one the
+# gateway already has (the same smithy runtime); cryptoki, the PKCS#11
+# binding (Parsec project, Apache-2.0).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
+url = { version = "2", optional = true }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "credentials-process", "sso"], optional = true }
+aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"], optional = true }
+cryptoki = { version = "0.12", optional = true }
+# The AWS SDK's HTTP client with a trust store of the system's roots and the
+# installation's extra ones (the gateway's own S3 client is built the same
+# way; already in its graph with this feature).
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+# The contract tests' recorded-API servers (already in the gateway's graph).
+axum = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# The live-cloud scenario's probe of the configured key backend (a test tool).
+[[example]]
+name = "backend_probe"
+required-features = ["providers"]

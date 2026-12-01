@@ -7,9 +7,8 @@
  * The expression reference lists exactly the facts the evaluator binds.
  *
  * The source of truth is `RUN_FACT_KEYS` in the gateway core
- * (`src/services/run_ledger.rs`). When the core is beside this repository
- * (`../brutor-gateway-core`, or `../core-gateway` in the public repository;
- * scripts/sibling-repositories.mjs), the lists must match exactly: a fact
+ * (`src/services/run_ledger.rs`). When the core is beside the console
+ * (`../core-gateway`; scripts/sibling-repositories.mjs), the lists must match exactly: a fact
  * added there and not documented here, or documented here and not bound
  * there, fails. In a standalone checkout of this repo that comparison is
  * skipped and only the local invariants run.

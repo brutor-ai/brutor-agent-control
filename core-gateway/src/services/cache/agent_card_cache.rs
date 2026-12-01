@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use moka::future::Cache;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -53,7 +53,7 @@ const DEFAULT_MAX_ENTRIES: u64 = 5_000;
 /// Field set is the union of every column read by `routes/a2a.rs` and
 /// `routes/a2a_v1.rs`: the per-handler row structs project from this
 /// single source of truth. Schema-version-conditional columns
-/// (`extended_card_json`, `signature*`, capability `handler_*`) are
+/// (`extended_card_json`, `signed_card_json`, capability `handler_*`) are
 /// `Option` so the cache works on both pre-a012 and current schemas
 /// — the route helpers already tolerated their absence.
 #[derive(Debug, Clone)]
@@ -65,12 +65,22 @@ pub struct CachedAgentCard {
     pub card_json: Value,
     pub trust_tier: String,
     pub enabled: bool,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<UtcDateTime>,
     pub extended_card_json: Option<Value>,
-    pub signature: Option<String>,
-    pub signature_algorithm: Option<String>,
+    /// The card exactly as it was signed and is published (A2A v1.0, its
+    /// JWS `signatures[]` included); `None`: unsigned or a partner card.
+    pub signed_card_json: Option<Value>,
+    /// A partner card that carries its own signatures, exactly as it was
+    /// received (`agent_cards.received_card`, the response body's bytes):
+    /// published byte for byte, never translated. `None`: published in its
+    /// A2A v1.0 form (or as the tenant signed it).
+    pub received_card: Option<std::sync::Arc<[u8]>>,
+    /// The card's effective rule for an unsigned card: its own, else its
+    /// tenant's (`tenant_a2a_settings`), else off
+    /// (`services::a2a_v1::card_trust`).
+    pub require_signed: bool,
     pub signed_by: Option<String>,
-    pub signed_at: Option<DateTime<Utc>>,
+    pub signed_at: Option<UtcDateTime>,
     /// Tenant-wide A2A limits for this card
     /// (Resources → Agents → <card> → Limits). Read by the outbound
     /// route's frequency-quota and delegation-depth checks — cached so
@@ -82,6 +92,24 @@ pub struct CachedAgentCard {
     /// caller's group chain on every A2A route
     /// (`services::a2a_governance`).
     pub tenant_governance: Option<Value>,
+    /// The agent identity that serves this card's agent: the principal
+    /// (`agent:<id>`) a delegation to the card is bound to. `None` when the
+    /// card names none.
+    pub serving_agent_id: Option<String>,
+    /// The declared price of a task created at this agent (`task_pricing`),
+    /// compiled once per load (`tool_pricing::compile_task`). Never shown on
+    /// the card.
+    pub task_pricing: std::sync::Arc<crate::services::tool_pricing::CompiledTaskPricing>,
+    /// The operator vouches for this agent's terminal tasks as a source of
+    /// run facts. Untrusted by default.
+    pub trusted_fact_source: bool,
+    /// The public keys (a JWK Set) the agent signs its outcome basis with;
+    /// validated by the control plane on every write.
+    pub outcome_signing_jwks: Option<Value>,
+    /// Where the agent is hosted (`agent_cards.region`): the region the
+    /// residency check of an outbound call judges. The administrator's
+    /// setting, never a member of the card (`None`: unspecified).
+    pub region: Option<String>,
     /// Capability rows indexed by `capability_name`. `BTreeMap` keeps
     /// iteration deterministic for tests; capability count per card
     /// is small (~10), so the difference vs `HashMap` is noise.
@@ -211,11 +239,17 @@ impl AgentCardCache {
         // policy).
         match self
             .load_card_row(
-                r#"SELECT id, tenant_id, name, version, card_json, trust_tier, enabled, revoked_at,
-                          extended_card_json, signature, signature_algorithm, signed_by, signed_at,
-                          tenant_limits, tenant_governance
-                   FROM agent_cards
-                   WHERE id = $1 AND tenant_id = $2
+                r#"SELECT c.id, c.tenant_id, c.name, c.version, c.card_json, c.trust_tier, c.enabled,
+                          c.revoked_at, c.extended_card_json, c.signed_card_json,
+                          c.received_card,
+                          COALESCE(c.require_signed_cards, s.require_signed_cards, false)
+                              AS require_signed,
+                          c.signed_by, c.signed_at, c.tenant_limits, c.tenant_governance,
+                          c.serving_agent_id, c.task_pricing, c.trusted_fact_source,
+                          c.outcome_signing_jwks, c.region
+                   FROM agent_cards c
+                   LEFT JOIN tenant_a2a_settings s ON s.tenant_id = c.tenant_id
+                   WHERE c.id = $1 AND c.tenant_id = $2
                    LIMIT 1"#,
                 card_id,
                 tenant_id,
@@ -241,11 +275,17 @@ impl AgentCardCache {
     ) -> Result<Option<CachedAgentCard>, sqlx::Error> {
         match self
             .load_card_row(
-                r#"SELECT id, tenant_id, name, version, card_json, trust_tier, enabled, revoked_at,
-                          extended_card_json, signature, signature_algorithm, signed_by, signed_at,
-                          tenant_limits, tenant_governance
-                   FROM agent_cards
-                   WHERE name = $1 AND tenant_id = $2
+                r#"SELECT c.id, c.tenant_id, c.name, c.version, c.card_json, c.trust_tier, c.enabled,
+                          c.revoked_at, c.extended_card_json, c.signed_card_json,
+                          c.received_card,
+                          COALESCE(c.require_signed_cards, s.require_signed_cards, false)
+                              AS require_signed,
+                          c.signed_by, c.signed_at, c.tenant_limits, c.tenant_governance,
+                          c.serving_agent_id, c.task_pricing, c.trusted_fact_source,
+                          c.outcome_signing_jwks, c.region
+                   FROM agent_cards c
+                   LEFT JOIN tenant_a2a_settings s ON s.tenant_id = c.tenant_id
+                   WHERE c.name = $1 AND c.tenant_id = $2
                    LIMIT 1"#,
                 card_name,
                 tenant_id,
@@ -271,46 +311,83 @@ impl AgentCardCache {
         key: &str,
         tenant_id: &str,
     ) -> Result<Option<CachedAgentCard>, sqlx::Error> {
-        type ModernRow = (
-            String,                // id
-            String,                // tenant_id
-            String,                // name
-            String,                // version
-            Value,                 // card_json
-            String,                // trust_tier
-            bool,                  // enabled
-            Option<DateTime<Utc>>, // revoked_at
-            Option<Value>,         // extended_card_json
-            Option<String>,        // signature
-            Option<String>,        // signature_algorithm
-            Option<String>,        // signed_by
-            Option<DateTime<Utc>>, // signed_at
-            Option<Value>,         // tenant_limits
-            Option<Value>,         // tenant_governance
-        );
-        let row: Option<ModernRow> = sqlx::query_as::<_, ModernRow>(sql)
+        // One card row, by column name (more columns than a tuple row takes).
+        #[derive(sqlx::FromRow)]
+        struct CardRow {
+            id: String,
+            tenant_id: String,
+            name: String,
+            version: String,
+            card_json: Value,
+            trust_tier: String,
+            enabled: bool,
+            revoked_at: Option<UtcDateTime>,
+            extended_card_json: Option<Value>,
+            signed_card_json: Option<Value>,
+            received_card: Option<Vec<u8>>,
+            require_signed: bool,
+            signed_by: Option<String>,
+            signed_at: Option<UtcDateTime>,
+            tenant_limits: Option<Value>,
+            tenant_governance: Option<Value>,
+            serving_agent_id: Option<String>,
+            task_pricing: Option<Value>,
+            trusted_fact_source: bool,
+            outcome_signing_jwks: Option<Value>,
+            region: Option<String>,
+        }
+        // `sql` is one of this file's constants; every value is bound.
+        let row: Option<CardRow> = sqlx::query_as::<_, CardRow>(sqlx::AssertSqlSafe(sql))
             .bind(key)
             .bind(tenant_id)
             .fetch_optional(&self.db)
             .await?;
 
-        Ok(row.map(|r| CachedAgentCard {
-            id: r.0,
-            tenant_id: r.1,
-            name: r.2,
-            version: r.3,
-            card_json: r.4,
-            trust_tier: r.5,
-            enabled: r.6,
-            revoked_at: r.7,
-            extended_card_json: r.8,
-            signature: r.9,
-            signature_algorithm: r.10,
-            signed_by: r.11,
-            signed_at: r.12,
-            tenant_limits: r.13,
-            tenant_governance: r.14,
-            capabilities: BTreeMap::new(),
+        Ok(row.map(|r| {
+            let task_pricing = crate::services::tool_pricing::compile_task(r.task_pricing.as_ref());
+            if task_pricing.is_malformed() {
+                tracing::warn!(
+                    card_id = %r.id,
+                    "the agent card's declared task prices cannot be read; every task created at it is unpriced"
+                );
+            }
+            // A partner's signature is held to only over the card as
+            // received (`card_trust::served_tier`).
+            let served_tier = crate::services::a2a_v1::card_trust::served_tier(
+                &r.trust_tier,
+                r.received_card.is_some(),
+            )
+            .to_owned();
+            if served_tier != r.trust_tier {
+                tracing::warn!(
+                    card_id = %r.id,
+                    "the agent card says partner_signed but holds no card as received; it is held unsigned",
+                );
+            }
+            CachedAgentCard {
+                id: r.id,
+                tenant_id: r.tenant_id,
+                name: r.name,
+                version: r.version,
+                card_json: r.card_json,
+                trust_tier: served_tier,
+                enabled: r.enabled,
+                revoked_at: r.revoked_at,
+                extended_card_json: r.extended_card_json,
+                signed_card_json: r.signed_card_json,
+                received_card: r.received_card.map(std::sync::Arc::from),
+                require_signed: r.require_signed,
+                signed_by: r.signed_by,
+                signed_at: r.signed_at,
+                tenant_limits: r.tenant_limits,
+                tenant_governance: r.tenant_governance,
+                serving_agent_id: r.serving_agent_id,
+                task_pricing: std::sync::Arc::new(task_pricing),
+                trusted_fact_source: r.trusted_fact_source,
+                outcome_signing_jwks: r.outcome_signing_jwks,
+                region: r.region,
+                capabilities: BTreeMap::new(),
+            }
         }))
     }
 
@@ -461,12 +538,18 @@ impl AgentCardCache {
             enabled: true,
             revoked_at: None,
             extended_card_json: None,
-            signature: None,
-            signature_algorithm: None,
+            signed_card_json: None,
+            received_card: None,
+            require_signed: false,
             signed_by: None,
             signed_at: None,
             tenant_limits: None,
             tenant_governance: None,
+            serving_agent_id: None,
+            task_pricing: Default::default(),
+            trusted_fact_source: false,
+            outcome_signing_jwks: None,
+            region: None,
             capabilities: BTreeMap::new(),
         });
         let started = self.generation.current();
@@ -524,12 +607,18 @@ mod tests {
             enabled: true,
             revoked_at: None,
             extended_card_json: None,
-            signature: None,
-            signature_algorithm: None,
+            signed_card_json: None,
+            received_card: None,
+            require_signed: false,
             signed_by: None,
             signed_at: None,
             tenant_limits: None,
             tenant_governance: None,
+            serving_agent_id: None,
+            task_pricing: Default::default(),
+            trusted_fact_source: false,
+            outcome_signing_jwks: None,
+            region: None,
             capabilities: BTreeMap::new(),
         };
         let arc = Arc::new(card);

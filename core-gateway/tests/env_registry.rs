@@ -29,6 +29,8 @@
 
 #[path = "support/env_guard.rs"]
 mod env_guard;
+#[path = "support/licence_header.rs"]
+mod licence_header;
 #[path = "support/roots.rs"]
 mod roots;
 
@@ -47,16 +49,36 @@ const BACKFILL: &str = env!("CARGO_BIN_EXE_run-backfill");
 /// (the `JWT_*` family among them) and names that belong to other
 /// software.
 const KEPT: &[&str] = &[
+    // Azure App Service's and Container Apps' managed identity: the
+    // keyring's Key Vault backend signs in through them.
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
     "DATABASE_URL",
     "REDIS_URL",
-    "JWT_SECRET",
-    "JWT_ALGORITHM",
     "JWT_EXPIRES_IN_SECS",
     "ENCRYPTION_KEY",
     "AWS_REGION",
+    // Set by Azure (the AKS workload identity webhook; App Service and
+    // Container Apps): the gateway reads them as Azure names them.
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_AUTHORITY_HOST",
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_SERVICE_NAME",
     "RUST_LOG",
+    // The environment's proxy variables, registered only so that one that
+    // disagrees with BRUTOR_OUTBOUND_PROXY refuses the start.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 ];
 
 /// A complete, valid environment: with it the binary gets past its
@@ -73,8 +95,8 @@ const VALID: &[(&str, &str)] = &[
         "redis://:value-that-must-never-be-printed@127.0.0.1:1/0",
     ),
     (
-        "JWT_SECRET",
-        "value-that-must-never-be-printed-jwt-0123456789",
+        "BRUTOR_CORS_ORIGINS",
+        "https://value-that-must-never-be-printed.test",
     ),
     (
         "ENCRYPTION_KEY",
@@ -250,7 +272,8 @@ fn a_value_out_of_range_refuses_the_start() {
         ("BRUTOR_EVIDENCE_HEAD_CADENCE_SECS", "0"),
         ("JWT_EXPIRES_IN_SECS", "0"),
         ("BRUTOR_GATEWAY_DB_POOL_SIZE", "99999999999"),
-        ("JWT_ALGORITHM", "RS256-never-printed"),
+        ("JWT_EXPIRES_IN_SECS", "86401"),
+        ("BRUTOR_MEDIA_SIGNED_URL_TTL_SECS", "86401"),
         ("BRUTOR_MEDIA_STORAGE_BACKEND", "gcs-never-printed"),
         ("BRUTOR_AUTONOMY_FALLBACK_FLOOR", "careful-never-printed"),
         ("BRUTOR_AUDIT_SIGNING_KEY", "not-hex-never-printed"),
@@ -271,19 +294,106 @@ fn a_value_out_of_range_refuses_the_start() {
         assert!(!text.contains("never-printed"), "{name}: {text}");
     }
     // A placeholder secret is one too.
-    for name in ["JWT_SECRET", "ENCRYPTION_KEY"] {
-        let mut env: Vec<(&str, &str)> = VALID
-            .iter()
-            .copied()
-            .filter(|(known, _)| *known != name)
-            .collect();
-        env.push((name, "your-secret-change-this-in-production-0123456789"));
-        let output = env_guard::run(BINARY, &[], &env);
-        let text = env_guard::stderr(&output);
-        assert!(!output.status.success());
-        assert!(text.contains(&format!("{name} is not valid")), "{text}");
-        assert!(!text.contains("change-this"), "{text}");
+    let name = "ENCRYPTION_KEY";
+    let mut env: Vec<(&str, &str)> = VALID
+        .iter()
+        .copied()
+        .filter(|(known, _)| *known != name)
+        .collect();
+    env.push((name, "your-secret-change-this-in-production-0123456789"));
+    let output = env_guard::run(BINARY, &[], &env);
+    let text = env_guard::stderr(&output);
+    assert!(!output.status.success());
+    assert!(text.contains(&format!("{name} is not valid")), "{text}");
+    assert!(!text.contains("change-this"), "{text}");
+}
+
+/// The TLS listeners' handshake limits: the registry's defaults are the
+/// ones the gateway applies and the ones the shared X.509-SVID cases are
+/// judged at; the binary refuses a value below or above each bound, naming
+/// the variable and never the value, and an ALB forwarded mode.
+#[test]
+fn the_tls_listener_limits_have_the_fixtures_defaults_and_their_bounds() {
+    use brutor_gateway_core::mtls::HandshakeLimits;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/x509_svid_cases.json")).expect("the fixture");
+    let limits = &fixture["limits"];
+    let default = |var: &brutor_gateway_core::env_registry::EnvVar| -> u64 {
+        var.default.expect("a default").parse().expect("a number")
+    };
+    let applied = HandshakeLimits::DEFAULT;
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CHAIN_CERTIFICATES),
+        limits["chain_certificates"]
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CERTIFICATE_BYTES),
+        limits["certificate_der_bytes"]
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CHAIN_BYTES),
+        limits["chain_der_bytes"]
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CHAIN_CERTIFICATES),
+        applied.max_chain_certificates as u64
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CERTIFICATE_BYTES),
+        applied.max_certificate_bytes as u64
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CHAIN_BYTES),
+        applied.max_chain_bytes as u64
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_CONNECTIONS),
+        applied.max_connections as u64
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_MAX_HANDSHAKES_IN_FLIGHT),
+        applied.max_handshakes_in_flight as u64
+    );
+    assert_eq!(
+        default(&env_vars::BRUTOR_GATEWAY_MTLS_HANDSHAKE_TIMEOUT_MS),
+        applied.handshake_timeout.as_millis() as u64
+    );
+
+    for (name, below, above) in [
+        ("BRUTOR_GATEWAY_MTLS_HANDSHAKE_TIMEOUT_MS", "999", "60001"),
+        (
+            "BRUTOR_GATEWAY_MTLS_MAX_HANDSHAKES_IN_FLIGHT",
+            "15",
+            "65537",
+        ),
+        ("BRUTOR_GATEWAY_MTLS_MAX_CONNECTIONS", "63", "1000001"),
+        ("BRUTOR_GATEWAY_MTLS_MAX_CHAIN_CERTIFICATES", "1", "11"),
+        ("BRUTOR_GATEWAY_MTLS_MAX_CERTIFICATE_BYTES", "4095", "65537"),
+        ("BRUTOR_GATEWAY_MTLS_MAX_CHAIN_BYTES", "8191", "196609"),
+    ] {
+        for bad in [below, above] {
+            let mut env = VALID.to_vec();
+            env.push((name, bad));
+            let output = env_guard::run(BINARY, &[], &env);
+            let text = env_guard::stderr(&output);
+            assert!(!output.status.success(), "{name} accepted {bad}");
+            assert!(
+                text.contains(&format!("{name} is not valid")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains(&format!("={bad}")), "{name}: {text}");
+        }
     }
+    let mut env = VALID.to_vec();
+    env.push(("BRUTOR_FORWARDED_CLIENT_CERT", "aws_alb"));
+    let output = env_guard::run(BINARY, &[], &env);
+    let text = env_guard::stderr(&output);
+    assert!(!output.status.success());
+    assert!(
+        text.contains("BRUTOR_FORWARDED_CLIENT_CERT is not valid"),
+        "{text}"
+    );
+    assert!(!text.contains("aws_alb"), "{text}");
 }
 
 /// With a complete environment the binary goes on to start, and what it
@@ -294,6 +404,23 @@ fn a_start_logs_no_secret() {
     // The two keys must be keys to be accepted; theirs is not the sentinel.
     let key = "5e".repeat(32);
     let mut env: Vec<(&str, &str)> = VALID.to_vec();
+    // The environment's proxy variables agree with the egress settings (or
+    // the start is refused), and carry the sentinel as credentials.
+    let ambient = format!("http://user:{SENTINEL}@proxy.invalid:3128");
+    env.push(("BRUTOR_OUTBOUND_PROXY", "http://proxy.invalid:3128"));
+    env.push(("BRUTOR_OUTBOUND_NO_PROXY", "models.internal"));
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        env.push((name, ambient.as_str()));
+    }
+    env.push(("NO_PROXY", "models.internal"));
+    env.push(("no_proxy", "models.internal"));
     for var in REGISTRY.vars.iter().filter(|var| var.secret) {
         if !env.iter().any(|(name, _)| *name == var.name) {
             let value = if var.name.ends_with("_SIGNING_KEY") {
@@ -454,7 +581,7 @@ fn no_enterprise_variable_is_in_the_community_gateway() {
 
 #[test]
 fn the_registry_module_is_the_worker_services() {
-    let siblings: Vec<(&str, PathBuf)> = ["skill-runner", "kb-uploader", "kb-connector-sync"]
+    let siblings: Vec<(&str, PathBuf)> = ["skill-runner", "kb-uploader", "kb-connectors"]
         .into_iter()
         .filter_map(|name| roots::tree(name).map(|repository| (name, repository)))
         .collect();
@@ -506,7 +633,9 @@ fn without_extension(module: &str) -> Option<String> {
 /// are checked out, by name (`roots::tree` says which are, and records each
 /// one that is not). What was compared, one line per sibling.
 fn the_module_is_the_workers(root: &Path, siblings: &[(&str, PathBuf)]) -> Vec<String> {
+    // Each copy carries its directory's licence header; the rest is compared.
     let mine = fs::read_to_string(root.join("src/env_registry.rs")).unwrap();
+    let mine = licence_header::without_licence_header(&mine).to_string();
     let plain = without_extension(&mine).expect("the module marks the block the gateway added");
     assert!(
         mine.len() > plain.len() && !plain.contains("unregistered_in_process"),
@@ -517,10 +646,11 @@ fn the_module_is_the_workers(root: &Path, siblings: &[(&str, PathBuf)]) -> Vec<S
         let path = repository.join("src/env_registry.rs");
         let theirs = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{sibling} has no src/env_registry.rs: {e}"));
+        let theirs = licence_header::without_licence_header(&theirs);
         assert!(
             theirs == mine || theirs == plain,
             "src/env_registry.rs differs from {sibling}'s copy outside the block between \
-             `{EXTENSION_BEGIN}` and `{EXTENSION_END}`"
+             `{EXTENSION_BEGIN}` and `{EXTENSION_END}` (its licence header apart)"
         );
         compared.push(format!(
             "{sibling}: {}",
@@ -566,4 +696,31 @@ fn names_in_bytes(haystack: &[u8], prefix: &str, names: &[String]) -> Vec<String
         }
     }
     found.into_iter().collect()
+}
+
+/// A copy is compared after its licence header, and only an exact header is
+/// taken off (`support/licence_header.rs`).
+#[test]
+fn a_copy_differs_from_the_others_only_in_its_licence_header() {
+    licence_header::check_the_headers();
+}
+
+/// The secret once shared with the Control Plane is retired: a start that
+/// still sets it (or its algorithm) is refused, by name, never printing the
+/// value. The gateway shares no secret with the Control Plane.
+#[test]
+fn a_retired_shared_secret_refuses_the_start() {
+    for name in ["JWT_SECRET", "JWT_ALGORITHM"] {
+        assert!(REGISTRY.find(name).is_none(), "{name} is not a variable");
+        let mut env = VALID.to_vec();
+        env.push((name, "value-that-must-never-be-printed-0123456789abcdef"));
+        let output = env_guard::run(BINARY, &[], &env);
+        let text = env_guard::stderr(&output);
+        assert!(!output.status.success(), "{name} accepted");
+        assert!(
+            text.contains(&format!("{name} is not valid")),
+            "{name}: {text}"
+        );
+        assert!(!text.contains("never-printed"), "{name}: {text}");
+    }
 }

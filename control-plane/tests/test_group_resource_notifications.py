@@ -19,8 +19,6 @@ Coverage:
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -31,6 +29,7 @@ from ulid import ULID
 
 from app.database import Base
 from app.database.models.admin import TenantRole
+from app.database.models.end_user_idp_link import EndUserIdpLink
 from app.database.models.end_user import EndUser
 from app.database.models.idp_server import IdPServer
 from app.database.models.llm_catalog import LlmCatalog
@@ -68,6 +67,7 @@ REQUIRED_TABLES = [
     IdPServer.__table__,     # EndUser.idp_id FK
     ResourceGroup.__table__,
     EndUser.__table__,        # FK→tenants, role, primary_group, idp
+    EndUserIdpLink.__table__,
     ResourceGroupMembership.__table__,
     Notification.__table__,
     # ResourceGroup.end_user_groups selectin needs these.

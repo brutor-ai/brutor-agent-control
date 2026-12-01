@@ -1,0 +1,141 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Author-signs the Brutor.* NuGet packages a publish workflow has packed, and
+# verifies every signature before it hands the packages back. A publish
+# workflow pushes only what this workflow returns (release/sign holds every
+# `dotnet nuget push` to that); nothing reaches nuget.org unsigned unless the
+# owner has set the repository variable NUGET_AUTHOR_SIGNING to `disabled`, in
+# which case the publish workflow does not call this one at all.
+#
+#   1. Refuses at once, before anything is signed, when Brutor's code-signing
+#      certificate is not pinned (scripts/nuget-certificate.sha256, its
+#      SHA-256 fingerprint, committed when the owner registers the
+#      certificate on the nuget.org account) or the signing service is not
+#      configured (the repository variables below).
+#   2. Signs each package with the dotnet/sign CLI (an exact version) through
+#      Azure Key Vault: the certificate's private key is generated and held
+#      non-exportable in the vault's HSM, never a file on a runner or in a
+#      secret store. The workflow reaches the vault with GitHub's OIDC token
+#      (azure/login, federated credential, no client secret); the vault's
+#      role lets that identity sign with the key and nothing else, and the
+#      vault's audit log records every signature. SHA-256 file digest, and an
+#      RFC 3161 timestamp from the certificate authority's service, so a
+#      signature stays valid after the certificate expires.
+#   3. Verifies each signed package (`dotnet nuget verify --all`) and holds
+#      the signer to the pinned fingerprint, the timestamp to being there and
+#      the certificate to more than 30 days of validity
+#      (scripts/nuget_signature.py): a package signed by anything else, or a
+#      certificate about to expire, fails here.
+#
+# Repository variables (no secret): NUGET_SIGNING_AZURE_CLIENT_ID,
+# NUGET_SIGNING_AZURE_TENANT_ID (the federated identity),
+# NUGET_SIGNING_KEY_VAULT_URL, NUGET_SIGNING_CERTIFICATE (the certificate's
+# name in the vault), NUGET_SIGNING_TIMESTAMP_URL (the CA's RFC 3161 service).
+
+name: Sign the NuGet packages
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: The artifact that holds the packed .nupkg files
+        required: true
+        type: string
+    outputs:
+      signed:
+        description: The artifact that holds the signed, verified packages
+        value: ${{ jobs.sign.outputs.signed }}
+
+permissions:
+  contents: read
+
+env:
+  # The dotnet/sign CLI (Microsoft, github.com/dotnet/sign), exact version.
+  SIGN_TOOL_VERSION: "0.9.1-beta.26475.3"
+  PIN: scripts/nuget-certificate.sha256
+
+jobs:
+  sign:
+    timeout-minutes: 20
+    name: Author-sign and verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write        # the federated login to the key vault
+    outputs:
+      signed: ${{ steps.out.outputs.signed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse without the pinned certificate and the signing service
+        env:
+          CLIENT_ID: ${{ vars.NUGET_SIGNING_AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ vars.NUGET_SIGNING_AZURE_TENANT_ID }}
+          VAULT: ${{ vars.NUGET_SIGNING_KEY_VAULT_URL }}
+          CERTIFICATE: ${{ vars.NUGET_SIGNING_CERTIFICATE }}
+          TIMESTAMP: ${{ vars.NUGET_SIGNING_TIMESTAMP_URL }}
+        run: |
+          set -euo pipefail
+          python3 scripts/nuget_signature.py pin "$PIN"
+          for v in CLIENT_ID TENANT_ID VAULT CERTIFICATE TIMESTAMP; do
+            [ -n "${!v}" ] || { echo "::error::the signing service is not configured: NUGET_SIGNING_* variable for $v is empty"; exit 2; }
+          done
+          case "$TIMESTAMP" in https://*) ;; *) echo "::error::the timestamp service must be https"; exit 2 ;; esac
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Log in to Azure (OIDC, no secret)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.NUGET_SIGNING_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.NUGET_SIGNING_AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.packages }}
+          path: ${{ runner.temp }}/packages
+
+      - name: Author-sign every package (Azure Key Vault, RFC 3161 timestamp)
+        env:
+          VAULT: ${{ vars.NUGET_SIGNING_KEY_VAULT_URL }}
+          CERTIFICATE: ${{ vars.NUGET_SIGNING_CERTIFICATE }}
+          TIMESTAMP: ${{ vars.NUGET_SIGNING_TIMESTAMP_URL }}
+        run: |
+          set -euo pipefail
+          dotnet tool install --tool-path "$RUNNER_TEMP/tools" sign --version "$SIGN_TOOL_VERSION"
+          ls "$RUNNER_TEMP"/packages/*.nupkg >/dev/null
+          "$RUNNER_TEMP/tools/sign" code azure-key-vault "$RUNNER_TEMP"/packages/*.nupkg \
+            --azure-key-vault-url "$VAULT" \
+            --azure-key-vault-certificate "$CERTIFICATE" \
+            --azure-credential-type azure-cli \
+            --file-digest sha256 \
+            --timestamp-url "$TIMESTAMP" \
+            --timestamp-digest sha256 \
+            --description "Brutor Agent Control" \
+            --description-url https://brutor.ai
+
+      - name: Verify every signature against the pinned certificate
+        run: |
+          set -euo pipefail
+          for pkg in "$RUNNER_TEMP"/packages/*.nupkg; do
+            dotnet nuget verify --all -v detailed "$pkg" > "$pkg.verify.txt" 2>&1 || { cat "$pkg.verify.txt"; exit 1; }
+            python3 scripts/nuget_signature.py check "$pkg.verify.txt" --pin "$PIN"
+          done
+
+      - id: out
+        env:
+          NAME: ${{ inputs.packages }}
+        run: echo "signed=${NAME}-signed" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.out.outputs.signed }}
+          path: ${{ runner.temp }}/packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 7

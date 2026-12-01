@@ -18,7 +18,6 @@ Run: pytest tests/test_primary_group_and_tenant_settings.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-secret")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from unittest.mock import MagicMock

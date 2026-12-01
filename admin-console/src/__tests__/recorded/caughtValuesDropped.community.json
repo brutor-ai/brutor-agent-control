@@ -360,6 +360,11 @@
       "why": "local"
     },
     {
+      "in": "metadataWithStagingBucket",
+      "guards": "parsed = JSON.parse(metadataText); }",
+      "why": "local"
+    },
+    {
       "in": "localAddressHint",
       "guards": "host = new URL(apiUrl.trim()).hostname.toLowerCase(); }",
       "why": "local"
@@ -432,7 +437,7 @@
   "src/components/mcp/virtual/VirtualServerForm.tsx": [
     {
       "in": "handleSubmit",
-      "guards": "// Build the capabilities payload including the // tool overrides. The",
+      "guards": "// Build the capabilities payload including the // overrides of every ",
       "why": "shown by the caller"
     }
   ],
@@ -646,13 +651,18 @@
   ],
   "src/hooks/useAuth.tsx": [
     {
-      "in": "checkSession",
-      "guards": "const payload = JSON.parse(atob(token.split('.')[1])); const now = Mat",
-      "why": "local"
+      "in": "refreshToken",
+      "guards": "const restored = userOfSession(await gatewayClient.restoreSession()); ",
+      "why": "probe"
+    },
+    {
+      "in": "checkAuthStatus",
+      "guards": "const restored = await gatewayClient.restoreSession(); const restoredU",
+      "why": "probe"
     },
     {
       "in": "logout",
-      "guards": "// Use gateway client for logout (handles server-side logout) await ga",
+      "guards": "// The Control Plane ends the session and expires its cookies. await g",
       "why": "follow-up"
     }
   ],
@@ -719,6 +729,13 @@
       "why": "local"
     }
   ],
+  "src/lib/aiSystemRoutes.ts": [
+    {
+      "in": "safeDecode",
+      "guards": "return decodeURIComponent(v); }",
+      "why": "local"
+    }
+  ],
   "src/lib/argumentPolicyOperands.ts": [
     {
       "in": "fromStoredLine",
@@ -739,11 +756,6 @@
     }
   ],
   "src/lib/gatewayApi/base.ts": [
-    {
-      "in": "isJwtExpired",
-      "guards": "const payload = JSON.parse(atob(token.split('.')[1])); const now = Mat",
-      "why": "local"
-    },
     {
       "in": "attemptRequest",
       "guards": "errorData = JSON.parse(errorBody); }",

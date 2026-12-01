@@ -20,8 +20,9 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ulid import ULID
@@ -37,10 +38,15 @@ from app.database.models.ai_system_data_scope import (
     AISystemReachRule,
     AISystemRecordAccess,
     AISystemRunScope,
+    matching_record,
+    mcp_servers_named,
+    unreadable_warnings,
     validate_config,
     validate_reach_rule,
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
+from app.api.v1.models.admin.agent_identity import McpToolServer
+from app.services import admin_audit, mcp_targets
 
 #: Rows a preview reads at most. Above it the preview says it is partial.
 PREVIEW_MAX_ROWS = 200_000
@@ -48,7 +54,7 @@ PREVIEW_DAYS = 30
 UNDECLARED = "(undeclared)"
 
 
-class DataScopeBody(BaseModel):
+class DataScopeBody(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     mode: str = "audit"
@@ -58,7 +64,7 @@ class DataScopeBody(BaseModel):
     unscoped_tools: List[str] = Field(default_factory=list)
 
 
-class DataScopeResponse(BaseModel):
+class DataScopeResponse(BrutorModel):
     ai_system_id: str
     configured: bool
     mode: str = "off"
@@ -70,21 +76,32 @@ class DataScopeResponse(BaseModel):
     updated_at: Optional[str] = None
     updated_by: Optional[str] = None
     warnings: List[str] = Field(default_factory=list)
+    mcp_tool_servers: List[McpToolServer] = Field(
+        default_factory=list,
+        description=(
+            "The tenant's MCP servers (its own, shared and built-in system servers), each with the "
+            "tools it reports. A rule or an unscoped entry on an MCP tool names one server's tool: "
+            "'<server_id>/<tool>', each part a name; a tool of the same name on another server is "
+            "another name."
+        ),
+    )
 
 
-class ActivityRow(BaseModel):
+class ActivityRow(BrutorModel):
     tool: str
     verdict: str
     count: int
 
 
-class ActivityResponse(BaseModel):
+class ActivityResponse(BrutorModel):
     ai_system_id: str
     days: int
     rows: List[ActivityRow]
 
 
-class ReachRuleBody(BaseModel):
+class ReachRuleBody(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     scope_key: str
     group_by: str
     window_hours: int = 24
@@ -93,7 +110,7 @@ class ReachRuleBody(BaseModel):
     enabled: bool = True
 
 
-class ReachRulePatch(BaseModel):
+class ReachRulePatch(BrutorModel):
     """What a reach limit's update may change. A field that is not sent
     is left as it is; one that is not listed is refused."""
 
@@ -107,7 +124,7 @@ class ReachRulePatch(BaseModel):
     enabled: Optional[bool] = None
 
 
-class ReachRuleResponse(BaseModel):
+class ReachRuleResponse(BrutorModel):
     id: str
     ai_system_id: str
     scope_key: str
@@ -121,16 +138,16 @@ class ReachRuleResponse(BaseModel):
     created_by: Optional[str] = None
 
 
-class ReachRuleList(BaseModel):
+class ReachRuleList(BrutorModel):
     rules: List[ReachRuleResponse]
 
 
-class ReachPreviewGroup(BaseModel):
+class ReachPreviewGroup(BrutorModel):
     group: str
     max_distinct_records: int
 
 
-class ReachPreviewResponse(BaseModel):
+class ReachPreviewResponse(BrutorModel):
     days: int
     groups_seen: int
     groups_over_limit: int
@@ -200,6 +217,8 @@ def reach_preview(
         db.query(
             AISystemRecordAccess.accessed_at,
             AISystemRecordAccess.record_ref,
+            AISystemRecordAccess.record_ref_kid,
+            AISystemRecordAccess.record_refs,
             AISystemRecordAccess.root_task_id,
             AISystemRecordAccess.subject_id,
             AISystemRecordAccess.api_key_id,
@@ -254,15 +273,17 @@ def reach_preview(
     ends = [day0 - timedelta(days=d) for d in range(PREVIEW_DAYS)] + [now]
     by_group: Dict[str, List[tuple]] = defaultdict(list)
     for r in rows:
-        by_group[group_of(r)].append((aware(r.accessed_at), r.record_ref))
+        by_group[group_of(r)].append(r)
     peaks: Dict[str, int] = {}
-    for grp, accesses in by_group.items():
-        best = 0
-        for end in ends:
-            lo = end - window
-            n = len({ref for at, ref in accesses if lo <= at < end})
-            best = max(best, n)
-        peaks[grp] = best
+    # Each window matches records the way the core's sweep does
+    # (`matching_record`): under one version across a rotation.
+    for end in ends:
+        lo = end - window
+        inside = [r for r in rows if lo <= aware(r.accessed_at) < end]
+        record = dict(zip((id(r) for r in inside), matching_record(inside)))
+        for grp, accesses in by_group.items():
+            n = len({record[id(r)] for r in accesses if id(r) in record} - {None})
+            peaks[grp] = max(peaks.get(grp, 0), n)
     ordered = sorted(peaks.values())
     top = sorted(peaks.items(), key=lambda kv: kv[1], reverse=True)[:10]
     return ReachPreviewResponse(
@@ -296,10 +317,20 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
+        servers = mcp_targets.tool_servers(db, resolved)
         row = _scope_row(db, resolved, ai_system_id)
         if row is None:
-            return DataScopeResponse(ai_system_id=ai_system_id, configured=False)
-        return DataScopeResponse(configured=True, **row.to_dict())
+            return DataScopeResponse(
+                ai_system_id=ai_system_id, configured=False, mcp_tool_servers=servers
+            )
+        # A stored name that names no server (the schema refuses one): the
+        # gateway refuses every call it could cover, and the console says so.
+        return DataScopeResponse(
+            configured=True,
+            warnings=unreadable_warnings(row.rules, row.unscoped_tools),
+            mcp_tool_servers=servers,
+            **row.to_dict(),
+        )
 
     @router.put(
         "/admin/ai-systems/{ai_system_id}/data-scope",
@@ -311,6 +342,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def put_data_scope(
+        request: Request,
         ai_system_id: str,
         payload: DataScopeBody,
         tenant_id: Optional[str] = Query(None),
@@ -326,6 +358,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         row = _scope_row(db, resolved, ai_system_id)
+        before = admin_audit.snapshot(row)
         if row is None:
             row = AISystemDataScope(
                 id=f"dsc-{ULID()}", tenant_id=resolved, ai_system_id=ai_system_id, version=0
@@ -339,7 +372,8 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         row.version = (row.version or 0) + 1
         row.updated_at = datetime.now(timezone.utc)
         row.updated_by = _admin_name(admin)
-        db.flush()
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_data_scope_update",
+                           resource_type="ai_system_data_scope", before=before, after=row)
         # A reach rule over a key that no longer exists would count nothing.
         orphaned = (
             db.query(AISystemReachRule)
@@ -352,10 +386,20 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         )
         if orphaned:
             warnings.append(f"{orphaned} reach rule(s) count a key this config no longer has.")
+        servers = mcp_targets.tool_servers(db, resolved)
+        known = {s["server_id"] for s in servers}
+        for where, server_id in mcp_servers_named(config):
+            if server_id not in known:
+                warnings.append(
+                    f"{where} names an MCP server this tenant does not have: it judges nothing "
+                    "until a server with that id exists."
+                )
         logger.info(
             f"data scope set on {ai_system_id}: mode={row.mode} rules={len(row.rules)} v{row.version}"
         )
-        return DataScopeResponse(configured=True, warnings=warnings, **row.to_dict())
+        return DataScopeResponse(
+            configured=True, warnings=warnings, mcp_tool_servers=servers, **row.to_dict()
+        )
 
     @router.get(
         "/admin/ai-systems/{ai_system_id}/data-scope/activity",
@@ -448,6 +492,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         summary="Add a reach limit",
     )
     def create_reach_rule(
+        request: Request,
         ai_system_id: str,
         payload: ReachRuleBody,
         tenant_id: Optional[str] = Query(None),
@@ -470,7 +515,8 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
             **clean,
         )
         db.add(rule)
-        db.flush()
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_reach_rule_create",
+                           resource_type="ai_system_reach_rule", after=rule)
         db.refresh(rule)
         return ReachRuleResponse(**rule.to_dict())
 
@@ -480,6 +526,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         summary="Change a reach limit",
     )
     def update_reach_rule(
+        request: Request,
         ai_system_id: str,
         rule_id: str,
         body: ReachRulePatch,
@@ -492,6 +539,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
         rule = _rule(db, resolved, ai_system_id, rule_id)
+        before = admin_audit.snapshot(rule)
         merged = {**rule.to_dict(), **body.model_dump(exclude_unset=True)}
         try:
             clean = validate_reach_rule(merged, _keys(db, resolved, ai_system_id))
@@ -500,7 +548,8 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         for k, v in clean.items():
             setattr(rule, k, v)
         rule.updated_at = datetime.now(timezone.utc)
-        db.flush()
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_reach_rule_update",
+                           resource_type="ai_system_reach_rule", before=before, after=rule)
         return ReachRuleResponse(**rule.to_dict())
 
     @router.delete(
@@ -509,6 +558,7 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         summary="Remove a reach limit",
     )
     def delete_reach_rule(
+        request: Request,
         ai_system_id: str,
         rule_id: str,
         tenant_id: Optional[str] = Query(None),
@@ -519,8 +569,10 @@ def create_ai_system_data_scope_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
-        db.delete(_rule(db, resolved, ai_system_id, rule_id))
-        db.flush()
+        rule = _rule(db, resolved, ai_system_id, rule_id)
+        db.delete(rule)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_reach_rule_delete",
+                           resource_type="ai_system_reach_rule", before=admin_audit.snapshot(rule))
 
     @router.post(
         "/admin/ai-systems/{ai_system_id}/reach-rules/preview",

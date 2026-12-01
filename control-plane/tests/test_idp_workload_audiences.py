@@ -16,8 +16,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -28,6 +26,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.idp_servers import create_idp_admin_router
 from app.api.v1.models.admin.idp_server import (
@@ -43,7 +42,6 @@ from tests.test_end_user_groups_endpoints import (
     _create_admin_role_with_all_perms,
 )
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 def _oidc(**overrides):
@@ -103,7 +101,11 @@ def client():
         poolclass=StaticPool,
         future=True,
     )
-    Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    # Every identity provider answer lists its trust bundle sources.
+    from app.database.models.idp_trust_bundle_source import IdPTrustBundleSource
+
+    Base.metadata.create_all(bind=engine, tables=[*REQUIRED_TABLES, IdPTrustBundleSource.__table__])
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -123,7 +125,7 @@ def client():
     app.include_router(create_idp_admin_router(logger), prefix="/v1")
     app.dependency_overrides[get_db] = override_get_db
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         setup.add(Tenant(

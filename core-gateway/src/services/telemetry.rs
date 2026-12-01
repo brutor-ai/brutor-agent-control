@@ -79,8 +79,7 @@ pub fn init(env: &Env) -> TelemetryState {
     let metrics_enabled = env.flag(&env_vars::BRUTOR_METRICS_ENABLED);
 
     let prometheus_handle = if metrics_enabled {
-        let builder = PrometheusBuilder::new();
-        match builder.install_recorder() {
+        match prometheus_builder().and_then(|b| b.install_recorder()) {
             Ok(handle) => {
                 tracing::info!(
                     "Prometheus metrics enabled — served on BRUTOR_METRICS_LISTEN_ADDR /metrics"
@@ -99,10 +98,7 @@ pub fn init(env: &Env) -> TelemetryState {
     // --- Tracing subscriber ---
     let env_filter = log_filter(env);
 
-    // The run judgement is OTel export only (`RUN_JUDGEMENT_TARGET`).
     let colour = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let fmt_layer =
-        fmt_layer(log_json_from(env), colour, std::io::stdout).with_filter(stdout_log_filter());
 
     // Build optional OTel layer — `Option<Layer>` implements `Layer` as a
     // pass-through when `None`, so a single subscriber stack works for both
@@ -125,10 +121,17 @@ pub fn init(env: &Env) -> TelemetryState {
         }
     });
 
+    // Each layer has its own filter (`RUST_LOG` for the log and the OTel
+    // export), so the acquire-wait layer can see sqlx's TRACE checkout
+    // reports without the log seeing them.
     tracing_subscriber::registry()
-        .with(otel_layer)
-        .with(env_filter)
-        .with(fmt_layer)
+        .with(otel_layer.map(|l| l.with_filter(log_filter(env))))
+        .with(log_layers(
+            env_filter,
+            log_json_from(env),
+            colour,
+            std::io::stdout,
+        ))
         .init();
 
     TelemetryState { prometheus_handle }
@@ -169,6 +172,76 @@ where
     }
 }
 
+/// The log and the acquire-wait histogram, over any subscriber: the log
+/// layer ([`fmt_layer`] to `writer`) filtered by `env_filter` (`RUST_LOG`)
+/// and [`stdout_log_filter`] (the run judgement is OTel export only), and
+/// `diagnostics::AcquireWaitLayer` filtered to sqlx's checkout reports.
+pub fn log_layers<S, W>(
+    env_filter: EnvFilter,
+    json: bool,
+    colour: bool,
+    writer: W,
+) -> impl Layer<S> + Send + Sync + 'static
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    fmt_layer(json, colour, writer)
+        .with_filter(stdout_log_filter())
+        .with_filter(env_filter)
+        .and_then(
+            crate::services::diagnostics::AcquireWaitLayer
+                .with_filter(crate::services::diagnostics::acquire_wait_filter()),
+        )
+}
+
+/// The Prometheus exporter's builder: every histogram is exported as a
+/// Prometheus histogram (`_bucket`, `_sum`, `_count`), so it aggregates
+/// across replicas; without buckets the exporter renders a summary, whose
+/// quantiles cannot be combined. Each family has the buckets of its range
+/// ([`HISTOGRAM_BUCKETS`]); one without an entry gets [`DEFAULT_BUCKETS`].
+pub fn prometheus_builder() -> Result<PrometheusBuilder, metrics_exporter_prometheus::BuildError> {
+    let mut builder = PrometheusBuilder::new().set_buckets(DEFAULT_BUCKETS)?;
+    for (family, buckets) in HISTOGRAM_BUCKETS {
+        builder = builder.set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full((*family).to_string()),
+            buckets,
+        )?;
+    }
+    Ok(builder)
+}
+
+/// Request and call latencies, 5 ms to 5 minutes (a streamed LLM answer
+/// runs for minutes). Also the buckets of a histogram without an entry in
+/// [`HISTOGRAM_BUCKETS`].
+pub const DEFAULT_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+/// Waits that are healthy well under a millisecond: a pool checkout, a slot
+/// in a local queue. Up to 30 s (past every acquire timeout).
+pub const QUEUE_WAIT_BUCKETS: &[f64] = &[
+    0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+    30.0,
+];
+
+/// How far behind its call a record is written: milliseconds when the
+/// writer keeps up, up to an hour while a spool or spill is replayed.
+pub const LAG_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0,
+];
+
+/// The buckets of every histogram family the gateway records, by its full
+/// name. `tests/histogram_buckets_guard.rs` holds that every
+/// `histogram!` in the source has an entry here, so a new family is given
+/// buckets that fit its range rather than the default.
+pub const HISTOGRAM_BUCKETS: &[(&str, &[f64])] = &[
+    ("proxy_request_duration_seconds", DEFAULT_BUCKETS),
+    ("proxy_db_pool_acquire_wait_seconds", QUEUE_WAIT_BUCKETS),
+    ("brutor_aws_sts_queue_wait_seconds", QUEUE_WAIT_BUCKETS),
+    ("brutor_evidence_record_lag_seconds", LAG_BUCKETS),
+];
+
 /// Whether the log is written as JSON lines (`BRUTOR_LOG_JSON_ENABLED`).
 pub fn log_json_from(env: &Env) -> bool {
     env.flag(&env_vars::BRUTOR_LOG_JSON_ENABLED)
@@ -191,6 +264,31 @@ pub fn shutdown() {
     );
 }
 
+/// The OTLP trace exporter (gRPC) for `endpoint`. An `https` endpoint is
+/// exported to over TLS, its certificate verified against the system's roots
+/// and BRUTOR_EXTRA_CA_FILE's (`extra_ca::otlp_tls_config`): a collector
+/// under the installation's or an operator's CA verifies, and telemetry never
+/// has to travel in clear. An `http` endpoint is plain gRPC.
+pub(crate) fn span_exporter(
+    endpoint: &str,
+) -> Result<opentelemetry_otlp::SpanExporter, opentelemetry_otlp::ExporterBuildError> {
+    use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
+
+    let builder = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint);
+    let builder = if endpoint
+        .trim_start()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        builder.with_tls_config(crate::services::extra_ca::otlp_tls_config())
+    } else {
+        builder
+    };
+    builder.build()
+}
+
 /// Build the OpenTelemetry OTLP trace exporter and return a tracing layer.
 fn init_otel_tracer(
     endpoint: &str,
@@ -204,13 +302,9 @@ fn init_otel_tracer(
 > {
     use opentelemetry::KeyValue;
     use opentelemetry::trace::TracerProvider;
-    use opentelemetry_otlp::WithExportConfig;
     use opentelemetry_sdk::Resource;
 
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()?;
+    let exporter = span_exporter(endpoint)?;
 
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
@@ -571,5 +665,279 @@ mod run_judgement_tests {
         // The default log filter keys on the crate prefix: the judgement's
         // target must stay under it, or no filter would pass it to OTel.
         assert!(RUN_JUDGEMENT_TARGET.starts_with("brutor_gateway_core::"));
+    }
+}
+
+#[cfg(test)]
+mod otlp_tls_tests {
+    const EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
+    use crate::grpc_tls_stub;
+
+    fn span() -> opentelemetry_sdk::trace::SpanData {
+        use opentelemetry::InstrumentationScope;
+        use opentelemetry::trace::{
+            SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
+        };
+
+        let now = std::time::SystemTime::now();
+        opentelemetry_sdk::trace::SpanData {
+            span_context: SpanContext::new(
+                TraceId::from_bytes([1; 16]),
+                SpanId::from_bytes([1; 8]),
+                TraceFlags::SAMPLED,
+                false,
+                TraceState::default(),
+            ),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: "brutor.tls-test".into(),
+            start_time: now,
+            end_time: now,
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+            events: Default::default(),
+            links: Default::default(),
+            status: Status::Unset,
+            instrumentation_scope: InstrumentationScope::builder("brutor-gateway-core").build(),
+        }
+    }
+
+    /// An OTLP collector behind TLS with a certificate the installation's CA
+    /// signed: the gateway's trace exporter (BRUTOR_EXTRA_CA_FILE read as at
+    /// a start) exports to it where the case's trust holds that CA, and is
+    /// refused everywhere else (`test_tls::CASES`: the installation's CA, the
+    /// system's roots alone, an unknown CA, and the extra CA added to the
+    /// system's roots rather than replacing them). Each case runs in a child
+    /// process. Skipped without the fixture; a failure where the run requires
+    /// it (`BRUTOR_TEST_TLS=required`).
+    #[tokio::test]
+    async fn an_https_collector_is_exported_to_over_tls_by_the_installation_trust() {
+        use opentelemetry_sdk::trace::SpanExporter;
+
+        let Some(tls) = crate::test_tls::fixture() else {
+            return;
+        };
+        let test = crate::test_tls::test_path(
+            module_path!(),
+            "an_https_collector_is_exported_to_over_tls_by_the_installation_trust",
+        );
+        let Some(case) = crate::test_tls::each_case_in_a_child(&tls, &test, &[]) else {
+            return;
+        };
+        // An OTLP collector: the empty ExportTraceServiceResponse to every export.
+        let collector = grpc_tls_stub::start(
+            &tls.server_cert,
+            &tls.server_key,
+            [(EXPORT_PATH, Vec::new())].into_iter().collect(),
+        )
+        .await;
+        let exporter = super::span_exporter(&collector.url).expect("the exporter");
+        match exporter.export(vec![span()]).await {
+            Ok(()) => {
+                assert!(case.trusted, "{}: exported ({})", case.name, case.why);
+                assert_eq!(
+                    collector.calls(EXPORT_PATH),
+                    1,
+                    "the collector got the span"
+                );
+            }
+            Err(refused) => {
+                assert!(
+                    !case.trusted,
+                    "{}: refused ({}): {refused}",
+                    case.name, case.why
+                );
+                assert_eq!(collector.calls(EXPORT_PATH), 0, "{refused}");
+                assert!(
+                    refused.to_string().contains("certificate"),
+                    "not refused at the certificate: {refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_https_endpoint_is_given_the_trust_and_an_http_one_is_plain() {
+        // Both build; the https one with the installation's trust (an http
+        // endpoint given a TLS configuration would be refused by tonic).
+        crate::services::tls_crypto::ensure_crypto_provider();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        assert!(super::span_exporter("http://otel-collector:4317").is_ok());
+        assert!(super::span_exporter("https://otel-collector:4317").is_ok());
+        assert!(super::span_exporter("HTTPS://otel-collector:4317").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod histogram_tests {
+    //! Every latency family is exported as a Prometheus histogram, and the
+    //! main pool's checkouts reach `proxy_db_pool_acquire_wait_seconds`.
+    use super::*;
+
+    fn render(record: impl FnOnce()) -> String {
+        let recorder = prometheus_builder().expect("builder").build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, record);
+        handle.render()
+    }
+
+    #[test]
+    fn every_family_renders_as_a_histogram_with_its_buckets() {
+        let out = render(|| {
+            for (name, _) in HISTOGRAM_BUCKETS {
+                metrics::histogram!(*name).record(0.2);
+            }
+            metrics::histogram!("brutor_family_without_an_entry_seconds").record(0.2);
+        });
+        for (name, buckets) in HISTOGRAM_BUCKETS
+            .iter()
+            .copied()
+            .chain([("brutor_family_without_an_entry_seconds", DEFAULT_BUCKETS)])
+        {
+            assert!(
+                out.contains(&format!("# TYPE {name} histogram")),
+                "{name}:\n{out}"
+            );
+            assert!(!out.contains(&format!("# TYPE {name} summary")), "{name}");
+            for le in buckets {
+                assert!(
+                    out.contains(&format!("{name}_bucket{{le=\"{le}\"}}")),
+                    "{name} bucket {le}:\n{out}"
+                );
+            }
+            assert!(
+                out.contains(&format!("{name}_bucket{{le=\"+Inf\"}} 1")),
+                "{name}"
+            );
+            assert!(out.contains(&format!("{name}_sum 0.2")), "{name}");
+            assert!(out.contains(&format!("{name}_count 1")), "{name}");
+        }
+    }
+
+    #[test]
+    fn bucket_bounds_rise_strictly_and_are_positive() {
+        for (name, b) in HISTOGRAM_BUCKETS
+            .iter()
+            .copied()
+            .chain([("default", DEFAULT_BUCKETS)])
+        {
+            assert!(!b.is_empty(), "{name}");
+            assert!(b.iter().all(|v| v.is_finite() && *v > 0.0), "{name}");
+            assert!(b.windows(2).all(|w| w[0] < w[1]), "{name}");
+        }
+        let names: std::collections::HashSet<_> =
+            HISTOGRAM_BUCKETS.iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names.len(),
+            HISTOGRAM_BUCKETS.len(),
+            "a family is listed once"
+        );
+    }
+
+    /// The log stack `init` installs, writing to a buffer, with the
+    /// acquire-wait layer beside it: what the metrics and the log show after
+    /// `emit`.
+    fn under_the_log_stack(emit: impl FnOnce()) -> (String, String) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let w = buf.clone();
+        let writer = move || CapturedWriter(w.clone());
+        let subscriber = tracing_subscriber::registry().with(log_layers(
+            EnvFilter::new("brutor_gateway_core=info"),
+            true,
+            false,
+            writer,
+        ));
+        let metrics = render(|| tracing::subscriber::with_default(subscriber, emit));
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (metrics, log)
+    }
+
+    // What sqlx emits for one checkout (`sqlx-core` pool/inner.rs).
+    fn checkout(secs: f64) {
+        tracing::trace!(target: "sqlx::pool::acquire", aquired_after_secs = secs, "acquired connection");
+    }
+
+    struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for CapturedWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_main_pool_checkout_is_one_acquire_wait_observation_and_no_log_line() {
+        let (m, log) = under_the_log_stack(|| checkout(0.25));
+        assert!(
+            m.contains("# TYPE proxy_db_pool_acquire_wait_seconds histogram"),
+            "{m}"
+        );
+        assert!(
+            m.contains("proxy_db_pool_acquire_wait_seconds_count 1"),
+            "{m}"
+        );
+        assert!(
+            m.contains("proxy_db_pool_acquire_wait_seconds_sum 0.25"),
+            "{m}"
+        );
+        assert!(
+            m.contains("proxy_db_pool_acquire_wait_seconds_bucket{le=\"0.25\"} 1"),
+            "{m}"
+        );
+        assert!(
+            m.contains("proxy_db_pool_acquire_wait_seconds_bucket{le=\"0.1\"} 0"),
+            "{m}"
+        );
+        assert!(!m.contains("proxy_db_pool_slow_acquires_total"), "{m}");
+        assert!(
+            log.is_empty(),
+            "RUST_LOG does not open the log to sqlx TRACE: {log}"
+        );
+    }
+
+    #[test]
+    fn a_slow_checkout_is_counted_as_slow() {
+        // The main pool reports slow checkouts at TRACE too.
+        let (m, _) = under_the_log_stack(|| {
+            tracing::trace!(target: "sqlx::pool::acquire", aquired_after_secs = 3.0_f64, slow_acquire_threshold_secs = 2.0_f64, "acquired connection, but time to acquire exceeded slow threshold");
+        });
+        assert!(m.contains("proxy_db_pool_slow_acquires_total 1"), "{m}");
+        assert!(
+            m.contains("proxy_db_pool_acquire_wait_seconds_count 1"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn another_pools_warn_and_other_targets_are_not_counted() {
+        // Every other pool keeps sqlx's defaults: a slow checkout is a WARN
+        // event, which stays out of the main pool's histogram.
+        let (m, _) = under_the_log_stack(|| {
+            tracing::warn!(target: "sqlx::pool::acquire", aquired_after_secs = 3.0_f64, slow_acquire_threshold_secs = 2.0_f64, "acquired connection, but time to acquire exceeded slow threshold");
+            tracing::trace!(target: "sqlx::query", aquired_after_secs = 0.25_f64, "not a checkout");
+        });
+        assert!(
+            !m.contains("proxy_db_pool_acquire_wait_seconds_count"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn the_log_still_writes_what_rust_log_lets_through() {
+        let (_, log) = under_the_log_stack(|| {
+            tracing::info!(target: "brutor_gateway_core::x", "kept");
+            tracing::debug!(target: "brutor_gateway_core::x", "below the level");
+            tracing::info!(target: RUN_JUDGEMENT_TARGET, "otel only");
+        });
+        assert!(log.contains("kept"), "{log}");
+        assert!(!log.contains("below the level"), "{log}");
+        assert!(!log.contains("otel only"), "{log}");
     }
 }

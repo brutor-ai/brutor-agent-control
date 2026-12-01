@@ -134,9 +134,10 @@
 //! another bucket parenting it would have been an entering call), so its
 //! caller is NULL as well.
 
+use brutor_time::SignedDurationExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde_json::json;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 
@@ -170,13 +171,15 @@ pub fn units_to_usd(units: i64) -> f64 {
 
 /// Proxy subtypes that mean the GATEWAY refused the call — a governance
 /// outcome, not a failure of the service being called.
-pub const GATEWAY_REFUSAL_SUBTYPES: [&str; 13] = [
+pub const GATEWAY_REFUSAL_SUBTYPES: [&str; 17] = [
     proxy_subtype::AGENT_AUTHZ_BLOCK,
     proxy_subtype::SEMANTIC_POLICY_BLOCK,
     proxy_subtype::APPROVAL_REJECTED,
     proxy_subtype::APPROVAL_TOKEN_INVALID,
     proxy_subtype::RUN_ABORTED,
     proxy_subtype::RUN_CAP_REACHED,
+    proxy_subtype::TOOL_PRICE_REQUIRED,
+    proxy_subtype::TOOL_PRICE_ABOVE_LIMIT,
     proxy_subtype::ACCESS_DENIED,
     proxy_subtype::RESIDENCY_VIOLATION,
     proxy_subtype::AUTONOMY_BLOCK,
@@ -184,6 +187,8 @@ pub const GATEWAY_REFUSAL_SUBTYPES: [&str; 13] = [
     proxy_subtype::SKILL_CONCURRENCY_LIMIT,
     proxy_subtype::UNACCEPTED_CALLER,
     proxy_subtype::LLM_GOVERNANCE_BLOCK,
+    proxy_subtype::SKILL_CONTRACT_UNDECLARED,
+    proxy_subtype::SKILL_REVOKED,
 ];
 
 /// Subtypes of a row the OUTBOUND route wrote for a delegation the caller
@@ -221,14 +226,26 @@ pub struct GroupPart {
     pub policy_denial_count: i64,
     pub approval_request_count: i64,
     pub total_tokens: i64,
-    /// Cost in [`COST_UNITS_PER_USD`] units, rounded once per part.
+    /// Cost in [`COST_UNITS_PER_USD`] units: model cost and declared tool
+    /// spend, each rounded once per part, summed.
     pub cost_units: i64,
+    /// The part's declared tool spend (every price kind) in
+    /// [`COST_UNITS_PER_USD`] units; included in `cost_units`.
+    pub tool_cost_units: i64,
+    /// Dispatched priceable calls of the part with no declared price.
+    pub unpriced_tool_call_count: i64,
+    /// Those calls per price kind, in `tool_pricing::PriceKind::ALL` order.
+    pub unpriced_tool: i64,
+    pub unpriced_resource: i64,
+    pub unpriced_prompt: i64,
+    pub unpriced_skill: i64,
+    pub unpriced_a2a_task: i64,
     pub min_depth: i32,
-    pub first_at: DateTime<Utc>,
-    pub last_at: DateTime<Utc>,
+    pub first_at: UtcDateTime,
+    pub last_at: UtcDateTime,
     /// When the part's earliest call STARTED (rows are stamped on completion;
     /// see `run_ledger::step_started_at_sql!`). The start of active time.
-    pub active_from: DateTime<Utc>,
+    pub active_from: UtcDateTime,
     /// Distinct tool/capability names this part called.
     pub tools: Vec<String>,
     /// One entry per model call (so the multiset carries the call counts).
@@ -245,7 +262,7 @@ pub struct GroupPart {
     /// outbound A2A route's rows excluded: theirs is the DELEGATE's), and
     /// when.
     pub last_outcome_id: Option<String>,
-    pub last_outcome_at: Option<DateTime<Utc>>,
+    pub last_outcome_at: Option<UtcDateTime>,
 }
 
 /// A step whose own task id is the parent of a step in ANOTHER group, or an
@@ -255,7 +272,7 @@ pub struct GroupPart {
 #[derive(Debug, Clone, Default, FromRow)]
 pub struct DelegationCall {
     pub id: String,
-    pub at: DateTime<Utc>,
+    pub at: UtcDateTime,
     pub group_id: Option<String>,
     /// The agent card id on an `a2a` row.
     pub server_id: Option<String>,
@@ -274,6 +291,9 @@ pub struct DelegationCall {
     pub a2a_task_state: Option<String>,
     /// On an outbound A2A row, the outcome the DELEGATE reported.
     pub outcome_id: Option<String>,
+    /// On an outbound A2A row, the delegate's basis in its SEALED form
+    /// (keyed hashes only). The clear column is never read here.
+    pub outcome_basis: Option<serde_json::Value>,
     /// `custom_metadata.approval_request_id`: the request a held call waits on.
     pub approval_request_id: Option<String>,
     /// Distinct non-null groups of the steps this call parented, excluding
@@ -292,10 +312,20 @@ SELECT
     pl.resource_group_id                                       AS group_id,
     COUNT(*)                                                   AS action_count,
     COALESCE(SUM(pl.llm_total_tokens), 0)                      AS total_tokens,
-    -- Rounded to the column scale ONCE per part; the run total is the sum of
-    -- these integers, which is what makes conservation exact.
+    -- Model cost and declared tool spend, each rounded to the column scale
+    -- ONCE per part; the run total is the sum of these integers, which is
+    -- what makes conservation exact (run = Σ parts, model + tool = total).
     CAST(ROUND(COALESCE(SUM(CAST(pl.llm_estimated_cost_usd AS NUMERIC)), 0) * 100000000) AS BIGINT)
+      + CAST(ROUND(COALESCE(SUM(pl.tool_cost_usd), 0) * 100000000) AS BIGINT)
                                                                AS cost_units,
+    CAST(ROUND(COALESCE(SUM(pl.tool_cost_usd), 0) * 100000000) AS BIGINT)
+                                                               AS tool_cost_units,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced)                   AS unpriced_tool_call_count,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced AND pl.priced_kind = 'tool')     AS unpriced_tool,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced AND pl.priced_kind = 'resource') AS unpriced_resource,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced AND pl.priced_kind = 'prompt')   AS unpriced_prompt,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced AND pl.priced_kind = 'skill')    AS unpriced_skill,
+    COUNT(*) FILTER (WHERE pl.tool_unpriced AND pl.priced_kind = 'a2a_task') AS unpriced_a2a_task,
 "#,
     crate::services::run_ledger::step_tally_sql!(),
     r#"
@@ -344,7 +374,7 @@ WITH steps AS (
     SELECT id, timestamp, resource_group_id, server_id, proxy_type, proxy_subtype,
            actor_agent_id, success, http_status_code, error_message,
            guardrail_blocked, argument_policy_denied, delegation_depth,
-           response_body_preview, a2a_task_state, outcome_id, endpoint,
+           response_body_preview, a2a_task_state, outcome_id, outcome_basis, endpoint,
            current_task_id, parent_task_id,
            custom_metadata ->> 'approval_request_id' AS approval_request_id
       FROM proxy_logs
@@ -392,6 +422,7 @@ SELECT id,
        response_body_preview                       AS response_body,
        a2a_task_state,
        outcome_id,
+       outcome_basis,
        approval_request_id,
        child_groups,
        has_children
@@ -482,9 +513,32 @@ pub struct Tally {
     pub approval_request_count: i64,
     pub total_tokens: i64,
     pub cost_units: i64,
+    /// The declared tool spend in `cost_units` (every price kind).
+    pub tool_cost_units: i64,
+    pub unpriced_tool_call_count: i64,
+    /// Unpriced calls per price kind, in `tool_pricing::PriceKind::ALL`
+    /// order.
+    pub unpriced_by_kind: [i64; 5],
 }
 
 impl Tally {
+    /// The unpriced calls per price kind as stored: only the kinds with
+    /// calls, keys sorted.
+    pub fn unpriced_by_kind_json(&self) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        let mut kinds: Vec<(&str, i64)> = crate::services::tool_pricing::PriceKind::ALL
+            .iter()
+            .zip(self.unpriced_by_kind)
+            .filter(|(_, n)| *n > 0)
+            .map(|(k, n)| (k.as_str(), n))
+            .collect();
+        kinds.sort_by_key(|(k, _)| *k);
+        for (k, n) in kinds {
+            out.insert(k.to_owned(), serde_json::Value::from(n));
+        }
+        serde_json::Value::Object(out)
+    }
+
     pub fn add_part(&mut self, p: &GroupPart) {
         self.action_count += p.action_count;
         self.llm_call_count += p.llm_call_count;
@@ -496,6 +550,17 @@ impl Tally {
         self.approval_request_count += p.approval_request_count;
         self.total_tokens += p.total_tokens;
         self.cost_units += p.cost_units;
+        self.tool_cost_units += p.tool_cost_units;
+        self.unpriced_tool_call_count += p.unpriced_tool_call_count;
+        for (sum, n) in self.unpriced_by_kind.iter_mut().zip([
+            p.unpriced_tool,
+            p.unpriced_resource,
+            p.unpriced_prompt,
+            p.unpriced_skill,
+            p.unpriced_a2a_task,
+        ]) {
+            *sum += n;
+        }
     }
 
     pub fn add(&mut self, o: &Tally) {
@@ -509,6 +574,11 @@ impl Tally {
         self.approval_request_count += o.approval_request_count;
         self.total_tokens += o.total_tokens;
         self.cost_units += o.cost_units;
+        self.tool_cost_units += o.tool_cost_units;
+        self.unpriced_tool_call_count += o.unpriced_tool_call_count;
+        for (sum, n) in self.unpriced_by_kind.iter_mut().zip(o.unpriced_by_kind) {
+            *sum += n;
+        }
     }
 
     /// The run's totals: the sum over EVERY part. `aggregate_run` stores these
@@ -533,11 +603,11 @@ pub struct SegmentDraft {
     pub min_depth: i32,
     /// The first step's stamp (when it finished): orders segments and is
     /// what "when" means on a segment.
-    pub first_action_at: DateTime<Utc>,
-    pub last_action_at: DateTime<Utc>,
+    pub first_action_at: UtcDateTime,
+    pub last_action_at: UtcDateTime,
     /// When the segment's earliest call STARTED — the start of its active
     /// time. `<= first_action_at`; equal for a segment no step answered.
-    pub active_from: DateTime<Utc>,
+    pub active_from: UtcDateTime,
     pub tools: Vec<String>,
     pub models_used: BTreeMap<String, i64>,
     pub caller_agent_id: Option<String>,
@@ -558,6 +628,9 @@ pub struct SegmentDraft {
     pub entered_by_a2a: bool,
     /// The outcome the delegate reported (see the module docs).
     pub reported_outcome_id: Option<String>,
+    /// The deciding call's sealed basis, iff the reported outcome is that
+    /// call's (an own-step report carries no basis).
+    pub reported_outcome_basis: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -622,7 +695,7 @@ pub fn partition(
     };
 
     let mut root_own = Tally::default();
-    let mut root_outcome: Option<(DateTime<Utc>, &str)> = None;
+    let mut root_outcome: Option<(UtcDateTime, &str)> = None;
     let mut builders: BTreeMap<&str, Builder<'_>> = BTreeMap::new();
 
     // Every part lands in exactly one bucket — the whole invariant.
@@ -631,10 +704,10 @@ pub fn partition(
             Some(sys) => builders.entry(sys).or_default().parts.push(p),
             None => {
                 root_own.add_part(p);
-                if let (Some(id), Some(at)) = (p.last_outcome_id.as_deref(), p.last_outcome_at) {
-                    if root_outcome.is_none_or(|(best, _)| at > best) {
-                        root_outcome = Some((at, id));
-                    }
+                if let (Some(id), Some(at)) = (p.last_outcome_id.as_deref(), p.last_outcome_at)
+                    && root_outcome.is_none_or(|(best, _)| at > best)
+                {
+                    root_outcome = Some((at, id));
                 }
             }
         }
@@ -646,20 +719,19 @@ pub fn partition(
         let mut targets: BTreeSet<&str> = BTreeSet::new();
         if c.has_children {
             for g in &c.child_groups {
-                if let Some(sys) = bucket_of(Some(g.as_str())) {
-                    if Some(sys) != caller {
-                        targets.insert(sys);
-                    }
+                if let Some(sys) = bucket_of(Some(g.as_str()))
+                    && Some(sys) != caller
+                {
+                    targets.insert(sys);
                 }
             }
-        } else if is_unanswered_outbound(c) {
-            if let (Some(from), Some(card)) = (caller_system, c.server_id.as_deref()) {
-                if let Some(to) = card_targets.get(&(from.to_string(), card.to_string())) {
-                    if Some(to.as_str()) != root_system && to != from {
-                        targets.insert(to.as_str());
-                    }
-                }
-            }
+        } else if is_unanswered_outbound(c)
+            && let (Some(from), Some(card)) = (caller_system, c.server_id.as_deref())
+            && let Some(to) = card_targets.get(&(from.to_string(), card.to_string()))
+            && Some(to.as_str()) != root_system
+            && to != from
+        {
+            targets.insert(to.as_str());
         }
         for t in targets {
             builders.entry(t).or_default().calls.push(c);
@@ -764,6 +836,9 @@ fn build_segment(
         };
     // The delegate's reported outcome: on the call that decided the outcome,
     // else the latest one the segment's own steps reported.
+    let reported_outcome_basis = decided_by
+        .filter(|c| c.outcome_id.is_some())
+        .and_then(|c| c.outcome_basis.clone());
     let reported_outcome_id = decided_by.and_then(|c| c.outcome_id.clone()).or_else(|| {
         b.parts
             .iter()
@@ -800,6 +875,7 @@ fn build_segment(
         entered_by: b.calls.iter().map(|c| c.id.clone()).collect(),
         entered_by_a2a,
         reported_outcome_id,
+        reported_outcome_basis,
     }
 }
 
@@ -950,6 +1026,9 @@ pub struct Segment {
     /// The delegate's outcome judged against the segment system's
     /// active contract; `None` when the segment is not judged (module docs).
     pub judgement: Option<crate::services::run_outcome::Judgement>,
+    /// The delegate's basis re-judged against the segment's contract (the
+    /// sealed form; never a clear id). `None`: not judged and no basis.
+    pub basis: Option<crate::services::outcome_basis::SealedBasis>,
     pub error_cause: Option<&'static str>,
     /// The delegate's release, from the segment's own entering
     /// side (never the caller agent's declaration).
@@ -981,7 +1060,7 @@ const FINISH_SQL: &str = concat!(
 /// last stamp. Holds are clipped to the same span (`FINISH_SQL` `$3`/`$4`),
 /// so a hold is subtracted once and never past the span's edges.
 pub fn active_span_ms(d: &SegmentDraft) -> i64 {
-    (d.last_action_at - d.active_from).num_milliseconds().max(0)
+    (d.last_action_at - d.active_from).as_millis_i64().max(0)
 }
 
 /// Complete the drafts: signature, active time (hold time excluded),
@@ -1034,6 +1113,7 @@ pub async fn finish(
                 contract.and_then(|c| c.catalogue.as_ref()),
             )
         });
+        let basis = segment_basis(&d, judgement.as_ref(), contract);
         let error_cause = crate::services::run_outcome::segment_error_cause(
             d.outcome,
             d.refused,
@@ -1045,6 +1125,7 @@ pub async fn finish(
             delegate_agent_id: seg_release.delegate_agent_id,
             contract: contract.map(|c| (c.id.clone(), c.hash.clone())),
             judgement,
+            basis,
             error_cause,
             active_ms: (span_ms - held_ms).max(0),
             tool_set_signature: signature,
@@ -1052,6 +1133,47 @@ pub async fn finish(
         });
     }
     Ok(out)
+}
+
+/// The segment's basis, re-judged against the segment's contract: the
+/// deciding call's sealed basis read back (`from_stored`; no key needed),
+/// judged when the segment's outcome is `declared`, else kept unjudged. An
+/// outcome its own steps reported carries no basis: judged as "not
+/// reported" when declared, else none. The segment's outcome conformance
+/// and error cause are never moved by the basis.
+fn segment_basis(
+    d: &SegmentDraft,
+    judgement: Option<&crate::services::run_outcome::Judgement>,
+    contract: Option<&crate::services::run_outcome::JudgingContract>,
+) -> Option<crate::services::outcome_basis::SealedBasis> {
+    use crate::services::outcome_basis;
+    use crate::services::run_outcome::conformance;
+    let j = judgement?;
+    let declared = j.conformance == conformance::DECLARED;
+    let spec = || {
+        contract
+            .and_then(|c| c.catalogue.as_ref())
+            .zip(j.outcome_id.as_deref())
+            .and_then(|(c, id)| c.basis_for(id))
+    };
+    match &d.reported_outcome_basis {
+        Some(stored) => {
+            let parsed = outcome_basis::from_stored(stored);
+            let judged = if declared {
+                outcome_basis::judge(parsed, spec())
+            } else {
+                outcome_basis::unjudged(parsed)
+            };
+            Some(outcome_basis::resealed(&judged))
+        }
+        None if declared => Some(crate::services::outcome_basis::SealedBasis {
+            conformance: Some(outcome_basis::not_reported_conformance(spec())),
+            stored: None,
+            clear: None,
+            caller_text: None,
+        }),
+        None => None,
+    }
 }
 
 const INSERT_SQL: &str = r#"
@@ -1065,7 +1187,9 @@ INSERT INTO ai_system_run_segments (
     caller_system_id,
     agent_impl_name, agent_impl_version, agent_impl_build, agent_impl_trust,
     delegate_agent_id,
-    outcome_id, outcome_conformance, error_cause, held_approval_request_id
+    outcome_id, outcome_conformance, error_cause, held_approval_request_id,
+    tool_cost_usd, unpriced_tool_call_count, unpriced_by_kind,
+    outcome_basis, outcome_basis_conformance
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
     $7, $8, $9, $10,
@@ -1076,7 +1200,9 @@ INSERT INTO ai_system_run_segments (
     $28,
     $29, $30, $31, $32,
     $33,
-    $34, $35, $36, $37
+    $34, $35, $36, $37,
+    CAST($38 AS NUMERIC) / 100000000, $39, $40,
+    $41, $42
 )
 "#;
 
@@ -1087,18 +1213,15 @@ fn clamp_i32(v: i64) -> i32 {
 /// Replace a run's segments inside the run's own write transaction.
 ///
 /// Delete-then-insert is what "rewritten on reopen" means: a reopened run
-/// may have gained a segment, lost one, or changed every number. A replay
-/// run keeps none. The contract stamp is first-write-wins, exactly like the
+/// may have gained a segment, lost one, or changed every number. The contract stamp is first-write-wins, exactly like the
 /// run's: a step arriving after the service promoted a new contract must not
 /// retro-stamp the segment that ran under the old one.
-#[allow(clippy::too_many_arguments)]
 pub async fn replace(
     tx: &mut Transaction<'_, Postgres>,
     run_id: &str,
     tenant_id: &str,
     root_task_id: &str,
     root_system_id: Option<&str>,
-    is_replay: bool,
     segments: &[Segment],
 ) -> Result<usize, sqlx::Error> {
     let previous: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
@@ -1109,9 +1232,6 @@ pub async fn replace(
     .bind(run_id)
     .fetch_all(&mut **tx)
     .await?;
-    if is_replay {
-        return Ok(0);
-    }
     let kept: HashMap<String, (String, String)> = previous
         .into_iter()
         .filter_map(|(sys, id, hash)| Some((sys, (id?, hash?))))
@@ -1158,6 +1278,11 @@ pub async fn replace(
             .bind(s.judgement.as_ref().map(|j| j.conformance))
             .bind(s.error_cause)
             .bind(d.held_approval_request_id.as_deref())
+            .bind(d.tally.tool_cost_units)
+            .bind(clamp_i32(d.tally.unpriced_tool_call_count))
+            .bind(d.tally.unpriced_by_kind_json())
+            .bind(s.basis.as_ref().and_then(|b| b.stored.clone()))
+            .bind(s.basis.as_ref().and_then(|b| b.conformance))
             .execute(&mut **tx)
             .await?;
     }

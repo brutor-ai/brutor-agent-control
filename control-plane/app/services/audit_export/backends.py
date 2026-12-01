@@ -23,19 +23,79 @@ Import-time:
     benefit — they almost never wire up an S3 sink.
   * `httpx` is already a core dep (it's everywhere in the gateway),
     so the webhook backend imports it at the top.
+
+Transport security:
+  * Audit data leaves only over https. An `http://` destination (a webhook,
+    Splunk HEC, an S3-compatible endpoint) is refused here as well as when
+    saved, so one saved while `BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED`
+    was on is not sent to after it is turned off. The switch is for a local
+    test receiver, never production.
+  * A destination URL never reaches a log line or a stored error whole:
+    `redact_url` keeps its scheme, host and port. A path or query can carry
+    a token (Datadog's `dd-api-key`, a webhook's secret path segment) and
+    user info a password.
 """
 
 from __future__ import annotations
 
 import logging
 from typing import Optional, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 
+from app import env_vars
 from app.services.outbound_http import outbound_client
 
 
 log = logging.getLogger("brutor-audit-export")
+
+PLAINTEXT_SETTING = env_vars.BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED
+
+
+def redact_url(url: Optional[str]) -> str:
+    """`scheme://host[:port]` of `url`, for a log line or an error: never
+    its user info, path or query. `<url>` for anything that is not one."""
+    try:
+        parts = urlsplit((url or "").strip())
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "<url>"
+    if not parts.scheme or not host:
+        return "<url>"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme.lower()}://{host}{f':{port}' if port else ''}"
+
+
+def plaintext_refusal(url: Optional[str]) -> Optional[str]:
+    """Why `url` may not be sent to (it is `http://` and the non-production
+    switch is off), or None. The reason names the host only."""
+    try:
+        scheme = urlsplit((url or "").strip()).scheme.lower()
+    except ValueError:
+        return None
+    if scheme != "http" or PLAINTEXT_SETTING.flag():
+        return None
+    return (
+        f"{redact_url(url)} is plain http: audit data is sent only over https "
+        f"(set {PLAINTEXT_SETTING.name}=true to allow http, for a non-production test receiver only)"
+    )
+
+
+def _warn_plaintext(kind: str, url: str) -> None:
+    log.warning(
+        "%s destination %s uses plain http (%s is on): audit data is sent unencrypted",
+        kind, redact_url(url), PLAINTEXT_SETTING.name,
+    )
+
+
+def _request_error(kind: str, exc: Exception, url: str) -> str:
+    """A transport failure as an operator-facing line with the URL redacted
+    (an httpx message can quote the URL it was given)."""
+    text = str(exc).replace(url, redact_url(url))
+    return f"{kind} request to {redact_url(url)} failed: {text}"
 
 
 # ---------------------------------------------------------------------------
@@ -87,9 +147,17 @@ def send_s3(
         on failure it's a one-line operator-facing summary, NEVER the
         secret key or the full traceback.
     """
+    if endpoint_url:
+        refusal = plaintext_refusal(endpoint_url)
+        if refusal:
+            return False, f"S3 endpoint refused: {refusal}"
+        if urlsplit(endpoint_url.strip()).scheme.lower() == "http":
+            _warn_plaintext("S3", endpoint_url)
+
     # boto3 lazy-import — see module docstring for rationale
     try:
-        import boto3
+        import boto3  # noqa: F401 — the s3 backend needs it (aws_client builds the client)
+        from app.services.outbound_aws import aws_client
         from botocore.exceptions import (
             BotoCoreError,
             ClientError,
@@ -125,13 +193,15 @@ def send_s3(
             put_kwargs["SSEKMSKeyId"] = sse_kms_key_id
 
     try:
-        s3 = boto3.client("s3", **client_kwargs)
+        # The endpoint is an administrator's: the outbound policy judges every request's
+        # host, the egress proxy carries it, and the installation's trust verifies it.
+        s3 = aws_client("s3", **client_kwargs)
         s3.put_object(**put_kwargs)
         return True, None
     except EndpointConnectionError as e:
         # Bucket region mismatch / bad endpoint_url. The error message
         # from botocore is already operator-friendly here.
-        return False, f"S3 endpoint unreachable: {e}"
+        return False, f"S3 endpoint unreachable: {_redacted(str(e), endpoint_url)}"
     except ClientError as e:
         # NoSuchBucket, AccessDenied, InvalidAccessKeyId, etc.
         # error['Code'] is the actionable bit; error['Message'] is the
@@ -141,7 +211,11 @@ def send_s3(
         msg = err.get("Message", str(e))
         return False, f"S3 {code}: {msg}"
     except BotoCoreError as e:
-        return False, f"S3 client error: {e}"
+        return False, f"S3 client error: {_redacted(str(e), endpoint_url)}"
+
+
+def _redacted(text: str, url: Optional[str]) -> str:
+    return text.replace(url, redact_url(url)) if url else text
 
 
 # ---------------------------------------------------------------------------
@@ -170,9 +244,9 @@ def send_webhook(
                         backend's payload — same wire format means
                         we can re-target without rewriting the export
                         machinery).
-        url:            Full HTTPS URL. http:// is allowed but logged
-                        as a warning since audit data MUST stay
-                        encrypted in transit.
+        url:            Full https URL. http:// only with the
+                        non-production switch (see the module
+                        docstring); refused otherwise.
         headers:        Extra request headers (e.g. Splunk's
                         `Authorization: Splunk <token>` format).
         bearer_token:   Optional `Authorization: Bearer <token>`.
@@ -186,12 +260,11 @@ def send_webhook(
     Returns:
         (success, error_message). 2xx = success.
     """
-    if url.startswith("http://"):
-        log.warning(
-            "Audit-export webhook URL uses plaintext HTTP — audit data "
-            "is being transmitted unencrypted: %s",
-            url,
-        )
+    refusal = plaintext_refusal(url)
+    if refusal:
+        return False, f"webhook refused: {refusal}"
+    if urlsplit(url.strip()).scheme.lower() == "http":
+        _warn_plaintext("Webhook", url)
 
     final_headers = {
         "Content-Type": "application/x-ndjson",
@@ -219,7 +292,7 @@ def send_webhook(
     except httpx.TimeoutException:
         return False, f"webhook timed out after {timeout_seconds}s"
     except httpx.RequestError as e:
-        return False, f"webhook request failed: {e}"
+        return False, _request_error("webhook", e, url)
 
 
 # ---------------------------------------------------------------------------
@@ -276,12 +349,11 @@ def send_splunk_hec(
     import json
     import time
 
-    if url.startswith("http://"):
-        log.warning(
-            "Splunk HEC URL uses plaintext HTTP — audit data is being "
-            "transmitted unencrypted: %s",
-            url,
-        )
+    refusal = plaintext_refusal(url)
+    if refusal:
+        return False, f"splunk_hec refused: {refusal}"
+    if urlsplit(url.strip()).scheme.lower() == "http":
+        _warn_plaintext("Splunk HEC", url)
 
     # Decompress and split into rows. The metadata-only first row
     # (`{"_meta": {...}}`) is skipped — operators want Splunk to
@@ -355,7 +427,7 @@ def send_splunk_hec(
     except httpx.TimeoutException:
         return False, f"splunk_hec timed out after {timeout_seconds}s"
     except httpx.RequestError as e:
-        return False, f"splunk_hec request failed: {e}"
+        return False, _request_error("splunk_hec", e, url)
 
 
 # ---------------------------------------------------------------------------

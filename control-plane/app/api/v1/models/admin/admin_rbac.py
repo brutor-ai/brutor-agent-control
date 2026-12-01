@@ -5,7 +5,8 @@
 Authentication endpoints Pydantic REQUEST/RESPONSE models
 """
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import EmailStr, Field
+from app.core.model_base import BrutorModel
 from typing import Optional, List, Dict
 
 from pydantic import ConfigDict
@@ -13,36 +14,55 @@ from pydantic import ConfigDict
 from app.constants.tenant import TenantDefault
 from app.core.password_rule import NewPassword
 
-class SystemAdminLoginRequest(BaseModel):
-    """Login request for system administrators"""
-    username: str = Field(..., min_length=3, max_length=100, description="System admin username")
-    password: str = Field(..., min_length=1, description="System admin password")
+class ProofOfWork(BrutorModel):
+    """The answer to the challenge of a `428 proof_of_work_required`."""
+    challenge: str = Field(..., max_length=1024, description="The `challenge` of the refusal, as it was given")
+    nonce: str = Field(
+        ..., max_length=64,
+        description="A value for which SHA-256(`challenge` + ':' + `nonce`) has `difficulty_bits` leading zero bits",
+    )
 
-    class Config:
-        json_schema_extra = {
+
+class SystemAdminLoginRequest(BrutorModel):
+    """Login request for system administrators"""
+    username: str = Field(..., min_length=3, max_length=100, description="System admin username (any case)")
+    password: str = Field(..., min_length=1, description="System admin password")
+    proof_of_work: Optional[ProofOfWork] = Field(
+        None, description="Required after a `428 proof_of_work_required`: the answer to its challenge"
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
             "example": {
                 "username": "sysadmin",
                 "password": "<the administrator's password>"
             }
-        }
+        },
+    )
 
 
-class TenantAdminLoginRequest(BaseModel):
+class TenantAdminLoginRequest(BrutorModel):
     """Login request for tenant administrators"""
     tenant_id: Optional[str] = Field(None, description="Tenant ID (optional: resolved from the user name when omitted)")
-    username: str = Field(..., min_length=3, max_length=100, description="Tenant admin username")
+    username: str = Field(..., min_length=3, max_length=100, description="Tenant admin username (any case)")
     password: str = Field(..., min_length=1, description="Tenant admin password")
+    proof_of_work: Optional[ProofOfWork] = Field(
+        None, description="Required after a `428 proof_of_work_required`: the answer to its challenge"
+    )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
             "example": {
                 "tenant_id": TenantDefault.ID.value,
                 "username": "admin",
                 "password": "<the administrator's password>"
             }
-        }
+        },
+    )
 
-class LoginResponse(BaseModel):
+class LoginResponse(BrutorModel):
     """
     Unified login response for both system and tenant admins
     """
@@ -75,7 +95,7 @@ class LoginResponse(BaseModel):
             }
         }
 
-class LogoutResponse(BaseModel):
+class LogoutResponse(BrutorModel):
     """Logout response"""
     message: str = Field(default="Successfully logged out", description="Logout confirmation message")
 
@@ -86,7 +106,7 @@ class LogoutResponse(BaseModel):
             }
         }
 
-class CreateSystemAdminRequest(BaseModel):
+class CreateSystemAdminRequest(BrutorModel):
     """Create system admin request"""
     username: str = Field(..., min_length=3, max_length=100, description="Username for the new system admin")
     email: EmailStr = Field(..., description="Email address")
@@ -106,7 +126,7 @@ class CreateSystemAdminRequest(BaseModel):
         }
 
 
-class CreateTenantAdminRequest(BaseModel):
+class CreateTenantAdminRequest(BrutorModel):
     """Create tenant admin request"""
     tenant_id: str = Field(..., description="Tenant ID this admin belongs to")
     username: str = Field(..., min_length=3, max_length=100, description="Username for the new tenant admin")
@@ -115,8 +135,9 @@ class CreateTenantAdminRequest(BaseModel):
     full_name: Optional[str] = Field(None, description="Full name of the admin")
     role_id: Optional[str] = Field(None, description="Role ID to assign (defaults to 'Tenant Admin' role)")
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
             "example": {
                 "tenant_id": "acme-corp",
                 "username": "newadmin",
@@ -125,9 +146,10 @@ class CreateTenantAdminRequest(BaseModel):
                 "full_name": "New Tenant Admin",
                 "role_id": "role-tenant-admin"
             }
-        }
+        },
+    )
 
-class AdminResponse(BaseModel):
+class AdminResponse(BrutorModel):
     """Admin user response (for creation, updates, etc.)"""
     id: str = Field(..., description="Admin user ID")
     username: str = Field(..., description="Username")
@@ -139,7 +161,10 @@ class AdminResponse(BaseModel):
     role_name: Optional[str] = Field(None, description="Role name (for tenant admins)")
     permissions: List[str] = Field(..., description="List of permissions")
     is_active: bool = Field(..., description="Whether the admin is active")
-    is_locked: bool = Field(..., description="Whether the admin account is locked")
+    totp_enabled: bool = Field(False, description="Whether the administrator has a second factor (a 2FA reset applies)")
+    failed_sign_ins: int = Field(
+        0, description="Consecutive failed sign-ins; from five, a sign-in needs a proof of work"
+    )
     last_login: Optional[str] = Field(None, description="Last login timestamp (ISO format)")
     created_at: str = Field(..., description="Account creation timestamp (ISO format)")
     password_change_required: bool = Field(
@@ -165,7 +190,8 @@ class AdminResponse(BaseModel):
                 "role_name": "Tenant Admin",
                 "permissions": ["mcp:server:read", "mcp:server:create"],
                 "is_active": True,
-                "is_locked": False,
+                "totp_enabled": False,
+                "failed_sign_ins": 0,
                 "last_login": "2025-11-02T10:30:00Z",
                 "created_at": "2025-11-01T08:00:00Z"
             }
@@ -193,7 +219,7 @@ class CurrentAdminResponse(AdminResponse):
     )
 
 
-class TokenValidationResponse(BaseModel):
+class TokenValidationResponse(BrutorModel):
     """Token validation response"""
     valid: bool = Field(..., description="Whether the token is valid")
     admin: Optional[dict] = Field(None, description="Admin information if token is valid")
@@ -218,7 +244,7 @@ class TokenValidationResponse(BaseModel):
 # ROLE MANAGEMENT MODELS
 # =============================================================================
 
-class PermissionInfo(BaseModel):
+class PermissionInfo(BrutorModel):
     """Information about a single permission"""
     name: str = Field(..., description="Permission string (e.g., 'mcp:server:read')")
     display_name: str = Field(..., description="Human-readable name")
@@ -236,7 +262,7 @@ class PermissionInfo(BaseModel):
         }
 
 
-class PermissionsListResponse(BaseModel):
+class PermissionsListResponse(BrutorModel):
     """Response with all available permissions organized by category"""
     permissions_by_category: Dict[str, List[PermissionInfo]] = Field(
         ...,
@@ -270,7 +296,7 @@ class PermissionsListResponse(BaseModel):
         }
 
 
-class RoleResponse(BaseModel):
+class RoleResponse(BrutorModel):
     """Response model for a single role"""
     id: str = Field(..., description="Role ID")
     tenant_id: str = Field(..., description="Tenant ID this role belongs to")
@@ -303,7 +329,7 @@ class RoleResponse(BaseModel):
         }
 
 
-class RoleListResponse(BaseModel):
+class RoleListResponse(BrutorModel):
     """Response model for listing roles"""
     roles: List[RoleResponse] = Field(..., description="List of roles")
     total: int = Field(..., description="Total number of roles")
@@ -332,7 +358,7 @@ class RoleListResponse(BaseModel):
         }
 
 
-class UpdateTenantAdminRequest(BaseModel):
+class UpdateTenantAdminRequest(BrutorModel):
     """What `PATCH /v1/admin/users/tenant/{admin_id}` changes. A field that
     is not sent is left as it is; a field that is not listed is refused.
     The role is changed on `PATCH /v1/admin/users/tenant/{admin_id}/role`."""
@@ -352,14 +378,15 @@ class UpdateTenantAdminRequest(BaseModel):
     )
 
 
-class CreateRoleRequest(BaseModel):
+class CreateRoleRequest(BrutorModel):
     """Request model for creating a new role"""
     name: str = Field(..., min_length=1, max_length=100, description="Role name")
     description: Optional[str] = Field(None, max_length=500, description="Role description")
     permissions: List[str] = Field(..., description="List of permission strings to assign")
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
             "example": {
                 "name": "Developer",
                 "description": "Developers with read/write access to MCP servers",
@@ -370,10 +397,11 @@ class CreateRoleRequest(BaseModel):
                     "mcp:server:test"
                 ]
             }
-        }
+        },
+    )
 
 
-class UpdateRoleRequest(BaseModel):
+class UpdateRoleRequest(BrutorModel):
     """Request model for updating a role"""
     name: Optional[str] = Field(None, min_length=1, max_length=100, description="New role name")
     description: Optional[str] = Field(None, max_length=500, description="New role description")
@@ -396,7 +424,7 @@ class UpdateRoleRequest(BaseModel):
         }
 
 
-class AssignRoleRequest(BaseModel):
+class AssignRoleRequest(BrutorModel):
     """Request model for assigning a role to an admin"""
     role_id: str = Field(..., description="ID of the role to assign")
 
@@ -407,3 +435,34 @@ class AssignRoleRequest(BaseModel):
                 "role_id": "role-tenant-user"
             }
         }
+
+class TenantAdminSessionOut(BrutorModel):
+    """One tenant administrator's session."""
+
+    id: str
+    tenant_id: str
+    admin_id: str
+    admin_username: Optional[str] = None
+    admin_email: Optional[str] = None
+    ip_address: Optional[str] = None
+    user_agent: Optional[str] = None
+    risk_score: float
+    created_at: Optional[str] = None
+    last_activity: Optional[str] = None
+    expires_at: Optional[str] = None
+    is_active: bool
+    is_expired: bool
+    deactivation_reason: Optional[str] = None
+    is_current: bool = Field(description="The session this request was made with.")
+
+
+class TenantAdminSessionListResponse(BrutorModel):
+    """One page of tenant administrators' sessions, newest first."""
+
+    sessions: List[TenantAdminSessionOut]
+    total: int = Field(description="Every session matching the scope and filter, not only this page's.")
+    limit: int
+    offset: int
+    current_session_id: Optional[str] = Field(
+        None, description="The caller's own session, whichever page it is on (or none in scope)."
+    )

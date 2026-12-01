@@ -21,6 +21,7 @@
  */
 
 import { getArray, getNumber, getRecord, getString, isRecord } from '../../lib/narrow';
+import { serverRefusal } from '../../lib/serverRefusal';
 import { isAwsRegionName } from '../llm/config/providerConnection';
 
 /** The secrets of a Bedrock entry's `config`. */
@@ -214,9 +215,9 @@ export function guardrailSaveRefusalText(error: unknown): string | undefined {
     if (getNumber(error, 'status') === 503 && said?.startsWith("A guardrail provider's credential cannot be stored")) {
         return `A guardrail provider's credential cannot be stored: this Control Plane has no encryption key (ENCRYPTION_KEY), and a credential is never stored unencrypted. ${NOTHING_SAVED} Ask whoever runs the installation to set ENCRYPTION_KEY, then save again.`;
     }
-    const detail = getRecord(body, 'detail');
-    if (getString(detail, 'error') === 'guardrail_provider_incomplete') {
-        const lines = incompleteProviderLines(getArray(detail, 'issues') ?? []);
+    const refusal = serverRefusal(error);
+    if (refusal?.code === 'guardrail_provider_incomplete') {
+        const lines = incompleteProviderLines(getArray(refusal.context, 'issues') ?? []);
         return [NOTHING_SAVED, ...(lines.length > 0 ? lines : ['A check or a provider that is enabled lacks its configuration.'])].join('\n');
     }
     const fieldErrors = getArray(body, 'detail');

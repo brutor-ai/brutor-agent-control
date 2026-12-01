@@ -11,7 +11,7 @@
 
 mod test_helpers;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
@@ -121,26 +121,15 @@ async fn cleanup(db: &PgPool, tag: &str) {
         .ok();
 }
 
-/// Return a tenant id that exists in the target DB. The test DB may be a
-/// full dev schema (every NOT NULL column populated by real data) or a
-/// minimal CI schema (only id + name required). Rather than reproduce the
-/// real tenant fixture shape, we reuse whatever's already there. Falls
-/// back to inserting a row using only the two always-required columns.
-async fn any_tenant(db: &PgPool) -> String {
-    if let Ok(Some((id,))) =
-        sqlx::query_as::<_, (String,)>("SELECT id FROM tenants ORDER BY created_at LIMIT 1")
-            .fetch_optional(db)
-            .await
-    {
-        return id;
-    }
-    sqlx::query(
-        "INSERT INTO tenants (id, name) VALUES ('default', 'default') ON CONFLICT DO NOTHING",
-    )
-    .execute(db)
-    .await
-    .expect("insert fallback tenant");
-    "default".to_string()
+/// This file's own tenant, created here. It used to reuse whatever tenant
+/// the database already held and fall back to inserting `default` with
+/// only `id` and `name` — which the real schema refuses (`display_name` is
+/// NOT NULL), so on a fresh database cloned from the stamped template every
+/// test that needed a tenant failed before reaching the resolver.
+async fn test_tenant(db: &PgPool) -> String {
+    const TENANT: &str = "tenant-system-alerts-resolver";
+    test_helpers::seed_tenant(db, TENANT).await;
+    TENANT.to_string()
 }
 
 async fn insert_mcp_server(
@@ -150,7 +139,8 @@ async fn insert_mcp_server(
     health_status: &str,
     last_success_secs_ago: Option<i64>,
 ) {
-    let last_success = last_success_secs_ago.map(|s| Utc::now() - ChronoDuration::seconds(s));
+    let last_success =
+        last_success_secs_ago.map(|s| UtcDateTime::now() - SignedDuration::from_secs(s));
     // Set `auth_type` and `timeout` explicitly. They're nullable at the
     // DB level but the admin ServerListResponse Pydantic model rejects
     // NULLs, so a leaked orphan row (e.g. after a test panic) would
@@ -181,7 +171,8 @@ async fn insert_llm_model(
     health_status: &str,
     last_success_secs_ago: Option<i64>,
 ) {
-    let last_success = last_success_secs_ago.map(|s| Utc::now() - ChronoDuration::seconds(s));
+    let last_success =
+        last_success_secs_ago.map(|s| UtcDateTime::now() - SignedDuration::from_secs(s));
     // Minimal NOT NULL set on `llm_model` in dev: id, tenant_id, name,
     // provider, model_name, mode, api_url_auto_discovered. Set
     // auth_type='none' for the same defensive reason as in
@@ -280,7 +271,7 @@ async fn mcp_server_healthy_for_window_resolves_alert() {
     let tag = unique_tag();
     cleanup(&db, &tag).await;
 
-    let tenant = any_tenant(&db).await;
+    let tenant = test_tenant(&db).await;
     let server = format!("srv-{tag}");
     let source = format!("mcp.server.{tag}");
 
@@ -306,7 +297,7 @@ async fn llm_model_healthy_for_window_resolves_alert() {
     let tag = unique_tag();
     cleanup(&db, &tag).await;
 
-    let tenant = any_tenant(&db).await;
+    let tenant = test_tenant(&db).await;
     let model = format!("m-{tag}");
     let source = format!("llm.model.{tag}");
     insert_llm_model(&db, &model, &tenant, "healthy", Some(10 * 60)).await;
@@ -325,7 +316,7 @@ async fn resource_still_unhealthy_keeps_alert_active() {
     let tag = unique_tag();
     cleanup(&db, &tag).await;
 
-    let tenant = any_tenant(&db).await;
+    let tenant = test_tenant(&db).await;
     let server = format!("srv-{tag}");
     let source = format!("mcp.server.{tag}");
     insert_mcp_server(&db, &server, &tenant, "unhealthy", None).await;
@@ -346,7 +337,7 @@ async fn resource_healthy_only_briefly_does_not_resolve() {
     let tag = unique_tag();
     cleanup(&db, &tag).await;
 
-    let tenant = any_tenant(&db).await;
+    let tenant = test_tenant(&db).await;
     let server = format!("srv-{tag}");
     let source = format!("mcp.server.{tag}");
     // Healthy for only 60 seconds — below the 5-minute recovery window.
@@ -371,7 +362,7 @@ async fn acknowledged_health_alert_is_never_auto_resolved() {
     let tag = unique_tag();
     cleanup(&db, &tag).await;
 
-    let tenant = any_tenant(&db).await;
+    let tenant = test_tenant(&db).await;
     let server = format!("srv-{tag}");
     let source = format!("mcp.server.{tag}");
     insert_mcp_server(&db, &server, &tenant, "healthy", Some(10 * 60)).await;

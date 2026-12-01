@@ -14,7 +14,7 @@ contract closure of every AI System the identity is a member of):
 | `agent.unapproved_release` | a run in the last 7 days whose version matched none of the `approved_versions` IN EFFECT WHEN IT STARTED (non-empty) | high on a high-risk system, else medium | no such run remains in the 7-day window (approving the version stops new ones) |
 | `agent.name_mismatch` | the current release's name differs from `implementation_name` | high | the declared name matches again |
 | `agent.release_missing` | `require_release` and the identity's latest run carries no name/version | medium | runs carry it again |
-| `agent.undeclared_change` | same (name, version, build), a new implementation fingerprint after the release had ≥ 20 runs on others | high | acknowledged, or a new version is declared |
+| `agent.undeclared_change` | same (name, version, build), a new fingerprint in one component of the software surface after ≥ 20 runs of the release presented that component | high | acknowledged, or a new version is declared |
 
 ## Judged by when it ran
 
@@ -68,6 +68,7 @@ from app.constants.agent_implementation import (
     DRIFT_CAUSE_AGENT_RELEASE,
     LIFECYCLE_AGENT_NEW_RELEASE,
 )
+from app.constants.risk_tier import is_high_risk_tier
 from app.database.models.agent_identity import AgentIdentity, ResourceGroupAgentMember
 from app.database.models.agent_implementation_release import AgentImplementationRelease
 from app.database.models.ai_system_drift import DRIFT_AGENT, AISystemDriftEvent
@@ -119,12 +120,10 @@ SYSTEM_ACTOR_AGENT_RELEASES = "system:agent-releases"
 #: An unapproved release clears when no run of it that was unapproved when
 #: it ran lies within this many days.
 UNAPPROVED_RELEASE_WINDOW_DAYS = 7
-#: A release must have had this many runs on its established fingerprints
-#: before a new fingerprint is a change rather than the release settling.
+#: A release must have had this many runs presenting a component before a
+#: new fingerprint in that component is a change rather than the release
+#: settling.
 MIN_RUNS_FOR_UNDECLARED_CHANGE = 20
-#: The tier at and above which an unapproved release is `high`.
-HIGH_RISK_TIER = "high"
-
 #: `ai_system_drift_events.metric_key` width.
 _METRIC_KEY_WIDTH = 64
 
@@ -167,6 +166,8 @@ class AgentFacts:
     memberships: Dict[str, Dict[str, Optional[datetime]]]
     #: AI System id → effective EU AI Act tier.
     tiers: Dict[str, Optional[str]]
+    #: AI System id → its profile framework blocks (systems with a profile).
+    frameworks: Dict[str, Dict[str, Any]]
     #: agent id → its releases, most recently seen first.
     releases: Dict[str, List[AgentImplementationRelease]]
     #: agent id → (name, version) of its latest run (require_release only).
@@ -189,13 +190,12 @@ class AgentFacts:
         return sorted(self.memberships.get(agent_id) or {})
 
     def is_high_risk(self, sid: str) -> bool:
-        from app.services.ai_system_composition import tier_rank
-
-        return tier_rank(self.tiers.get(sid)) >= tier_rank(HIGH_RISK_TIER)
+        return is_high_risk_tier(self.tiers.get(sid), self.frameworks.get(sid))
 
 
 def load_agent_facts(db: Session, tenant_id: str, *, now: Optional[datetime] = None) -> AgentFacts:
     from app.services.ai_system_composition import load_tier_facts
+    from app.services.compliance.profile import frameworks_of
 
     now = now or datetime.now(timezone.utc)
     identities = {
@@ -230,6 +230,7 @@ def load_agent_facts(db: Session, tenant_id: str, *, now: Optional[datetime] = N
         identities=identities,
         memberships=memberships,
         tiers=load_tier_facts(db, tenant_id).effective,
+        frameworks=frameworks_of(db, tenant_id, ai_systems),
         releases=releases,
     )
     for agent_id, agent in identities.items():
@@ -244,7 +245,6 @@ def load_agent_facts(db: Session, tenant_id: str, *, now: Optional[datetime] = N
             .filter(
                 AISystemRun.tenant_id == tenant_id,
                 AISystemRun.agent_id == agent_id,
-                AISystemRun.is_replay.is_(False),
             )
             .order_by(AISystemRun.started_at.desc(), AISystemRun.id.desc())
             .first()
@@ -274,7 +274,6 @@ def load_agent_facts(db: Session, tenant_id: str, *, now: Optional[datetime] = N
             .filter(
                 AISystemRun.tenant_id == tenant_id,
                 AISystemRun.agent_id.in_(constrained),
-                AISystemRun.is_replay.is_(False),
                 AISystemRun.agent_impl_version.isnot(None),
                 AISystemRun.started_at >= window_start,
             )
@@ -306,18 +305,24 @@ def unapproved_runs(
 def _fingerprint_change(
     db: Session, tenant_id: str, agent_id: str, release: AgentImplementationRelease
 ) -> Optional[Dict[str, Any]]:
-    """The first run of `release` whose implementation fingerprint is new
-    after the release had ≥ MIN_RUNS_FOR_UNDECLARED_CHANGE runs on other
-    fingerprints — or None. Runs without a fingerprint say nothing."""
+    """The first run of `release` that presented a fingerprint new to one
+    COMPONENT of its software surface (`user_agent.<surface>`,
+    `mcp_client`, `instructions`), after ≥ MIN_RUNS_FOR_UNDECLARED_CHANGE
+    runs of the release presented that component — or None.
+
+    Component by component, never the run as a whole: a run that made no
+    tool call presents no `mcp_client` and so says nothing about it. Its
+    shape (LLM only, tools only, both) is therefore never a change, while a
+    changed value in any component it did present is one — whatever else
+    the run did. Runs that presented nothing say nothing."""
     q = (
-        db.query(AISystemRun.id, AISystemRun.implementation_fingerprint, AISystemRun.started_at)
+        db.query(AISystemRun.id, AISystemRun.implementation_fingerprints, AISystemRun.started_at)
         .filter(
             AISystemRun.tenant_id == tenant_id,
             AISystemRun.agent_id == agent_id,
-            AISystemRun.is_replay.is_(False),
             AISystemRun.agent_impl_name == release.name,
             AISystemRun.agent_impl_version == release.version,
-            AISystemRun.implementation_fingerprint.isnot(None),
+            AISystemRun.implementation_fingerprints.isnot(None),
         )
     )
     # '' is the release table's "no build"; the run leaves it NULL.
@@ -325,18 +330,38 @@ def _fingerprint_change(
         q = q.filter(AISystemRun.agent_impl_build == release.build)
     else:
         q = q.filter((AISystemRun.agent_impl_build.is_(None)) | (AISystemRun.agent_impl_build == ""))
-    counts: Dict[str, int] = {}
-    for run_id, fp, started in q.order_by(AISystemRun.started_at.asc(), AISystemRun.id.asc()):
-        if fp not in counts and sum(counts.values()) >= MIN_RUNS_FOR_UNDECLARED_CHANGE:
-            established = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
-            return {
-                "run_id": run_id,
-                "new_fingerprint": fp,
-                "established_fingerprint": established[0],
-                "runs_before": sum(counts.values()),
-                "changed_at": _aware(started).isoformat() if started else None,
-            }
-        counts[fp] = counts.get(fp, 0) + 1
+    seen: Dict[str, Dict[str, int]] = {}  # component -> fingerprint -> runs
+    presented: Dict[str, int] = {}  # component -> runs that presented it
+    for run_id, components, started in q.order_by(AISystemRun.started_at.asc(), AISystemRun.id.asc()):
+        if not isinstance(components, dict):
+            continue
+        run_components = {
+            str(c): sorted({str(fp) for fp in fps if isinstance(fp, str)})
+            for c, fps in components.items()
+            if isinstance(fps, list)
+        }
+        for component in sorted(run_components):
+            known = seen.get(component, {})
+            if presented.get(component, 0) < MIN_RUNS_FOR_UNDECLARED_CHANGE:
+                continue
+            new = [fp for fp in run_components[component] if fp not in known]
+            if new:
+                established = max(known.items(), key=lambda kv: (kv[1], kv[0]))
+                return {
+                    "run_id": run_id,
+                    "component": component,
+                    "new_fingerprint": new[0],
+                    "established_fingerprint": established[0],
+                    "runs_before": presented[component],
+                    "changed_at": _aware(started).isoformat() if started else None,
+                }
+        for component, fps in run_components.items():
+            if not fps:
+                continue
+            presented[component] = presented.get(component, 0) + 1
+            known = seen.setdefault(component, {})
+            for fp in fps:
+                known[fp] = known.get(fp, 0) + 1
     return None
 
 
@@ -470,7 +495,7 @@ def agent_findings(db: Session, facts: AgentFacts) -> List[Dict[str, Any]]:
                 if r.name != current.name or r.version != current.version:
                     continue
                 if len(r.fingerprints or []) < 2:
-                    continue  # one fingerprint cannot have changed
+                    continue  # a component needs two fingerprints to have changed
                 change = _fingerprint_change(db, facts.tenant_id, agent_id, r)
                 if change is None:
                     continue
@@ -480,9 +505,10 @@ def agent_findings(db: Session, facts: AgentFacts) -> List[Dict[str, Any]]:
                     severity_for=lambda _sid: SEVERITY_HIGH,
                     message=(
                         f"{who} still declares release {label}, but after "
-                        f"{change['runs_before']} runs it started behaving like different "
-                        f"software (new implementation fingerprint) — an implementation "
-                        f"change nobody declared. Acknowledge it, or release a new version."
+                        f"{change['runs_before']} runs it presented a new "
+                        f"{change['component']} (new implementation fingerprint) — an "
+                        f"implementation change nobody declared. Acknowledge it, or release "
+                        f"a new version."
                     ),
                     evidence={"no_version_change": True, **change},
                 ))

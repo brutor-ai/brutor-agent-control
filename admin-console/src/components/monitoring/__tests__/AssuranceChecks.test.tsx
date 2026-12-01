@@ -232,6 +232,26 @@ describe('AssuranceChecks', () => {
     expect(await screen.findByTestId('no-checks')).toBeInTheDocument();
   });
 
+  it('reaches the results of a check past the first page', async () => {
+    const all = Array.from({ length: 25 }, (_, i) => ({
+      id: `r${i}`, check_id: 'chk-1', check_version: 2, run_id: `run-${i}`,
+      window_start: null, window_end: null, value: { value: true },
+      evidence: {}, evaluator_fingerprint: 'fp', backtest: false,
+      tokens_used: null, evaluated_at: '2026-11-07T10:00:00Z',
+    }));
+    mockResults.mockImplementation((_id: string, q: { offset: number; limit: number }) =>
+      Promise.resolve({ results: all.slice(q.offset, q.offset + q.limit), total: 25, limit: q.limit, offset: q.offset }),
+    );
+    await openPanel();
+    fireEvent.click(await screen.findByTestId('check-row'));
+    expect(await screen.findAllByTestId('check-result-row')).toHaveLength(20);
+    expect(screen.getByTestId('check-results-page')).toHaveTextContent('Page 1 of 2');
+    fireEvent.click(screen.getByTestId('check-results-next'));
+    await waitFor(() => expect(screen.getAllByTestId('check-result-row')).toHaveLength(5));
+    expect(screen.getByText(/run-24/)).toBeInTheDocument();
+    expect(mockResults).toHaveBeenLastCalledWith('chk-1', { limit: 20, offset: 20 });
+  });
+
   it("shows the judge's reason and marks a truncated transcript", async () => {
     const result = (id: string, evidence: Record<string, unknown>) => ({
       id, check_id: 'chk-1', check_version: 2, run_id: `run-${id}`,

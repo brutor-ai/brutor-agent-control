@@ -76,21 +76,21 @@ export function trustTierBadge(tier: AgentCardTrustTier): TrustTierBadge {
                 label: 'Tenant signed',
                 bg: 'bg-green-100 dark:bg-green-900/30',
                 text: 'text-green-700 dark:text-green-300',
-                title: 'Signed by this tenant\u2019s Ed25519 key.',
+                title: 'Signed with this tenant\u2019s card keys; partners verify it with the tenant\u2019s JWK Set.',
             };
         case 'partner_signed':
             return {
                 label: 'Partner signed',
                 bg: 'bg-blue-100 dark:bg-blue-900/30',
                 text: 'text-blue-700 dark:text-blue-300',
-                title: 'Signed by an external partner / trust anchor.',
+                title: "Signed by the partner: the signature verified with the partner's key set (pinned, or on the card's own HTTPS origin).",
             };
         case 'unsigned':
             return {
                 label: 'Unsigned',
                 bg: 'bg-yellow-100 dark:bg-yellow-900/30',
                 text: 'text-yellow-800 dark:text-yellow-300',
-                title: 'Card has no signature yet \u2014 default-deny under production policy.',
+                title: 'No verified signature. The gateway publishes and routes to it unless the tenant or the card requires a verified signature.',
             };
         case 'revoked':
             return {

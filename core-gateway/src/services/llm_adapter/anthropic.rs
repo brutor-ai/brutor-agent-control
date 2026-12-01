@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{LlmAdapter, StreamNormalizer, content_to_blocks, filter_schema_constraints};
+use super::{LlmAdapter, StreamNormalizer, content_to_blocks};
 use crate::models::db::LlmModel;
 
 // ---------------------------------------------------------------------------
@@ -11,6 +11,113 @@ use crate::models::db::LlmModel;
 // ---------------------------------------------------------------------------
 
 pub struct AnthropicAdapter;
+
+/// The tool a JSON-mode request is answered through, on a Claude model that
+/// can be made to call one. Its input is the answer; the response side turns
+/// the call back into `content`. The name is reserved: a caller tool may not
+/// use it.
+pub(crate) const JSON_OUTPUT_TOOL: &str = "brutor_json_output";
+
+/// A content block the provider produced by running a tool itself (web
+/// search, web fetch, code execution, an MCP server it called, a file it
+/// put in the container): the call (`server_tool_use`, `mcp_tool_use`) and
+/// its result (`*_tool_result`, `mcp_tool_result`, `container_upload`). The
+/// OpenAI shape has no place for them: they travel, unchanged and in order,
+/// in `server_tool_blocks` beside the answer, and come back from the client
+/// the same way. They are not tool calls of the client's.
+pub(crate) fn is_server_tool_block(block_type: &str) -> bool {
+    matches!(
+        block_type,
+        "server_tool_use" | "mcp_tool_use" | "mcp_tool_result" | "container_upload"
+    ) || (block_type.ends_with("_tool_result") && block_type != "tool_result")
+}
+
+/// The OpenAI annotation of one Anthropic citation over the answer text
+/// `start..end` (characters): a web result is a `url_citation`; a citation of
+/// another kind (a document, a search result the caller supplied) keeps its
+/// own fields under `anthropic_citation`.
+fn citation_annotation(citation: &Value, start: usize, end: usize) -> Value {
+    let kind = citation.get("type").and_then(Value::as_str).unwrap_or("");
+    match citation.get("url").and_then(Value::as_str) {
+        Some(url)
+            if kind == "web_search_result_location" || kind == "web_fetch_result_location" =>
+        {
+            json!({
+                "type": "url_citation",
+                "url_citation": {
+                    "url": url,
+                    "title": citation.get("title").cloned().unwrap_or(Value::Null),
+                    "start_index": start,
+                    "end_index": end,
+                }
+            })
+        }
+        _ => json!({
+            "type": "anthropic_citation",
+            "start_index": start,
+            "end_index": end,
+            "anthropic_citation": citation,
+        }),
+    }
+}
+
+/// Whether this Claude model accepts a forced `tool_choice` (`any` / `tool`).
+/// Claude Fable and Mythos 5.1 and later, Opus 5.5 and later, Sonnet 5.5 and
+/// later answer one with a 400; so does any model of a later major version
+/// (the gateway does not assume what it cannot know).
+fn accepts_forced_tool_choice(model_name: &str) -> bool {
+    let Some(base) = crate::services::providers::claude_base_name(model_name) else {
+        return false;
+    };
+    let mut segments = base.split('-').skip(1);
+    let family = segments.next().unwrap_or("");
+    let version: Vec<u32> = segments
+        .filter_map(|s| s.parse::<u32>().ok())
+        .take_while(|n| *n < 1000)
+        .take(2)
+        .collect();
+    // Old-style ids (`claude-3-5-sonnet-…`) put the version first.
+    if family.parse::<u32>().is_ok() {
+        return true;
+    }
+    let (major, minor) = match version.as_slice() {
+        [major, minor, ..] => (*major, *minor),
+        [major] => (*major, 0),
+        [] => return false,
+    };
+    if major >= 6 {
+        return false;
+    }
+    if major < 5 {
+        return true;
+    }
+    match family {
+        "fable" | "mythos" => minor < 1,
+        "opus" | "sonnet" => minor < 5,
+        "haiku" => true,
+        _ => false,
+    }
+}
+
+/// Whether thinking is off in this (translated) request on this model: the
+/// condition for a forced tool. Claude 5 runs adaptive thinking when the
+/// request says nothing; earlier models think only when asked.
+fn thinking_off(obj: &serde_json::Map<String, Value>, model_name: &str) -> bool {
+    match obj
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("disabled") => true,
+        Some(_) => false,
+        None => !crate::services::providers::claude_base_name(model_name).is_some_and(|base| {
+            base.split('-')
+                .filter_map(|s| s.parse::<u32>().ok())
+                .find(|n| *n < 1000)
+                .is_some_and(|major| major >= 5)
+        }),
+    }
+}
 
 impl LlmAdapter for AnthropicAdapter {
     fn provider_name(&self) -> &str {
@@ -30,7 +137,29 @@ impl LlmAdapter for AnthropicAdapter {
         headers
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("max_completion_tokens", &["/max_tokens"]),
+            ("stop", &["/stop_sequences"]),
+            ("user", &["/metadata/user_id"]),
+            (
+                "response_format",
+                &["/output_config/format", "/tool_choice"],
+            ),
+            ("tool_choice", &["/tool_choice"]),
+            (
+                "parallel_tool_calls",
+                &["/tool_choice/disable_parallel_tool_use"],
+            ),
+        ]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
+        use super::{drop_or_refuse, inert};
         // Remove null values — Anthropic rejects null for most fields
         let null_keys: Vec<String> = obj
             .iter()
@@ -59,30 +188,28 @@ impl LlmAdapter for AnthropicAdapter {
         }
 
         // stop → stop_sequences
-        if let Some(stop) = obj.remove("stop") {
-            if !obj.contains_key("stop_sequences") {
-                let sequences = match stop {
-                    Value::Array(_) => stop,
-                    Value::String(s) => Value::Array(vec![Value::String(s)]),
-                    _ => Value::Array(vec![]),
-                };
-                if let Some(arr) = sequences.as_array() {
-                    if !arr.is_empty() {
-                        obj.insert("stop_sequences".into(), sequences);
-                    }
-                }
+        if let Some(stop) = obj.remove("stop")
+            && !obj.contains_key("stop_sequences")
+        {
+            let sequences = match stop {
+                Value::Array(_) => stop,
+                Value::String(s) => Value::Array(vec![Value::String(s)]),
+                _ => Value::Array(vec![]),
+            };
+            if let Some(arr) = sequences.as_array()
+                && !arr.is_empty()
+            {
+                obj.insert("stop_sequences".into(), sequences);
             }
         }
 
         // user → metadata.user_id
-        if let Some(user) = obj.remove("user") {
-            if !obj.contains_key("metadata") {
-                if let Some(user_str) = user.as_str() {
-                    if !user_str.is_empty() {
-                        obj.insert("metadata".into(), json!({"user_id": user_str}));
-                    }
-                }
-            }
+        if let Some(user) = obj.remove("user")
+            && !obj.contains_key("metadata")
+            && let Some(user_str) = user.as_str()
+            && !user_str.is_empty()
+        {
+            obj.insert("metadata".into(), json!({"user_id": user_str}));
         }
 
         // Extract system messages into the top-level `system` field as
@@ -105,25 +232,25 @@ impl LlmAdapter for AnthropicAdapter {
         // markers for its provider.
         // Any `cache_control` field a caller adds to a system message
         // gets dropped here so only the planner-driven markers survive.
-        if let Some(messages) = obj.get_mut("messages") {
-            if let Some(msgs) = messages.as_array_mut() {
-                let mut system_blocks: Vec<Value> = Vec::new();
-                msgs.retain(|m| {
-                    if m.get("role").and_then(|r| r.as_str()) == Some("system") {
-                        if let Some(content) = m.get("content").and_then(|c| c.as_str()) {
-                            system_blocks.push(json!({
-                                "type": "text",
-                                "text": content,
-                            }));
-                        }
-                        false
-                    } else {
-                        true
+        if let Some(messages) = obj.get_mut("messages")
+            && let Some(msgs) = messages.as_array_mut()
+        {
+            let mut system_blocks: Vec<Value> = Vec::new();
+            msgs.retain(|m| {
+                if m.get("role").and_then(|r| r.as_str()) == Some("system") {
+                    if let Some(content) = m.get("content").and_then(|c| c.as_str()) {
+                        system_blocks.push(json!({
+                            "type": "text",
+                            "text": content,
+                        }));
                     }
-                });
-                if !system_blocks.is_empty() && !obj.contains_key("system") {
-                    obj.insert("system".into(), Value::Array(system_blocks));
+                    false
+                } else {
+                    true
                 }
+            });
+            if !system_blocks.is_empty() && !obj.contains_key("system") {
+                obj.insert("system".into(), Value::Array(system_blocks));
             }
         }
 
@@ -154,106 +281,83 @@ impl LlmAdapter for AnthropicAdapter {
             }
         }
 
+        // The JSON-mode tool's name is the gateway's.
+        if obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|t| {
+                t.pointer("/function/name")
+                    .or_else(|| t.get("name"))
+                    .and_then(Value::as_str)
+                    == Some(JSON_OUTPUT_TOOL)
+            })
+        {
+            return Err(super::UnsupportedParameter::new(
+                "tools",
+                model,
+                &format!("the tool name `{JSON_OUTPUT_TOOL}` is reserved by the gateway"),
+            ));
+        }
+
         // Transform tool_choice
-        self.transform_tool_choice(obj);
+        self.transform_tool_choice(obj, model)?;
 
         // Transform tools from OpenAI to Anthropic format
         self.transform_tools(obj);
 
-        // Remove empty tools array (Anthropic rejects tools: [])
-        if let Some(tools) = obj.get("tools") {
-            if tools.as_array().map_or(false, |a| a.is_empty()) {
-                obj.remove("tools");
-                obj.remove("tool_choice");
+        // `parallel_tool_calls: false` is `tool_choice.disable_parallel_tool_use`.
+        if obj.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false)
+            && obj.get("tools").is_some()
+        {
+            obj.remove("parallel_tool_calls");
+            let choice = obj
+                .entry("tool_choice".to_string())
+                .or_insert_with(|| json!({"type": "auto"}));
+            if let Some(choice) = choice.as_object_mut() {
+                choice.insert("disable_parallel_tool_use".into(), Value::Bool(true));
             }
+        }
+
+        // Remove empty tools array (Anthropic rejects tools: [])
+        if let Some(tools) = obj.get("tools")
+            && tools.as_array().is_some_and(|a| a.is_empty())
+        {
+            obj.remove("tools");
+            obj.remove("tool_choice");
         }
 
         // Convert OpenAI message roles/format to Anthropic format
         self.transform_messages(obj);
 
-        // A caller's structured-output request:
-        // OpenAI's `response_format: {type: "json_schema", json_schema:
-        // {schema}}` is the Messages API's `output_config.format: {type:
-        // "json_schema", schema}`. The schema was filtered here and then
-        // removed with `response_format` below, so the request was lost
-        // and the model answered free text with no error. Constraints the
-        // API does not take are moved into the descriptions
-        // (`filter_schema_constraints`). A caller's own `output_config`
-        // (an effort) is kept. Not sent when the row says the model has no
-        // structured output (`supports_response_schema: false`).
-        //
-        // `{type: "json_object"}` (OpenAI's JSON mode: any JSON object, no
-        // schema) has no equivalent. Claude's JSON
-        // output is `output_config.format` with `type: "json_schema"` and a
-        // schema, and "`additionalProperties` must be `false`": for an
-        // object with no listed keys "Claude can only return `{}`"
-        // (<https://platform.claude.com/docs/en/build-with-claude/structured-outputs>,
-        // "Objects with arbitrary keys"). So there is
-        // nothing to send that means "any JSON object", and the gateway's
-        // rule for a parameter a provider has no field for applies
-        // (`README.md`, "Parameter dropping"): it is not sent. The drop is
-        // logged, as the dropped schema above is; the caller gets Claude's
-        // unconstrained answer, which a prompt asking for JSON usually
-        // makes JSON and nothing guarantees.
-        let row_refuses_schema = model
-            .capabilities
-            .as_ref()
-            .and_then(|c| c.get("supports_response_schema"))
-            .and_then(Value::as_bool)
-            == Some(false);
-        if let Some(schema) = obj
-            .get("response_format")
-            .and_then(|rf| rf.pointer("/json_schema/schema"))
-            .cloned()
-        {
-            if row_refuses_schema {
-                tracing::warn!(
-                    model = %model.model_name,
-                    "response_format json_schema dropped: the model's row states no structured output"
-                );
-            } else {
-                let mut filtered = schema;
-                filter_schema_constraints(&mut filtered);
-                let format = json!({"type": "json_schema", "schema": filtered});
-                match obj.get_mut("output_config").and_then(Value::as_object_mut) {
-                    Some(config) => {
-                        config.entry("format").or_insert(format);
-                    }
-                    None => {
-                        obj.insert("output_config".into(), json!({"format": format}));
-                    }
-                }
-            }
-        }
+        // The caller's response format is applied last, once thinking is
+        // settled (a forced tool cannot be combined with thinking).
+        let response_format = obj.remove("response_format").filter(|v| !v.is_null());
+        let response_format_injected = super::injected(obj, "response_format");
 
-        if obj
-            .get("response_format")
-            .and_then(|rf| rf.get("type"))
-            .and_then(Value::as_str)
-            == Some("json_object")
-        {
-            tracing::warn!(
-                model = %model.model_name,
-                "response_format json_object dropped: Claude has no schema-less JSON output; \
-                 the answer is not constrained to JSON (send a json_schema to constrain it)"
-            );
-        }
-
-        // Remove params Anthropic doesn't accept
-        for param in [
-            "n",
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "frequency_penalty",
-            "presence_penalty",
-            "parallel_tool_calls",
-            "response_format",
-            "seed",
-            "suffix",
-            "stream_options",
+        // Parameters the Messages API has no field for: left out where their
+        // value has no effect, refused where the caller chose one.
+        for (param, is_inert) in [
+            ("n", inert::is_one as fn(&Value) -> bool),
+            ("logprobs", inert::is_false),
+            ("top_logprobs", inert::is_zero),
+            ("logit_bias", inert::is_empty),
+            ("frequency_penalty", inert::is_zero),
+            ("presence_penalty", inert::is_zero),
+            // With no tools left to call in parallel.
+            ("parallel_tool_calls", |_: &Value| true),
+            ("seed", inert::never),
+            ("suffix", inert::is_empty),
+            ("stream_options", inert::never),
         ] {
-            obj.remove(param);
+            drop_or_refuse(
+                obj,
+                param,
+                is_inert,
+                model,
+                "the Messages API has no such field",
+            )?;
         }
 
         // ── Claude 4.x sampling-parameter rules ───────────────────
@@ -295,7 +399,13 @@ impl LlmAdapter for AnthropicAdapter {
 
         // Rule (A): Opus 4.7 — temperature deprecated.
         if is_opus_4_7 {
-            obj.remove("temperature");
+            drop_or_refuse(
+                obj,
+                "temperature",
+                inert::never,
+                model,
+                "this model takes no `temperature`",
+            )?;
         }
         // Rule (A'): from Claude 4.8 on (every Claude 5) `temperature` and
         // `top_p` are retired outright. For `provider = anthropic` the
@@ -304,16 +414,41 @@ impl LlmAdapter for AnthropicAdapter {
         // platform (Bedrock, Vertex) reaches its upstream through this
         // adapter alone, and got both.
         if crate::services::providers::anthropic_sampling_params_retired(name) {
-            obj.remove("temperature");
-            obj.remove("top_p");
+            for key in ["temperature", "top_p"] {
+                drop_or_refuse(
+                    obj,
+                    key,
+                    inert::never,
+                    model,
+                    "this model takes no sampling parameters",
+                )?;
+            }
         }
 
         // Rule (B): Claude 4.x — can't ship both temperature and top_p.
         // After (A), Opus 4.7 won't have temperature, so this is a
         // no-op for it. For the other 4.x models we keep temperature
         // and drop top_p.
+        // The one the gateway filled in gives way to the caller's; two the
+        // caller chose cannot both be sent.
         if is_claude_4 && obj.contains_key("temperature") && obj.contains_key("top_p") {
-            obj.remove("top_p");
+            if super::injected(obj, "top_p") || !super::injected(obj, "temperature") {
+                drop_or_refuse(
+                    obj,
+                    "top_p",
+                    inert::never,
+                    model,
+                    "this model takes `temperature` or `top_p`, not both",
+                )?;
+            } else {
+                drop_or_refuse(
+                    obj,
+                    "temperature",
+                    inert::never,
+                    model,
+                    "this model takes `temperature` or `top_p`, not both",
+                )?;
+            }
         }
 
         // Rule (C) ── Thinking ──────────────────────────────────────
@@ -353,14 +488,18 @@ impl LlmAdapter for AnthropicAdapter {
             .and_then(|t| t.as_str())
             .is_some_and(|t| t != "disabled");
         if thinking_on {
-            if is_opus_4_7 || crate::services::providers::anthropic_sampling_params_retired(name) {
-                obj.remove("temperature");
-            } else if obj.contains_key("temperature") {
-                obj.insert("temperature".into(), json!(1.0));
-            }
-            obj.remove("top_p");
-            obj.remove("top_k");
+            // With thinking the API takes only the default temperature (1),
+            // and no top_p or top_k.
+            let why = "with thinking on, this model takes only the default sampling";
+            drop_or_refuse(obj, "temperature", inert::is_one, model, why)?;
+            drop_or_refuse(obj, "top_p", inert::never, model, why)?;
+            drop_or_refuse(obj, "top_k", inert::never, model, why)?;
         }
+
+        if let Some(rf) = response_format {
+            self.apply_response_format(obj, model, rf, response_format_injected)?;
+        }
+        Ok(())
     }
 
     fn needs_stream_normalization(&self) -> bool {
@@ -371,7 +510,7 @@ impl LlmAdapter for AnthropicAdapter {
         Box::new(AnthropicStreamNormalizer::new())
     }
 
-    fn normalize_response(&self, body: &mut Value) {
+    fn normalize_response(&self, body: &mut Value) -> Result<(), super::UnmappableResponse> {
         // Convert Anthropic non-streaming response to OpenAI chat completion format
         //
         // Anthropic format:
@@ -389,7 +528,7 @@ impl LlmAdapter for AnthropicAdapter {
 
         let msg_type = body.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if msg_type != "message" {
-            return; // Not an Anthropic message response
+            return Ok(()); // Not an Anthropic message response
         }
 
         let id = body
@@ -408,13 +547,39 @@ impl LlmAdapter for AnthropicAdapter {
         let mut tool_calls = Vec::new();
         let mut reasoning_parts = Vec::new();
         let mut thinking_blocks = Vec::new();
+        let mut server_tool_blocks = Vec::new();
+        let mut annotations = Vec::new();
+        // Characters of answer text so far: where a citation's text starts.
+        let mut text_chars = 0usize;
+        let mut json_answer = false;
         if let Some(content) = body.get("content").and_then(|c| c.as_array()) {
             for (idx, block) in content.iter().enumerate() {
-                match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match block_type {
                     "text" => {
                         if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                            let start = text_chars;
+                            text_chars += text.chars().count();
+                            for citation in block
+                                .get("citations")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                            {
+                                annotations.push(citation_annotation(citation, start, text_chars));
+                            }
                             text_parts.push(text.to_string());
                         }
+                    }
+                    // A JSON-mode answer: the forced tool's input is the
+                    // answer (see `apply_response_format`).
+                    "tool_use"
+                        if block.get("name").and_then(|v| v.as_str()) == Some(JSON_OUTPUT_TOOL) =>
+                    {
+                        json_answer = true;
+                        let answer = block.get("input").cloned().unwrap_or(json!({})).to_string();
+                        text_chars += answer.chars().count();
+                        text_parts.push(answer);
                     }
                     "tool_use" => {
                         let tool_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -435,15 +600,22 @@ impl LlmAdapter for AnthropicAdapter {
                     // the signed originals, which a client must send back
                     // unchanged on the next turn of a tool loop.
                     "thinking" => {
-                        if let Some(text) = block.get("thinking").and_then(|t| t.as_str()) {
-                            if !text.is_empty() {
-                                reasoning_parts.push(text.to_string());
-                            }
+                        if let Some(text) = block.get("thinking").and_then(|t| t.as_str())
+                            && !text.is_empty()
+                        {
+                            reasoning_parts.push(text.to_string());
                         }
                         thinking_blocks.push(block.clone());
                     }
                     "redacted_thinking" => thinking_blocks.push(block.clone()),
-                    _ => {}
+                    t if is_server_tool_block(t) => server_tool_blocks.push(block.clone()),
+                    // A block the gateway does not know is refused, never
+                    // left out of the answer.
+                    other => {
+                        return Err(super::UnmappableResponse(format!(
+                            "a content block of type {other:?}"
+                        )));
+                    }
                 }
             }
         }
@@ -466,6 +638,15 @@ impl LlmAdapter for AnthropicAdapter {
         if !thinking_blocks.is_empty() {
             message.insert("thinking_blocks".into(), Value::Array(thinking_blocks));
         }
+        if !server_tool_blocks.is_empty() {
+            message.insert(
+                "server_tool_blocks".into(),
+                Value::Array(server_tool_blocks),
+            );
+        }
+        if !annotations.is_empty() {
+            message.insert("annotations".into(), Value::Array(annotations));
+        }
         if !tool_calls.is_empty() {
             message.insert("tool_calls".into(), Value::Array(tool_calls));
         }
@@ -478,6 +659,7 @@ impl LlmAdapter for AnthropicAdapter {
         let finish_reason = match stop_reason {
             "end_turn" | "stop_sequence" => "stop",
             "max_tokens" => "length",
+            "tool_use" if json_answer => "stop",
             "tool_use" => "tool_calls",
             other => other,
         };
@@ -533,7 +715,7 @@ impl LlmAdapter for AnthropicAdapter {
         *body = json!({
             "id": format!("chatcmpl-{id}"),
             "object": "chat.completion",
-            "created": chrono::Utc::now().timestamp(),
+            "created": brutor_time::UtcDateTime::now().unix_seconds(),
             "model": model,
             "choices": [{
                 "index": 0,
@@ -542,15 +724,138 @@ impl LlmAdapter for AnthropicAdapter {
             }],
             "usage": Value::Object(usage_out),
         });
+        Ok(())
     }
 }
 
 impl AnthropicAdapter {
+    /// Apply the caller's `response_format`.
+    ///
+    /// - `json_schema` is the Messages API's structured output,
+    ///   `output_config.format: {type: "json_schema", schema}`, with the
+    ///   constraints the API does not take moved into descriptions
+    ///   (`filter_schema_constraints`). A caller's own `output_config` (an
+    ///   effort) is kept beside it.
+    /// - `json_object` (any JSON object, no schema) has no structured-output
+    ///   form: the API requires `additionalProperties: false` on every object,
+    ///   so an object with no listed keys can only be `{}`. It is answered
+    ///   through a forced tool whose input schema is any object
+    ///   ([`JSON_OUTPUT_TOOL`]); the response side returns the tool's input
+    ///   as the answer. A `json_schema` for a model whose row says it has no
+    ///   structured output takes the same route, with the schema as the
+    ///   tool's input schema.
+    /// - A forced tool needs a model that accepts one
+    ///   ([`accepts_forced_tool_choice`]), thinking off, and no tools of the
+    ///   caller's. Without them the request is refused: nothing is sent that
+    ///   would come back as unconstrained text.
+    fn apply_response_format(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+        rf: Value,
+        injected: bool,
+    ) -> Result<(), super::UnsupportedParameter> {
+        let refuse = |why: &str| -> Result<(), super::UnsupportedParameter> {
+            if injected {
+                tracing::warn!(
+                    model = %model.model_name,
+                    "the model's default response_format is not sent: {why}"
+                );
+                return Ok(());
+            }
+            Err(super::UnsupportedParameter::new(
+                "response_format",
+                model,
+                why,
+            ))
+        };
+        let rf_type = rf.get("type").and_then(Value::as_str).unwrap_or("");
+        let row_refuses_schema = model
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.get("supports_response_schema"))
+            .and_then(Value::as_bool)
+            == Some(false);
+        let schema = match rf_type {
+            "text" => return Ok(()),
+            "json_schema" => {
+                let Some(schema) = rf.pointer("/json_schema/schema").cloned() else {
+                    return refuse("a `json_schema` response format needs `json_schema.schema`");
+                };
+                if !row_refuses_schema {
+                    let mut filtered = schema;
+                    super::filter_schema_constraints(&mut filtered);
+                    let format = json!({"type": "json_schema", "schema": filtered});
+                    match obj.get_mut("output_config").and_then(Value::as_object_mut) {
+                        Some(config) if config.contains_key("format") => {
+                            return refuse("the request also sets `output_config.format`");
+                        }
+                        Some(config) => {
+                            config.insert("format".into(), format);
+                        }
+                        None => {
+                            obj.insert("output_config".into(), json!({"format": format}));
+                        }
+                    }
+                    return Ok(());
+                }
+                if schema.get("type").and_then(Value::as_str) != Some("object") {
+                    return refuse(
+                        "the model's settings say it has no structured output, and a schema whose \
+                         root is not an object cannot be answered through a tool",
+                    );
+                }
+                let mut filtered = schema;
+                super::filter_schema_constraints(&mut filtered);
+                filtered
+            }
+            "json_object" => json!({"type": "object"}),
+            other => {
+                return refuse(&format!(
+                    "response format `{other}` has no Messages API form"
+                ));
+            }
+        };
+        if obj.get("tools").is_some() {
+            return refuse(
+                "JSON output on this model is answered through a tool, and the request has tools of its own",
+            );
+        }
+        if !accepts_forced_tool_choice(&model.model_name) {
+            return refuse(
+                "this model has no schema-less JSON output and does not accept a forced tool; \
+                 send a `json_schema` response format instead",
+            );
+        }
+        if !thinking_off(obj, &model.model_name) {
+            return refuse(
+                "JSON output on this model is answered through a forced tool, which cannot be combined with thinking",
+            );
+        }
+        obj.insert(
+            "tools".into(),
+            json!([{
+                "name": JSON_OUTPUT_TOOL,
+                "description": "Give the complete answer as this tool's input: one JSON object.",
+                "input_schema": schema,
+            }]),
+        );
+        obj.insert(
+            "tool_choice".into(),
+            json!({"type": "tool", "name": JSON_OUTPUT_TOOL}),
+        );
+        Ok(())
+    }
+
     /// Transform OpenAI tool_choice format to Anthropic format.
-    fn transform_tool_choice(&self, obj: &mut serde_json::Map<String, Value>) {
+    fn transform_tool_choice(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         let tc = match obj.get("tool_choice").cloned() {
             Some(tc) => tc,
-            None => return,
+            None => return Ok(()),
         };
 
         let transformed = match tc {
@@ -562,30 +867,46 @@ impl AnthropicAdapter {
                     None
                 }
                 "required" => Some(json!({"type": "any"})),
-                _ => Some(json!({"type": "auto"})),
+                other => {
+                    return Err(super::UnsupportedParameter::new(
+                        "tool_choice",
+                        model,
+                        &format!(
+                            "`{other}` is not a tool choice (auto, none, required or a function)"
+                        ),
+                    ));
+                }
             },
             Value::Object(ref map) => {
-                if let Some(func) = map.get("function") {
-                    if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                        Some(json!({"type": "tool", "name": name}))
-                    } else {
-                        Some(json!({"type": "auto"}))
-                    }
-                } else if map.contains_key("type") {
+                if let Some(name) = map
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                {
+                    Some(json!({"type": "tool", "name": name}))
+                } else if map.contains_key("type") && !map.contains_key("function") {
                     None // Already Anthropic format
                 } else {
-                    Some(json!({"type": "auto"}))
+                    return Err(super::UnsupportedParameter::new(
+                        "tool_choice",
+                        model,
+                        "a function tool choice needs `function.name`",
+                    ));
                 }
             }
             _ => {
-                obj.remove("tool_choice");
-                None
+                return Err(super::UnsupportedParameter::new(
+                    "tool_choice",
+                    model,
+                    "it is a string or an object",
+                ));
             }
         };
 
         if let Some(new_tc) = transformed {
             obj.insert("tool_choice".into(), new_tc);
         }
+        Ok(())
     }
 
     /// Transform OpenAI-format tools to Anthropic format.
@@ -601,28 +922,32 @@ impl AnthropicAdapter {
 
         let transformed: Vec<Value> = tools_arr
             .iter()
-            .filter_map(|tool| {
-                if tool.get("type").and_then(|t| t.as_str()) == Some("function") {
-                    if let Some(func) = tool.get("function") {
-                        let mut at = serde_json::Map::new();
-                        if let Some(name) = func.get("name") {
-                            at.insert("name".into(), name.clone());
-                        }
-                        if let Some(desc) = func.get("description") {
-                            at.insert("description".into(), desc.clone());
-                        }
-                        if let Some(params) = func.get("parameters") {
-                            at.insert("input_schema".into(), params.clone());
-                        } else {
-                            at.insert(
-                                "input_schema".into(),
-                                json!({"type": "object", "properties": {}}),
-                            );
-                        }
-                        return Some(Value::Object(at));
+            .map(|tool| {
+                if tool.get("type").and_then(|t| t.as_str()) == Some("function")
+                    && let Some(func) = tool.get("function")
+                {
+                    let mut at = serde_json::Map::new();
+                    if let Some(name) = func.get("name") {
+                        at.insert("name".into(), name.clone());
                     }
+                    if let Some(desc) = func.get("description") {
+                        at.insert("description".into(), desc.clone());
+                    }
+                    // Strict tool use is a field of the Anthropic tool too.
+                    if let Some(strict) = func.get("strict").filter(|v| !v.is_null()) {
+                        at.insert("strict".into(), strict.clone());
+                    }
+                    if let Some(params) = func.get("parameters") {
+                        at.insert("input_schema".into(), params.clone());
+                    } else {
+                        at.insert(
+                            "input_schema".into(),
+                            json!({"type": "object", "properties": {}}),
+                        );
+                    }
+                    return Value::Object(at);
                 }
-                Some(tool.clone())
+                tool.clone()
             })
             .collect();
         *tools = Value::Array(transformed);
@@ -647,7 +972,11 @@ impl AnthropicAdapter {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
 
             if role == "assistant" {
-                let thinking_blocks = take_thinking_blocks(msg);
+                // Thinking first, then the server tools' blocks, both
+                // unchanged: the API checks the one and needs the other's
+                // encrypted results for the citations that point at them.
+                let mut thinking_blocks = take_thinking_blocks(msg);
+                thinking_blocks.extend(take_server_tool_blocks(msg));
                 if let Some(tool_calls) = msg.get("tool_calls").cloned() {
                     if let Some(calls) = tool_calls.as_array() {
                         // Thinking comes first, unchanged: the API checks it.
@@ -788,6 +1117,26 @@ fn take_thinking_blocks(msg: &mut Value) -> Vec<Value> {
     }
 }
 
+/// Take `server_tool_blocks` off an assistant message and return the blocks
+/// to replay: only blocks of the server tools' own types, so nothing else (a
+/// client `tool_use`) is smuggled into the turn through the field.
+fn take_server_tool_blocks(msg: &mut Value) -> Vec<Value> {
+    let Some(obj) = msg.as_object_mut() else {
+        return Vec::new();
+    };
+    match obj.remove("server_tool_blocks") {
+        Some(Value::Array(blocks)) => blocks
+            .into_iter()
+            .filter(|b| {
+                b.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_server_tool_block)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub struct AnthropicStreamNormalizer {
     message_id: String,
     model: String,
@@ -796,6 +1145,20 @@ pub struct AnthropicStreamNormalizer {
     /// The thinking block being streamed, rebuilt so it can be returned whole
     /// when the block closes: the client has to replay it unchanged.
     thinking_block: Option<Value>,
+    /// This turn is a JSON-mode answer: the forced tool's input streams as
+    /// the answer's content and the turn ends with `stop`.
+    json_answer: bool,
+    /// The server tool block being streamed, its input assembled from the
+    /// `input_json_delta`s; sent whole when the block closes.
+    server_block: Option<(Value, String)>,
+    /// Characters of answer text sent so far, and where the text block
+    /// being streamed started: a citation covers that block.
+    text_chars: usize,
+    text_block_start: usize,
+    /// The citations of the text block being streamed.
+    citations: Vec<Value>,
+    /// A block the gateway does not know ended the stream.
+    refused: bool,
 }
 
 impl AnthropicStreamNormalizer {
@@ -806,6 +1169,12 @@ impl AnthropicStreamNormalizer {
             tool_index: -1,
             current_block_type: String::new(),
             thinking_block: None,
+            json_answer: false,
+            server_block: None,
+            text_chars: 0,
+            text_block_start: 0,
+            citations: Vec::new(),
+            refused: false,
         }
     }
 
@@ -813,7 +1182,7 @@ impl AnthropicStreamNormalizer {
         json!({
             "id": format!("chatcmpl-{}", &self.message_id),
             "object": "chat.completion.chunk",
-            "created": chrono::Utc::now().timestamp(),
+            "created": brutor_time::UtcDateTime::now().unix_seconds(),
             "model": self.model,
             "choices": choices
         })
@@ -821,8 +1190,17 @@ impl AnthropicStreamNormalizer {
     }
 }
 
+impl Default for AnthropicStreamNormalizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StreamNormalizer for AnthropicStreamNormalizer {
     fn convert(&mut self, data: &str) -> Vec<String> {
+        if self.refused {
+            return vec![];
+        }
         let parsed: Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => return vec![],
@@ -864,7 +1242,7 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                 let mut chunk_val: Value = json!({
                     "id": format!("chatcmpl-{}", &self.message_id),
                     "object": "chat.completion.chunk",
-                    "created": chrono::Utc::now().timestamp(),
+                    "created": brutor_time::UtcDateTime::now().unix_seconds(),
                     "model": self.model,
                     "choices": [{
                         "index": 0,
@@ -906,7 +1284,30 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                         self.thinking_block = Some(block.clone());
                         vec![]
                     }
-                    "tool_use" | "server_tool_use" => {
+                    "tool_use"
+                        if block.get("name").and_then(|v| v.as_str()) == Some(JSON_OUTPUT_TOOL) =>
+                    {
+                        self.json_answer = true;
+                        self.current_block_type = "json_answer".to_string();
+                        vec![]
+                    }
+                    "text" => {
+                        self.text_block_start = self.text_chars;
+                        self.citations.clear();
+                        vec![]
+                    }
+                    t if is_server_tool_block(t) => {
+                        // Its input (a call) streams as `input_json_delta`s;
+                        // a result block comes whole.
+                        let partial = if t.ends_with("_tool_use") {
+                            String::new()
+                        } else {
+                            block.get("input").map(Value::to_string).unwrap_or_default()
+                        };
+                        self.server_block = Some((block.clone(), partial));
+                        vec![]
+                    }
+                    "tool_use" => {
                         self.tool_index += 1;
                         let tool_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let tool_name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -926,7 +1327,19 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                             "finish_reason": null
                         }]))]
                     }
-                    _ => vec![],
+                    other => {
+                        // The stream ends with an error rather than going on
+                        // without a block the caller was sent.
+                        self.refused = true;
+                        vec![
+                            json!({"error": {
+                                "type": "upstream_error",
+                                "code": super::UNMAPPABLE_RESPONSE_CODE,
+                                "message": format!("a content block of type {other:?}"),
+                            }})
+                            .to_string(),
+                        ]
+                    }
                 }
             }
 
@@ -943,17 +1356,45 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                         if text.is_empty() {
                             return vec![];
                         }
+                        self.text_chars += text.chars().count();
                         vec![self.make_chunk(json!([{
                             "index": 0,
                             "delta": {"content": text},
                             "finish_reason": null
                         }]))]
                     }
-                    "input_json_delta" => {
-                        if !matches!(
-                            self.current_block_type.as_str(),
-                            "tool_use" | "server_tool_use"
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation") {
+                            self.citations.push(citation.clone());
+                        }
+                        vec![]
+                    }
+                    "input_json_delta" if self.server_block.is_some() => {
+                        if let (Some((_, input)), Some(partial)) = (
+                            self.server_block.as_mut(),
+                            delta.get("partial_json").and_then(|p| p.as_str()),
                         ) {
+                            input.push_str(partial);
+                        }
+                        vec![]
+                    }
+                    "input_json_delta" if self.current_block_type == "json_answer" => {
+                        let partial = delta
+                            .get("partial_json")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or("");
+                        if partial.is_empty() {
+                            return vec![];
+                        }
+                        self.text_chars += partial.chars().count();
+                        vec![self.make_chunk(json!([{
+                            "index": 0,
+                            "delta": {"content": partial},
+                            "finish_reason": null
+                        }]))]
+                    }
+                    "input_json_delta" => {
+                        if self.current_block_type != "tool_use" {
                             return vec![];
                         }
                         let partial = delta
@@ -1009,7 +1450,43 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
             }
 
             "content_block_stop" => {
+                let was_text = self.current_block_type == "text";
                 self.current_block_type.clear();
+                if let Some((mut block, input)) = self.server_block.take() {
+                    if !input.is_empty() {
+                        match serde_json::from_str::<Value>(&input) {
+                            Ok(parsed) => block["input"] = parsed,
+                            Err(_) => {
+                                self.refused = true;
+                                return vec![
+                                    json!({"error": {
+                                        "type": "upstream_error",
+                                        "code": super::UNMAPPABLE_RESPONSE_CODE,
+                                        "message": "a server tool call whose input is not JSON",
+                                    }})
+                                    .to_string(),
+                                ];
+                            }
+                        }
+                    }
+                    return vec![self.make_chunk(json!([{
+                        "index": 0,
+                        "delta": {"server_tool_blocks": [block]},
+                        "finish_reason": null
+                    }]))];
+                }
+                if was_text && !self.citations.is_empty() {
+                    let (start, end) = (self.text_block_start, self.text_chars);
+                    let annotations: Vec<Value> = std::mem::take(&mut self.citations)
+                        .iter()
+                        .map(|c| citation_annotation(c, start, end))
+                        .collect();
+                    return vec![self.make_chunk(json!([{
+                        "index": 0,
+                        "delta": {"annotations": annotations},
+                        "finish_reason": null
+                    }]))];
+                }
                 match self.thinking_block.take() {
                     Some(block) => vec![self.make_chunk(json!([{
                         "index": 0,
@@ -1029,6 +1506,7 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                 let finish_reason = match stop_reason {
                     "end_turn" | "stop_sequence" => "stop",
                     "max_tokens" => "length",
+                    "tool_use" if self.json_answer => "stop",
                     "tool_use" => "tool_calls",
                     other => other,
                 };
@@ -1036,7 +1514,7 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
                 let mut chunk_val: Value = json!({
                     "id": format!("chatcmpl-{}", &self.message_id),
                     "object": "chat.completion.chunk",
-                    "created": chrono::Utc::now().timestamp(),
+                    "created": brutor_time::UtcDateTime::now().unix_seconds(),
                     "model": self.model,
                     "choices": [{
                         "index": 0,
@@ -1150,7 +1628,7 @@ mod tests {
         );
         obj.insert("some_null_field".into(), Value::Null);
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert!(!obj.contains_key("some_null_field"));
     }
@@ -1167,7 +1645,7 @@ mod tests {
         );
         obj.insert("max_completion_tokens".into(), json!(2048));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(2048)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -1184,7 +1662,7 @@ mod tests {
             json!([{"role": "user", "content": "hi"}]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(4096)));
     }
@@ -1201,7 +1679,7 @@ mod tests {
         );
         obj.insert("stop".into(), json!(["END", "STOP"]));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("stop_sequences"), Some(&json!(["END", "STOP"])));
         assert!(!obj.contains_key("stop"));
@@ -1219,7 +1697,7 @@ mod tests {
         );
         obj.insert("stop".into(), json!("END"));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("stop_sequences"), Some(&json!(["END"])));
     }
@@ -1236,7 +1714,7 @@ mod tests {
         );
         obj.insert("user".into(), json!("user-123"));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("metadata"), Some(&json!({"user_id": "user-123"})));
         assert!(!obj.contains_key("user"));
@@ -1261,7 +1739,7 @@ mod tests {
             ]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(
             obj.get("system"),
@@ -1294,7 +1772,7 @@ mod tests {
             ]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let system = obj.get("system").unwrap().as_array().unwrap();
         assert_eq!(system.len(), 3);
@@ -1326,7 +1804,7 @@ mod tests {
             ]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let msgs = obj.get("messages").unwrap().as_array().unwrap();
         // User message survives, but its caller-supplied cache_control
@@ -1360,7 +1838,7 @@ mod tests {
             ]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let tools = obj.get("tools").unwrap().as_array().unwrap();
         assert!(
@@ -1390,7 +1868,7 @@ mod tests {
             ]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let system = obj.get("system").unwrap().as_array().unwrap();
         assert_eq!(system.len(), 1);
@@ -1405,49 +1883,114 @@ mod tests {
         assert!(block.contains_key("text"));
     }
 
+    /// Parameters the Messages API has no field for: left out at the value
+    /// that has no effect, refused at any other.
     #[test]
-    fn anthropic_removes_openai_specific_params() {
+    fn anthropic_refuses_what_it_cannot_send_and_leaves_out_what_has_no_effect() {
         let model = make_test_model("anthropic", "claude-3-opus");
-        let adapter = AnthropicAdapter;
+        let base = || {
+            let mut obj = serde_json::Map::new();
+            obj.insert("model".into(), json!("claude-3-opus"));
+            obj.insert(
+                "messages".into(),
+                json!([{"role": "user", "content": "hi"}]),
+            );
+            obj
+        };
+        for (param, chosen, no_effect) in [
+            ("n", json!(2), json!(1)),
+            ("logprobs", json!(true), json!(false)),
+            ("top_logprobs", json!(5), json!(0)),
+            ("logit_bias", json!({"50256": -100}), json!({})),
+            ("frequency_penalty", json!(0.5), json!(0)),
+            ("presence_penalty", json!(0.5), json!(0)),
+            ("suffix", json!("test"), json!("")),
+        ] {
+            let mut obj = base();
+            obj.insert(param.into(), chosen);
+            let err = AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err();
+            assert_eq!(err.param, param);
+            assert_eq!(err.body()["error"]["code"], "unsupported_parameter");
+
+            let mut obj = base();
+            obj.insert(param.into(), no_effect);
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap();
+            assert!(!obj.contains_key(param), "{param}");
+        }
+        let mut obj = base();
+        obj.insert("seed".into(), json!(42));
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "seed"
+        );
+        // No effect on the answer, whatever the value.
+        let mut obj = base();
+        obj.insert("stream_options".into(), json!({"include_usage": true}));
+        obj.insert("parallel_tool_calls".into(), json!(true));
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert!(!obj.contains_key("stream_options") && !obj.contains_key("parallel_tool_calls"));
+        // A default the gateway filled in is left out, not refused.
+        let mut obj = base();
+        obj.insert("seed".into(), json!(42));
+        super::super::mark_injected(&mut obj, &["seed"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert!(!obj.contains_key("seed"));
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_disables_parallel_tool_use() {
+        let model = make_test_model("anthropic", "claude-sonnet-4-5");
         let mut obj = serde_json::Map::new();
-        obj.insert("model".into(), json!("claude-3-opus"));
         obj.insert(
             "messages".into(),
             json!([{"role": "user", "content": "hi"}]),
         );
-        obj.insert("n".into(), json!(2));
-        obj.insert("logprobs".into(), json!(true));
-        obj.insert("top_logprobs".into(), json!(5));
-        obj.insert("logit_bias".into(), json!({}));
-        obj.insert("frequency_penalty".into(), json!(0.5));
-        obj.insert("presence_penalty".into(), json!(0.5));
-        obj.insert("parallel_tool_calls".into(), json!(true));
-        obj.insert("response_format".into(), json!({"type": "json_object"}));
-        obj.insert("seed".into(), json!(42));
-        obj.insert("suffix".into(), json!("test"));
-        obj.insert("stream_options".into(), json!({}));
+        obj.insert(
+            "tools".into(),
+            json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}, "strict": true}}]),
+        );
+        obj.insert("parallel_tool_calls".into(), json!(false));
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert_eq!(
+            obj["tool_choice"],
+            json!({"type": "auto", "disable_parallel_tool_use": true})
+        );
+        assert_eq!(
+            obj["tools"][0]["strict"], true,
+            "strict tool use is carried over"
+        );
+    }
 
-        adapter.transform_request(&mut obj, &model);
-
-        for param in [
-            "n",
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "frequency_penalty",
-            "presence_penalty",
-            "parallel_tool_calls",
-            "response_format",
-            "seed",
-            "suffix",
-            "stream_options",
-        ] {
-            assert!(
-                !obj.contains_key(param),
-                "param '{}' should be removed",
-                param
-            );
-        }
+    #[test]
+    fn an_unknown_tool_choice_is_refused_not_turned_into_auto() {
+        let model = make_test_model("anthropic", "claude-sonnet-4-5");
+        let mut obj = serde_json::Map::new();
+        obj.insert("messages".into(), json!([]));
+        obj.insert(
+            "tools".into(),
+            json!([{"type": "function", "function": {"name": "f"}}]),
+        );
+        obj.insert("tool_choice".into(), json!("sometimes"));
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "tool_choice"
+        );
     }
 
     #[test]
@@ -1463,7 +2006,7 @@ mod tests {
         obj.insert("tools".into(), json!([]));
         obj.insert("tool_choice".into(), json!("auto"));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert!(!obj.contains_key("tools"));
         assert!(!obj.contains_key("tool_choice"));
@@ -1486,7 +2029,7 @@ mod tests {
             "usage": {"input_tokens": 10, "output_tokens": 5}
         });
 
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
 
         assert_eq!(body["object"], "chat.completion");
         assert_eq!(body["id"], "chatcmpl-msg_abc123");
@@ -1530,7 +2073,7 @@ mod tests {
             }
         });
 
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
 
         // The warm counters must travel through verbatim.
         assert_eq!(body["usage"]["cache_creation_input_tokens"], 3700);
@@ -1564,7 +2107,7 @@ mod tests {
             }
         });
 
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
 
         assert_eq!(body["usage"]["cache_read_input_tokens"], 3700);
         // Creation absent (zero); avoids noise in the read-side row.
@@ -1592,7 +2135,7 @@ mod tests {
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             });
 
-            adapter.normalize_response(&mut body);
+            adapter.normalize_response(&mut body).unwrap();
 
             assert_eq!(
                 body["choices"][0]["finish_reason"], expected_reason,
@@ -1617,7 +2160,7 @@ mod tests {
             "usage": {"input_tokens": 20, "output_tokens": 15}
         });
 
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
 
         assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
         let tool_calls = &body["choices"][0]["message"]["tool_calls"];
@@ -1805,7 +2348,7 @@ mod tests {
             }),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         // `response_format` being gone is not enough to assert: when the schema is
         // filtered and then
@@ -1831,8 +2374,8 @@ mod tests {
     }
 
     /// A caller's own `output_config` (an effort) is kept beside the
-    /// format; `json_object` has no Messages API equivalent and is dropped;
-    /// a row that says the model has no structured output gets none.
+    /// format; a second format is a conflict; a row that says the model has
+    /// no structured output gets the schema through a forced tool.
     #[test]
     fn anthropic_response_format_merges_and_respects_the_row() {
         let adapter = AnthropicAdapter;
@@ -1850,7 +2393,7 @@ mod tests {
         let model = make_test_model("anthropic", "claude-sonnet-5-5");
         let mut obj = base(rf.clone());
         obj.insert("output_config".into(), json!({"effort": "low"}));
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(
             obj.get("output_config"),
             Some(
@@ -1858,15 +2401,169 @@ mod tests {
             )
         );
 
-        let mut obj = base(json!({"type": "json_object"}));
-        adapter.transform_request(&mut obj, &model);
-        assert!(!obj.contains_key("response_format") && !obj.contains_key("output_config"));
+        let mut obj = base(rf.clone());
+        obj.insert(
+            "output_config".into(),
+            json!({"format": {"type": "json_schema", "schema": {}}}),
+        );
+        assert_eq!(
+            adapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "response_format"
+        );
 
-        let mut model = make_test_model("anthropic", "claude-old");
+        let mut model = make_test_model("anthropic", "claude-sonnet-4-5");
         model.capabilities = Some(json!({"supports_response_schema": false}));
         let mut obj = base(rf);
-        adapter.transform_request(&mut obj, &model);
-        assert!(!obj.contains_key("response_format") && !obj.contains_key("output_config"));
+        adapter.transform_request(&mut obj, &model).unwrap();
+        assert!(!obj.contains_key("output_config"));
+        assert_eq!(obj["tool_choice"]["name"], JSON_OUTPUT_TOOL);
+        assert_eq!(obj["tools"][0]["input_schema"], json!({"type": "object"}));
+
+        let mut obj = base(json!({"type": "text"}));
+        adapter.transform_request(&mut obj, &model).unwrap();
+        assert!(!obj.contains_key("response_format") && !obj.contains_key("tools"));
+    }
+
+    /// Where no forced tool can carry `json_object`, it is refused.
+    #[test]
+    fn json_object_is_refused_where_no_forced_tool_can_carry_it() {
+        let base = || {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "messages".into(),
+                json!([{"role": "user", "content": "hi"}]),
+            );
+            obj.insert("response_format".into(), json!({"type": "json_object"}));
+            obj
+        };
+        // These models refuse a forced tool, or always think.
+        for name in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-opus-5",
+            "claude-opus-6",
+        ] {
+            let model = make_test_model("anthropic", name);
+            let err = AnthropicAdapter
+                .transform_request(&mut base(), &model)
+                .unwrap_err();
+            assert_eq!(err.param, "response_format", "{name}");
+        }
+        // Thinking on.
+        let mut model = make_test_model("anthropic", "claude-sonnet-4-6");
+        model.thinking_enabled = Some(true);
+        assert!(
+            AnthropicAdapter
+                .transform_request(&mut base(), &model)
+                .is_err()
+        );
+        // The caller's own tools.
+        let model = make_test_model("anthropic", "claude-sonnet-4-5");
+        let mut obj = base();
+        obj.insert(
+            "tools".into(),
+            json!([{"type": "function", "function": {"name": "f"}}]),
+        );
+        assert!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .is_err()
+        );
+        // Thinking explicitly off on a Claude 5 that accepts a forced tool.
+        let model = make_test_model("anthropic", "claude-opus-5");
+        let mut obj = base();
+        obj.insert("thinking".into(), json!({"type": "disabled"}));
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert_eq!(obj["tool_choice"]["name"], JSON_OUTPUT_TOOL);
+        // The reserved name.
+        let mut obj = serde_json::Map::new();
+        obj.insert("messages".into(), json!([]));
+        obj.insert(
+            "tools".into(),
+            json!([{"type": "function", "function": {"name": JSON_OUTPUT_TOOL}}]),
+        );
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "tools"
+        );
+    }
+
+    /// The forced tool's input comes back as the answer, in both shapes.
+    #[test]
+    fn a_json_mode_answer_is_returned_as_content() {
+        let mut body = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5",
+            "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 2},
+            "content": [{"type": "tool_use", "id": "t", "name": JSON_OUTPUT_TOOL, "input": {"city": "Lisbon"}}]
+        });
+        AnthropicAdapter.normalize_response(&mut body).unwrap();
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["message"]["content"], "{\"city\":\"Lisbon\"}");
+        assert!(choice["message"].get("tool_calls").is_none());
+
+        let mut norm = AnthropicStreamNormalizer::new();
+        let mut out = Vec::new();
+        for e in [
+            json!({"type": "message_start", "message": {"id": "m", "model": "x", "usage": {"input_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": JSON_OUTPUT_TOOL, "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"city\":"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "\"Lisbon\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+        ] {
+            out.extend(norm.convert(&e.to_string()));
+        }
+        let content: String = out
+            .iter()
+            .filter_map(|c| serde_json::from_str::<Value>(c).ok())
+            .filter_map(|v| {
+                v["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(content, "{\"city\":\"Lisbon\"}");
+        assert!(out.iter().all(|c| !c.contains("tool_calls")), "{out:?}");
+        assert!(out.last().unwrap().contains("\"finish_reason\":\"stop\""));
+    }
+
+    /// `json_object` is never dropped silently: a Claude model that can be
+    /// made to answer through a forced tool gets one, and the request still
+    /// asks for a JSON object.
+    #[test]
+    fn json_object_is_not_silently_dropped_for_claude() {
+        let model = make_test_model("anthropic", "claude-sonnet-4-5");
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "messages".into(),
+            json!([{"role": "user", "content": "hi"}]),
+        );
+        obj.insert("response_format".into(), json!({"type": "json_object"}));
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        let tools = obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(tools.len(), 1, "{obj:?}");
+        assert_eq!(tools[0]["name"], JSON_OUTPUT_TOOL);
+        assert_eq!(tools[0]["input_schema"]["type"], "object");
+        assert_eq!(
+            obj["tool_choice"],
+            json!({"type": "tool", "name": JSON_OUTPUT_TOOL})
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1894,7 +2591,9 @@ mod tests {
         let model = thinking_model();
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         let thinking = obj.get("thinking").expect("thinking block present");
         // Opus 4.7 answers a fixed budget with a 400.
         assert_eq!(
@@ -1910,7 +2609,9 @@ mod tests {
             model.thinking_enabled = Some(true);
             let mut obj = serde_json::Map::new();
             obj.insert("messages".into(), json!([]));
-            AnthropicAdapter.transform_request(&mut obj, &model);
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap();
             obj.get("thinking").cloned().unwrap()
         };
         let summarized = json!({"type": "adaptive", "display": "summarized"});
@@ -1943,7 +2644,9 @@ mod tests {
             if let Some(t) = thinking {
                 obj.insert("thinking".into(), t);
             }
-            AnthropicAdapter.transform_request(&mut obj, &model);
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap();
             assert!(!obj.contains_key(crate::services::providers::OMIT_REASONING_MARKER));
             obj
         };
@@ -2015,28 +2718,59 @@ mod tests {
             "thinking".into(),
             json!({"type": "enabled", "budget_tokens": 2000}),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
-        assert_eq!(obj.get("temperature"), Some(&json!(1.0)));
+        super::super::mark_injected(&mut obj, &["temperature", "top_p", "top_k"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert!(!obj.contains_key("temperature"), "the default gives way");
         assert!(!obj.contains_key("top_p"));
         assert!(!obj.contains_key("top_k"));
         assert_eq!(obj["thinking"]["budget_tokens"], 2000, "theirs, untouched");
+
+        // The caller's own temperature with thinking is refused, not changed.
+        let mut obj = serde_json::Map::new();
+        obj.insert("messages".into(), json!([]));
+        obj.insert("temperature".into(), json!(0.7));
+        obj.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": 2000}),
+        );
+        let err = AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap_err();
+        assert_eq!(err.param, "temperature");
 
         // Thinking explicitly off leaves sampling alone.
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.7));
         obj.insert("thinking".into(), json!({"type": "disabled"}));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert_eq!(obj.get("temperature"), Some(&json!(0.7)));
 
-        // A model that retired sampling gets none, even with thinking on.
+        // A model that retired sampling gets none, even with thinking on:
+        // a default is left out, the caller's value refused.
         let model = make_test_model("anthropic", "claude-opus-5-5");
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.7));
         obj.insert("thinking".into(), json!({"type": "adaptive"}));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        super::super::mark_injected(&mut obj, &["temperature"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert!(!obj.contains_key("temperature"));
+        obj.insert("temperature".into(), json!(0.7));
+        obj.remove(super::super::INJECTED_PARAMS_MARKER);
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "temperature"
+        );
     }
 
     #[test]
@@ -2052,7 +2786,7 @@ mod tests {
                 {"type": "tool_use", "id": "t1", "name": "crm", "input": {}}
             ]
         });
-        AnthropicAdapter.normalize_response(&mut body);
+        AnthropicAdapter.normalize_response(&mut body).unwrap();
         let message = &body["choices"][0]["message"];
         assert_eq!(message["content"], "Checking.");
         assert_eq!(message["reasoning_content"], "The ticket is about C7.");
@@ -2085,7 +2819,9 @@ mod tests {
                 {"role": "user", "content": "thanks"}
             ]),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         let msgs = obj["messages"].as_array().unwrap();
         let first = &msgs[1];
         let blocks = first["content"].as_array().unwrap();
@@ -2155,10 +2891,23 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.2));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        super::super::mark_injected(&mut obj, &["temperature"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert!(
             !obj.contains_key("temperature"),
-            "Opus 4.7 deprecation: temperature must be stripped"
+            "Opus 4.7 deprecation: a default temperature is left out"
+        );
+        obj.insert("temperature".into(), json!(0.2));
+        obj.remove(super::super::INJECTED_PARAMS_MARKER);
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "temperature",
+            "the caller's temperature is refused"
         );
     }
 
@@ -2170,7 +2919,10 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.2));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        super::super::mark_injected(&mut obj, &["temperature"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert!(
             !obj.contains_key("temperature"),
             "Opus 4.7: rule (A) strip wins over rule (C) coercion"
@@ -2180,24 +2932,37 @@ mod tests {
     // Rule (B) — Claude 4.x rejects temperature + top_p together.
 
     #[test]
-    fn anthropic_sonnet_4_6_drops_top_p_when_temperature_present() {
-        // Sonnet 4.6 keeps temperature but drops top_p when both are sent.
+    fn anthropic_sonnet_4_6_takes_temperature_or_top_p_not_both() {
         let mut model = make_test_model("anthropic", "claude-sonnet-4-6");
         model.thinking_enabled = Some(false);
-        let mut obj = serde_json::Map::new();
-        obj.insert("messages".into(), json!([]));
-        obj.insert("temperature".into(), json!(0.2));
-        obj.insert("top_p".into(), json!(0.9));
-        AnthropicAdapter.transform_request(&mut obj, &model);
-        assert_eq!(
-            obj.get("temperature"),
-            Some(&json!(0.2)),
-            "Sonnet 4.6 keeps temperature when thinking off"
-        );
-        assert!(
-            !obj.contains_key("top_p"),
-            "Sonnet 4.6 drops top_p when temperature is also present"
-        );
+        let both = |injected: &[&str]| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("messages".into(), json!([]));
+            obj.insert("temperature".into(), json!(0.2));
+            obj.insert("top_p".into(), json!(0.9));
+            super::super::mark_injected(&mut obj, injected);
+            obj
+        };
+        // A default top_p gives way to the caller's temperature.
+        let mut obj = both(&["top_p"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert_eq!(obj.get("temperature"), Some(&json!(0.2)));
+        assert!(!obj.contains_key("top_p"));
+        // A default temperature gives way to the caller's top_p.
+        let mut obj = both(&["temperature"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert_eq!(obj.get("top_p"), Some(&json!(0.9)));
+        assert!(!obj.contains_key("temperature"));
+        // Both the caller's: refused, not one quietly chosen.
+        let mut obj = both(&[]);
+        let err = AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap_err();
+        assert_eq!(err.param, "top_p");
     }
 
     #[test]
@@ -2209,7 +2974,9 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("top_p".into(), json!(0.9));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert_eq!(obj.get("top_p"), Some(&json!(0.9)));
     }
 
@@ -2226,13 +2993,24 @@ mod tests {
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.2));
         obj.insert("top_p".into(), json!(0.9));
-        AnthropicAdapter.transform_request(&mut obj, &model);
-        assert_eq!(
-            obj.get("temperature"),
-            Some(&json!(1.0)),
-            "Sonnet 4.6 + thinking: temperature coerced to 1.0"
+        super::super::mark_injected(&mut obj, &["temperature", "top_p"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert!(
+            !obj.contains_key("temperature"),
+            "defaults give way to thinking"
         );
         assert!(!obj.contains_key("top_p"));
+
+        // The caller's temperature of 1 is the default: left out.
+        let mut obj = serde_json::Map::new();
+        obj.insert("messages".into(), json!([]));
+        obj.insert("temperature".into(), json!(1.0));
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        assert!(!obj.contains_key("temperature"));
     }
 
     #[test]
@@ -2241,7 +3019,21 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
         obj.insert("top_p".into(), json!(0.9));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        assert_eq!(
+            AnthropicAdapter
+                .transform_request(&mut obj, &model)
+                .unwrap_err()
+                .param,
+            "top_p",
+            "the caller's top_p with thinking is refused"
+        );
+        let mut obj = serde_json::Map::new();
+        obj.insert("messages".into(), json!([]));
+        obj.insert("top_p".into(), json!(0.9));
+        super::super::mark_injected(&mut obj, &["top_p"]);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert!(!obj.contains_key("top_p"));
     }
 
@@ -2257,7 +3049,9 @@ mod tests {
         obj.insert("messages".into(), json!([]));
         obj.insert("temperature".into(), json!(0.2));
         obj.insert("top_p".into(), json!(0.9));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert_eq!(obj.get("temperature"), Some(&json!(0.2)));
         assert_eq!(obj.get("top_p"), Some(&json!(0.9)));
         assert!(!obj.contains_key("thinking"));
@@ -2271,7 +3065,9 @@ mod tests {
         model.thinking_enabled = Some(false);
         let mut obj = serde_json::Map::new();
         obj.insert("messages".into(), json!([]));
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert!(!obj.contains_key("thinking"));
     }
 
@@ -2287,7 +3083,9 @@ mod tests {
             "thinking".into(),
             json!({ "type": "enabled", "budget_tokens": 25_000 }),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         assert_eq!(
             obj.get("thinking")
                 .unwrap()
@@ -2351,7 +3149,9 @@ mod tests {
                 },
             ]),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         let msgs = obj
             .get("messages")
@@ -2461,7 +3261,9 @@ mod tests {
                 },
             ]),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         let msgs = obj.get("messages").and_then(|m| m.as_array()).unwrap();
         let last = msgs.last().unwrap();
@@ -2507,7 +3309,9 @@ mod tests {
                 },
             ]),
         );
-        AnthropicAdapter.transform_request(&mut obj, &model);
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
         let msgs = obj.get("messages").and_then(|m| m.as_array()).unwrap();
         let last = msgs.last().unwrap();
         assert_eq!(last.get("role").and_then(|r| r.as_str()), Some("user"));
@@ -2551,7 +3355,7 @@ mod openai_compat_conformance {
     fn normalize(body: Value) -> Value {
         let adapter = AnthropicAdapter;
         let mut b = body;
-        adapter.normalize_response(&mut b);
+        adapter.normalize_response(&mut b).unwrap();
         b
     }
 
@@ -2606,7 +3410,7 @@ mod openai_compat_conformance {
         let created = out["created"].as_i64().expect("created is integer");
         // Sanity: must be in the last decade, not in the future more
         // than a minute.
-        let now = chrono::Utc::now().timestamp();
+        let now = brutor_time::UtcDateTime::now().unix_seconds();
         assert!(
             created > 1_600_000_000 && created <= now + 60,
             "created `{created}` out of plausible range (now={now})",
@@ -3016,6 +3820,174 @@ mod openai_compat_conformance {
         let delta = &chunks[1]["choices"][0]["delta"];
         assert_eq!(delta["reasoning_content"], "hmm");
         assert!(delta.get("content").is_none());
+    }
+
+    // ---- blocks the provider ran itself (server tools) ---------------------
+
+    fn web_search_response() -> Value {
+        json!({
+            "id": "msg_ws",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                 "input": {"query": "brutor"}},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                 "content": [{"type": "web_search_result", "url": "https://example.com/a",
+                              "title": "A page", "encrypted_content": "enc-1", "page_age": null}]},
+                {"type": "text", "text": "Brutor ",},
+                {"type": "text", "text": "governs agents.",
+                 "citations": [{"type": "web_search_result_location", "url": "https://example.com/a",
+                                "title": "A page", "encrypted_index": "ei-1",
+                                "cited_text": "Brutor governs agents"}]}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+    }
+
+    /// The server tool's call and its result come back in the order the
+    /// provider sent them, beside the answer, and are not client tool calls.
+    #[test]
+    fn server_tool_blocks_are_carried_not_dropped() {
+        let out = normalize(web_search_response());
+        let message = &out["choices"][0]["message"];
+        assert_eq!(message["content"], "Brutor governs agents.");
+        assert!(message.get("tool_calls").is_none(), "{message}");
+        let blocks = message["server_tool_blocks"]
+            .as_array()
+            .expect("server_tool_blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "server_tool_use");
+        assert_eq!(blocks[0]["input"]["query"], "brutor");
+        assert_eq!(blocks[1]["type"], "web_search_tool_result");
+        assert_eq!(blocks[1]["content"][0]["encrypted_content"], "enc-1");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+    }
+
+    /// A citation is an annotation over the text it is attached to.
+    #[test]
+    fn text_citations_become_annotations() {
+        let out = normalize(web_search_response());
+        let annotations = out["choices"][0]["message"]["annotations"]
+            .as_array()
+            .expect("annotations");
+        assert_eq!(annotations.len(), 1);
+        let a = &annotations[0];
+        assert_eq!(a["type"], "url_citation");
+        assert_eq!(a["url_citation"]["url"], "https://example.com/a");
+        assert_eq!(a["url_citation"]["title"], "A page");
+        assert_eq!(a["url_citation"]["start_index"], 7);
+        assert_eq!(a["url_citation"]["end_index"], 22);
+    }
+
+    /// A content block of a kind the gateway does not know is refused, never
+    /// dropped from the answer.
+    #[test]
+    fn an_unknown_content_block_is_refused() {
+        let mut body = minimal_anthropic_response();
+        body["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "some_future_block", "data": "x"}));
+        let err = AnthropicAdapter.normalize_response(&mut body).unwrap_err();
+        assert!(err.0.contains("some_future_block"), "{err}");
+    }
+
+    /// Streamed: the server tool's call is assembled and sent whole when its
+    /// block ends, as a server tool block and never as a client tool call;
+    /// its result block likewise.
+    #[test]
+    fn stream_server_tool_blocks_are_carried_not_tool_calls() {
+        let mut n = AnthropicStreamNormalizer::new();
+        let chunks = collect(
+            &mut n,
+            &[
+                r#"{"type":"message_start","message":{"id":"m","model":"c"}}"#,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"brutor\"}"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com/a","title":"A page","encrypted_content":"enc-1"}]}}"#,
+                r#"{"type":"content_block_stop","index":1}"#,
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://example.com/a","title":"A page","encrypted_index":"ei-1","cited_text":"x"}}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Brutor governs."}}"#,
+                r#"{"type":"content_block_stop","index":2}"#,
+            ],
+        );
+        let all = serde_json::to_string(&chunks).unwrap();
+        assert!(!all.contains("tool_calls"), "{all}");
+        let blocks: Vec<&Value> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"].get("server_tool_blocks"))
+            .flat_map(|b| b.as_array().unwrap().iter())
+            .collect();
+        assert_eq!(blocks.len(), 2, "{all}");
+        assert_eq!(blocks[0]["type"], "server_tool_use");
+        assert_eq!(blocks[0]["input"], json!({"query": "brutor"}));
+        assert_eq!(blocks[1]["type"], "web_search_tool_result");
+        let annotations: Vec<&Value> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"].get("annotations"))
+            .flat_map(|b| b.as_array().unwrap().iter())
+            .collect();
+        assert_eq!(annotations.len(), 1, "{all}");
+        assert_eq!(annotations[0]["url_citation"]["start_index"], 0);
+        assert_eq!(annotations[0]["url_citation"]["end_index"], 15);
+    }
+
+    /// Streamed: a content block of a kind the gateway does not know ends the
+    /// stream with an error.
+    #[test]
+    fn stream_unknown_content_block_is_refused() {
+        let mut n = AnthropicStreamNormalizer::new();
+        let chunks = collect(
+            &mut n,
+            &[
+                r#"{"type":"message_start","message":{"id":"m","model":"c"}}"#,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"some_future_block"}}"#,
+            ],
+        );
+        let last = chunks.last().unwrap();
+        assert_eq!(
+            last["error"]["code"],
+            crate::services::llm_adapter::UNMAPPABLE_RESPONSE_CODE
+        );
+    }
+
+    /// The blocks a client sends back go to the provider in the assistant
+    /// turn, after its thinking and before its text.
+    #[test]
+    fn server_tool_blocks_are_replayed_into_the_assistant_turn() {
+        let model = crate::services::llm_adapter::make_test_model("anthropic", "claude-opus-5-5");
+        let mut obj = serde_json::Map::new();
+        obj.insert("max_tokens".into(), json!(100));
+        obj.insert(
+            "messages".into(),
+            json!([
+                {"role": "user", "content": "search"},
+                {"role": "assistant", "content": "Brutor governs agents.",
+                 "server_tool_blocks": [
+                    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "b"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+                    {"type": "tool_use", "id": "x", "name": "smuggled", "input": {}}
+                 ]},
+                {"role": "user", "content": "more"}
+            ]),
+        );
+        AnthropicAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
+        let turn = &obj["messages"][1];
+        assert!(turn.get("server_tool_blocks").is_none());
+        let content = turn["content"].as_array().unwrap();
+        let types: Vec<&str> = content
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["server_tool_use", "web_search_tool_result", "text"]);
     }
 
     #[test]

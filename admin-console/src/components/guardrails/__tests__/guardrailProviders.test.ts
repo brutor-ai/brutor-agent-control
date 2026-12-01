@@ -100,7 +100,7 @@ describe('the entries of a banned list on one surface', () => {
 
 describe('guardrailSaveRefusalText', () => {
     const incomplete = (issues: string[]) => ({
-        detail: { error: 'guardrail_provider_incomplete', message: 'Selected external providers are missing configuration.', issues },
+        detail: { code: 'guardrail_provider_incomplete', message: 'Selected external providers are missing configuration.', issues },
     });
 
     it('says what an enabled Bedrock provider lacks, by the names of the fields on the page', async () => {

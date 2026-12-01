@@ -29,8 +29,6 @@ import os
 import uuid
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -40,6 +38,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.end_user_groups import (
     create_end_user_groups_router,
@@ -59,6 +58,7 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.database.models.end_user import EndUser
+from app.database.models.end_user_idp_link import EndUserIdpLink
 from app.database.models.end_user_group import (
     EndUserGroup,
     end_user_group_members,
@@ -71,7 +71,6 @@ from app.database.models.resource_group_membership import ResourceGroupMembershi
 from app.database.models.tenant import Tenant
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 REQUIRED_TABLES = [
@@ -82,6 +81,7 @@ REQUIRED_TABLES = [
     SystemAdmin.__table__,
     TenantAdmin.__table__,
     EndUser.__table__,
+    EndUserIdpLink.__table__,
     SystemAdminSession.__table__,
     TenantAdminSession.__table__,
     SystemAdminAuditLog.__table__,
@@ -109,6 +109,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(
         bind=engine, autoflush=False, autocommit=False
     )
@@ -132,7 +133,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         for tid, dn in [("t1", "Tenant One"), ("t2", "Tenant Two")]:
@@ -388,11 +389,11 @@ class TestCrud:
         assert body["member_count"] == 1
         assert [m["username"] for m in body["members"]] == ["alice"]
 
-    def test_create_strips_source_fields_from_body(self, harness, admin_token):
-        # The Pydantic create model ignores source/source_external_id/
-        # idp_server_id by design — even if a malicious client sends
-        # them, they must not stick. (Smoke-tests the request-shape
-        # protection at the API layer.)
+    def test_create_refuses_source_fields_in_the_body(self, harness, admin_token):
+        # source/source_external_id/idp_server_id are not fields of the
+        # create: a client that sends them (to pass a manual group off as
+        # synced from an identity provider) is refused naming them, and
+        # nothing is created.
         r = harness.client.post(
             "/v1/admin/end-user-groups",
             headers=harness.bearer(admin_token),
@@ -403,9 +404,11 @@ class TestCrud:
                 "idp_server_id": "idp-evil",
             },
         )
-        assert r.status_code == 201
-        assert r.json()["source"] == "manual"
-        assert r.json()["source_external_id"] is None
+        assert r.status_code == 422, r.text
+        refused = {e["loc"][-1] for e in r.json()["detail"] if e["type"] == "extra_forbidden"}
+        assert refused == {"source", "source_external_id", "idp_server_id"}
+        listed = harness.client.get("/v1/admin/end-user-groups", headers=harness.bearer(admin_token)).text
+        assert "evil" not in listed
 
     def test_duplicate_name_409(self, harness, admin_token):
         harness.client.post(

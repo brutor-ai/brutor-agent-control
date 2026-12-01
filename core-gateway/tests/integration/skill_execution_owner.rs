@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 use crate::common;
 
@@ -34,7 +34,7 @@ const SKILL_NAME: &str = "summarise";
 async fn runner() -> MockServer {
     let runner = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(common::runner_answer(json!({
             "success": true,
             "output": "ran",
             "error": null,

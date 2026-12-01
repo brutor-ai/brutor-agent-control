@@ -19,6 +19,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base
 from app.database.models.discovery import (
     GOV_GOVERNED,
+    GOV_REGISTERED_NOT_OBSERVED,
     GOV_UNGOVERNED,
     GOV_UNKNOWN,
     STATUS_ACTIVE,
@@ -35,6 +36,14 @@ from app.services.ai_system_coverage import (
     attest_coverage,
     coverage_gaps,
 )
+
+import datetime as _dt  # noqa: E402
+
+#: A collector key expires (at most MAX_KEY_LIFETIME ahead); the keys of these tests
+#: are live for a month from when each is made, read at run time, never at import.
+def _key_expires() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=30)
+
 
 TENANT = "t-cov"
 OTHER = "t-other"
@@ -60,7 +69,7 @@ def db() -> Session:
 
 
 def add_collector(db, *, last_used=NOW, tenant=TENANT, enabled=True, revoked=None):
-    k = CollectorKey(
+    k = CollectorKey(expires_at=_key_expires(), 
         key_id=f"k-{tenant}-{last_used}-{enabled}-{revoked}",
         tenant_id=tenant,
         collector_id="egress-01",
@@ -305,8 +314,37 @@ def test_statement_names_the_out_of_scope_count(db):
     add_asset(db, gov=GOV_UNGOVERNED)
     add_asset(db, gov=GOV_UNKNOWN)
     c = attest_coverage(db, TENANT, now=NOW)
-    # 2 not routed: the ungoverned one plus the unreconciled one.
-    assert "2 are not" in c["statement"]
+    # 2 without observed gateway traffic: the ungoverned one plus the
+    # unreconciled one.
+    assert "2 have no gateway traffic observed" in c["statement"]
+
+
+def test_registered_not_observed_counts_against_coverage(db):
+    """A config match with no gateway traffic in the window is not governed:
+    the collector may have seen traffic go straight to the provider."""
+    add_collector(db)
+    add_asset(db, gov=GOV_GOVERNED)
+    add_asset(db, gov=GOV_REGISTERED_NOT_OBSERVED)
+    c = attest_coverage(db, TENANT, now=NOW)
+    assert c["coverage_pct"] == pytest.approx(0.5)
+    assert (c["governed"], c["registered_not_observed"], c["total_discovered"]) == (1, 1, 2)
+    assert "1 match a gateway-configured route but the gateway recorded no traffic" in c["statement"]
+    assert any("registered, not observed" in g for g in c["gaps"])
+
+
+def test_statement_never_claims_routing_from_configuration(db):
+    """The attestation is quoted into reports: it must state the evidence
+    (gateway traffic in the observation window), never "routed through the
+    gateway" on the strength of a config match."""
+    add_collector(db)
+    add_asset(db, gov=GOV_GOVERNED)
+    add_asset(db, gov=GOV_REGISTERED_NOT_OBSERVED)
+    add_asset(db, gov=GOV_UNGOVERNED)
+    c = attest_coverage(db, TENANT, now=NOW)
+    text = " ".join([c["statement"], *c["gaps"]])
+    assert "routed through the gateway" not in text
+    assert "gateway-configured route" in c["statement"]
+    assert "observation window" in c["statement"]
 
 
 def test_fully_covered_estate_reports_no_unrouted_gap(db):

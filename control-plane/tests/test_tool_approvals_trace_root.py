@@ -47,6 +47,7 @@ def h():
         for hold_id, (tenant, root, kind, status) in HOLDS.items():
             s.add(
                 ToolApprovalRequest(
+                    originating_delegation_depth=0,
                     id=hold_id,
                     tenant_id=tenant,
                     server_name="apps",

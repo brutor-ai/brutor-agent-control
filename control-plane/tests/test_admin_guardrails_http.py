@@ -19,17 +19,17 @@ defends the configuration contract:
 import pytest
 
 from tests.admin_endpoint_harness import build_admin_harness
+from tests.guardrail_payloads import surfaces
 
 from app.api.v1.endpoints.admin.guardrails import create_guardrails_router
 from app.core.logging_system import BrutorLogger
-from app.services.guardrails.guardrails_service import GuardrailsService
 
 
 @pytest.fixture()
 def h():
     log = BrutorLogger("test-guardrails")
     harness = build_admin_harness(
-        [create_guardrails_router(GuardrailsService(logger=log), log)],
+        [create_guardrails_router(log)],
         logger_name="test-guardrails",
     )
     yield harness
@@ -37,7 +37,7 @@ def h():
 
 
 def _create(h, tenant="t1", name="baseline", **over):
-    body = {"name": name, "description": "baseline checks", "enabled": True}
+    body = {"name": name, "description": "baseline checks", "enabled": True, "surfaces": surfaces(chat_input=True)}
     body.update(over)
     r = h.client.post(
         "/v1/admin/guardrails/configs", json=body, headers=h.headers(tenant)
@@ -73,7 +73,7 @@ class TestConfigCrud:
         cid = _create(h)["id"]
         r = h.client.patch(
             f"/v1/admin/guardrails/configs/{cid}",
-            json={"priority": 10, "enabled": False},
+            json={"revision": 1, "priority": 10, "enabled": False},
             headers=h.headers(),
         )
         assert r.status_code == 200, r.text
@@ -114,7 +114,7 @@ class TestGroupBinding:
         cid = _create(h)["id"]
         r = h.client.patch(
             f"/v1/admin/guardrails/configs/{cid}/groups",
-            json={"group_ids": ["group-default-t1"]},
+            json={"revision": 1, "group_ids": ["group-default-t1"]},
             headers=h.headers(),
         )
         assert r.status_code == 200, r.text
@@ -123,7 +123,7 @@ class TestGroupBinding:
         cid = _create(h)["id"]
         r = h.client.patch(
             f"/v1/admin/guardrails/configs/{cid}/groups",
-            json={"group_ids": ["group-default-t2"]},
+            json={"revision": 1, "group_ids": ["group-default-t2"]},
             headers=h.headers("t1"),
         )
         assert r.status_code == 404, r.text
@@ -138,7 +138,7 @@ class TestLegacySingleton:
     def test_the_config_surface_accepts_a_patch(self, h):
         r = h.client.patch(
             "/v1/admin/guardrails/config",
-            json={"enabled": True},
+            json={"enabled": True, "surfaces": surfaces(chat_input=True)},
             headers=h.headers(),
         )
         assert r.status_code == 200, r.text
@@ -153,6 +153,7 @@ class TestProvidersAndDefaults:
         cid = _create(h)["id"]
         r = h.client.post(
             f"/v1/admin/guardrails/{cid}/apply-recommended-mode-defaults",
+            params={"revision": 1},
             headers=h.headers(),
         )
         assert r.status_code == 200, r.text

@@ -102,7 +102,7 @@ def load_and_show_config(logger: Optional[BrutorLogger] = None):
         click.echo(click.style("Configuration:", fg='cyan', bold=True))
         # What is set, by name. A secret is never shown.
         for variable in (
-            env_vars.BRUTOR_CONTROL_PLANE_LISTEN_ADDR, env_vars.JWT_SECRET, env_vars.DATABASE_URL, env_vars.BRUTOR_LOG_LEVEL,
+            env_vars.BRUTOR_CONTROL_PLANE_LISTEN_ADDR, env_vars.DATABASE_URL, env_vars.BRUTOR_LOG_LEVEL,
         ):
             if variable.is_set():
                 click.echo(f"  {variable.name}={'***SET***' if variable.secret else variable.string()}")
@@ -125,10 +125,6 @@ def load_and_show_config(logger: Optional[BrutorLogger] = None):
     '--json-logs',
     is_flag=True,
     help='Write the log as JSON (as BRUTOR_LOG_JSON_ENABLED=true does)'
-)
-@click.option(
-    '--jwt-secret',
-    help='JWT secret (overrides JWT_SECRET)'
 )
 @click.option(
     '--database-url',
@@ -158,7 +154,6 @@ def run(
     listen_addr,
     log_level,
     json_logs,
-    jwt_secret,
     database_url,
     sql_echo,
     reload,
@@ -174,8 +169,6 @@ def run(
         env_vars.BRUTOR_CONTROL_PLANE_LISTEN_ADDR.override(listen_addr)
     if log_level:
         env_vars.BRUTOR_LOG_LEVEL.override(log_level)
-    if jwt_secret:
-        env_vars.JWT_SECRET.override(jwt_secret)
     if database_url:
         env_vars.DATABASE_URL.override(database_url)
 

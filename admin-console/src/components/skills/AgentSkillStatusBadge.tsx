@@ -14,6 +14,7 @@ import {
     Play,
     XCircle,
     Ban,
+    ShieldX,
     Timer
 } from 'lucide-react';
 import {
@@ -37,7 +38,8 @@ const SKILL_STATUS_ICONS: Record<SkillStatus, React.FC<{ className?: string }>> 
     validated: CheckCircle,
     published: Globe,
     deprecated: AlertTriangle,
-    archived: Archive
+    archived: Archive,
+    revoked: ShieldX
 };
 
 const AgentSkillStatusBadge: React.FC<SkillStatusBadgeProps> = ({ status, size = 'sm' }) => {

@@ -29,7 +29,7 @@ from typing import Any, Dict
 
 from sqlalchemy import (
     Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, Numeric,
-    SmallInteger, String, UniqueConstraint,
+    SmallInteger, String, UniqueConstraint, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import validates
@@ -37,6 +37,7 @@ from sqlalchemy.sql import func
 
 from app.constants.identity import CREDENTIAL_LEVELS, sql_in
 from app.constants.outcomes import ERROR_CAUSES, OUTCOME_CONFORMANCES
+from app.constants.run_policies import RUN_HISTORY_LEVELS, RUN_HISTORY_MAX_EVENTS, sql_list
 from app.database import Base
 
 
@@ -164,10 +165,10 @@ CHAIN_OBSERVED_COMPLETE = (CHAIN_INTACT, CHAIN_CLIENT_ASSERTED, CHAIN_OBSERVED_E
 # quality signal.
 MAX_REOPENS_BEFORE_FRAGMENTED = 3
 
-# Default idle window before a run with no terminal signal is closed.
-# Overridable per AI System via `resource_groups.run_idle_timeout_seconds`
-# — an `integration` may legitimately pause for minutes between steps.
-DEFAULT_RUN_IDLE_TIMEOUT_SECONDS = 120
+# Default idle window before a run with no terminal signal is closed: 24
+# hours. Overridable per AI System via `resource_groups.run_idle_timeout_seconds`
+# (5 s to 24 h): an `application` that should close its runs sooner sets less.
+DEFAULT_RUN_IDLE_TIMEOUT_SECONDS = 86_400
 
 
 
@@ -384,7 +385,28 @@ class AISystemRun(Base):
         nullable=False,
         default=0,
         server_default="0",
-        comment="Cost per completed run lives here — the CFO-facing number",
+        comment="Cost per completed run lives here — the CFO-facing number: model plus declared tool spend",
+    )
+    tool_cost_usd = Column(
+        Numeric(18, 8),
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="Declared tool spend of the run; included in total_cost_usd",
+    )
+    unpriced_tool_call_count = Column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="Dispatched priceable calls of the run with no declared price, all kinds",
+    )
+    unpriced_by_kind = Column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+        comment="Unpriced dispatched calls per price kind; only non-zero kinds, keys sorted",
     )
 
     models_used = Column(
@@ -416,6 +438,11 @@ class AISystemRun(Base):
         nullable=True,
         comment="Distinct credential references of the run's steps, first-seen order, at most 8",
     )
+    source_network_count = Column(
+        Integer,
+        nullable=True,
+        comment="Distinct client networks over the run's steps; NULL when no step has one",
+    )
 
     # ------------------------------------------------------------------
     # Reliability
@@ -439,7 +466,40 @@ class AISystemRun(Base):
     guardrail_trip_count = Column(Integer, nullable=False, default=0, server_default="0")
     guardrail_block_count = Column(Integer, nullable=False, default=0, server_default="0")
     policy_denial_count = Column(Integer, nullable=False, default=0, server_default="0")
+    delegate_basis_deviation_count = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Segments of this run whose basis conformance is missing or invalid",
+    )
     approval_request_count = Column(Integer, nullable=False, default=0, server_default="0")
+
+    # ------------------------------------------------------------------
+    # Run policies and the run history
+    # ------------------------------------------------------------------
+
+    run_policy_denial_count = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Enforce deny verdicts of run policies that refused a step",
+    )
+    run_policy_hold_count = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Enforce approval_required verdicts of run policies that held a step",
+    )
+    run_policy_audit_hit_count = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Audit-mode run-policy verdicts other than pass",
+    )
+    run_history_events = Column(
+        Integer, nullable=False, default=0, server_default="0",
+        comment="Events recorded for the run so far (set when it crosses a level, and at finalisation)",
+    )
+    run_history_level = Column(
+        SmallInteger, nullable=False, default=0, server_default="0",
+        comment="0; 80 when the run reached 80 % of a published history limit; 100 when it reached one",
+    )
+    run_history_incomplete = Column(
+        Boolean, nullable=False, default=False, server_default="false",
+        comment="A cold read of the run's history found a lost row it could not rule out",
+    )
 
     # ------------------------------------------------------------------
     # Input-distribution signals — the drift disambiguator
@@ -494,10 +554,10 @@ class AISystemRun(Base):
     agent_impl_version = Column(String(64), nullable=True)
     agent_impl_build = Column(String(128), nullable=True)
     agent_impl_trust = Column(String(16), nullable=True, comment="verified | declared")
-    implementation_fingerprint = Column(
-        String(71), nullable=True,
-        comment="sha256: + 64 hex over the first action's UA, MCP clientInfo "
-        "and instruction fingerprint",
+    implementation_fingerprints = Column(
+        JSONB, nullable=True,
+        comment="{component: [sha256:...]} what the actor's software presented, per component "
+        "(user_agent.<surface>, mcp_client, instructions); NULL when nothing",
     )
 
     rag_used = Column(Boolean, nullable=False, default=False, server_default="false")
@@ -560,14 +620,6 @@ class AISystemRun(Base):
         comment="gateway | otel | mixed — provenance of the run's steps",
     )
 
-    is_replay = Column(
-        Boolean,
-        nullable=False,
-        default=False,
-        server_default="false",
-        comment="Replay runs are excluded from baselines",
-    )
-
     feedback_score = Column(
         SmallInteger,
         nullable=True,
@@ -596,6 +648,26 @@ class AISystemRun(Base):
         CheckConstraint(
             sql_in("credential_assurance_min", CREDENTIAL_LEVELS),
             name="ck_ai_system_runs_credential_assurance_min",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(unpriced_by_kind) = 'object'",
+            name="ck_ai_system_runs_unpriced_by_kind",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "delegate_basis_deviation_count >= 0",
+            name="ck_ai_system_runs_delegate_basis_deviation_count",
+        ),
+        CheckConstraint(
+            "run_policy_denial_count >= 0 AND run_policy_hold_count >= 0 AND run_policy_audit_hit_count >= 0",
+            name="ck_ai_system_runs_run_policy_counts",
+        ),
+        CheckConstraint(
+            f"run_history_events BETWEEN 0 AND {RUN_HISTORY_MAX_EVENTS}",
+            name="ck_ai_system_runs_history_events",
+        ),
+        CheckConstraint(
+            f"run_history_level IN {sql_list(RUN_HISTORY_LEVELS)}",
+            name="ck_ai_system_runs_history_level",
         ),
         {
             "comment": (
@@ -676,12 +748,11 @@ class AISystemRun(Base):
     def is_baseline_eligible(self) -> bool:
         """Whether this run may inform a behavioural baseline.
 
-        Fragments and replays would teach the detector a shape that never
+        A fragmented run would teach the detector a shape that never
         happened.
         """
         return (
             self.chain_integrity in CHAIN_OBSERVED_COMPLETE
-            and not self.is_replay
             and (self.reopened_count or 0) <= MAX_REOPENS_BEFORE_FRAGMENTED
         )
 
@@ -754,12 +825,16 @@ class AISystemRun(Base):
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_cost_usd": float(self.total_cost_usd or 0),
+            "tool_cost_usd": float(self.tool_cost_usd or 0),
+            "unpriced_tool_call_count": int(self.unpriced_tool_call_count or 0),
+            "unpriced_by_kind": self.unpriced_by_kind or {},
             "models_used": self.models_used or [],
             "cache_hit_count": self.cache_hit_count,
             "tokens_saved": self.tokens_saved,
             "credential_assurance_min": self.credential_assurance_min,
             "credential_mixed": self.credential_mixed,
             "credential_refs": self.credential_refs,
+            "source_network_count": self.source_network_count,
             "error_count": self.error_count,
             "retry_count": self.retry_count,
             "fallback_count": self.fallback_count,
@@ -768,6 +843,13 @@ class AISystemRun(Base):
             "guardrail_trip_count": self.guardrail_trip_count,
             "guardrail_block_count": self.guardrail_block_count,
             "policy_denial_count": self.policy_denial_count,
+            "delegate_basis_deviation_count": self.delegate_basis_deviation_count,
+            "run_policy_denial_count": int(self.run_policy_denial_count or 0),
+            "run_policy_hold_count": int(self.run_policy_hold_count or 0),
+            "run_policy_audit_hit_count": int(self.run_policy_audit_hit_count or 0),
+            "run_history_events": int(self.run_history_events or 0),
+            "run_history_level": int(self.run_history_level or 0),
+            "run_history_incomplete": bool(self.run_history_incomplete),
             "approval_request_count": self.approval_request_count,
             "input_bytes": self.input_bytes,
             "output_bytes": self.output_bytes,
@@ -781,7 +863,7 @@ class AISystemRun(Base):
             "agent_impl_version": self.agent_impl_version,
             "agent_impl_build": self.agent_impl_build,
             "agent_impl_trust": self.agent_impl_trust,
-            "implementation_fingerprint": self.implementation_fingerprint,
+            "implementation_fingerprints": self.implementation_fingerprints,
             "rag_used": self.rag_used,
             "rag_chunks": self.rag_chunks,
             "rag_collection_ids": self.rag_collection_ids,
@@ -789,7 +871,6 @@ class AISystemRun(Base):
             "chain_integrity": self.chain_integrity,
             "source": self.source or RUN_SOURCE_GATEWAY,
             "reopened_count": self.reopened_count,
-            "is_replay": self.is_replay,
             "feedback_score": self.feedback_score,
             "is_successful": self.is_successful,
             "is_baseline_eligible": self.is_baseline_eligible,

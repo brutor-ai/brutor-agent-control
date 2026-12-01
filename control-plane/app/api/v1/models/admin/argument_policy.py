@@ -12,12 +12,21 @@ in the Rust proxy assumes the rule shape is already valid.
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator, ConfigDict
+from pydantic import Field, field_validator, model_validator, ConfigDict
+from app.core.model_base import BrutorModel
+
+from app.services.mcp_targets import policy_target_problem
+
+from app.composition.hooks import (
+    ARGUMENT_POLICY_SURFACES,
+    argument_policy_surface_severities,
+    community_values,
+    vocabulary,
+)
 
 from app.database.models.argument_policy import (
     ALLOWED_ANALYZERS,
     ALLOWED_SEVERITIES,
-    ALLOWED_SURFACES,
     ANALYZER_JSON,
     ANALYZER_PATH,
     ANALYZER_SHELL,
@@ -232,7 +241,7 @@ def comparison_operand_error(predicate: Any, value: Any, values: Any) -> Optiona
 # Rule
 # =============================================================================
 
-class ArgumentPolicyRule(BaseModel):
+class ArgumentPolicyRule(BrutorModel):
     """One predicate in a policy's rules list.
 
     Either `deny_if` OR `allow_only_if` must be set (mutually
@@ -547,19 +556,48 @@ def validate_policy_as_stored(
     validate_comparison_rules_have_a_presence_guard(rules, analyzer_config, argument_key, policy_severity)
 
 
-class ArgumentPolicyCreateRequest(BaseModel):
+#: The surfaces a request may put a policy on: the Community ones only,
+#: whatever an extension registered. A surface an extension adds is written
+#: through its own routes.
+COMMUNITY_SURFACES = community_values(ARGUMENT_POLICY_SURFACES)
+CommunitySurface = Literal[COMMUNITY_SURFACES]
+
+
+def refuse_surface_not_kept(surface: Optional[str], stored: Optional[str]) -> Optional[str]:
+    """Why an update may not move a policy to `surface`: an extension's
+    surface is kept when it is the policy's own, and never moved to."""
+    if surface is None or surface in COMMUNITY_SURFACES or surface == stored:
+        return None
+    return (
+        f"surface {surface!r} belongs to an Enterprise feature: a policy keeps it, and is moved to it "
+        f"only through that feature. Use one of {', '.join(COMMUNITY_SURFACES)}."
+    )
+
+
+_DURING_SKILL_DESCRIPTION = (
+    "A skill name, or a glob of one (`*`, `?`): the policy then applies only while an activation "
+    "of a skill it names scopes the call (a skill-scoped policy). Null: a baseline policy, applied "
+    "to every call."
+)
+
+
+class ArgumentPolicyCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = Field(None, max_length=1024)
-    surface: Literal[
-        "llm_output_tool_calls",
-        "mcp_input",
-        "skill_input",
-    ]
+    surface: CommunitySurface
     target: str = Field(
         ...,
         min_length=1,
         max_length=255,
-        description="Tool name (LLM/MCP) or skill name. Use '*' to match any.",
+        description=(
+            "What the policy judges. On mcp_input, the server and its tool: "
+            "'<server id>/<tool>', each part a name or '*' ('mcp-01/transfer_funds', "
+            "'mcp-01/*', '*/transfer_funds'). On llm_output_tool_calls, the tool-call name; on "
+            "skill_input, the skill name or '<skill>/<script>'. '*' matches any (on mcp_input, "
+            "'*/*')."
+        ),
     )
     argument_key: str = Field(
         ...,
@@ -576,6 +614,9 @@ class ArgumentPolicyCreateRequest(BaseModel):
     rules: List[ArgumentPolicyRule] = Field(default_factory=list)
     enabled: bool = True
     severity: Literal["deny", "approval_required", "warn"] = Field("deny", description=_POLICY_SEVERITY_DESCRIPTION)
+    during_skill: Optional[str] = Field(
+        None, max_length=128, pattern=r"^[a-z0-9*?-]{1,128}$", description=_DURING_SKILL_DESCRIPTION
+    )
     group_ids: Optional[List[str]] = Field(
         None,
         description="Resource groups to assign on creation",
@@ -600,19 +641,27 @@ class ArgumentPolicyCreateRequest(BaseModel):
         validate_policy_as_stored(
             self.rules, self.analyzer_config, self.argument_key, self.severity, self.surface
         )
+        # An `mcp_input` policy names the server whose tool it judges.
+        problem = policy_target_problem(self.surface, self.target)
+        if problem:
+            raise ValueError(f"target: {problem}")
         return self
 
 
-class ArgumentPolicyUpdateRequest(BaseModel):
+class ArgumentPolicyUpdateRequest(BrutorModel):
     """All fields optional — PATCH semantics."""
 
     model_config = ConfigDict(extra="forbid")
 
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     description: Optional[str] = Field(None, max_length=1024)
-    surface: Optional[
-        Literal["llm_output_tool_calls", "mcp_input", "skill_input"]
-    ] = None
+    surface: Optional[str] = Field(
+        None,
+        description=(
+            "One of " + ", ".join(COMMUNITY_SURFACES) + "; or the policy's own stored surface, "
+            "unchanged (a full-replacement save keeps it)."
+        ),
+    )
     target: Optional[str] = Field(None, min_length=1, max_length=255)
     argument_key: Optional[str] = Field(None, min_length=1, max_length=255)
     analyzer: Optional[Literal["sql", "url", "shell", "path", "json"]] = Field(
@@ -624,6 +673,29 @@ class ArgumentPolicyUpdateRequest(BaseModel):
     severity: Optional[Literal["deny", "approval_required", "warn"]] = Field(
         None, description=_POLICY_SEVERITY_DESCRIPTION
     )
+    during_skill: Optional[str] = Field(
+        None,
+        max_length=128,
+        pattern=r"^[a-z0-9*?-]{1,128}$",
+        description=_DURING_SKILL_DESCRIPTION + " Send null to make the policy a baseline again.",
+    )
+    revision: int = Field(
+        ...,
+        ge=1,
+        description=(
+            "The revision of the policy this change was made against (the `revision` it was read "
+            "with). A policy changed since is not overwritten: 409 `stale_revision`."
+        ),
+    )
+
+    @field_validator("surface")
+    @classmethod
+    def _surface_is_a_surface(cls, value: Optional[str]) -> Optional[str]:
+        # Any surface a stored policy can be on; the endpoint refuses one an
+        # extension registered unless it is the policy's own (`refuse_surface_not_kept`).
+        if value is not None and value not in vocabulary(ARGUMENT_POLICY_SURFACES).all:
+            raise ValueError(f"surface {value!r} is not one of {', '.join(COMMUNITY_SURFACES)}")
+        return value
 
     @model_validator(mode="after")
     def _validate_predicates_against_analyzer(self):
@@ -654,7 +726,7 @@ class ArgumentPolicyUpdateRequest(BaseModel):
         return self
 
 
-class ArgumentPolicyGroupAssociationRequest(BaseModel):
+class ArgumentPolicyGroupAssociationRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     group_ids: List[str] = Field(
@@ -662,13 +734,21 @@ class ArgumentPolicyGroupAssociationRequest(BaseModel):
         description="Resource group IDs to associate with this policy. "
                     "Replaces the current set (idempotent).",
     )
+    revision: int = Field(
+        ...,
+        ge=1,
+        description=(
+            "The revision of the policy this change was made against (the `revision` it was read "
+            "with). A policy changed since is not overwritten: 409 `stale_revision`."
+        ),
+    )
 
 
 # =============================================================================
 # Response
 # =============================================================================
 
-class ArgumentPolicyGroupInfo(BaseModel):
+class ArgumentPolicyGroupInfo(BrutorModel):
     """Minimal group info for argument-policy responses (matches GuardrailGroupInfo)."""
     id: str
     name: str
@@ -677,7 +757,7 @@ class ArgumentPolicyGroupInfo(BaseModel):
     is_active: Optional[bool] = None
 
 
-class ArgumentPolicyResponse(BaseModel):
+class ArgumentPolicyResponse(BrutorModel):
     id: str
     tenant_id: str
     name: str
@@ -690,6 +770,8 @@ class ArgumentPolicyResponse(BaseModel):
     rules: List[Dict[str, Any]]
     enabled: bool
     severity: str
+    revision: int = Field(..., description="1 when created, one more on every change")
+    during_skill: Optional[str] = Field(None, description=_DURING_SKILL_DESCRIPTION)
     group_ids: List[str] = Field(default_factory=list)
     # Full group records — surfaces in the admin UI via GroupTreeDisplay
     # so operators see names + hierarchy, not just counts.
@@ -700,22 +782,34 @@ class ArgumentPolicyResponse(BaseModel):
 
 def severities_by_surface() -> Dict[str, List[str]]:
     """The severities a policy, or a rule of it, may have on each surface:
-    every severity, less the ones the surface has no way to carry out."""
-    return {
+    every severity, less the ones the surface has no way to carry out. The
+    Community surfaces, then the ones an extension registered, with the
+    severities it gave: a stored policy may be on any of them."""
+    answered = {
         surface: [
             severity
             for severity in POLICY_SEVERITIES
             if approval_on_model_tool_calls_error(surface, [], severity) is None
         ]
-        for surface in ALLOWED_SURFACES
+        for surface in COMMUNITY_SURFACES
     }
+    for surface, severities in argument_policy_surface_severities().items():
+        answered[surface] = list(severities)
+    return answered
 
 
-class ArgumentPolicyListResponse(BaseModel):
+class ArgumentPolicyListResponse(BrutorModel):
     policies: List[ArgumentPolicyResponse]
     total: int
+    create_surfaces: List[CommunitySurface] = Field(
+        default_factory=lambda: list(COMMUNITY_SURFACES),
+        description="The surfaces a new policy may be put on.",
+    )
+    # Keyed by name, not by a fixed list: an extension's surface is a
+    # stored policy's surface too, and the key is held to the surfaces there
+    # are below.
     severities_by_surface: Dict[
-        Literal["llm_output_tool_calls", "mcp_input", "skill_input"],
+        str,
         List[Literal["deny", "approval_required", "warn"]],
     ] = Field(
         default_factory=severities_by_surface,
@@ -725,3 +819,12 @@ class ArgumentPolicyListResponse(BaseModel):
             "on a model's tool calls, and a policy or rule that asks for it there is refused."
         ),
     )
+
+    @field_validator("severities_by_surface")
+    @classmethod
+    def _keys_are_surfaces(cls, value: Dict[str, List[str]]) -> Dict[str, List[str]]:
+        surfaces = vocabulary(ARGUMENT_POLICY_SURFACES).all
+        unknown = [key for key in value if key not in surfaces]
+        if unknown:
+            raise ValueError(f"{', '.join(map(repr, unknown))}: not an argument policy surface")
+        return value

@@ -41,7 +41,6 @@ class TenantMiddleware(BaseHTTPMiddleware):
         '/health',
         '/healthz',
         '/docs',
-        '/redoc',
         '/openapi.json',
         '/favicon.ico',
         # Sys Admin login endpoint (tenant is not used for system admin)
@@ -55,7 +54,24 @@ class TenantMiddleware(BaseHTTPMiddleware):
         # tenant's brand. The endpoint itself does the tenant lookup
         # from the path parameter; the middleware mustn't 401 it.
         '/v1/public/tenants',
+        # Content-Security-Policy reports: a browser sends them without
+        # credentials, for no tenant.
+        '/v1/csp-reports',
+        # The token issuers and their public JWK Sets: read by whoever
+        # verifies a token, before and without any tenant.
+        '/v1/issuers',
     ]
+
+    # The partner findings routes authenticate their own callers and must
+    # answer every credential failure alike (401 `integration_credential_invalid`):
+    # the tenant they act on is the one `X-Tenant-ID` names, taken only when
+    # it is an active tenant, and never refused here (an unknown or a
+    # suspended tenant is the route's 401, not this middleware's answer). A
+    # tenant taken is gated by the maintenance mode as on every other route.
+    HEADER_ONLY_PATHS = (
+        '/v1/integrations/',
+        '/v1/internal/integrations/',
+    )
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         """
@@ -76,6 +92,8 @@ class TenantMiddleware(BaseHTTPMiddleware):
         # Check if path is excluded
         if self._is_excluded_path(request.url.path):
             return await call_next(request)
+        if request.url.path.startswith(self.HEADER_ONLY_PATHS):
+            return await self._dispatch_header_only(request, call_next)
 
         db = None
         tenant_id = None
@@ -147,6 +165,28 @@ class TenantMiddleware(BaseHTTPMiddleware):
             if db:
                 db.close()
             TenantContext.clear()
+
+    async def _dispatch_header_only(self, request: Request, call_next: Callable) -> Response:
+        tenant_id = request.headers.get(HttpHeaders.X_TENANT_ID.value)
+        if tenant_id and await asyncio.to_thread(self._active_tenant, tenant_id):
+            TenantContext.set_tenant_id(tenant_id)
+            request.state.tenant_id = tenant_id
+            request.state.tenant_source = "header"
+        try:
+            return await call_next(request)
+        finally:
+            TenantContext.clear()
+
+    @staticmethod
+    def _active_tenant(tenant_id: str) -> bool:
+        db = next(get_db())
+        try:
+            TenantService.validate_tenant_cached(db, tenant_id)
+            return True
+        except HTTPException:
+            return False
+        finally:
+            db.close()
 
     def _resolve_tenant_blocking(self, request: Request, tenant_id_header):
         """

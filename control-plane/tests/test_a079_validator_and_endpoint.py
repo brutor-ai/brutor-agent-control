@@ -229,7 +229,6 @@ class TestApplyRecommendedDefaultsEndpoint:
         # service behaviour. MagicMock satisfies any attribute access
         # the factory might do at construction time.
         router: APIRouter = create_guardrails_router(
-            guardrails_service=MagicMock(),
             logger=BrutorLogger("test"),
         )
         matching = [

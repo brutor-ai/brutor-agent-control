@@ -76,6 +76,10 @@ DRIFT_CONTRACT = "contract"
 #: approval_required). CP-emitted only, like `contract`; the core's sweeps
 #: never emit it, so its per-class cooldown is untouched.
 DRIFT_AGENT = "agent"
+#: A credential used from a new network or client, used concurrently from
+#: two networks, below its policy, or a key in production (a fact class: the
+#: identity detector raises it from the audit log and the sightings).
+DRIFT_IDENTITY = "identity"
 
 DRIFT_CLASSES = frozenset({
     DRIFT_BEHAVIOURAL,
@@ -86,6 +90,7 @@ DRIFT_CLASSES = frozenset({
     DRIFT_CONFORMANCE,
     DRIFT_CONTRACT,
     DRIFT_AGENT,
+    DRIFT_IDENTITY,
 })
 
 # ---------------------------------------------------------------------------

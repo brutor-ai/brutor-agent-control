@@ -98,8 +98,7 @@ async fn a_load_that_raced_an_invalidation_is_not_cached(pool: PgPool) {
 /// disconnected is picked up when the listener reconnects.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn caches_are_flushed_when_the_invalidation_listener_reconnects(pool: PgPool) {
-    let redis_url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".into());
+    let redis_url = common::test_redis_url();
     common::seed_tenant(&pool, T).await;
     common::seed_resource_group(&pool, "rg-reconnect", T).await;
     rename(&pool, "rg-reconnect", "before").await;
@@ -120,7 +119,7 @@ async fn caches_are_flushed_when_the_invalidation_listener_reconnects(pool: PgPo
         // As the listener task takes them: the composed registry.
         handlers: state.invalidation.clone(),
     }
-    .spawn(redis_url.clone(), shutdown.clone());
+    .spawn(redis_url.clone(), None, shutdown.clone());
 
     let client = redis::Client::open(redis_url.as_str()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();

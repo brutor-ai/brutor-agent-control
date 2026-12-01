@@ -59,6 +59,11 @@ pub struct Features {
     pub images: bool,
     /// `outputConfig.textFormat` (a JSON schema).
     pub structured_output: bool,
+    /// `topK`, in `additionalModelRequestFields.inferenceConfig`.
+    pub top_k: bool,
+    /// `reasoningConfig` (`maxReasoningEffort` `low`, `medium`, `high`), in
+    /// `additionalModelRequestFields`.
+    pub reasoning: bool,
 }
 
 fn is_bedrock(provider: &str) -> bool {
@@ -147,9 +152,13 @@ pub fn serves_embeddings(model: &LlmModel) -> bool {
 ///
 /// * Nova Pro, Lite, Micro, Premier: "System prompts", "Tool use",
 ///   "Streaming tool use"; `toolChoice` `auto`, `any`, `tool`; image input
-///   for all but Micro (text only).
+///   for all but Micro (text only); "topK" in `additionalModelRequestFields`
+///   (<https://docs.aws.amazon.com/nova/latest/userguide/using-converse-api.html>).
 /// * Nova 2 Lite: tools and the three tool choices, images; streaming tool
-///   use is not stated.
+///   use is not stated; reasoning through `reasoningConfig` in
+///   `additionalModelRequestFields`, where temperature, topP and topK cannot
+///   be used with `maxReasoningEffort: "high"`
+///   (<https://docs.aws.amazon.com/nova/latest/nova2-userguide/using-converse-api.html>).
 /// * Mistral Large 3: image input, structured output; tool calling is
 ///   listed for the `bedrock-mantle` endpoint only.
 /// * DeepSeek V3.2: text only, structured output; tool calling is listed
@@ -166,6 +175,8 @@ pub fn features(model: &LlmModel) -> Features {
             streaming_tools: true,
             images: !nova_v1("micro"),
             structured_output: false,
+            top_k: true,
+            reasoning: false,
         }
     } else if name.starts_with("amazon.nova-2-lite") {
         Features {
@@ -174,6 +185,8 @@ pub fn features(model: &LlmModel) -> Features {
             streaming_tools: false,
             images: true,
             structured_output: false,
+            top_k: false,
+            reasoning: true,
         }
     } else if name.starts_with("mistral.mistral-large-3") {
         Features {

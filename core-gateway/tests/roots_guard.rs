@@ -11,7 +11,8 @@
 //!   the run; a tree that is not given and not there is `None`; a sibling
 //!   repository that is absent fails the test that needs it, or, where the
 //!   run said siblings are optional, is skipped with a line on stderr and
-//!   one in the skip log. Asked in a child process (this test binary, run
+//!   one in the skip log; where the run said every tree is required, any
+//!   tree that is not there fails. Asked in a child process (this test binary, run
 //!   again with the variables set), because the answer is read from the
 //!   environment.
 //! * **Source scan.** No test decides for itself whether the Enterprise
@@ -32,11 +33,14 @@ mod roots;
 /// The variable that makes [`probe`] ask; unset in a normal run.
 const PROBE: &str = "ROOTS_GUARD_PROBE";
 
-const VARIABLES: [&str; 7] = [
+const VARIABLES: [&str; 10] = [
     "BRUTOR_COMMUNITY_ROOT",
     "BRUTOR_ENTERPRISE_ROOT",
     "BRUTOR_CONTROL_REPO",
     "BRUTOR_SKILL_RUNNER_REPO",
+    "BRUTOR_KB_UPLOADER_REPO",
+    "BRUTOR_KB_CONNECTOR_SYNC_REPO",
+    "BRUTOR_LICENSE_REPO",
     "BRUTOR_EDITION_RECORDS_DIR",
     "BRUTOR_TEST_SIBLINGS",
     "BRUTOR_TEST_SKIP_LOG",
@@ -135,7 +139,7 @@ fn without_a_given_root_the_enterprise_tree_is_the_nested_workspace_or_none() {
 }
 
 #[test]
-fn an_absent_sibling_repository_fails_or_is_skipped_and_recorded() {
+fn an_absent_sibling_fails_or_is_skipped_and_recorded() {
     let nowhere = scratch("siblings").join("not-checked-out");
     let log = scratch("skip-log").join("skips.tsv");
 
@@ -143,7 +147,7 @@ fn an_absent_sibling_repository_fails_or_is_skipped_and_recorded() {
     let (passed, said) = ask("control-plane", &[("BRUTOR_CONTROL_REPO", &nowhere)]);
     assert!(!passed, "{said}");
     assert!(
-        said.contains("needs the control-plane repository") && !said.contains("ANSWER="),
+        said.contains("needs the control-plane tree") && !said.contains("ANSWER="),
         "{said}"
     );
     assert!(!log.exists());
@@ -160,7 +164,8 @@ fn an_absent_sibling_repository_fails_or_is_skipped_and_recorded() {
     );
     assert!(passed, "{said}");
     assert!(
-        said.contains("ANSWER=None") && said.contains("SKIPPED: probe: it needs the control-plane"),
+        said.contains("ANSWER=None")
+            && said.contains("SKIPPED: probe: it needs the control-plane tree"),
         "{said}"
     );
     let recorded = fs::read_to_string(&log).expect("the skip log");
@@ -169,27 +174,37 @@ fn an_absent_sibling_repository_fails_or_is_skipped_and_recorded() {
         format!("probe\tcontrol-plane\t{}\n", nowhere.display())
     );
 
-    // The edition records have no default place: with their variable not
-    // set the test is skipped, the skip names the variable, and it is
-    // recorded.
-    let (passed, said) = ask("edition-records", &[("BRUTOR_TEST_SKIP_LOG", &log)]);
+    // The edition records, in a repository without them (the public one):
+    // the test is skipped, the skip names their place and the variable, and
+    // it is recorded.
+    let community = community_root_in(&scratch("records-absent"), "core-gateway");
+    let place = community.parent().unwrap().join("release/edition-records");
+    let (passed, said) = ask(
+        "edition-records",
+        &[
+            ("BRUTOR_COMMUNITY_ROOT", &community),
+            ("BRUTOR_TEST_SKIP_LOG", &log),
+        ],
+    );
     assert!(passed, "{said}");
     assert!(
         said.contains("ANSWER=None")
             && said.contains("SKIPPED: probe:")
-            && said.contains("BRUTOR_EDITION_RECORDS_DIR is not set"),
+            && said.contains(&place.display().to_string())
+            && said.contains("BRUTOR_EDITION_RECORDS_DIR"),
         "{said}"
     );
     let recorded = fs::read_to_string(&log).unwrap();
     assert_eq!(recorded.lines().count(), 2);
     assert_eq!(
         recorded.lines().last(),
-        Some("probe\tedition-records\tBRUTOR_EDITION_RECORDS_DIR is not set")
+        Some(format!("probe\tedition-records\t{}", place.display()).as_str())
     );
     // Given and not there: a failure, not a skip.
     let (passed, said) = ask(
         "edition-records",
         &[
+            ("BRUTOR_COMMUNITY_ROOT", &community),
             ("BRUTOR_EDITION_RECORDS_DIR", &nowhere),
             ("BRUTOR_TEST_SKIP_LOG", &log),
         ],
@@ -238,26 +253,30 @@ fn community_root_in(dir: &Path, name: &str) -> PathBuf {
     root.canonicalize().unwrap()
 }
 
-/// A sibling with a default place is looked for beside the Community root
-/// under the name of its own repository (`brutor-gateway-control`,
-/// `brutor-skill-runner`) and then under its directory in the public
-/// monorepo (`control-plane`, `skill-runner`: the layout of the export);
-/// the first that is there is the tree. Neither: the rule of an absent
-/// sibling, with both places named.
+/// A tree with a default place is its directory in the repository, beside
+/// the Community root (`control-plane`, `skill-runner`, `kb-uploader`,
+/// `kb-connectors`): one place, under one name. Not there: the rule of an
+/// absent tree, with the place named.
 #[test]
-fn a_sibling_is_looked_for_under_its_repository_name_then_its_monorepo_directory() {
+fn a_sibling_is_its_directory_beside_the_community_root() {
     let mono = scratch("monorepo");
     let community = community_root_in(&mono, "core-gateway");
     let mono = community.parent().unwrap().to_path_buf();
     let log = mono.join("skips.tsv");
-    for (tree, private, public) in [
-        ("control-plane", "brutor-gateway-control", "control-plane"),
-        ("skill-runner", "brutor-skill-runner", "skill-runner"),
+    for (tree, directory, variable) in [
+        ("control-plane", "control-plane", "BRUTOR_CONTROL_REPO"),
+        ("skill-runner", "skill-runner", "BRUTOR_SKILL_RUNNER_REPO"),
+        ("kb-uploader", "kb-uploader", "BRUTOR_KB_UPLOADER_REPO"),
+        (
+            "kb-connectors",
+            "kb-connectors",
+            "BRUTOR_KB_CONNECTOR_SYNC_REPO",
+        ),
     ] {
-        let (private, public) = (mono.join(private), mono.join(public));
+        let place = mono.join(directory);
 
-        // Neither: the control plane fails the test that needs it, the
-        // skill runner is skipped; both name the two places.
+        // Not there: the control plane fails the test that needs it, the
+        // others are skipped; each names the place.
         let (passed, said) = ask(
             tree,
             &[
@@ -265,49 +284,32 @@ fn a_sibling_is_looked_for_under_its_repository_name_then_its_monorepo_directory
                 ("BRUTOR_TEST_SKIP_LOG", &log),
             ],
         );
-        assert_eq!(passed, tree == "skill-runner", "{tree}: {said}");
+        assert_eq!(passed, tree != "control-plane", "{tree}: {said}");
         assert!(
-            said.contains(&private.display().to_string())
-                && said.contains(&public.display().to_string())
-                && !said.contains("ANSWER=Some"),
+            said.contains(&place.display().to_string()) && !said.contains("ANSWER=Some"),
             "{tree}: {said}"
         );
 
-        // The monorepo's directory alone: that is the tree.
-        fs::create_dir_all(&public).unwrap();
+        // There: that is the tree.
+        fs::create_dir_all(&place).unwrap();
         let (passed, said) = ask(tree, &[("BRUTOR_COMMUNITY_ROOT", &community)]);
         assert!(passed, "{tree}: {said}");
         assert!(
-            said.contains(&format!("ANSWER=Some({})", public.display())),
+            said.contains(&format!("ANSWER=Some({})", place.display())),
             "{tree}: {said}"
         );
+        // No other name is looked at.
+        for old in [
+            "brutor-gateway-control",
+            "brutor-skill-runner",
+            "brutor-gateway-kb-uploader",
+            "brutor-kb-connector-sync",
+        ] {
+            assert!(!said.contains(old), "{tree}: {said}");
+        }
 
-        // Both: the repository's own name first.
-        fs::create_dir_all(&private).unwrap();
-        let (passed, said) = ask(tree, &[("BRUTOR_COMMUNITY_ROOT", &community)]);
-        assert!(passed, "{tree}: {said}");
-        assert!(
-            said.contains(&format!("ANSWER=Some({})", private.display())),
-            "{tree}: {said}"
-        );
-    }
-    // Only the skill runner's absence was recorded, with both places.
-    let recorded = fs::read_to_string(&log).expect("the skip log");
-    assert_eq!(
-        recorded,
-        format!(
-            "probe\tskill-runner\t{} or {}\n",
-            mono.join("brutor-skill-runner").display(),
-            mono.join("skill-runner").display()
-        )
-    );
-
-    // The variable still decides on its own: given, nothing else is asked.
-    let given = scratch("sibling-given");
-    for (tree, variable) in [
-        ("control-plane", "BRUTOR_CONTROL_REPO"),
-        ("skill-runner", "BRUTOR_SKILL_RUNNER_REPO"),
-    ] {
+        // The variable still decides on its own: given, nothing else is asked.
+        let given = scratch(&format!("given-{tree}"));
         let (passed, said) = ask(
             tree,
             &[("BRUTOR_COMMUNITY_ROOT", &community), (variable, &given)],
@@ -318,6 +320,126 @@ fn a_sibling_is_looked_for_under_its_repository_name_then_its_monorepo_directory
             "{tree}: {said}"
         );
     }
+    // Only the optional trees' absence was recorded, each with its place.
+    let recorded = fs::read_to_string(&log).expect("the skip log");
+    let expected: String = ["skill-runner", "kb-uploader", "kb-connectors"]
+        .iter()
+        .map(|t| format!("probe\t{t}\t{}\n", mono.join(t).display()))
+        .collect();
+    assert_eq!(recorded, expected);
+}
+
+/// The edition records are `release/edition-records/` of the repository, by
+/// default: where the private repository keeps them. The variable still
+/// decides on its own when it is given.
+#[test]
+fn the_edition_records_are_release_edition_records_of_the_repository() {
+    let mono = scratch("records");
+    let community = community_root_in(&mono, "core-gateway");
+    let place = community.parent().unwrap().join("release/edition-records");
+    fs::create_dir_all(&place).unwrap();
+    let (passed, said) = ask("edition-records", &[("BRUTOR_COMMUNITY_ROOT", &community)]);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains(&format!("ANSWER=Some({})", place.display())),
+        "{said}"
+    );
+    let given = scratch("records-given");
+    let (passed, said) = ask(
+        "edition-records",
+        &[
+            ("BRUTOR_COMMUNITY_ROOT", &community),
+            ("BRUTOR_EDITION_RECORDS_DIR", &given),
+        ],
+    );
+    assert!(passed, "{said}");
+    assert!(
+        said.contains(&format!("ANSWER=Some({})", given.display())),
+        "{said}"
+    );
+}
+
+/// The repository root: the directory above the Community root, which holds
+/// `editions.yaml`. Without the file there (the Community crate copied out
+/// alone), the rule of an absent tree.
+#[test]
+fn the_repository_is_the_directory_that_holds_editions_yaml() {
+    let mono = scratch("repository");
+    let community = community_root_in(&mono, "core-gateway");
+    let mono = community.parent().unwrap().to_path_buf();
+    let log = mono.join("skips.tsv");
+    let (passed, said) = ask(
+        "repository",
+        &[
+            ("BRUTOR_COMMUNITY_ROOT", &community),
+            ("BRUTOR_TEST_SKIP_LOG", &log),
+        ],
+    );
+    assert!(passed, "{said}");
+    assert!(
+        said.contains("ANSWER=None") && said.contains("editions.yaml"),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!(
+            "probe\trepository\t{}\n",
+            mono.join("editions.yaml").display()
+        )
+    );
+    fs::write(mono.join("editions.yaml"), "services: {}\n").unwrap();
+    let (passed, said) = ask("repository", &[("BRUTOR_COMMUNITY_ROOT", &community)]);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains(&format!("ANSWER=Some({})", mono.display())),
+        "{said}"
+    );
+}
+
+/// `BRUTOR_TEST_SIBLINGS=required` (the private repository's CI): every tree
+/// that is not there fails the test that asks, the Enterprise tree and the
+/// ones without a default place included, and nothing is recorded as skipped. A value the function
+/// does not know is a failure too.
+#[test]
+fn where_every_tree_is_required_an_absent_one_fails() {
+    let mono = scratch("required");
+    let community = community_root_in(&mono, "core-gateway");
+    let log = scratch("required-log").join("skips.tsv");
+    let required = Path::new("required");
+    for tree in [
+        "enterprise",
+        "control-plane",
+        "skill-runner",
+        "kb-uploader",
+        "kb-connectors",
+        "repository",
+        "edition-records",
+        "licence-library",
+    ] {
+        let (passed, said) = ask(
+            tree,
+            &[
+                ("BRUTOR_COMMUNITY_ROOT", &community),
+                ("BRUTOR_TEST_SIBLINGS", required),
+                ("BRUTOR_TEST_SKIP_LOG", &log),
+            ],
+        );
+        assert!(!passed, "{tree}: {said}");
+        assert!(
+            said.contains("BRUTOR_TEST_SIBLINGS=required") && !said.contains("ANSWER="),
+            "{tree}: {said}"
+        );
+    }
+    assert!(!log.exists(), "a required run recorded a skip");
+    let (passed, said) = ask(
+        "skill-runner",
+        &[
+            ("BRUTOR_COMMUNITY_ROOT", &community),
+            ("BRUTOR_TEST_SIBLINGS", Path::new("sometimes")),
+        ],
+    );
+    assert!(!passed, "{said}");
+    assert!(said.contains("BRUTOR_TEST_SIBLINGS=sometimes"), "{said}");
 }
 
 #[test]
@@ -367,6 +489,9 @@ fn layout_decisions(text: &str) -> Vec<String> {
             .iter()
             .any(|walk| code.contains(walk));
         let sibling = code.contains("\"../brutor-")
+            || code.contains("\"../control-plane")
+            || code.contains("\"../skill-runner")
+            || code.contains("\"../kb-")
             || code.contains("join(\"brutor-")
             || code.contains("env::var(\"BRUTOR_CONTROL_REPO\")")
             || code.contains("env::var(\"BRUTOR_EDITION_RECORDS_DIR\")")
@@ -450,12 +575,14 @@ fn the_scan_catches_the_shapes_it_forbids() {
         r#"    if Path::new("enterprise/src").is_dir() {"#,
         r#"        rust_files(Path::new("enterprise/src"), &mut files);"#,
         r#"    if root.join("enterprise/src").is_dir() {"#,
+        r#"    rust_files(&root.join("enterprise/src"), &mut files);"#,
         r#"    if Path::new(ENTERPRISE_ROOT).is_dir() {"#,
         r#"        .filter(|_| std::path::Path::new("enterprise/src").is_dir());"#,
         r#"        files(Path::new("./enterprise/src"), &mut all);"#,
         r#"    if let Ok(entries) = std::fs::read_dir(root.join("enterprise/src/routes")) {"#,
         r#"        .join("../brutor-skill-runner/src/env_registry.rs");"#,
         r#"        .join("brutor-gateway-control")"#,
+        r#"        let control = community.join("../control-plane");"#,
         r#"    if let Ok(dir) = std::env::var("BRUTOR_CONTROL_REPO") {"#,
     ] {
         assert_eq!(layout_decisions(shape).len(), 1, "not caught: {shape}");

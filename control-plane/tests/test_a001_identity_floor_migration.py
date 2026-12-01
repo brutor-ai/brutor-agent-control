@@ -33,7 +33,12 @@ from app.database.models.tenant import Tenant
 VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 
 LEVELS = ("key", "bound_key", "workload", "workload_pop")
-KINDS = ("api_key", "workload_token", "x509_svid", "brutor_token", "human_session", "platform_service", "anonymous")
+# The kinds the schema admits today: this revision's seven, and the OAuth
+# facade's MCP access token (`fxb_mcp_jwt_credential_gen`).
+KINDS = (
+    "api_key", "workload_token", "x509_svid", "brutor_token", "human_session", "mcp_oauth_token",
+    "platform_service", "anonymous",
+)
 OUTCOMES = ("met", "below_policy", "refused", "exempt")
 
 # table -> column -> (type, length or None)

@@ -1,0 +1,38 @@
+NVIDIA SkillSpector 2.13.7: recorded reports
+
+clean.json       the JSON report of samples/clean-greeter
+findings.json    the JSON report of samples/risky-installer
+incomplete.json  the JSON report of samples/with-dependencies: the analysis is
+                 partial (reason runtime_limit), because the OSV.dev lookup of
+                 its requirements.txt was given no time
+
+Each was produced by `python3 -I -B -m skillspector.cli scan --format json
+--no-llm --fail-on-incomplete -- <sample>` (the arguments of
+skill-runner/src/scan_skillspector.rs), with SKILLSPECTOR_OSV_TIMEOUT=0, no
+credential, the proxy variables naming a closed port, and outbound network
+denied by the operating system's sandbox. The scanner is NVIDIA
+SkillSpector, release 2.13.7 (https://github.com/NVIDIA/SkillSpector, tag
+v2.13.7, commit c323ad4c43e3c8f2de051572cc25b2711d11e648), installed from PyPI
+(skillspector==2.13.7) with the exact dependency set of
+skill-runner/scanners/skillspector/constraints.hashes.txt (--require-hashes)
+and yara-python 4.5.4 built from the source distribution of
+skill-runner/scanners/skillspector/sdist.hashes.txt, on CPython 3.14.10
+(the runner image's), macOS arm64 (that local yara-python build linked
+OpenSSL 3; the image's is built without it, which only drops libyara's hash and
+Authenticode modules, which SkillSpector's rules do not import). The samples were copied to
+/tmp/skill-samples first, so `skill.source` names that directory. The reports
+are unedited. The rule texts, explanations, remediation texts and category
+names they contain are the scanner's.
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 (the scanner's licence; its full text is in
+skill-runner/scanners/skillspector/THIRD_PARTY_LICENSES)
+
+samples/  harmless test skills written for these fixtures (Copyright 2026
+Brutor AI Ltd., SPDX-License-Identifier: Apache-2.0). They hold no secret and
+no working command: risky-installer only names an SSH key path and the
+reserved .invalid top-level domain (one that never resolves) so that the scanner reports findings, and
+with-dependencies declares two public packages so that the dependency
+analysis runs. clean-greeter and risky-installer are the same as the Cisco
+fixtures' (tests/fixtures/cisco-skill-scanner-2.3.2/samples). No test runs
+them.

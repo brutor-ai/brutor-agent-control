@@ -1,0 +1,26 @@
+# The sample agent's dependencies besides the SDK (the SDK is installed from a
+# wheel, wheels/README.md): the SDK's spiffe extra and every package that pulls
+# in, at the versions the sample agent was run with.
+#
+# requirements.txt is this list with the sha256 of every file of each version
+# on PyPI; the image installs it with --require-hashes. After a change here,
+# write it again from this directory (pip-tools 7.5.2 on pip 25.2, Python 3.14,
+# the image's Python):
+#
+#   python3.14 -m venv /tmp/pin && /tmp/pin/bin/pip install pip==25.2 pip-tools==7.5.2
+#   CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url requirements.in" \
+#     /tmp/pin/bin/pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url \
+#     --output-file requirements.txt requirements.in
+#
+# The same list and the same PyPI files give the same requirements.txt.
+spiffe==0.4.0
+cffi==2.1.1
+cryptography==50.0.2
+grpcio==1.85.3
+pem==23.1.0
+protobuf==7.36.2
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pycparser==3.12
+PyJWT==2.15.1
+typing_extensions==4.16.0

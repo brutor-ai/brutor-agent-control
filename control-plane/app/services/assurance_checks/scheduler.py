@@ -135,7 +135,7 @@ def evaluate_rate_windows(db: Session, inbox: AssuranceInboxService) -> int:
 def run_once() -> Dict[str, int]:
     """One tick. Returns counters for tests and the log line."""
     stats = {
-        "rate_breaches": 0, "judged": 0, "judge_failed": 0,
+        "rate_breaches": 0, "judged": 0, "judge_failed": 0, "judge_pending_seal": 0,
         "composition_raised": 0, "composition_resolved": 0,
         "agent_raised": 0, "agent_resolved": 0, "agent_release_events": 0,
     }
@@ -185,6 +185,7 @@ def run_once() -> Dict[str, int]:
                     check_stats = _executor.run_check(db, check)
                     stats["judged"] += check_stats.get("judged", 0)
                     stats["judge_failed"] += check_stats.get("failed", 0)
+                    stats["judge_pending_seal"] += check_stats.get("pending_seal", 0)
                 except Exception:  # noqa: BLE001 — one check must not stop the rest
                     log.exception(
                         "assurance checks: judge batch crashed for %s", check.id

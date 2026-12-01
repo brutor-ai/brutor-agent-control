@@ -27,7 +27,7 @@ from unittest import mock
 import pytest
 
 from app.composition import startup
-from app.composition.features import DEPLOYMENT, ENTERPRISE_FEATURES, TRAFFIC_IMPORT
+from app.composition.features import DEPLOYMENT, ENTERPRISE_FEATURES, PORTAL, RUNTIME_HOOKS, TRAFFIC_IMPORT
 from app.composition.startup import SHUTDOWN, STARTUP, LifecycleStep, StartupContext, run_steps
 from tests.app_factory import edition_under_test
 
@@ -45,8 +45,12 @@ APP_DIR = Path(__file__).resolve().parent.parent / "app"
 ENTERPRISE_STEPS = [
     ("k8s_readiness", DEPLOYMENT),
     ("usage_import_scheduler", TRAFFIC_IMPORT),
+    ("portal_signup_mail", PORTAL),
+    ("runtime_hooks_critical_holds", RUNTIME_HOOKS),
 ]
-ENTERPRISE_CALLS = ["check_k8s_deployment_readiness", "start_usage_import_scheduler"]
+ENTERPRISE_CALLS = [
+    "check_k8s_deployment_readiness", "start_usage_import_scheduler", "start_signup_mail", "start",
+]
 ENTERPRISE = edition_under_test() == "enterprise"
 
 
@@ -54,18 +58,30 @@ def test_startup_steps_are_these_in_this_order():
     # Recorded from the lifespan as it was when the steps were written inline.
     # Changing the order is a behaviour change; make it on purpose.
     assert [(step.name, step.feature) for step in STARTUP] == [
+        # BRUTOR_EXTRA_CA_FILE, read before anything connects.
+        ("extra_ca", None),
+        # The egress proxy and the environment's proxy variables, before anything connects.
+        ("egress_proxy", None),
         ("database", None),
+        ("keyring", None),
         ("secret_preflight", None),
+        ("log_levels", None),
         ("ready", None),
         ("audit_export_scheduler", None),
         ("ai_system_response_scheduler", None),
         ("assurance_scheduler", None),
         ("assurance_checks_scheduler", None),
+        ("identity_detection_scheduler", None),
         ("compliance_scheduler", None),
         ("assurance_digest_scheduler", None),
+        ("cost_rollup_scheduler", None),
         ("data_retention_scheduler", None),
         ("llm_retirement_warner", None),
+        ("issuer_key_lifecycle_scheduler", None),
+        ("card_key_lifecycle_scheduler", None),
         ("skill_source_sync_scheduler", None),
+        # Standard distribution: forgotten clearances decided again.
+        ("skill_clearance_sweep", None),
         ("cache_invalidation_publisher", None),
     ]
 
@@ -78,7 +94,11 @@ def test_the_composition_under_test_has_the_steps_of_its_edition():
 
 
 def test_shutdown_steps_are_these_in_this_order():
-    assert [(step.name, step.feature) for step in SHUTDOWN] == [("cache_invalidation_publisher", None)]
+    assert [(step.name, step.feature) for step in SHUTDOWN] == [
+        ("cache_invalidation_publisher", None),
+        ("keyring", None),
+        ("log_levels", None),
+    ]
 
 
 def test_step_names_are_unique_and_features_are_known():

@@ -46,7 +46,8 @@
 //! The `SkillExecutionResult` includes `warning_headers` for quota utilization
 //! alerts that get attached to the HTTP response.
 
-use chrono::Utc;
+use brutor_time::SignedDurationExt as _;
+use brutor_time::UtcDateTime;
 use sqlx::PgPool;
 
 use crate::models::auth::AuthContext;
@@ -77,31 +78,77 @@ pub struct SkillError {
     /// every other surface's argument-policy refusal carries — instead of
     /// being given a subtype of its own.
     pub argument_policy_denied: bool,
+    /// The run step refused this execution: the route answers in the
+    /// refusal's envelope (a run-context refusal's code and member) and its
+    /// row carries the refusal's `error_type`.
+    pub run_refusal: Option<Box<crate::services::run_controls::RunRefusal>>,
+    /// A run policy refused this execution (`RUN_POLICY_DENIED`,
+    /// `RUN_HISTORY_UNAVAILABLE`): the route answers in its coded envelope
+    /// and its row carries the refusal's `error_type`, id and decisions.
+    pub run_policy: Option<Box<crate::services::run_controls::PolicyRefusal>>,
+    /// The action gate's record of the refused step (the id its event in
+    /// the run's history names, its decisions and events): the route puts
+    /// it on the execution's row, so a history-keeping system's refused
+    /// step names its row. Empty for an error the gate did not give.
+    pub record: Box<crate::services::run_controls::StepRecord>,
+    /// The `error_type` the execution's row carries for a refusal that
+    /// names its own code (a policy attachment's).
+    pub error_type: Option<&'static str>,
 }
 
 impl SkillError {
     /// Tag this error as a governance refusal (see [`SkillError::refusal`]).
-    fn refused(mut self, subtype: &'static str) -> Self {
+    pub(crate) fn refused(mut self, subtype: &'static str) -> Self {
         self.refusal = Some(subtype);
         self
     }
 
-    fn not_found(msg: impl Into<String>) -> Self {
+    /// The run step's refusal of an execution: the route answers in the
+    /// refusal's envelope and the row carries its subtype.
+    pub fn of_run_refusal(refusal: crate::services::run_controls::RunRefusal) -> Self {
+        let message = match &refusal {
+            crate::services::run_controls::RunRefusal::Aborted(reason) => {
+                format!("run_aborted: {reason}")
+            }
+            other => other.message(),
+        };
+        SkillError {
+            status_code: refusal.status().as_u16(),
+            message,
+            body: None,
+            refusal: Some(refusal.subtype()),
+            argument_policy_denied: false,
+            run_refusal: Some(Box::new(refusal)),
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
+        }
+    }
+
+    pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self {
             status_code: 404,
             message: msg.into(),
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
-    fn forbidden(msg: impl Into<String>) -> Self {
+    pub(crate) fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             status_code: 403,
             message: msg.into(),
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
     fn bad_request(msg: impl Into<String>) -> Self {
@@ -111,15 +158,23 @@ impl SkillError {
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
-    fn conflict(msg: impl Into<String>) -> Self {
+    pub(crate) fn conflict(msg: impl Into<String>) -> Self {
         Self {
             status_code: 409,
             message: msg.into(),
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
     /// The group's skill governance cannot be read: refuse (503), never
@@ -132,16 +187,24 @@ impl SkillError {
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
         .refused(crate::constants::proxy_subtype::ACCESS_DENIED)
     }
-    fn internal(msg: impl Into<String>) -> Self {
+    pub(crate) fn internal(msg: impl Into<String>) -> Self {
         Self {
             status_code: 500,
             message: msg.into(),
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
     /// Carries the agent-approval envelope (status 428 or 202) + JSON body.
@@ -152,6 +215,10 @@ impl SkillError {
             body: Some(body),
             refusal: Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED),
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
     }
     /// An argument policy on the skill's input said `deny`. The body is the
@@ -178,7 +245,29 @@ impl SkillError {
             })),
             refusal: None,
             argument_policy_denied: true,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
+    }
+    /// A fact a control needs cannot be read: refuse (503,
+    /// `engine_failure`), never read it as allowed (fail closed).
+    pub(crate) fn unavailable(msg: impl Into<String>) -> Self {
+        let message = msg.into();
+        tracing::error!(error = %message, "skill control unreadable; refusing (fail closed)");
+        Self {
+            status_code: 503,
+            message: format!("Refused: {message}"),
+            body: None,
+            refusal: None,
+            argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
+        }
+        .refused(crate::constants::proxy_subtype::ENGINE_FAILURE)
     }
     /// The caller's group could not be looked up: refuse (503). A lookup
     /// that failed is not "this caller has no group".
@@ -190,6 +279,10 @@ impl SkillError {
             body: None,
             refusal: None,
             argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
         }
         .refused(crate::constants::proxy_subtype::ENGINE_FAILURE)
     }
@@ -213,7 +306,7 @@ pub struct SkillExecutionResult {
     /// Pre-approved tools for this skill (from skill.allowed_tools).
     /// The calling agent should restrict tool use to this list during execution.
     pub allowed_tools: Option<Vec<String>>,
-    /// Recommended model for this skill execution (from skill_metadata.required_llm_models).
+    /// Recommended model for this skill execution (from gateway_config.required_llm_models).
     pub recommended_model: Option<String>,
     /// Expanded skill prompt (SKILL.md content with resolved references).
     /// The calling agent should inject this into the LLM conversation context.
@@ -223,6 +316,19 @@ pub struct SkillExecutionResult {
     /// Maximum tool calls allowed per execution (from group governance).
     /// The calling agent should enforce this limit during execution.
     pub max_tool_calls_per_execution: Option<i64>,
+    /// The invocation's declared price: charged from the hand-off, settled
+    /// when the execution ends (`run_and_settle`, `settle_unrun`).
+    pub charge: crate::services::run_controls::StepCharge,
+    /// The execution's event in its run's history and its record (the id
+    /// its event names, its decisions): the record goes on the execution's
+    /// row, the event is completed with its terminal status.
+    pub dispatched: crate::services::action_gate::Dispatched,
+    /// The input a policy attachment transformed the execution's into: what
+    /// the skill runs with in place of the request's (`run_and_settle`).
+    pub forwarded_input: Option<serde_json::Value>,
+    /// The execution the policy attachments judge the output of
+    /// (`run_and_settle`); `None` on a gateway whose seam asks nothing.
+    pub attachments: Option<crate::services::policy_attachments::StepScope>,
 }
 
 impl SkillExecutionResult {
@@ -244,6 +350,9 @@ pub struct ExecutionStatusResult {
     pub execution_id: String,
     pub skill_id: String,
     pub skill_name: String,
+    /// The version that ran and its content hash (`None` for a draft).
+    pub skill_version: Option<String>,
+    pub skill_content_hash: Option<String>,
     pub execution_status: String,
     pub correlation_id: Option<String>,
     pub message: String,
@@ -260,71 +369,100 @@ pub struct CatalogResult {
 // Skill Resolution
 // =============================================================================
 
-/// Resolve a skill by ID or name within a tenant.
+/// Resolve a skill by its row id within a tenant, for an execution by id
+/// (REST, A2A, a script run resolved earlier by name): the row, refused
+/// unless its status serves an access by id (`skill_lifecycle::check`:
+/// published, or deprecated; never revoked, `skill_revoked`). Whether the
+/// caller's group holds the row is `check_skill_group_access`.
+///
+/// A name is never resolved here: a name becomes a version only for a group
+/// ([`resolve_skill_for_group`]). `skill_name` alone is a bad request.
 pub async fn resolve_skill(
     db: &PgPool,
     tenant_id: &str,
     skill_id: Option<&str>,
     skill_name: Option<&str>,
 ) -> Result<AgentSkill, SkillError> {
-    if skill_id.is_none() && skill_name.is_none() {
-        return Err(SkillError::bad_request(
-            "Must provide either skill_id or skill_name",
-        ));
-    }
-
-    let skill = if let Some(sid) = skill_id {
-        sqlx::query_as::<_, AgentSkill>(
-            r#"SELECT id, tenant_id, name, description, license, compatibility,
-                      allowed_tools, version, status::text AS status, enabled,
-                      metadata, skill_md_content, execution_count, last_executed_at,
-                      published_at, created_at, source_repo_id
-               FROM agent_skills WHERE id = $1 AND tenant_id = $2"#,
-        )
-        .bind(sid)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| SkillError::internal(format!("DB error resolving skill: {e}")))?
-        .ok_or_else(|| SkillError::not_found(format!("Skill with id '{sid}' not found")))?
-    } else {
-        let sname = skill_name.unwrap();
-        sqlx::query_as::<_, AgentSkill>(
-            r#"SELECT id, tenant_id, name, description, license, compatibility,
-                      allowed_tools, version, status::text AS status, enabled,
-                      metadata, skill_md_content, execution_count, last_executed_at,
-                      published_at, created_at, source_repo_id
-               FROM agent_skills
-               WHERE name = $1 AND tenant_id = $2
-                 AND status = 'PUBLISHED'::skillstatus AND enabled = true
-               ORDER BY created_at DESC LIMIT 1"#,
-        )
-        .bind(sname)
-        .bind(tenant_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| SkillError::internal(format!("DB error resolving skill: {e}")))?
-        .ok_or_else(|| {
-            SkillError::not_found(format!("No published skill found with name '{sname}'"))
-        })?
+    let Some(sid) = skill_id else {
+        return Err(SkillError::bad_request(match skill_name {
+            Some(_) => "A skill named by its name is resolved for the caller's group",
+            None => "Must provide either skill_id or skill_name",
+        }));
     };
+    let skill = sqlx::query_as::<_, AgentSkill>(
+        r#"SELECT id, tenant_id, name, description, license, compatibility,
+                  allowed_tools, version, status::text AS status, enabled,
+                  metadata, gateway_config, skill_md_content, execution_count, last_executed_at,
+                  published_at, created_at, source_repo_id, pricing,
+                  trusted_fact_source, content_hash
+           FROM agent_skills WHERE id = $1 AND tenant_id = $2"#,
+    )
+    .bind(sid)
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| SkillError::internal(format!("DB error resolving skill: {e}")))?
+    .ok_or_else(|| SkillError::not_found(format!("Skill with id '{sid}' not found")))?;
 
-    // Verify executability
-    if !skill.enabled {
-        return Err(
-            SkillError::forbidden(format!("Skill '{}' is disabled", skill.name))
-                .refused(crate::constants::proxy_subtype::ACCESS_DENIED),
-        );
-    }
-    if skill.status != "PUBLISHED" && skill.status != "DEPRECATED" {
-        return Err(SkillError::forbidden(format!(
-            "Skill '{}' is in '{}' status and cannot be executed. Only published (or deprecated) skills can be executed.",
-            skill.name, skill.status
-        ))
-            .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
-    }
-
+    crate::services::skill_lifecycle::check(
+        db,
+        &skill,
+        crate::services::skill_lifecycle::Access::ById,
+    )
+    .await?;
     Ok(skill)
+}
+
+/// The version of the skill `skill_name` that a caller in `group_id`
+/// reaches by name. THE one place a name becomes a version
+/// (`skill_lifecycle::resolve_name` holds the rule): of the assignments of
+/// the name that reach the group (directly or inherited, by the check
+/// every execution makes, [`check_skill_group_access`]), the nearest pin,
+/// else the tenant's active version when the group holds it, else the
+/// highest published, enabled version. A pin or a selection whose version
+/// cannot be served by name (revoked, deprecated, disabled) leaves the name
+/// unavailable: never another version.
+///
+/// Everything that serves a skill by its name resolves it here, once: the
+/// Agent Skills server's catalog, `skills__load`, `skills__read_resource`,
+/// `skills__render_template` and `skills__run_script`, the REST catalog
+/// and an execution named by name. What is listed, loaded, read and run is
+/// one row, and the row is authorised, not the name: an assignment of
+/// another version (a draft, a version assigned to another group) grants
+/// nothing.
+///
+/// `Ok(None)`: the name reaches no version for the group (`group_id`
+/// `None`: the caller is scoped to no group). A row the group may not reach
+/// and a name that does not exist are the same answer; a caller must not be
+/// able to tell them apart ([`resolve_name_for_group`] says why, for the
+/// record). `Err`: the database could not be read (fail closed).
+pub async fn resolve_skill_for_group(
+    db: &PgPool,
+    tenant_id: &str,
+    skill_name: &str,
+    group_id: Option<&str>,
+) -> Result<Option<AgentSkill>, SkillError> {
+    Ok(
+        match resolve_name_for_group(db, tenant_id, skill_name, group_id).await? {
+            crate::services::skill_lifecycle::Choice::Served { skill, .. } => Some(*skill),
+            crate::services::skill_lifecycle::Choice::Unavailable(_) => None,
+        },
+    )
+}
+
+/// [`resolve_skill_for_group`] with the reason when the name is unavailable
+/// (an audit row's, a refusal's to a caller whose group holds the name).
+pub async fn resolve_name_for_group(
+    db: &PgPool,
+    tenant_id: &str,
+    skill_name: &str,
+    group_id: Option<&str>,
+) -> Result<crate::services::skill_lifecycle::Choice, SkillError> {
+    use crate::services::skill_lifecycle::{Choice, Why, resolve_name};
+    match group_id {
+        None => Ok(Choice::Unavailable(Why::NoVersion)),
+        Some(group_id) => resolve_name(db, tenant_id, skill_name, group_id).await,
+    }
 }
 
 // =============================================================================
@@ -519,10 +657,8 @@ fn merge_skill_governance(base: &mut serde_json::Value, parent: &serde_json::Val
     // strictest, so neither level's is lost and the gate refuses on it.
     let take_parent = b_mode.is_none_or(serde_json::Value::is_null)
         || stated_execution_strictness(p_mode) > stated_execution_strictness(b_mode);
-    if take_parent {
-        if let Some(m) = p.get("execution_mode") {
-            b.insert("execution_mode".into(), m.clone());
-        }
+    if take_parent && let Some(m) = p.get("execution_mode") {
+        b.insert("execution_mode".into(), m.clone());
     }
 
     // Discovery is a gate, not a ceiling: false is the restrictive value,
@@ -660,16 +796,15 @@ pub async fn check_permissions(
     auth: &AuthContext,
 ) -> Result<(), SkillError> {
     // Group-level execution mode (from skill_global_governance JSONB)
-    if let Some(ref gov) = group.skill_global_governance {
-        if let Some(mode) = gov.get("execution_mode").and_then(|v| v.as_str()) {
-            if mode == "disabled" {
-                return Err(SkillError::forbidden(format!(
-                    "Skill execution is disabled for group '{}'",
-                    group.name
-                ))
-                .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
-            }
-        }
+    if let Some(ref gov) = group.skill_global_governance
+        && let Some(mode) = gov.get("execution_mode").and_then(|v| v.as_str())
+        && mode == "disabled"
+    {
+        return Err(SkillError::forbidden(format!(
+            "Skill execution is disabled for group '{}'",
+            group.name
+        ))
+        .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
     }
 
     // NOTE: max concurrent execution check has been moved into execute_skill()
@@ -677,14 +812,14 @@ pub async fn check_permissions(
     // the execution INSERT, preventing TOCTOU race conditions in multi-pod deployments.
 
     // API key skill restrictions (allowed_skill_ids from AuthContext)
-    if let Some(ref allowed_ids) = auth.allowed_skill_ids {
-        if !allowed_ids.contains(&skill.id) {
-            return Err(SkillError::forbidden(format!(
-                "API key is not authorized to execute skill '{}'. Allowed skills: {:?}",
-                skill.name, allowed_ids
-            ))
-            .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
-        }
+    if let Some(ref allowed_ids) = auth.allowed_skill_ids
+        && !allowed_ids.contains(&skill.id)
+    {
+        return Err(SkillError::forbidden(format!(
+            "API key is not authorized to execute skill '{}'. Allowed skills: {:?}",
+            skill.name, allowed_ids
+        ))
+        .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
     }
 
     Ok(())
@@ -695,7 +830,7 @@ pub async fn check_permissions(
 ///
 /// * the group's skill governance (`skill_global_governance.execution_mode`,
 ///   already merged with every ancestor's);
-/// * the skill's own default (`approval_required: true` in its metadata);
+/// * the skill's own default (`approval_required: true` in its gateway settings);
 /// * the governance on the skill's assignment to the group, and to every
 ///   ancestor group the group inherits the skill from
 ///   ([`fetch_assignment_governance`]).
@@ -912,9 +1047,10 @@ async fn insert_running_execution(
     tenant_id: &str,
     correlation_id: &str,
     request: &SkillExecuteRequest,
+    store_skill_content: bool,
 ) -> Result<String, SkillError> {
     let execution_id = ulid::Ulid::new().to_string();
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let req_correlation_id = request.correlation_id.as_deref().unwrap_or(correlation_id);
     let username = auth
         .gateway_username
@@ -922,10 +1058,17 @@ async fn insert_running_execution(
         .or(auth.idp_username.as_deref())
         .unwrap_or("unknown");
 
+    // The execution's arguments are skill content: recorded only when the
+    // tenant's retention policy stores skill content (off by default).
+    let input_params = if store_skill_content {
+        request.input_params.clone()
+    } else {
+        None
+    };
     let execution_context = serde_json::json!({
-        "input_params": request.input_params,
-        "resolved_mcp_servers": skill.get_metadata_value("required_mcp_servers"),
-        "resolved_llm_models": skill.get_metadata_value("required_llm_models"),
+        "input_params": input_params,
+        "resolved_mcp_servers": skill.get_gateway_value("required_mcp_servers"),
+        "resolved_llm_models": skill.get_gateway_value("required_llm_models"),
         "auth_type": auth.auth_type.to_string(),
         "client_ip": auth.client_ip,
     });
@@ -936,13 +1079,15 @@ async fn insert_running_execution(
             skill_name, skill_version, group_name, username,
             request_id, correlation_id, parent_execution_id,
             execution_status, approval_status,
-            started_at, running_at, execution_context, created_at
+            started_at, running_at, execution_context, created_at,
+            skill_content_hash
         ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9,
             $10, $11, $12,
             'RUNNING'::executionstatus, 'NOT_REQUIRED'::approvalstatus,
-            $13, $13, $14, $13
+            $13, $13, $14, $13,
+            $15
         )"#,
     )
     .bind(&execution_id)
@@ -959,6 +1104,9 @@ async fn insert_running_execution(
     .bind(&request.parent_execution_id)
     .bind(now)
     .bind(&execution_context)
+    // The content the gateway resolved: the database's trigger refuses an
+    // execution whose stated hash is not the skill row's.
+    .bind(&skill.content_hash)
     .execute(&mut *conn)
     .await
     .map_err(|e| SkillError::internal(format!("Failed to create execution record: {e}")))?;
@@ -975,16 +1123,19 @@ async fn insert_running_execution(
     Ok(execution_id)
 }
 
-/// Transition execution from RUNNING to COMPLETED.
+/// Transition execution from RUNNING to COMPLETED. `Ok(false)`: it was no
+/// longer running (cancelled while it ran, by a person or by the
+/// revocation of its version; or reaped): it stays as it is, and its
+/// output must not be delivered.
 pub async fn complete_execution(
     db: &PgPool,
     execution_id: &str,
     tenant_id: &str,
-) -> Result<(), SkillError> {
-    let now = Utc::now();
+) -> Result<bool, SkillError> {
+    let now = UtcDateTime::now();
 
     // Calculate duration_ms from running_at
-    let row = sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+    let row = sqlx::query_scalar::<_, Option<UtcDateTime>>(
         "SELECT running_at FROM agent_skill_executions WHERE id = $1 AND tenant_id = $2",
     )
     .bind(execution_id)
@@ -995,14 +1146,15 @@ pub async fn complete_execution(
 
     let duration_ms = row
         .flatten()
-        .map(|running_at| (now - running_at).num_milliseconds() as i32);
+        .map(|running_at| (now - running_at).as_millis_i64() as i32);
 
-    sqlx::query(
+    let done = sqlx::query(
         r#"UPDATE agent_skill_executions
            SET execution_status = 'COMPLETED'::executionstatus,
                completed_at = $1,
                duration_ms = $2
-           WHERE id = $3 AND tenant_id = $4"#,
+           WHERE id = $3 AND tenant_id = $4
+             AND execution_status = 'RUNNING'::executionstatus"#,
     )
     .bind(now)
     .bind(duration_ms)
@@ -1010,23 +1162,27 @@ pub async fn complete_execution(
     .bind(tenant_id)
     .execute(db)
     .await
-    .map_err(|e| SkillError::internal(format!("Failed to complete execution: {e}")))?;
+    .map_err(|e| SkillError::internal(format!("Failed to complete execution: {e}")))?
+    .rows_affected()
+        == 1;
 
-    tracing::debug!(execution_id, duration_ms, "Skill execution completed");
-    Ok(())
+    tracing::debug!(execution_id, duration_ms, done, "Skill execution completed");
+    Ok(done)
 }
 
-/// Transition execution from RUNNING to FAILED.
+/// Transition execution from RUNNING (or PENDING, one never started) to
+/// FAILED. `Ok(false)`: it had already ended (cancelled, reaped): it stays
+/// as it is.
 pub async fn fail_execution(
     db: &PgPool,
     execution_id: &str,
     tenant_id: &str,
     error_type: &str,
     error_message: &str,
-) -> Result<(), SkillError> {
-    let now = Utc::now();
+) -> Result<bool, SkillError> {
+    let now = UtcDateTime::now();
 
-    let row = sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+    let row = sqlx::query_scalar::<_, Option<UtcDateTime>>(
         "SELECT running_at FROM agent_skill_executions WHERE id = $1 AND tenant_id = $2",
     )
     .bind(execution_id)
@@ -1037,16 +1193,17 @@ pub async fn fail_execution(
 
     let duration_ms = row
         .flatten()
-        .map(|running_at| (now - running_at).num_milliseconds() as i32);
+        .map(|running_at| (now - running_at).as_millis_i64() as i32);
 
-    sqlx::query(
+    let done = sqlx::query(
         r#"UPDATE agent_skill_executions
            SET execution_status = 'FAILED'::executionstatus,
                completed_at = $1,
                duration_ms = $2,
                error_type = $3,
                error_message = $4
-           WHERE id = $5 AND tenant_id = $6"#,
+           WHERE id = $5 AND tenant_id = $6
+             AND execution_status IN ('RUNNING'::executionstatus, 'PENDING'::executionstatus)"#,
     )
     .bind(now)
     .bind(duration_ms)
@@ -1056,113 +1213,34 @@ pub async fn fail_execution(
     .bind(tenant_id)
     .execute(db)
     .await
-    .map_err(|e| SkillError::internal(format!("Failed to fail execution: {e}")))?;
+    .map_err(|e| SkillError::internal(format!("Failed to fail execution: {e}")))?
+    .rows_affected()
+        == 1;
 
     tracing::info!(
         execution_id,
         error_type,
         duration_ms,
+        done,
         "Skill execution failed"
     );
-    Ok(())
+    Ok(done)
 }
 
 // =============================================================================
 // Full Execute Pipeline
 // =============================================================================
 
-/// Argument policy on the skill's input (`skill_input`), for EVERY caller.
-///
-/// This check lived in the callers. The REST route
-/// ran it on a group it looked up itself (and skipped it when that lookup
-/// failed), `skills__run_script` ran it and acted on `deny` only,
-/// and the A2A paths did not run it at all, so a skill could be
-/// driven past its input policy by choosing the surface. Here it runs on the
-/// group the execution is authorised against, and no caller can skip it.
-///
-/// `Ok(Some(_))` is a band that asks for a person (`approval_required`);
-/// the caller holds the execution through the shared approval lifecycle.
-/// `deny` is the error. `warn` is logged.
-async fn check_input_policy(
-    state: &crate::services::SharedState,
-    group: &ResourceGroup,
-    skill: &AgentSkill,
-    input: Option<&serde_json::Value>,
-    view: crate::models::proxy::SkillInputView,
-) -> Result<Option<crate::services::argument_policy::evaluator::Violation>, SkillError> {
-    use crate::models::proxy::SkillInputView;
-    use crate::services::argument_policy::Arguments;
-    use crate::services::argument_policy::policy::{Severity, Surface};
-    // No input is an input with no fields: a policy that requires one
-    // (`field_present`, `schema.required`) still decides, and a policy on a
-    // named key is skipped as for any call that omits the key.
-    let empty = serde_json::Value::Object(Default::default());
-    let input = input.unwrap_or(&empty);
-    // The same field has the same address on every surface: an input that
-    // arrived as an A2A message is judged on its data parts' values.
-    let arguments = match view {
-        SkillInputView::Whole => Arguments::Whole(input),
-        SkillInputView::A2aMessage => Arguments::of_a2a_message(input),
-    };
-    let Some(v) = crate::services::argument_policy::enforce_view(
-        &state.argument_policy_cache,
-        &state.db,
-        &group.tenant_id,
-        &group.id,
-        Surface::SkillInput,
-        &skill.name,
-        &arguments,
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-    match v.severity {
-        Severity::Warn => {
-            tracing::warn!(
-                policy = %v.policy_name,
-                skill = %v.tool,
-                rule = %v.rule,
-                "Skill argument policy warn (logged, not blocked)"
-            );
-            Ok(None)
-        }
-        // The band asks for a human rather than refusing.
-        // Merged with the agent-grant plane below, so one call produces one
-        // queue entry.
-        Severity::ApprovalRequired => {
-            tracing::info!(
-                policy = %v.policy_name,
-                skill = %v.tool,
-                rule = %v.rule,
-                field = ?v.field,
-                observed = ?v.observed,
-                threshold = ?v.threshold,
-                "Skill argument policy requires approval"
-            );
-            Ok(Some(v))
-        }
-        Severity::Deny => {
-            tracing::warn!(
-                policy = %v.policy_name,
-                skill = %v.tool,
-                rule = %v.rule,
-                "Skill argument policy deny — refused"
-            );
-            crate::services::proxy_metrics::record_guardrail_block("skill", "argument_policy");
-            Err(SkillError::argument_policy_denied(&v))
-        }
-    }
-}
-
 /// What an approval of this execution covers: the call a person is asked
 /// about, and the call a redeemed token must be.
 ///
 /// For the caller's own input object that is the input. An A2A Message is
 /// a new Message on every attempt (its `messageId`, and on a retry the
-/// `taskId` of the task that waits), so what is bound is what the Message
-/// asks for: all of its parts and its metadata. Another amount, another
-/// instruction in a text part or another capability hint is another call.
+/// `taskId` of the task that waits, in its context), so what is bound is
+/// what the Message says and asks: its role, all of its parts, its
+/// metadata, the tasks it references and the extensions it invokes. Another
+/// amount, another instruction in a text part, another capability hint,
+/// another referenced task or extension is another call.
 fn approval_arguments(
     request: &SkillExecuteRequest,
 ) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
@@ -1182,8 +1260,11 @@ fn approval_view(
             if matches!(Arguments::of_a2a_message(input), Arguments::Parts(_)) =>
         {
             Some(Cow::Owned(serde_json::json!({
+                "role": input.get("role"),
                 "parts": input.get("parts"),
                 "metadata": input.get("metadata"),
+                "referenceTaskIds": input.get("referenceTaskIds"),
+                "extensions": input.get("extensions"),
             })))
         }
         _ => Some(Cow::Borrowed(input)),
@@ -1200,15 +1281,66 @@ fn approval_view(
 /// the call the caller made: it runs that call and no other, whatever the
 /// guardrail removes from it this time. `None` when no guardrail stands
 /// between the caller and the skill: the arguments are the binding.
+///
+/// The binding is of the call as a hold shows it
+/// (`action_gate::held_call`): the execution's `subject` beside that input.
 fn approval_binding(
     state: &crate::services::SharedState,
     request: &SkillExecuteRequest,
-) -> Option<String> {
+    subject: &serde_json::Value,
+) -> Option<crate::services::agent_approval::ContentBinding> {
     let sent = request.input_as_sent.as_ref()?;
-    Some(crate::services::agent_approval::content_binding(
-        &state.config.jwt_secret,
-        approval_view(sent, request.input_view).as_deref(),
+    let content = approval_view(sent, request.input_view);
+    let call = crate::services::action_gate::held_call(Some(subject), content.as_deref());
+    Some(crate::services::agent_approval::keyring_content_binding(
+        &state.encryption,
+        call.as_deref(),
     ))
+}
+
+/// What a skill execution acts on beyond its input: the version (id, name,
+/// version), the content hash the database fixed when the version left
+/// draft, and the script it runs (`null` for an execution of the skill
+/// itself). A version with no content hash is refused: what it would run
+/// cannot be named (the runner refuses it too).
+async fn execution_subject(
+    db: &PgPool,
+    skill: &AgentSkill,
+    script: Option<&str>,
+) -> Result<serde_json::Value, SkillError> {
+    let hash: Option<String> = sqlx::query_scalar(
+        "SELECT content_hash FROM agent_skills WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(&skill.id)
+    .bind(&skill.tenant_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| SkillError::internal(format!("DB error reading the skill's content hash: {e}")))?
+    .flatten();
+    let Some(hash) = hash else {
+        return Err(SkillError::internal(format!(
+            "Refused: skill '{}' version {} has no content hash",
+            skill.name, skill.version
+        )));
+    };
+    Ok(serde_json::json!({
+        "skill_id": skill.id,
+        "skill_name": skill.name,
+        "version": skill.version,
+        "content_hash": hash,
+        "script": script,
+    }))
+}
+
+/// The target a grant (`skill`: the skill id) or an argument policy (the
+/// skill name) is asked about: the skill, or `<skill>/<script>` for a
+/// script run. A rule on the skill covers each of its scripts
+/// (`agent_authz::decide`, `ArgumentPolicy::matches_target`).
+fn scoped_target(skill: &str, script: Option<&str>) -> String {
+    match script {
+        Some(script) => format!("{skill}/{script}"),
+        None => skill.to_string(),
+    }
 }
 
 /// The skill gates of a request that has not reached the skill yet: what
@@ -1247,6 +1379,8 @@ impl crate::services::agent_approval::Downstream for SkillGates<'_> {
         Box::pin(async move {
             match skill_hold(self).await {
                 Ok(hold) => Ok(hold.into_iter().collect()),
+                // The preview's refusal names what the skill's own refusal
+                // records: its code and the policies that refused it.
                 Err(e) => Err(crate::services::agent_approval::DownstreamRefusal {
                     status: axum::http::StatusCode::from_u16(e.status_code)
                         .unwrap_or(axum::http::StatusCode::FORBIDDEN),
@@ -1254,6 +1388,8 @@ impl crate::services::agent_approval::Downstream for SkillGates<'_> {
                     body: e.body,
                     subtype: e.refusal,
                     argument_policy_denied: e.argument_policy_denied,
+                    error_type: e.error_type,
+                    attachment_policy_refs: e.record.attachment_policy_refs,
                 }),
             }
         })
@@ -1270,182 +1406,88 @@ async fn skill_hold(
         correlation_id,
         run,
     } = *gates;
-    let judged = judge_execution(
+    let gated = gate_execution(
         state,
         auth,
         request,
         correlation_id,
         run,
         crate::services::run_controls::StepKind::PartOfAction,
-        crate::services::data_scope::Record::ARefusalOnly,
+        crate::services::action_gate::Pass::Preview,
     )
     .await?;
-    let Some(gate) = person_gate(judged.grant_holds, judged.band.as_ref(), &judged.mode) else {
-        return Ok(None);
-    };
-    Ok(Some(crate::services::agent_approval::DownstreamHold {
-        surface: SKILL_SURFACE,
-        scope_ref: judged.skill.id.clone(),
-        capability_type: SKILL_ACTION.to_string(),
-        capability_name: judged.skill.id.clone(),
-        groups: vec![judged.group],
-        policy_window_seconds: gate.window,
-        call_arguments: approval_arguments(request).map(std::borrow::Cow::into_owned),
-        binding: approval_binding(state, request),
-        extra_metadata: gate.metadata,
-    }))
+    Ok(gated.would_hold)
 }
 
-/// What the agent's `skill_exec` grants say about running `skill`.
-enum GrantGate {
-    /// Not an agent, a grant that allows, or an agent that is observed only
-    /// (dry run): the grant plane does not stop the call.
-    Clear,
-    /// The grant asks for a person.
-    Hold,
-    Deny(String),
-    /// The grants cannot be read: refused (fail closed).
-    Unavailable,
-}
-
-async fn grant_gate(
-    db: &PgPool,
-    tenant_id: &str,
-    auth: &AuthContext,
-    skill: &AgentSkill,
-) -> GrantGate {
-    use crate::services::agent_authz::{Decision, decide_for_agent};
-    let Some(agent_id) = auth.actor_agent_id.as_deref() else {
-        return GrantGate::Clear;
-    };
-    match decide_for_agent(
-        db,
-        tenant_id,
-        agent_id,
-        SKILL_ACTION,
-        &skill.id,
-        None,
-        None,
-        None,
-        &[],
-    )
-    .await
-    {
-        // Observed only: the would-block is logged and the call proceeds.
-        Ok(o) if o.dry_run && o.decision != Decision::Allow => {
-            tracing::warn!(
-                agent = %agent_id, skill = %skill.id, decision = %o.decision.as_str(),
-                reason = %o.reason, "skill agent authz: dry-run would-block (proceeding)",
-            );
-            GrantGate::Clear
-        }
-        Ok(o) if o.decision == Decision::Deny => GrantGate::Deny(o.reason),
-        Ok(o) if o.decision == Decision::ApprovalRequired => GrantGate::Hold,
-        Ok(_) => GrantGate::Clear,
-        Err(e) => {
-            tracing::error!(error = %e, agent = %agent_id, "skill agent authz failed; failing closed");
-            GrantGate::Unavailable
-        }
-    }
-}
-
-/// The one hold a skill execution can be given, and what it carries.
-struct PersonGate {
-    /// The window the policy that asked states. Only the execution mode
-    /// states one on this surface.
-    window: Option<i32>,
-    /// For the person who answers: the band's detail and which sources of
-    /// the execution mode asked.
-    metadata: Option<serde_json::Value>,
-}
-
-/// Whether a person is asked about this execution, and with what: `Some`
-/// when the agent's grant, an argument-policy band on the input or the
-/// execution mode asks. They ask about the same call, so they share one
-/// approval request. [`execute_skill`] raises it and [`SkillGates`] previews
-/// it, both from here, so the two cannot state different holds.
-fn person_gate(
-    grant_holds: bool,
-    band: Option<&crate::services::argument_policy::evaluator::Violation>,
-    mode: &ModeGate,
-) -> Option<PersonGate> {
-    let (window, required_by) = match mode {
+/// The hold a skill's execution mode asks for, if it asks: its window and
+/// what the person who answers is told (which sources of the mode asked).
+/// The action gate raises it with the agent's grant and an argument band as
+/// one hold.
+fn mode_hold(mode: &ModeGate) -> Option<(Option<i32>, serde_json::Value)> {
+    match mode {
         ModeGate::ApprovalRequired {
             window,
             required_by,
-        } => (*window, Some(required_by)),
-        ModeGate::Disabled | ModeGate::Unknown(_) | ModeGate::Unrestricted => (None, None),
-    };
-    if !grant_holds && band.is_none() && required_by.is_none() {
-        return None;
+        } => Some((
+            *window,
+            serde_json::json!({"execution_mode": {"required_by": required_by}}),
+        )),
+        ModeGate::Disabled | ModeGate::Unknown(_) | ModeGate::Unrestricted => None,
     }
-    let mut metadata = band.map(|v| v.approval_metadata());
-    if let Some(required_by) = required_by {
-        let mut detail = match metadata.take() {
-            Some(serde_json::Value::Object(m)) => m,
-            _ => serde_json::Map::new(),
-        };
-        detail.insert(
-            "execution_mode".to_string(),
-            serde_json::json!({ "required_by": required_by }),
-        );
-        metadata = Some(serde_json::Value::Object(detail));
-    }
-    Some(PersonGate { window, metadata })
 }
 
-/// The surface and the action a skill execution is on an approval: one
-/// definition for the gates in [`execute_skill`] and for their preview
-/// ([`SkillGates`]), so the two state the same question.
-const SKILL_SURFACE: &str = "skill";
+/// The action a skill execution is to a grant, to autonomy and on an
+/// approval (the approval's surface is the gate's, `skill`).
 const SKILL_ACTION: &str = "skill_exec";
 
-/// What the gates that can refuse a skill execution found, for a call none
-/// of them refused: everything [`execute_skill`] and its preview
-/// ([`SkillGates`]) need to decide whether a person is asked.
-struct Judged {
+/// A skill execution the action gate let through, with what it resolved.
+struct Gated {
     skill: AgentSkill,
     group: ResourceGroup,
-    mode: ModeGate,
-    /// An argument-policy band on the input that asks for a person.
-    band: Option<crate::services::argument_policy::evaluator::Violation>,
-    /// The agent's grant asks for a person.
-    grant_holds: bool,
     /// The run's action unit, when the execution is an action of its own.
-    step_admitted: crate::services::run_controls::StepAdmitted,
+    admitted: crate::services::run_controls::StepAdmitted,
+    /// [`Pass::Preview`](crate::services::action_gate::Pass::Preview) only:
+    /// the hold the execution would be given.
+    would_hold: Option<crate::services::agent_approval::DownstreamHold>,
+    /// The execution's event and record in its run's history.
+    dispatched: crate::services::action_gate::Dispatched,
+    /// The input a policy attachment transformed the execution's into.
+    transformed_input: Option<serde_json::Value>,
+    /// The policy attachments that transformed it.
+    transformed_by: Vec<crate::services::policy_attachments::AttachmentRef>,
+    /// The execution the policy attachments judge the output of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 }
 
-/// Every gate that can REFUSE a skill execution, in order: the skill and
-/// group resolve, access, permissions, the execution mode (`disabled`), the
-/// run's controls, its data scope, the argument policy on the input, the
-/// agent's grant, the AI System's autonomy. `Err` is the refusal.
+/// Resolve a skill execution (the tenant's switch, the skill, its group,
+/// access, permissions, the execution mode) and ask the action gate about it.
+/// `Err` is the refusal, or the hold of an execution a person is asked about.
 ///
-/// One function for the execution and for its preview, so a front gate
-/// never holds a call the execution would refuse: what [`execute_skill`]
-/// refuses, [`SkillGates`] refuses, with the same answer.
-///
-/// `scope_record` says what the data-scope gate writes: the execution
-/// records every access; the preview records a refused one only (the
-/// request ends there), and leaves a passing one for the execution.
-async fn judge_execution(
+/// One function for the execution and for its preview ([`SkillGates`]), so a
+/// front gate never holds a call the execution would refuse: what
+/// [`execute_skill`] refuses, [`SkillGates`] refuses, with the same answer.
+/// `pass` says which of the two this is: the preview records only a refused
+/// data-scope access, consumes no grant rate and raises no hold (it returns
+/// the hold it would raise).
+async fn gate_execution(
     state: &crate::services::SharedState,
     auth: &AuthContext,
     request: &SkillExecuteRequest,
     correlation_id: &str,
     run: &crate::services::run_controls::RunScope,
     step: crate::services::run_controls::StepKind,
-    scope_record: crate::services::data_scope::Record,
-) -> Result<Judged, SkillError> {
+    pass: crate::services::action_gate::Pass,
+) -> Result<Gated, SkillError> {
     let db = &state.db;
     let tenant_id = &auth.tenant_id;
 
     // 0. The tenant's "Agent skills" switch (`tenant_features`): off refuses
     //    every execution, whichever surface asks.
-    match crate::services::tenant_features::require(
+    match Box::pin(crate::services::tenant_features::require(
         state,
         tenant_id,
         crate::services::tenant_features::Feature::AgentSkills,
-    )
+    ))
     .await
     {
         Ok(()) => {}
@@ -1461,38 +1503,74 @@ async fn judge_execution(
                 body: None,
                 refusal: None,
                 argument_policy_denied: false,
+                run_refusal: None,
+                run_policy: None,
+                record: Default::default(),
+                error_type: None,
             }
             .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
         }
     }
 
-    // 1. Resolve skill
-    let skill = resolve_skill(
+    // 1. Resolve the group the execution runs in.
+    let group = Box::pin(resolve_group(
         db,
+        auth,
         tenant_id,
-        request.skill_id.as_deref(),
-        request.skill_name.as_deref(),
-    )
+        request.group_id.as_deref(),
+    ))
     .await?;
 
-    // 2. Resolve group
-    let group = resolve_group(db, auth, tenant_id, request.group_id.as_deref()).await?;
+    // 2. Resolve the skill: the row named by id, or, by name, the version
+    //    assigned to that group (`resolve_skill_for_group`, the resolution
+    //    the Agent Skills server serves), never another group's newer one.
+    let skill = match (request.skill_id.as_deref(), request.skill_name.as_deref()) {
+        (None, Some(name)) => {
+            match Box::pin(resolve_name_for_group(db, tenant_id, name, Some(&group.id))).await? {
+                crate::services::skill_lifecycle::Choice::Served { skill, .. } => *skill,
+                // No version of the name is the group's: not found (404)
+                // when the tenant has none, else refused (403; revoked with
+                // its reason when the group's pin or selection names it).
+                crate::services::skill_lifecycle::Choice::Unavailable(why) => {
+                    return Err(
+                        Box::pin(crate::services::skill_lifecycle::unavailable_error(
+                            db, tenant_id, name, &why,
+                        ))
+                        .await,
+                    );
+                }
+            }
+        }
+        (id, name) => Box::pin(resolve_skill(db, tenant_id, id, name)).await?,
+    };
 
     // 3. Check access — the skill must be bound to the resolved
     //    resource group (directly or inherited via hierarchy_path).
     //    Resource Groups are the platform's single access-control
     //    primitive for every AI resource; skills are no exception.
-    check_skill_group_access(db, &skill.id, &group.id).await?;
+    Box::pin(check_skill_group_access(db, &skill.id, &group.id)).await?;
+
+    // 3a. The AI System's contract declares this version and content
+    //     (`skill_contract`): flagged on the record, refused when the
+    //     contract refuses undeclared versions.
+    Box::pin(crate::services::skill_contract::admit(
+        state,
+        tenant_id,
+        Some(group.id.as_str()),
+        &skill,
+        crate::services::skill_evidence::event::EXECUTION,
+    ))
+    .await?;
 
     // 4. Check permissions (execution mode + API key restrictions)
-    check_permissions(db, &skill, &group, auth).await?;
+    Box::pin(check_permissions(db, &skill, &group, auth)).await?;
 
     // 4a. The execution mode: the group's, the skill's own default, and the
     //     governance on the skill's assignment to this group and to the
     //     ancestors it is inherited from. `disabled` refuses here; a mode
     //     that asks for a person holds the call below, with the other gates
     //     that do.
-    let mode = execution_mode_gate(db, &skill, &group).await?;
+    let mode = Box::pin(execution_mode_gate(db, &skill, &group)).await?;
     if mode == ModeGate::Disabled {
         return Err(SkillError::forbidden(format!(
             "Skill execution is disabled for group '{}'",
@@ -1513,155 +1591,313 @@ async fn judge_execution(
         .refused(crate::constants::proxy_subtype::ACCESS_DENIED));
     }
 
-    // 4b. Per-agent runtime authorization ("actions, not access"). When the
-    //     executor is an agent principal, decide whether it may run this skill
-    //     from its grants (alongside the resource-group access above; either
-    //     plane can block). Fails closed on a lookup error.
-    // Run-scoped controls — the run budget and an operator's
-    // abort — for EVERY caller, before either authz plane so a stopped
-    // run cannot even queue an approval. The run is the caller's call-chain
-    // root, the same value its audit rows carry. Skills had no run budget
-    // at all before this; see `run_controls::check`.
+    // 5. The action gate (`services::action_gate`): the run's controls, the
+    //    agent's `skill_exec` grants or the AI System's autonomy with the
+    //    execution mode's hold, the argument policy on the input, the run's
+    //    data scope, and one hold for everything that asks for a person. Every
+    //    way a skill runs (REST, the system server's run_script, an A2A skill
+    //    handler) passes here, so no caller can skip a step.
     //
-    // An execution that is an action of its own is admitted against the
-    // run's action ceiling here and held: kept once the execution exists,
-    // given back if a later step refuses it (as its quota hold is).
-    let step_admitted = match crate::services::run_controls::check(
-        state,
-        crate::services::run_controls::Step {
-            tenant_id,
-            group_id: Some(group.id.as_str()),
-            run_id: &run.run_id,
-            depth: run.depth,
-            kind: step,
-            starter: run.starter.as_deref(),
+    //    An execution that is an action of its own is admitted against the
+    //    run's action ceiling and held: kept once the execution exists, given
+    //    back if a later step refuses it (as its quota hold is). The input is
+    //    bound into an issued token, so an approval for `{period: Q2}` cannot
+    //    execute `{period: ALL}`.
+    use crate::services::action_gate::{
+        self, Access, ArgumentAsk, GateInput, GateOutcome, GateSurface, GrantAsk, HoldSpec, Judged,
+        ScopeAsk,
+    };
+    use crate::services::run_budget::BookingSurface;
+    let action =
+        crate::services::run_budget::canonical_action(BookingSurface::Skill, &skill.id, None);
+    let action_name =
+        crate::services::run_budget::display_action(BookingSurface::Skill, &skill.name, None);
+    let data_scope_name = format!(
+        "{}{}",
+        crate::services::data_scope::surface::SKILL,
+        skill.name
+    );
+    // No input is an input with no fields: a policy that requires one
+    // (`field_present`, `schema.required`) still decides, and a policy on a
+    // named key is skipped as for any call that omits the key. The same field
+    // has the same address on every surface: an input that arrived as an A2A
+    // message is judged on its data parts' values.
+    let empty = serde_json::Value::Object(Default::default());
+    let policy_input = request.input_params.as_ref().unwrap_or(&empty);
+    let policy_arguments = match request.input_view {
+        crate::models::proxy::SkillInputView::Whole => {
+            crate::services::argument_policy::Arguments::Whole(policy_input)
+        }
+        crate::models::proxy::SkillInputView::A2aMessage => {
+            crate::services::argument_policy::Arguments::of_a2a_message(policy_input)
+        }
+    };
+    let scope_input = request
+        .input_params
+        .clone()
+        .unwrap_or(serde_json::Value::Null);
+    let scope_arguments = [&scope_input];
+    let approved_call = approval_arguments(request);
+    // What the execution acts on beyond its input: the version, its content
+    // and the script. An approval is bound to it and shows it, so a token
+    // for one script (or one content) of the skill runs no other.
+    let subject = Box::pin(execution_subject(db, &skill, request.script.as_deref())).await?;
+    let binding = approval_binding(state, request, &subject);
+    // An agent's grant and an argument policy can name one script of the
+    // skill (`<skill id>/<script>`, `<skill name>/<script>`); one on the
+    // skill covers every script of it, and the strictest decides.
+    let grant_target = scoped_target(&skill.id, request.script.as_deref());
+    let argument_target = scoped_target(&skill.name, request.script.as_deref());
+    let groups = std::slice::from_ref(&group);
+    // One invocation of the skill, at its declared price.
+    let skill_price = crate::services::tool_pricing::resolve_skill(skill.pricing.as_ref());
+    let access = match mode_hold(&mode) {
+        Some((window, metadata)) => Access::Hold {
+            window,
+            metadata: Some(metadata),
         },
-    )
-    .await
-    {
-        Ok(admitted) => admitted,
-        Err(refusal) => {
-            let message = match &refusal {
-                crate::services::run_controls::RunRefusal::Aborted(reason) => {
-                    format!("run_aborted: {reason}")
-                }
-                other => other.message().to_string(),
-            };
-            return Err(SkillError {
-                status_code: refusal.status().as_u16(),
-                message,
-                body: None,
-                refusal: Some(refusal.subtype()),
-                argument_policy_denied: false,
-            });
-        }
+        None => Access::None,
     };
-
-    // Run data scope on skill input. Rule name `skill:<name>`;
-    // the arguments are the input params. Every way a skill runs (REST, the
-    // system server's run_script, an A2A skill handler) passes here, so one
-    // call site covers them all. Before either authz plane, like the run
-    // controls: a call for the wrong record must not even queue an approval.
-    {
-        let tool = format!(
-            "{}{}",
-            crate::services::data_scope::surface::SKILL,
-            skill.name
-        );
-        let input = request
-            .input_params
-            .clone()
-            .unwrap_or(serde_json::Value::Null);
-        if let Some(r) = crate::services::data_scope::gate_recording(
-            db,
-            crate::services::data_scope::Call {
+    // The skill activation the call presents (its `activation` member).
+    let presented: crate::services::skill_activation::Presented = Ok(request.activation.clone());
+    let outcome = match Judged::of(auth) {
+        Err(e) => GateOutcome::not_judged(e),
+        Ok(judged) => {
+            Box::pin(action_gate::decide(GateInput {
+                state,
+                auth: judged,
+                activation: &presented,
+                run: Some(run),
+                step: Some(step),
                 tenant_id,
-                ai_system_id: &group.id,
-                tool: &tool,
-                arguments: &[&input],
-                root_task_id: &run.run_id,
-                conflicts: &request.data_scope_conflicts,
-                auth_ctx: auth,
+                group_id: Some(group.id.as_str()),
+                surface: GateSurface::Skill,
+                price: crate::services::tool_pricing::StepPrice::of(
+                    crate::services::tool_pricing::PriceKind::Skill,
+                    skill_price,
+                    &skill.id,
+                    &skill.name,
+                    &skill.name,
+                ),
+                action: &action,
+                action_name: &action_name,
+                data_scope_name: Some(&data_scope_name),
+                policy_args: request.input_params.as_ref(),
+                delegates: false,
+                // A skill runs code: no skill declares itself read-only.
+                call_kind: crate::services::autonomy::classify(SKILL_ACTION, &[]),
+                grant: Some(GrantAsk {
+                    action_type: SKILL_ACTION,
+                    target: &grant_target,
+                    server_id: None,
+                    // The skill's declared risk classes (unknown when it
+                    // declares none): a grant's deny_tool_risk judges them.
+                    tool_risk: &crate::services::tool_risk::skill(&skill),
+                    autonomy_group: Some(group.id.as_str()),
+                }),
+                access,
+                attachment: Some(crate::services::policy_attachments::AttachmentAsk {
+                    point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                    arguments: Some(&scope_input),
+                    messages: None,
+                    model: None,
+                    can_transform: true,
+                }),
+                argument: Some(ArgumentAsk {
+                    surface: crate::services::argument_policy::policy::Surface::SkillInput,
+                    group_id: &group.id,
+                    target: &argument_target,
+                    server_id: None,
+                    arguments: policy_arguments,
+                }),
+                scope: Some(ScopeAsk {
+                    group_id: &group.id,
+                    arguments: &scope_arguments,
+                    conflicts: &request.data_scope_conflicts,
+                }),
+                extension_hold: None,
+                extension_refusal: None,
+                approvals: &request.approvals,
+                hold: HoldSpec {
+                    scope_ref: &skill.id,
+                    capability_type: SKILL_ACTION,
+                    capability_name: &skill.id,
+                    groups,
+                    call_arguments: approved_call.as_deref(),
+                    binding: binding.as_ref(),
+                    subject: Some(&subject),
+                    run: run.clone(),
+                    // The skill's gates are the last of any request.
+                    downstream: None,
+                },
+                pass,
                 correlation_id,
-            },
-            scope_record,
-        )
-        .await
-        {
-            return Err(SkillError {
-                status_code: 403,
-                message: r.message.clone(),
-                body: Some(r.body()),
-                refusal: Some(r.subtype()),
-                argument_policy_denied: false,
-            });
-        }
-    }
-
-    // Argument policy on the skill's input — like the data scope above, one
-    // call site for every way a skill runs, and
-    // before either authz plane: a denied input must not queue an approval.
-    let band = check_input_policy(
-        state,
-        &group,
-        &skill,
-        request.input_params.as_ref(),
-        request.input_view,
-    )
-    .await?;
-
-    // The agent's grants ("actions, not access"), alongside the
-    // resource-group access above; either plane can block.
-    let grant_holds = match grant_gate(db, tenant_id, auth, &skill).await {
-        GrantGate::Clear => false,
-        GrantGate::Hold => true,
-        GrantGate::Deny(reason) => {
-            return Err(
-                SkillError::forbidden(format!("agent_not_authorized: {reason}"))
-                    .refused(crate::constants::proxy_subtype::AGENT_AUTHZ_BLOCK),
-            );
-        }
-        GrantGate::Unavailable => {
-            return Err(SkillError::forbidden("agent_authz_unavailable".to_string())
-                .refused(crate::constants::proxy_subtype::ENGINE_FAILURE));
+                provenance: crate::services::run_history::Provenance::GatewayObserved,
+                effect: action_gate::GateEffect::Enforce,
+            }))
+            .await
         }
     };
-    if auth.actor_agent_id.is_none() {
-        // Non-agent caller: no grant was consulted, so neither was the
-        // autonomy gate the grant decision ends with. Running a skill
-        // executes code, which is side-effecting by definition — a suspended
-        // or read-only AI System must refuse it whoever asked.
-        if let Some((crate::services::autonomy::Verdict::Deny(reason), resolution)) =
-            crate::services::autonomy::enforce_for_group(
-                db,
-                tenant_id,
-                Some(group.id.as_str()),
-                SKILL_ACTION,
-                &[],
-            )
-            .await
-        {
-            tracing::warn!(
-                tenant_id = %tenant_id,
-                group = %group.id,
-                skill = %skill.id,
-                level = %resolution.level.as_str(),
-                provenance = %resolution.provenance.as_str(),
-                "autonomy block on a non-agent caller — refusing skill execution",
-            );
-            return Err(SkillError::forbidden(format!("autonomy_denied: {reason}"))
-                .refused(crate::constants::proxy_subtype::AUTONOMY_BLOCK));
+    let (admitted, would_hold, dispatched, transformed_input, transformed_by) = match outcome {
+        GateOutcome::Proceed(proceed) => (
+            proceed.admitted,
+            None,
+            crate::services::action_gate::Dispatched {
+                event: proceed.event,
+                record: proceed.record,
+                delegate: proceed.delegate,
+            },
+            proceed.transformed_arguments,
+            proceed.transformed_by,
+        ),
+        GateOutcome::WouldHold(hold) => (
+            Default::default(),
+            Some(*hold),
+            Default::default(),
+            None,
+            Vec::new(),
+        ),
+        // A held call returns here: nothing is charged, the run's action
+        // unit goes back, and no execution exists.
+        GateOutcome::Held { hold, .. } => {
+            return Err(SkillError::approval(hold.status.as_u16(), hold.envelope));
         }
-    }
-
-    Ok(Judged {
+        GateOutcome::Refused {
+            refusal, record, ..
+        } => {
+            let mut e = skill_refusal(refusal);
+            // A run-policy refusal carries the same record itself.
+            if e.run_policy.is_none() {
+                e.record = Box::new(record);
+            }
+            return Err(e);
+        }
+        // Only an evaluation answers this; an enforced skill call never does.
+        GateOutcome::Evaluated(_) => {
+            return Err(
+                SkillError::internal("the action gate returned an evaluation for a call")
+                    .refused(crate::constants::proxy_subtype::ENGINE_FAILURE),
+            );
+        }
+    };
+    // The response side judges the output of what was forwarded.
+    let attachments = if would_hold.is_none() {
+        Box::pin(crate::services::policy_attachments::StepScope::of(
+            state,
+            crate::services::policy_attachments::StepAsk {
+                tenant_id,
+                group_id: Some(&group.id),
+                auth,
+                run: Some(run),
+                surface: GateSurface::Skill,
+                point: crate::services::policy_attachments::AttachmentPoint::PreToolCall,
+                action: &action,
+                arguments: Some(transformed_input.as_ref().unwrap_or(policy_input)),
+                messages: None,
+                model: None,
+                effect: action_gate::GateEffect::Enforce,
+            },
+        ))
+        .await
+    } else {
+        None
+    };
+    Ok(Gated {
         skill,
         group,
-        mode,
-        band,
-        grant_holds,
-        step_admitted,
+        admitted,
+        would_hold,
+        dispatched,
+        transformed_input,
+        transformed_by,
+        attachments,
     })
+}
+
+/// A refusal of the action gate as the skill surface answers it.
+fn skill_refusal(refusal: crate::services::action_gate::GateRefusal) -> SkillError {
+    use crate::constants::proxy_subtype;
+    use crate::services::action_gate::{ApprovalRefusal, GateRefusal, GrantRefusal};
+    match refusal {
+        GateRefusal::Identity(e) => {
+            SkillError::forbidden(e.message()).refused(proxy_subtype::ACCESS_DENIED)
+        }
+        GateRefusal::PolicyAttachment(r) => {
+            let mut e = SkillError::forbidden(r.message());
+            e.status_code = r.status().as_u16();
+            e.error_type = Some(r.code);
+            e.refused(
+                if r.code == crate::services::policy_attachments::UNAVAILABLE_CODE {
+                    proxy_subtype::ENGINE_FAILURE
+                } else {
+                    proxy_subtype::ACCESS_DENIED
+                },
+            )
+        }
+        GateRefusal::Run(refusal) => SkillError::of_run_refusal(refusal),
+        GateRefusal::Grants(GrantRefusal::Denied(o)) => {
+            SkillError::forbidden(format!("agent_not_authorized: {}", o.reason))
+                .refused(proxy_subtype::AGENT_AUTHZ_BLOCK)
+        }
+        GateRefusal::Grants(GrantRefusal::Unavailable) => {
+            SkillError::forbidden("agent_authz_unavailable".to_string())
+                .refused(proxy_subtype::ENGINE_FAILURE)
+        }
+        GateRefusal::Grants(GrantRefusal::Autonomy { reason, .. }) => {
+            SkillError::forbidden(format!("autonomy_denied: {reason}"))
+                .refused(proxy_subtype::AUTONOMY_BLOCK)
+        }
+        // No capability filter or A2A policy judges a skill.
+        GateRefusal::Grants(
+            GrantRefusal::CapabilityDisabled { message } | GrantRefusal::A2aPolicy(message),
+        ) => SkillError::forbidden(message).refused(proxy_subtype::ACCESS_DENIED),
+        GateRefusal::ArgumentPolicy(v) => {
+            crate::services::proxy_metrics::record_guardrail_block("skill", "argument_policy");
+            SkillError::argument_policy_denied(&v)
+        }
+        GateRefusal::RunPolicy(r) => SkillError {
+            status_code: r.refusal.status,
+            message: r.refusal.message(),
+            body: None,
+            refusal: Some(proxy_subtype::ACCESS_DENIED),
+            argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: Some(r),
+            record: Default::default(),
+            error_type: None,
+        },
+        GateRefusal::DataScope(r) => SkillError {
+            status_code: 403,
+            message: r.message.clone(),
+            body: Some(r.body()),
+            refusal: Some(r.subtype()),
+            argument_policy_denied: false,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: None,
+        },
+        GateRefusal::Approval(ApprovalRefusal::TokenRefused(msg)) => {
+            SkillError::forbidden(format!("Approval token invalid: {msg}"))
+                .refused(proxy_subtype::APPROVAL_TOKEN_INVALID)
+        }
+        GateRefusal::Approval(ApprovalRefusal::HoldFailed { reason, .. }) => {
+            SkillError::internal(reason)
+        }
+        // The skill's gates are the request's last: nothing is behind them to
+        // refuse. Answered as the refusal it would be.
+        GateRefusal::Approval(ApprovalRefusal::RefusedLater(r)) => SkillError {
+            status_code: r.status.as_u16(),
+            message: r.message,
+            body: r.body,
+            refusal: r.subtype,
+            argument_policy_denied: r.argument_policy_denied,
+            run_refusal: None,
+            run_policy: None,
+            record: Default::default(),
+            error_type: r.error_type,
+        },
+    }
 }
 
 /// Full skill execution pipeline — the single entry point for REST, MCP
@@ -1692,82 +1928,48 @@ pub async fn execute_skill(
     let db = &state.db;
     let tenant_id = &auth.tenant_id;
 
-    // 1-5. Every gate that can refuse the execution (`judge_execution`).
-    let Judged {
+    // 1-6. Resolve the execution and ask the action gate (`gate_execution`).
+    let Gated {
         skill,
         group,
-        mode,
-        band,
-        grant_holds,
-        step_admitted,
-    } = judge_execution(
+        admitted: step_admitted,
+        dispatched,
+        transformed_input,
+        transformed_by,
+        attachments,
+        ..
+    } = Box::pin(gate_execution(
         state,
         auth,
         request,
         correlation_id,
         run,
         step,
-        crate::services::data_scope::Record::EveryAccess,
-    )
+        crate::services::action_gate::Pass::Execute,
+    ))
     .await?;
-    let approved_call = approval_arguments(request);
-
-    // 6. One hold for everything that asks for a person on this call: the
-    //    agent's grant, an argument-policy band, the execution mode. A valid
-    //    one-time approval token carried on the request is redeemed and the
-    //    call proceeds; otherwise an approval request is enqueued and its
-    //    envelope is the answer. The input is bound into the issued token,
-    //    so an approval for `{period: Q2}` cannot execute `{period: ALL}`.
-    //    A held call returns here: nothing is charged, the run's action unit
-    //    goes back, and no execution exists.
-    if let Some(gate) = person_gate(grant_holds, band.as_ref(), &mode) {
-        let binding = approval_binding(state, request);
-        let ctx = crate::services::agent_approval::ApprovalContext {
-            db,
-            tenant_id,
-            surface: SKILL_SURFACE,
-            scope_ref: &skill.id,
-            capability_type: SKILL_ACTION,
-            capability_name: &skill.id,
-            auth_ctx: auth,
-            groups: std::slice::from_ref(&group),
-            policy_window_seconds: gate.window,
-            call_arguments: approved_call.as_deref(),
-            binding: binding.as_deref(),
-            run: Some(run.clone()),
-            extra_metadata: gate.metadata,
-            run_clock: Some(&state.usage_state),
-            approvals: &request.approvals,
-            // The skill's gates are the last of any request.
-            downstream: None,
-        };
-        match crate::services::agent_approval::require_or_enqueue(&ctx).await {
-            crate::services::agent_approval::ApprovalOutcome::Proceed => {}
-            crate::services::agent_approval::ApprovalOutcome::Envelope(status, body) => {
-                return Err(SkillError::approval(status.as_u16(), body));
-            }
-            crate::services::agent_approval::ApprovalOutcome::Denied(msg) => {
-                return Err(
-                    SkillError::forbidden(format!("Approval token invalid: {}", msg))
-                        .refused(crate::constants::proxy_subtype::APPROVAL_TOKEN_INVALID),
-                );
-            }
-            crate::services::agent_approval::ApprovalOutcome::Failed(e) => {
-                return Err(SkillError::internal(e));
-            }
-            // The skill's gates are the request's last: nothing is behind
-            // them to refuse. Answered as the refusal it would be.
-            crate::services::agent_approval::ApprovalOutcome::Refused(r) => {
-                return Err(SkillError {
-                    status_code: r.status.as_u16(),
-                    message: r.message,
-                    body: r.body,
-                    refusal: r.subtype,
-                    argument_policy_denied: r.argument_policy_denied,
-                });
-            }
+    // A deprecated version (run by id, for a group it is assigned to) is
+    // answered with the HTTP `Deprecation` response header (IETF); read
+    // before anything is recorded.
+    let deprecation = Box::pin(crate::services::skill_lifecycle::deprecation_header(
+        db, &skill,
+    ))
+    .await?;
+    // The execution runs with what the policy attachments passed on, and
+    // records it.
+    let forwarded_request;
+    let request = match transformed_input.clone() {
+        Some(input) => {
+            forwarded_request = SkillExecuteRequest {
+                input_params: Some(input),
+                ..request.clone()
+            };
+            crate::services::policy_attachments::name_transform(&transformed_by);
+            &forwarded_request
         }
-    }
+        None => request,
+    };
+    let forwarded_input = transformed_input;
 
     // 7. Enforce skill quota (execution counts, budget, tokens). Admitted
     // under a hold: committed once the execution exists, given back (the
@@ -1775,14 +1977,14 @@ pub async fn execute_skill(
     let mut quota_hold = crate::services::limits::PendingHold::of(
         crate::services::limits::HoldId::new(tenant_id, "skill-quota"),
     );
-    let quota = usage::enforce_skill_quota_counted(
+    let quota = Box::pin(usage::enforce_skill_quota_counted(
         db,
         tenant_id,
         Some(&group),
         Some(&skill.id),
         Some(state.usage_state.as_ref()),
         Some(&mut quota_hold),
-    )
+    ))
     .await;
     // A guard for what was admitted, and only for that.
     let quota_hold = quota_hold.held().map(|h| state.usage_state.adopt_hold(h));
@@ -1805,6 +2007,14 @@ pub async fn execute_skill(
             .and_then(|g| g.get("max_concurrent_executions"))
             .and_then(|v| v.as_i64())
             .filter(|&v| v > 0);
+
+        // Read before the transaction opens: a second connection taken
+        // while this one is held starves the pool under a burst (each
+        // request would hold one and wait for another).
+        let store_skill_content =
+            crate::services::data_retention::load_body_policy(&state.db, tenant_id)
+                .await
+                .store_skill_content;
 
         let mut tx = db
             .begin()
@@ -1842,7 +2052,7 @@ pub async fn execute_skill(
             }
         }
 
-        let execution_id = insert_running_execution(
+        let execution_id = Box::pin(insert_running_execution(
             &mut tx,
             &skill,
             &group,
@@ -1850,7 +2060,8 @@ pub async fn execute_skill(
             tenant_id,
             correlation_id,
             request,
-        )
+            store_skill_content,
+        ))
         .await?;
 
         tx.commit()
@@ -1865,19 +2076,19 @@ pub async fn execute_skill(
     if let Some(quota_hold) = quota_hold {
         quota_hold.commit().await;
     }
-    step_admitted.commit().await;
+    // Its declared price is settled when the execution ends.
+    let (step_hold, charge) = step_admitted.split();
+    if let Some(hold) = step_hold {
+        hold.commit().await;
+    }
+    charge.dispatched();
 
-    // Extract allowed_tools from skill
-    let allowed_tools: Option<Vec<String>> = skill
-        .allowed_tools
-        .as_ref()
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+    // The pre-approved tools (Agent Skills `allowed-tools`, space-separated)
+    let allowed_tools: Option<Vec<String>> = skill.allowed_tools_list();
 
-    // Extract recommended model from skill_metadata.required_llm_models
+    // The recommended model: the first of the gateway settings' required_llm_models
     let recommended_model: Option<String> = skill
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("required_llm_models"))
+        .get_gateway_value("required_llm_models")
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
         .and_then(|v| v.as_str())
@@ -1894,6 +2105,11 @@ pub async fn execute_skill(
     // The calling agent injects this into the LLM conversation.
     let skill_prompt = skill.skill_md_content.clone();
 
+    let mut warning_headers = quota.warning_headers;
+    if let Some(deprecation) = deprecation {
+        warning_headers.push(("deprecation".to_string(), deprecation));
+    }
+
     Ok(SkillExecutionResult {
         execution_id,
         skill_id: skill.id.clone(),
@@ -1906,12 +2122,16 @@ pub async fn execute_skill(
             .unwrap_or_else(|| correlation_id.to_string()),
         group_id: group.id,
         group_name: group.name,
-        warning_headers: quota.warning_headers,
+        warning_headers,
         allowed_tools,
         recommended_model,
         skill_prompt,
         skill_description: Some(skill.description.clone()),
         max_tool_calls_per_execution: max_tool_calls,
+        charge,
+        dispatched,
+        forwarded_input,
+        attachments,
     })
 }
 
@@ -1937,20 +2157,32 @@ pub enum Settlement {
     /// Settled, but the guardrail configs could not be read: the caller
     /// refuses (fail closed) instead of returning an unchecked result.
     GuardrailsUnavailable(sqlx::Error),
+    /// Settled, but the policy attachments refused the output: it must not
+    /// leave; the caller answers with the refusal (its code, its header).
+    Refused(crate::services::policy_attachments::AttachmentRefusal),
+    /// The execution was cancelled while it ran (by a person, or by the
+    /// revocation of its version): it stays CANCELLED and its output must
+    /// not leave; `message` says so.
+    Cancelled { message: String },
 }
 
 /// Settle a dispatched (RUNNING) execution as FAILED without running it — the
 /// caller refused it after `execute_skill` (e.g. a guardrail on the skill
 /// prompt).
 pub async fn settle_unrun(
-    db: &PgPool,
+    state: &crate::services::SharedState,
     tenant_id: &str,
     result: &mut SkillExecutionResult,
     error_type: &str,
     error_message: &str,
 ) {
+    // The skill never ran: its price goes back (a run that failed was
+    // settled on its answer first).
+    result.charge.unsent().await;
+    // Its event is an `error`, before the refusal is answered.
+    complete_run_event(state, result, None, false).await;
     if let Err(e) = fail_execution(
-        db,
+        &state.db,
         &result.execution_id,
         tenant_id,
         error_type,
@@ -1986,20 +2218,117 @@ pub async fn run_and_settle(
     auth: &AuthContext,
     tenant_id: &str,
     result: &mut SkillExecutionResult,
+    input_params_requested: Option<&serde_json::Value>,
+) -> Settlement {
+    let mut trusted = false;
+    // What the policy attachments passed on, when they transformed it.
+    let forwarded = result.forwarded_input.clone();
+    let input_params = forwarded.as_ref().or(input_params_requested);
+    let settlement =
+        run_and_govern(state, auth, tenant_id, result, input_params, &mut trusted).await;
+    // The execution's outcome in its run's history, before its answer: its
+    // terminal status and, from a trusted skill, the governed output's facts.
+    let output = match &settlement {
+        Settlement::Ran { output, .. } => output.as_deref(),
+        Settlement::OutputBlocked { .. }
+        | Settlement::GuardrailsUnavailable(_)
+        | Settlement::Refused(_)
+        | Settlement::Cancelled { .. } => None,
+    };
+    let delivered = matches!(settlement, Settlement::Ran { .. });
+    complete_run_event(state, result, output.filter(|_| delivered), trusted).await;
+    settlement
+}
+
+/// Complete the execution's event with its terminal status (an output that
+/// was withheld is an `error`), and put its durable record on the
+/// execution's record for its row. Facts come only from a trusted skill's
+/// delivered output, read as `{"output", "status"}`.
+pub async fn complete_run_event(
+    state: &crate::services::SharedState,
+    result: &mut SkillExecutionResult,
+    output: Option<&str>,
+    trusted: bool,
+) {
+    use crate::services::run_facts::{Relayed, TrustedSource};
+    use crate::services::run_history::{self, Answer, Reply, Surface};
+    let Some(step) = result.dispatched.event.take() else {
+        return;
+    };
+    let status = match output {
+        Some(_) if result.execution_status == "COMPLETED" => "COMPLETED",
+        _ => "FAILED",
+    };
+    let doc = serde_json::json!({"output": output, "status": status});
+    let source = TrustedSource::from_skill(trusted);
+    let replies = [Reply::SkillStatus(status)];
+    let record = run_history::complete(
+        state,
+        step,
+        Answer {
+            surface: Surface::Skill,
+            replies: &replies,
+            source: source.as_ref(),
+            result: if output.is_some() {
+                Relayed::Json(&doc)
+            } else {
+                Relayed::NotJson
+            },
+            task_id: None,
+        },
+    )
+    .await;
+    result.dispatched.record.run_events.push(record);
+}
+
+/// [`run_and_settle`]'s run, settle and output governance; `trusted` is set
+/// to the skill's fact-source trust once it is read.
+async fn run_and_govern(
+    state: &crate::services::SharedState,
+    auth: &AuthContext,
+    tenant_id: &str,
+    result: &mut SkillExecutionResult,
     input_params: Option<&serde_json::Value>,
+    trusted: &mut bool,
 ) -> Settlement {
     use crate::services::guardrails;
 
     let mut runner_output: Option<String> = None;
     match resolve_skill(&state.db, tenant_id, Some(&result.skill_id), None).await {
         Ok(full_skill) => {
+            *trusted = full_skill.trusted_fact_source;
+            if let Some(event) = result.dispatched.event.as_mut() {
+                event.mark_sent();
+            }
             let exec_output =
                 crate::services::skill_runner_client::execute(&state.db, &full_skill, input_params)
                     .await;
+            result
+                .charge
+                .answered(if exec_output.success {
+                    crate::services::tool_pricing::Answer::Success
+                } else {
+                    crate::services::tool_pricing::Answer::Error
+                })
+                .await;
             if exec_output.success {
-                if let Err(e) = complete_execution(&state.db, &result.execution_id, tenant_id).await
-                {
-                    tracing::warn!(execution_id = %result.execution_id, error = %e.message, "Failed to mark skill execution completed");
+                match complete_execution(&state.db, &result.execution_id, tenant_id).await {
+                    Ok(true) => {}
+                    // Cancelled while it ran (a person, or the revocation of
+                    // its version): the output is withheld.
+                    Ok(false) => {
+                        result.execution_status = "CANCELLED".to_string();
+                        return Settlement::Cancelled {
+                            message: format!(
+                                "Skill '{}' v{} execution was cancelled while it ran; its output is \
+                                 withheld. execution_id={}",
+                                result.skill_name, result.skill_version, result.execution_id
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        tracing::warn!(execution_id = %result.execution_id, error = %e.message, "Failed to mark skill execution completed");
+                    }
                 }
                 result.execution_status = "COMPLETED".to_string();
                 let mut names: Vec<&String> = exec_output.script_results.keys().collect();
@@ -2022,14 +2351,20 @@ pub async fn run_and_settle(
                     .clone()
                     .unwrap_or_else(|| exec_output.output.clone());
                 let msg: String = msg.chars().take(500).collect();
-                settle_unrun(&state.db, tenant_id, result, "skill_execution_error", &msg).await;
+                // A refusal of the runner keeps its code (`content_hash_mismatch`,
+                // `sandbox_unavailable`, ...) as the error type.
+                let error_type = exec_output
+                    .refusal
+                    .as_deref()
+                    .unwrap_or("skill_execution_error");
+                settle_unrun(state, tenant_id, result, error_type, &msg).await;
             }
         }
         Err(e) => {
             // Was "execution left RUNNING" — a leaked concurrency slot.
             tracing::warn!(skill_id = %result.skill_id, error = %e.message, "Could not resolve skill for runner dispatch; execution settled FAILED");
             let msg: String = e.message.chars().take(500).collect();
-            settle_unrun(&state.db, tenant_id, result, "skill_resolve_error", &msg).await;
+            settle_unrun(state, tenant_id, result, "skill_resolve_error", &msg).await;
         }
     }
 
@@ -2041,6 +2376,26 @@ pub async fn run_and_settle(
             output: None,
             pii_redacted: false,
         };
+    };
+    // The policy attachments judge the output first; the output guardrails
+    // judge what they let through.
+    let out = match crate::services::policy_attachments::judge_response(
+        state,
+        result.attachments.as_ref(),
+        crate::services::policy_attachments::ResponsePoint::PostToolCall,
+        &serde_json::Value::String(out.clone()),
+        result.execution_status != "COMPLETED",
+    )
+    .await
+    {
+        crate::services::policy_attachments::ResponseJudgement::Unchanged => out,
+        crate::services::policy_attachments::ResponseJudgement::Transformed(v) => match v {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        },
+        crate::services::policy_attachments::ResponseJudgement::Refused(r) => {
+            return Settlement::Refused(r);
+        }
     };
     if out.is_empty() {
         return Settlement::Ran {
@@ -2175,7 +2530,7 @@ async fn load_own_execution(
     };
     sqlx::query_as::<_, AgentSkillExecution>(
         r#"SELECT id, tenant_id, skill_id, group_id, user_id,
-                  skill_name, skill_version, group_name, username,
+                  skill_name, skill_version, skill_content_hash, group_name, username,
                   request_id, correlation_id, parent_execution_id,
                   execution_status::text AS execution_status,
                   started_at, running_at, completed_at, duration_ms,
@@ -2214,6 +2569,8 @@ pub async fn get_execution_status(
         execution_id: exec.id,
         skill_id: exec.skill_id.unwrap_or_default(),
         skill_name: exec.skill_name.unwrap_or_default(),
+        skill_version: exec.skill_version,
+        skill_content_hash: exec.skill_content_hash,
         execution_status: exec.execution_status,
         correlation_id: exec.correlation_id,
         message,
@@ -2240,7 +2597,7 @@ pub async fn cancel_execution(
         )));
     }
 
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let reason = format!("Cancelled by {cancelled_by}");
     sqlx::query(
         r#"UPDATE agent_skill_executions
@@ -2261,6 +2618,8 @@ pub async fn cancel_execution(
         execution_id: exec.id,
         skill_id: exec.skill_id.unwrap_or_default(),
         skill_name: skill_name.clone(),
+        skill_version: exec.skill_version,
+        skill_content_hash: exec.skill_content_hash,
         execution_status: "CANCELLED".to_string(),
         correlation_id: exec.correlation_id,
         message: format!("Skill '{skill_name}' execution cancelled."),
@@ -2279,172 +2638,79 @@ pub async fn get_catalog(
     tenant_id: &str,
     category: Option<&str>,
     tag: Option<&str>,
+    // The delegation depth of the request: an agent's grant is judged at it,
+    // as the execution's is at its run's.
+    depth: u32,
 ) -> Result<CatalogResult, SkillError> {
-    // The catalog lists exactly what the Agent Skills server will let this
-    // caller load: the same group scoping (`resolve_scoping_group_ids`, which
-    // honours the portal's active workspace when the user really is a member)
-    // and the same allowed set (direct assignments plus skills inherited from
-    // ancestor groups). Before this, the catalog resolved its own group, the
-    // user's DEEPEST membership, ignoring the workspace the portal sent; a
-    // user whose primary workspace was a top-level AI System saw an empty
-    // Skills tab while models and MCP servers showed.
-    let scope = crate::services::system_server::resolve_scoping_group_ids(db, auth)
+    // The catalog is scoped as the Agent Skills server scopes what this
+    // caller may load, and as an execution that names no group runs: one
+    // group (`resolve_scoping_group_ids`: a bound caller's group, else the
+    // person's active workspace when they are a member of it, else their
+    // primary group, else the deepest), its direct and inherited skills. Of
+    // those it lists the skills an execution would not refuse this caller
+    // outright (`executable_skills`). A person who names no group is offered
+    // the primary group's skills, not every membership's: a skill of another
+    // group would be refused when executed.
+    // Skills are denied by default: a caller scoped to no group (the
+    // platform service key, any caller that is no person and is bound to no
+    // group) is offered no skill.
+    let (skills, target_group) = {
+        let groups = scoped_groups(db, auth, tenant_id).await?;
+
+        // Discovery turned off for the group (or an ancestor) closes its
+        // catalog.
+        let open: Vec<ResourceGroup> = groups
+            .iter()
+            .filter(|g| !discovery_disabled(g))
+            .cloned()
+            .collect();
+        if open.is_empty()
+            && let Some(g) = groups.first()
+        {
+            return Err(SkillError::forbidden(format!(
+                "Skill discovery turned off for group \"{}\"",
+                g.name
+            )));
+        }
+
+        let open_ids: Vec<String> = open.iter().map(|g| g.id.clone()).collect();
+        let allowed: Vec<String> = crate::services::system_server::allowed_skill_names_for_groups(
+            db, tenant_id, &open_ids,
+        )
         .await
-        .map_err(|e| SkillError::internal(format!("DB error resolving skill scope: {e}")))?;
-
-    let (skills, target_group) = match scope {
-        Some(group_ids) => {
-            // The scoped groups, each with its ANCESTOR-MERGED skill
-            // governance: reading `discovery_enabled` off the group's own
-            // row meant a parent that turned discovery off did not reach a
-            // child with no skill governance of its own.
-            let mut groups = sqlx::query_as::<_, ResourceGroup>(
-                r#"SELECT *, group_type::text AS group_type FROM resource_groups
-                   WHERE tenant_id = $1 AND id = ANY($2) AND is_active = true
-                   ORDER BY hierarchy_level DESC NULLS LAST, id"#,
-            )
-            .bind(tenant_id)
-            .bind(&group_ids)
-            .fetch_all(db)
-            .await
-            .map_err(|e| SkillError::internal(format!("DB error resolving catalog groups: {e}")))?;
-            // Several groups (no active workspace): the user's own order —
-            // primary first — so the catalog reports the group their calls
-            // are billed to, not merely the deepest.
-            if groups.len() > 1 {
-                if let Some(uid) = auth.gateway_user_id.as_deref() {
-                    let order: Vec<String> = crate::services::usage::user_groups_ordered(
-                        db,
-                        tenant_id,
-                        uid,
-                        auth.resolved_group_id.as_deref(),
-                    )
-                    .await
-                    .map_err(|e| SkillError::internal(format!("DB error ordering groups: {e}")))?
-                    .into_iter()
-                    .map(|g| g.id)
-                    .collect();
-                    groups.sort_by_key(|g| {
-                        order
-                            .iter()
-                            .position(|id| *id == g.id)
-                            .unwrap_or(usize::MAX)
-                    });
+        .map_err(|e| SkillError::internal(format!("DB error resolving allowed skills: {e}")))?
+        .into_iter()
+        .collect();
+        // One entry per name: the version the name reaches for the group
+        // (`resolve_skill_for_group`), as the Agent Skills server serves it.
+        let mut allowed = allowed;
+        allowed.sort();
+        let mut skills: Vec<AgentSkill> = Vec::with_capacity(allowed.len());
+        for name in &allowed {
+            for group in &open {
+                if let Some(skill) = Box::pin(resolve_skill_for_group(
+                    db,
+                    tenant_id,
+                    name,
+                    Some(&group.id),
+                ))
+                .await?
+                    && !skills.iter().any(|s| s.id == skill.id)
+                {
+                    skills.push(skill);
                 }
             }
-            for g in &mut groups {
-                g.skill_global_governance = collect_effective_skill_governance(db, g).await?;
-            }
-
-            // Discovery turned off for a group (or an ancestor) closes that
-            // group's catalog. Several groups (no active workspace) are
-            // allow-wins, like every other multi-group check.
-            let open: Vec<ResourceGroup> = groups
-                .iter()
-                .filter(|g| !discovery_disabled(g))
-                .cloned()
-                .collect();
-            if open.is_empty() {
-                if let Some(g) = groups.first() {
-                    return Err(SkillError::forbidden(format!(
-                        "Skill discovery turned off for group \"{}\"",
-                        g.name
-                    )));
-                }
-            }
-
-            let open_ids: Vec<String> = open.iter().map(|g| g.id.clone()).collect();
-            let allowed: Vec<String> =
-                crate::services::system_server::allowed_skill_names_for_groups(
-                    db, tenant_id, &open_ids,
-                )
-                .await
-                .map_err(|e| {
-                    SkillError::internal(format!("DB error resolving allowed skills: {e}"))
-                })?
-                .into_iter()
-                .collect();
-            let skills = sqlx::query_as::<_, AgentSkill>(
-                r#"SELECT id, tenant_id, name, description, license, compatibility,
-                          allowed_tools, version, status::text AS status, enabled,
-                          metadata, skill_md_content, execution_count, last_executed_at,
-                          published_at, created_at, source_repo_id
-                   FROM agent_skills
-                   WHERE tenant_id = $1 AND enabled = true AND status = 'PUBLISHED'::skillstatus
-                     AND name = ANY($2)
-                   ORDER BY name"#,
-            )
-            .bind(tenant_id)
-            .bind(&allowed)
-            .fetch_all(db)
-            .await
-            .map_err(|e| SkillError::internal(format!("DB error fetching catalog: {e}")))?;
-            // One group in scope (the active workspace, or a group-scoped
-            // key): report it. Several: the user's first (`user_groups_ordered`).
-            (skills, open.into_iter().next())
         }
-        None => {
-            // Unrestricted caller (no group-scoped key, not a user): the
-            // tenant's default group when it resolves, else every published
-            // skill, as before.
-            let target_group =
-                match crate::services::usage::resolve_target_group(db, auth, tenant_id).await {
-                    Some(mut group) => {
-                        group.skill_global_governance =
-                            collect_effective_skill_governance(db, &group).await?;
-                        Some(group)
-                    }
-                    None => None,
-                };
-            if let Some(ref group) = target_group {
-                if discovery_disabled(group) {
-                    return Err(SkillError::forbidden(format!(
-                        "Skill discovery turned off for group \"{}\"",
-                        group.name
-                    )));
-                }
-            }
-            let skills = if let Some(ref group) = target_group {
-                sqlx::query_as::<_, AgentSkill>(
-                    r#"SELECT s.id, s.tenant_id, s.name, s.description, s.license, s.compatibility,
-                              s.allowed_tools, s.version, s.status::text AS status, s.enabled,
-                              s.metadata, s.skill_md_content, s.execution_count, s.last_executed_at,
-                              s.published_at, s.created_at, s.source_repo_id
-                       FROM agent_skills s
-                       JOIN resource_group_agent_skills rgas ON rgas.agent_skill_id = s.id
-                       WHERE s.tenant_id = $1 AND s.enabled = true AND s.status = 'PUBLISHED'::skillstatus
-                         AND rgas.resource_group_id = $2
-                       ORDER BY s.name"#,
-                )
-                .bind(tenant_id)
-                .bind(&group.id)
-                .fetch_all(db)
-                .await
-                .map_err(|e| SkillError::internal(format!("DB error fetching catalog: {e}")))?
-            } else {
-                sqlx::query_as::<_, AgentSkill>(
-                    r#"SELECT id, tenant_id, name, description, license, compatibility,
-                              allowed_tools, version, status::text AS status, enabled,
-                              metadata, skill_md_content, execution_count, last_executed_at,
-                              published_at, created_at, source_repo_id
-                       FROM agent_skills
-                       WHERE tenant_id = $1 AND enabled = true AND status = 'PUBLISHED'::skillstatus
-                       ORDER BY name"#,
-                )
-                .bind(tenant_id)
-                .fetch_all(db)
-                .await
-                .map_err(|e| SkillError::internal(format!("DB error fetching catalog: {e}")))?
-            };
-            (skills, target_group)
-        }
+        let skills = executable_skills(db, auth, tenant_id, &open, skills, depth).await?;
+        // The group in scope: the one an execution runs in.
+        (skills, open.into_iter().next())
     };
 
     // Apply metadata filters in memory (same as Python)
     let mut filtered: Vec<serde_json::Value> = Vec::with_capacity(skills.len());
     for s in &skills {
         if let Some(cat) = category {
-            let skill_cat = s.get_metadata_value("category").and_then(|v| v.as_str());
+            let skill_cat = s.get_gateway_value("category").and_then(|v| v.as_str());
             if skill_cat != Some(cat) {
                 continue;
             }
@@ -2455,7 +2721,14 @@ pub async fn get_catalog(
                 continue;
             }
         }
-        filtered.push(s.to_catalog_json());
+        // Each skill carries the price its invocation is charged, as the
+        // execution resolves it.
+        let mut item = s.to_catalog_json();
+        crate::services::tool_pricing::stamp_skill(
+            &mut item,
+            crate::services::tool_pricing::resolve_skill(s.pricing.as_ref()),
+        );
+        filtered.push(item);
     }
 
     let total = filtered.len();
@@ -2465,6 +2738,147 @@ pub async fn get_catalog(
         group_id: target_group.as_ref().map(|g| g.id.clone()),
         group_name: target_group.as_ref().map(|g| g.name.clone()),
     })
+}
+
+/// The groups a caller's skills are scoped to (`resolve_scoping_group_ids`:
+/// one group, the one an execution that names no group runs in), each with
+/// its ANCESTOR-MERGED skill governance: reading `discovery_enabled` or an
+/// execution mode off the group's own row meant a parent's setting did not
+/// reach a child with no skill governance of its own.
+async fn scoped_groups(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+) -> Result<Vec<ResourceGroup>, SkillError> {
+    let group_ids = crate::services::system_server::resolve_scoping_group_ids(db, auth)
+        .await
+        .map_err(|e| SkillError::internal(format!("DB error resolving skill scope: {e}")))?;
+    let mut groups = sqlx::query_as::<_, ResourceGroup>(
+        r#"SELECT *, group_type::text AS group_type FROM resource_groups
+           WHERE tenant_id = $1 AND id = ANY($2) AND is_active = true
+           ORDER BY hierarchy_level DESC NULLS LAST, id"#,
+    )
+    .bind(tenant_id)
+    .bind(&group_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| SkillError::internal(format!("DB error resolving catalog groups: {e}")))?;
+    for g in &mut groups {
+        g.skill_global_governance = collect_effective_skill_governance(db, g).await?;
+    }
+    Ok(groups)
+}
+
+/// Of `skills` (the caller's, `system_server::caller_skills`), the ones an
+/// execution by this caller in its scoped group would not refuse outright
+/// ([`executable_skills`], at `depth`): what a surface that offers skills
+/// to call or to take home lists, so that it never offers one the
+/// execution refuses (a suspended AI System's, one no execution mode
+/// allows). `Err` when a gate cannot be read (fail closed, never an empty
+/// answer).
+pub async fn executable_for_caller(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    skills: Vec<AgentSkill>,
+    depth: u32,
+) -> Result<Vec<AgentSkill>, SkillError> {
+    let groups = scoped_groups(db, auth, tenant_id).await?;
+    executable_skills(db, auth, tenant_id, &groups, skills, depth).await
+}
+
+/// Of `skills` (a catalog's, each in the allowed set of `groups`), the ones
+/// an execution by this caller would not refuse outright, judged by the
+/// execution's own gates ([`judge_execution`]): in some group of `groups`
+/// the skill is assigned to the group ([`check_skill_group_access`]), the
+/// group's execution mode and the caller's key allow it
+/// ([`check_permissions`]) and no execution mode disables it
+/// ([`execution_mode_gate`]) and, for a caller that is no agent, the AI
+/// System's autonomy does not refuse it; and an agent's grants and autonomy would serve
+/// it ([`AgentGate::would_serve`]). A person may name any group of theirs
+/// in an execution (`group_id`), so a skill executable in one of them is
+/// listed. A gate that asks for a person (an approval) does not hide a
+/// skill: its execution is served once approved. What depends on one
+/// execution (its input, the run's budget, a grant's rate) is not weighed.
+///
+/// [`AgentGate::would_serve`]: crate::services::agent_authz::AgentGate::would_serve
+async fn executable_skills(
+    db: &PgPool,
+    auth: &AuthContext,
+    tenant_id: &str,
+    groups: &[ResourceGroup],
+    skills: Vec<AgentSkill>,
+    depth: u32,
+) -> Result<Vec<AgentSkill>, SkillError> {
+    // A gate's refusal (403) means "not executable"; any other error is the
+    // catalog's to answer (fail closed, never an empty answer).
+    fn refused<T>(r: Result<T, SkillError>) -> Result<Option<T>, SkillError> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.status_code == 403 => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let gate = match auth.actor_agent_id.as_deref() {
+        Some(agent_id) => Some(
+            crate::services::agent_authz::AgentGate::load(
+                db,
+                tenant_id,
+                agent_id,
+                SKILL_ACTION,
+                crate::services::agent_authz::GrantRequirement::Required,
+            )
+            .await
+            .map_err(|e| SkillError::internal(format!("agent authz lookup failed: {e}")))?,
+        ),
+        None => None,
+    };
+    let mut out = Vec::with_capacity(skills.len());
+    for skill in skills {
+        let mut in_some_group = false;
+        for group in groups {
+            if refused(check_skill_group_access(db, &skill.id, &group.id).await)?.is_none()
+                || refused(check_permissions(db, &skill, group, auth).await)?.is_none()
+            {
+                continue;
+            }
+            if matches!(
+                execution_mode_gate(db, &skill, group).await?,
+                ModeGate::Disabled | ModeGate::Unknown(_)
+            ) {
+                continue;
+            }
+            // A caller that is no agent: the AI System's autonomy, as the
+            // execution's own gate reads it (running a skill is
+            // side-effecting, so a suspended or read-only system refuses it).
+            // An agent's autonomy is its gate's, below.
+            if gate.is_none() {
+                let resolution =
+                    crate::services::autonomy::resolve_for_group(db, tenant_id, &group.id).await;
+                if matches!(
+                    crate::services::autonomy::group_verdict(&resolution, SKILL_ACTION, &[]),
+                    crate::services::autonomy::Verdict::Deny(_)
+                ) {
+                    continue;
+                }
+            }
+            in_some_group = true;
+            break;
+        }
+        if !in_some_group {
+            continue;
+        }
+        // Judged on the skill's declared risk classes, as its call is.
+        if let Some(gate) = &gate
+            && !gate
+                .would_serve(&skill.id, depth, &crate::services::tool_risk::skill(&skill))
+                .await
+        {
+            continue;
+        }
+        out.push(skill);
+    }
+    Ok(out)
 }
 
 // =============================================================================
@@ -2513,6 +2927,38 @@ fn build_status_message(
 
 #[cfg(test)]
 mod tests {
+    /// An A2A Message's approval binds what it says and asks, not where it
+    /// lands (pre-review L14): another referenced task, extension or role
+    /// is another call; a new messageId, taskId or contextId is the retry.
+    #[test]
+    fn a_messages_approval_binds_its_references_and_extensions() {
+        use crate::models::proxy::SkillInputView;
+        let base = serde_json::json!({
+            "messageId": "m1", "taskId": "t1", "contextId": "c1", "role": "ROLE_USER",
+            "parts": [{"text": "pay"}, {"data": {"amount": 1}}],
+            "referenceTaskIds": ["t0"], "extensions": ["urn:x"],
+        });
+        let view = |v: &serde_json::Value| {
+            super::approval_view(v, SkillInputView::A2aMessage)
+                .expect("view")
+                .into_owned()
+        };
+        let mut retry = base.clone();
+        retry["messageId"] = "m2".into();
+        retry["taskId"] = "t2".into();
+        retry["contextId"] = "c2".into();
+        assert_eq!(view(&base), view(&retry));
+        for (key, value) in [
+            ("referenceTaskIds", serde_json::json!(["t9"])),
+            ("extensions", serde_json::json!(["urn:y"])),
+            ("role", serde_json::json!("ROLE_AGENT")),
+        ] {
+            let mut changed = base.clone();
+            changed[key] = value;
+            assert_ne!(view(&base), view(&changed), "{key}");
+        }
+    }
+
     use super::*;
     use crate::models::db::{AgentSkill, ResourceGroup};
 
@@ -2741,7 +3187,7 @@ mod tests {
     // Helpers: construct minimal test structs
     // -----------------------------------------------------------------------
 
-    fn make_skill(metadata: Option<serde_json::Value>) -> AgentSkill {
+    fn make_skill(gateway_config: Option<serde_json::Value>) -> AgentSkill {
         AgentSkill {
             id: "skill-1".into(),
             tenant_id: "tenant-1".into(),
@@ -2753,13 +3199,17 @@ mod tests {
             version: "1.0.0".into(),
             status: "PUBLISHED".into(),
             enabled: true,
-            metadata,
+            metadata: None,
+            gateway_config: gateway_config.unwrap_or_else(|| serde_json::json!({})),
             skill_md_content: None,
             execution_count: 0,
             last_executed_at: None,
             published_at: None,
             created_at: None,
             source_repo_id: None,
+            pricing: None,
+            trusted_fact_source: false,
+            content_hash: None,
         }
     }
 
@@ -2928,6 +3378,10 @@ mod tests {
             skill_prompt: None,
             skill_description: None,
             max_tool_calls_per_execution: None,
+            charge: Default::default(),
+            dispatched: Default::default(),
+            forwarded_input: None,
+            attachments: None,
         };
         assert_eq!(
             result.message(),
@@ -3147,19 +3601,19 @@ mod tests {
     }
 
     #[test]
-    fn a_held_call_carries_what_each_gate_said() {
+    fn the_execution_mode_states_its_hold() {
         let mode = ModeGate::ApprovalRequired {
             window: Some(120),
             required_by: vec!["group", "assignment"],
         };
-        assert!(person_gate(false, None, &ModeGate::Unrestricted).is_none());
-        let grant = person_gate(true, None, &ModeGate::Unrestricted).expect("the grant holds");
-        assert_eq!((grant.window, grant.metadata), (None, None));
-        let held = person_gate(false, None, &mode).expect("the mode holds");
-        assert_eq!(held.window, Some(120));
+        assert!(mode_hold(&ModeGate::Unrestricted).is_none());
+        assert!(mode_hold(&ModeGate::Disabled).is_none());
         assert_eq!(
-            held.metadata,
-            Some(serde_json::json!({"execution_mode": {"required_by": ["group", "assignment"]}}))
+            mode_hold(&mode),
+            Some((
+                Some(120),
+                serde_json::json!({"execution_mode": {"required_by": ["group", "assignment"]}})
+            ))
         );
     }
 

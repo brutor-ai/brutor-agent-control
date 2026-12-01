@@ -13,7 +13,8 @@
 # Everything is published on the loopback address only. BIND_ADDRESS in .env
 # opens the three user-facing ports (the Admin Console, the control plane and
 # the core gateway) to the network; the database and the witness stay on
-# loopback whatever it says, and Valkey is not published at all.
+# loopback whatever it says, and Valkey is not published at all (and asks
+# every component for its own password).
 #
 # The Control Plane and the Core Gateway read some settings under the same
 # name (the two shared secrets, the allowed origins, the fallback embedding
@@ -21,7 +22,7 @@
 # each of them once and this file gives the same entry to both.
 #
 # Uploaded and generated files (media) are kept by the core gateway on the
-# named volume brutor-media. Back it up with the database.
+# volume brutor-media. Back it up with the database.
 # =============================================================================
 
 name: brutor-agent-control
@@ -60,27 +61,113 @@ services:
       - brutor-network
 
   # ---------------------------------------------------------------------------
+  # The installation's certificate authority, at each start (one-shot): made
+  # once and kept on install_ca, and the server certificates it signs for
+  # the services of this package that serve TLS inside it, made again when
+  # due (app/services/install_ca.py of the Control Plane's image): Valkey,
+  # and the spire profile's OIDC Discovery Provider and the SPIRE Server's
+  # bundle endpoint (uid 1000, the user both images run as, reads each key).
+  # Each server mounts its own certificate
+  # and key; the components mount the trust file alone (ca_trust) and trust
+  # it besides the system's roots (BRUTOR_EXTRA_CA_FILE). The trust file is
+  # the CA's certificate, then every *.crt and *.pem on extra_trust: the
+  # certificate authorities of your own that the gateway and the control
+  # plane must trust too (an identity provider or an MCP server under a
+  # private CA; README.md, Your own certificate authorities). No network, a
+  # read-only root, no
+  # capability but the one that hands a server's key to its user. The start
+  # scripts start it with everything else, and so does a plain
+  # `docker compose up`: the CA is made where it is used, with the Control
+  # Plane's own crypto, on a host that may have no openssl.
+  # ---------------------------------------------------------------------------
+  install-ca:
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.33}
+    restart: "no"
+    user: "0"
+    entrypoint:
+      - python
+      - -m
+      - app.services.install_ca
+      - /tls
+      - --server
+      - valkey:999=redis
+      - --server
+      - spire-oidc:1000=spire-oidc
+      - --server
+      - spire-server:1000=spire-server
+      - --extra-trust
+      - /tls/extra
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - install_ca:/tls/ca
+      - valkey_tls:/tls/servers/valkey
+      - spire-oidc-tls:/tls/servers/spire-oidc
+      - spire-server-tls:/tls/servers/spire-server
+      - ca_trust:/tls/trust
+      - extra_trust:/tls/extra
+
+  # ---------------------------------------------------------------------------
   # Valkey (BSD-3-Clause), the key-value store that speaks the Redis protocol.
   # Required: the core gateway enforces usage limits on it and refuses to
-  # start without it. It has no password, so it is never on the skill runner's
-  # network and is not published: nothing on this host needs it.
+  # start without it. It is not published and never on the skill runner's
+  # network.
+  #
+  # Access control: a Valkey user per component, with its own generated
+  # password from .env and only the commands it sends. The core gateway may
+  # use every key but no administrative command (it reads its own
+  # maxmemory-policy); the control plane may publish cache invalidations
+  # and keep its rate limits (sign-ins, second-step codes, client
+  # registrations, exports) with one script, on its own brutor:cp:rl:* keys
+  # only. The default user has no password and may only PING (the health
+  # check). The users are written at each start, from the secrets
+  # below, to an ACL file on a memory-backed directory: never into the image,
+  # the volume or the container's configuration.
   #
   # The service keeps the name `redis`, and the control plane and the gateway
-  # reach it through REDIS_URL (redis://redis:6379/0): the name of the
-  # protocol, not of the product.
+  # reach it through REDIS_URL (redis://<user>:<password>@redis:6379/0): the
+  # name of the protocol, not of the product.
   # ---------------------------------------------------------------------------
   redis:
     image: valkey/valkey:9.1.3-alpine
     restart: unless-stopped
-    command: >
-      valkey-server
-      --appendonly yes
-      --maxmemory 512mb
-      --maxmemory-policy allkeys-lru
+    # noeviction: the store holds the usage-limit and run-budget counters; an
+    # evicting policy would silently reset a limit. Full at maxmemory, it
+    # refuses writes and the gateway refuses requests: size it for your traffic.
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        acl=/run/valkey/users.acl
+        umask 077
+        {
+          echo "user default on nopass resetchannels -@all +ping"
+          echo "user core on >$$(cat /run/secrets/redis-core-password) ~* &* +@all -@admin -@dangerous +keys +config|get +client|setinfo +client|setname"
+          echo "user control-plane on >$$(cat /run/secrets/redis-control-plane-password) resetkeys resetchannels ~brutor:cp:rl:* &brutor:cache:invalidate -@all +ping +publish +hello +client|setinfo +client|setname +evalsha +script|load +get +set +time"
+        } > "$$acl"
+        chown valkey:valkey "$$acl"
+        exec docker-entrypoint.sh valkey-server --aclfile "$$acl" --port 0 --tls-port 6379 --tls-cert-file /run/valkey-tls/server.crt --tls-key-file /run/valkey-tls/server.key --tls-ca-cert-file /run/valkey-ca/ca.crt --tls-auth-clients no --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    secrets:
+      - redis-core-password
+      - redis-control-plane-password
+    tmpfs:
+      - /run/valkey:size=1m,mode=0755
+    depends_on:
+      install-ca:
+        condition: service_completed_successfully
     volumes:
       - redis_data:/data
+      - valkey_tls:/run/valkey-tls:ro
+      - ca_trust:/run/valkey-ca:ro
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      test: ["CMD", "valkey-cli", "--tls", "--cacert", "/run/valkey-ca/ca.crt", "ping"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -92,18 +179,31 @@ services:
   # and seeds the default tenant and its administrator on the first start.
   # ---------------------------------------------------------------------------
   control-plane:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.32}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-control-plane:${BRUTOR_VERSION:-0.11.33}
     restart: unless-stopped
+    # The egress proxy's username:password (.env), when it has one.
+    secrets:
+      - brutor-proxy-credentials
     environment:
       DATABASE_URL: *database-url
       # Per worker. One worker stays well inside max_connections.
       BRUTOR_CONTROL_PLANE_DB_POOL_SIZE: ${BRUTOR_CONTROL_PLANE_DB_POOL_SIZE:-20}
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-1}
-      REDIS_URL: redis://redis:6379/0
-      # Signs every admin and gateway token. Shared with the core gateway.
-      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
-      # Not optional: without it every Admin Console sign-in fails.
-      JWT_ALGORITHM: HS256
+      # The private networks and names skills may reach (.env): the Control
+      # Plane saves a skill's egress rule for a private destination only
+      # inside them, and the skill runner below, given the same value,
+      # enforces them. Unset: none.
+      BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS: ${BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS:-}
+      # The installation's CA and extra_trust (the install-ca job), besides the
+      # system's roots: Valkey's certificate, the SPIRE OIDC Discovery
+      # Provider's, and your own private CAs.
+      BRUTOR_EXTRA_CA_FILE: /run/brutor/ca/ca.crt
+      # Its own Valkey user, which may publish cache invalidations and keep
+      # the rate limits (sign-ins, codes, exports) on its own keys, nothing
+      # else.
+      REDIS_URL: rediss://control-plane:${REDIS_CONTROL_PLANE_PASSWORD:?REDIS_CONTROL_PLANE_PASSWORD is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
+      # Administrators' sessions are signed with the control plane's own
+      # issuer keys (Settings -> Keys -> Token issuers): no token secret.
       # Protects stored provider keys. Shared with the core gateway. Never
       # change it once the database holds data.
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
@@ -116,10 +216,19 @@ services:
       # Forwarded headers are trusted from no one (no proxy in this package);
       # behind a reverse proxy, set BRUTOR_TRUSTED_PROXIES in .env.
       BRUTOR_TRUSTED_PROXIES: ${BRUTOR_TRUSTED_PROXIES:-}
-      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.32}
-      # The same entries of .env as the core gateway's below.
+      BRUTOR_VERSION: ${BRUTOR_VERSION:-0.11.33}
+      # The same entries of .env as the core gateway's below (spire-oidc and
+      # spire-server are added to the allow-list for both: see the spire
+      # profile).
       BRUTOR_EMBEDDING_MODEL: ${BRUTOR_EMBEDDING_MODEL:-text-embedding-3-small}
-      BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness}
+      BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness},spire-oidc,spire-server
+      # The egress proxy for administrator destinations, when outbound traffic
+      # must go through one (see .env): an https destination goes through it,
+      # judged by the outbound policy first; the installation's own services
+      # never do. Its credentials (.env) are a secret file, never a variable.
+      BRUTOR_OUTBOUND_PROXY: ${BRUTOR_OUTBOUND_PROXY:-}
+      BRUTOR_OUTBOUND_NO_PROXY: ${BRUTOR_OUTBOUND_NO_PROXY:-}
+      BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE: ${BRUTOR_OUTBOUND_PROXY_CREDENTIALS:+/run/secrets/brutor-proxy-credentials}
       BRUTOR_LOG_LEVEL: ${BRUTOR_LOG_LEVEL:-info}
       BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
       # The first sign-in. Read once, when the database is empty.
@@ -132,8 +241,9 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${BRUTOR_CONTROL_PLANE_PORT:-5050}:5050"
     volumes:
-      - control_logs:/app/logs
-      - control_data:/app/data
+      - ca_trust:/run/brutor/ca:ro
+      - control_plane_logs:/app/logs
+      - control_plane_data:/app/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -164,14 +274,18 @@ services:
   # is off unless BRUTOR_METRICS_ENABLED=true. It is not published here.
   # ---------------------------------------------------------------------------
   core:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.32}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.33}
     restart: unless-stopped
+    # The egress proxy's username:password (.env), when it has one.
+    secrets:
+      - brutor-proxy-credentials
     environment:
       DATABASE_URL: *database-url
       BRUTOR_GATEWAY_DB_POOL_SIZE: ${BRUTOR_GATEWAY_DB_POOL_SIZE:-20}
-      REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
-      JWT_ALGORITHM: HS256
+      # The installation's CA and extra_trust, as for the control plane.
+      BRUTOR_EXTRA_CA_FILE: /run/brutor/ca/ca.crt
+      # Its own Valkey user.
+      REDIS_URL: rediss://core:${REDIS_CORE_PASSWORD:?REDIS_CORE_PASSWORD is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 24)}@redis:6379/0
       JWT_EXPIRES_IN_SECS: ${JWT_EXPIRES_IN_SECS:-3600}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
       BRUTOR_GATEWAY_PUBLIC_URL: ${BRUTOR_GATEWAY_PUBLIC_URL:-http://localhost:${BRUTOR_GATEWAY_PORT:-8100}}
@@ -186,8 +300,18 @@ services:
       # the control plane is given the same entry.
       BRUTOR_EMBEDDING_MODEL: ${BRUTOR_EMBEDDING_MODEL:-text-embedding-3-small}
       # Private addresses are refused as outbound destinations, except these
-      # (see .env): the bundled witness the evidence heads are registered with.
-      BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness}
+      # (see .env): the bundled witness the evidence heads are registered
+      # with, and always the spire profile's OIDC Discovery Provider and the
+      # SPIRE Server, whose bundle endpoint (https://spire-server:8444) gives
+      # the trust bundle that verifies that profile's workload credentials.
+      BRUTOR_OUTBOUND_ALLOW_HOSTS: ${BRUTOR_OUTBOUND_ALLOW_HOSTS-witness},spire-oidc,spire-server
+      # The egress proxy for administrator destinations, when outbound traffic
+      # must go through one (see .env): an https destination goes through it,
+      # judged by the outbound policy first; the installation's own services
+      # never do. Its credentials (.env) are a secret file, never a variable.
+      BRUTOR_OUTBOUND_PROXY: ${BRUTOR_OUTBOUND_PROXY:-}
+      BRUTOR_OUTBOUND_NO_PROXY: ${BRUTOR_OUTBOUND_NO_PROXY:-}
+      BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE: ${BRUTOR_OUTBOUND_PROXY_CREDENTIALS:+/run/secrets/brutor-proxy-credentials}
       # Skill runner: the gateway signs a short-lived token per execution and
       # the runner validates it, so both hold the same secret.
       BRUTOR_SKILL_RUNNER_URL: http://skill-runner:8210
@@ -207,6 +331,9 @@ services:
       # rotate it, put the old public key on BRUTOR_AUDIT_TRUSTED_KEYS first.
       BRUTOR_AUDIT_SIGNING_KEY: ${BRUTOR_AUDIT_SIGNING_KEY:?BRUTOR_AUDIT_SIGNING_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
       BRUTOR_AUDIT_TRUSTED_KEYS: ${BRUTOR_AUDIT_TRUSTED_KEYS:-}
+      # Both keys above are required: the core refuses to start without them,
+      # so the audit chain and the evidence are never silently unsigned.
+      BRUTOR_REQUIRE_SIGNED_EVIDENCE_ENABLED: "true"
       BRUTOR_DEPLOYMENT_ID: ${BRUTOR_DEPLOYMENT_ID:?BRUTOR_DEPLOYMENT_ID is empty in .env. Run ./start.sh once, or set it}
       BRUTOR_EVIDENCE_WITNESS_ENABLED: ${BRUTOR_EVIDENCE_WITNESS_ENABLED:-true}
       # Media (uploaded and generated files): the filesystem store, on the
@@ -216,11 +343,29 @@ services:
       # would take the store past the size limit of .env is refused.
       BRUTOR_MEDIA_FILESYSTEM_DIR: /app/data
       BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES: ${BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES:-10737418240}
+      # The audit spill, on the volume brutor-audit-wal below: where the audit
+      # records of governed calls wait, flushed to disk, when neither Postgres
+      # nor Redis takes them, until they are written to Postgres. While no
+      # store takes records, governed calls are refused (503, Retry-After)
+      # rather than served without one.
+      BRUTOR_AUDIT_WAL_DIR: /app/audit-wal
+      # The IP ranges the cloud providers publish, in the folder
+      # cloud-ip-ranges/ beside this file: the gateway labels a client
+      # address "cloud" when it is inside one (identity findings only; never
+      # used to allow or refuse a call). No range file is shipped: ./start.sh
+      # downloads them with the cloud-ip-ranges service below (README.md,
+      # Cloud IP ranges). An empty folder is no cloud label, nothing else.
+      # The gateway reads the folder again within ten minutes of a change.
+      BRUTOR_CLOUD_IP_RANGES_DIR: /etc/brutor/cloud-ip-ranges
     volumes:
-      # /app/data is the image's directory owned by the gateway's user
-      # (brutor, uid 1000): a new volume mounted there takes that owner, so
-      # the gateway can write it.
-      - brutor-media:/app/data
+      - ca_trust:/run/brutor/ca:ro
+      # /app/data and /app/audit-wal are the image's directories owned by the
+      # gateway's user (brutor, uid 1000): a new volume mounted there takes
+      # that owner, so the gateway can write it.
+      - media:/app/data
+      - audit_wal:/app/audit-wal
+      # The one folder of this host the gateway reads; read-only.
+      - ./cloud-ip-ranges:/etc/brutor/cloud-ip-ranges:ro
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${BRUTOR_GATEWAY_PORT:-8100}:8100"
     depends_on:
@@ -244,17 +389,85 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '4'
+          # Docker refuses a limit above the host's CPUs: 2 fits the smallest
+          # host; BRUTOR_CORE_CPUS gives a larger one more.
+          cpus: '${BRUTOR_CORE_CPUS:-2}'
           memory: 2G
 
   # ---------------------------------------------------------------------------
-  # Skill runner. Executes skill scripts, which are code a tenant wrote. It
-  # sits ONLY on skill-runner-net, an internal network whose other member is
-  # the core gateway: no internet, no host gateway, no route to PostgreSQL or
-  # Redis. Never add brutor-network here.
+  # The download of the cloud IP ranges (profile cloud-ip-ranges, one-shot):
+  # the core gateway's own image runs its fetch subcommand, which downloads
+  # the files AWS (https://ip-ranges.amazonaws.com/ip-ranges.json) and Google
+  # (https://www.gstatic.com/ipranges/cloud.json) publish, under their own
+  # terms, checks each one, and writes them with PROVENANCE.json (where each
+  # came from, when, its sha256) into cloud-ip-ranges/, all at once. Microsoft
+  # publishes the Azure file as a dated download, so it is only ever the one
+  # you give: ./start.sh --azure-file <path>. A file that cannot be fetched
+  # or does not check keeps the one already there.
+  #
+  # ./start.sh runs it before the stack starts, after naming the sources
+  # (--no-cloud-ranges skips it), and ./start.sh --refresh-cloud-ranges runs
+  # it alone. By hand, as the folder's owner:
+  #   docker compose --profile cloud-ip-ranges run --rm --user "$(id -u):$(id -g)" cloud-ip-ranges
+  # and, when the egress proxy has credentials, with a file holding them:
+  #   -v <file>:/run/secrets/brutor-proxy-credentials:ro (./start.sh makes one).
+  # It is given no secret: only the gateway's outbound settings (the egress
+  # proxy, the trust file), so it goes out the way the gateway does.
+  # ---------------------------------------------------------------------------
+  cloud-ip-ranges:
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-core-gateway:${BRUTOR_VERSION:-0.11.33}
+    profiles:
+      - cloud-ip-ranges
+    restart: "no"
+    command:
+      - /app/brutor-gateway-core
+      - --fetch-cloud-ip-ranges
+      - /etc/brutor/cloud-ip-ranges
+    # No Compose secret: Compose gives a read-only service only a file of the
+    # host, so the proxy's credentials, when there are any, are a file the
+    # start script makes for the run and mounts read-only at the path below.
+    environment:
+      BRUTOR_EXTRA_CA_FILE: /run/brutor/ca/ca.crt
+      BRUTOR_OUTBOUND_PROXY: ${BRUTOR_OUTBOUND_PROXY:-}
+      BRUTOR_OUTBOUND_NO_PROXY: ${BRUTOR_OUTBOUND_NO_PROXY:-}
+      BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE: ${BRUTOR_OUTBOUND_PROXY_CREDENTIALS:+/run/secrets/brutor-proxy-credentials}
+      RUST_LOG: ${BRUTOR_LOG_LEVEL:-info}
+      BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
+    volumes:
+      - ca_trust:/run/brutor/ca:ro
+      - ./cloud-ip-ranges:/etc/brutor/cloud-ip-ranges
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The image's check asks for the gateway's /health, which a download
+    # does not serve.
+    healthcheck:
+      disable: true
+    depends_on:
+      # The trust file (with your own CAs: a TLS-inspecting proxy's).
+      install-ca:
+        condition: service_completed_successfully
+    networks:
+      - brutor-network
+
+  # ---------------------------------------------------------------------------
+  # Skill runner. Executes skill scripts, which are code a tenant wrote, and
+  # the skill scans the core gateway runs for the control plane's queue.
+  # INTERNET: OFF BY DEFAULT. It sits ONLY on skill-runner-net, an internal
+  # network whose other member is the core gateway: no internet, no host
+  # gateway, no route to PostgreSQL or Redis. Never add brutor-network here.
+  # So no skill reaches the internet, whatever its egress allow-list says,
+  # until you give the runner an egress-only network of its own; then
+  # scripts reach only what their version's allow-list names, through the
+  # runner's proxy. See
+  # https://docs.brutor.ai/agent-skills/sandbox/#internet-access.
   # ---------------------------------------------------------------------------
   skill-runner:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.32}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-skill-runner:${BRUTOR_VERSION:-0.11.33}
     restart: unless-stopped
     environment:
       BRUTOR_SKILL_RUNNER_LISTEN_ADDR: 0.0.0.0:8210
@@ -263,16 +476,36 @@ services:
       BRUTOR_SKILL_RUNNER_JWT_SECRET: ${BRUTOR_SKILL_RUNNER_JWT_SECRET:?BRUTOR_SKILL_RUNNER_JWT_SECRET is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
       RUST_LOG: ${BRUTOR_LOG_LEVEL:-info}
       BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
-    # The root file system is read-only and /tmp is the only place to write.
-    # The runner keeps its workspaces there, and gives every script it starts
-    # an environment of its own with HOME and TMPDIR in the script's
-    # workspace, so npm, tsx and pip write their caches there.
+      # The private networks and names skills may reach (.env), the same
+      # value as the control plane's. Unset: none.
+      BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS: ${BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS:-}
+      # The workspace limits in /tmp, in MiB (.env), each named without a
+      # value: given only when .env sets it, else the runner's default (32
+      # per run, 64 per tenant, and for all tenants together three quarters
+      # of /tmp, read at start: 192). A run past one fails with
+      # workspace_quota_exceeded and keeps nothing it wrote.
+      BRUTOR_SKILL_RUNNER_RUN_WORKSPACE_MB:
+      BRUTOR_SKILL_RUNNER_TENANT_WORKSPACE_MB:
+      BRUTOR_SKILL_RUNNER_GLOBAL_WORKSPACE_MB:
+    # The root file system is read-only and /tmp (256 MiB) is the only place
+    # to write. The runner keeps its workspaces there. Every script runs in a sandbox
+    # of its own (user, mount, PID, IPC, UTS and network namespaces, no
+    # capabilities, Landlock, a seccomp allow-list) whose only network is
+    # the runner's egress proxy; HOME is the script's workspace and TMPDIR a
+    # directory of its own beside it.
+    # Under gVisor: docker-compose.gvisor.yml (opt-in overlay).
     # Not published to the host. The gateway reaches it as skill-runner:8210.
     read_only: true
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=256m,mode=1777
     security_opt:
-      # Docker's default seccomp profile stays active.
+      # Docker's default seccomp profile plus unshare and sethostname, which
+      # the runner needs to start each script's sandbox without any
+      # capability, less the set-id calls and memfd_create, and ioctl only
+      # for the requests the runner and its scripts use. The runner checks the sandbox when it starts and every
+      # ten minutes: GET /health answers 503 and no skill runs until every
+      # check passes.
+      - seccomp=./skill-runner-seccomp.json
       - no-new-privileges:true
     cap_drop:
       - ALL
@@ -288,8 +521,8 @@ services:
       resources:
         limits:
           cpus: '1'
-          memory: 512M
-          pids: 64
+          memory: 1G
+          pids: 160
 
   # ---------------------------------------------------------------------------
   # Witness. A local transparency service (RFC 9943): the core gateway
@@ -304,7 +537,7 @@ services:
   # control plane pinned.
   # ---------------------------------------------------------------------------
   witness:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.32}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-witness:${BRUTOR_VERSION:-0.11.33}
     restart: unless-stopped
     environment:
       CAPSULE_ANCHOR_SIGNING_KEY: ${BRUTOR_WITNESS_SIGNING_KEY:?BRUTOR_WITNESS_SIGNING_KEY is empty in .env. Run ./start.sh once, or set it (openssl rand -hex 32)}
@@ -340,7 +573,7 @@ services:
   # URLs below are the ones your browser uses, not Compose service names.
   # ---------------------------------------------------------------------------
   admin-console:
-    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.32}
+    image: ${BRUTOR_REGISTRY:-ghcr.io/brutor-ai}/brutor-agent-control-admin-console:${BRUTOR_VERSION:-0.11.33}
     restart: unless-stopped
     environment:
       # The control plane: every call the console makes goes there. It
@@ -349,6 +582,8 @@ services:
       # The core gateway: the address the console shows in its endpoint
       # dialogs and uses for agent cards. It follows BRUTOR_GATEWAY_PORT.
       BRUTOR_GATEWAY_PUBLIC_URL: ${BRUTOR_GATEWAY_PUBLIC_URL:-http://localhost:${BRUTOR_GATEWAY_PORT:-8100}}
+      # nginx's log as JSON lines, like every other service's.
+      BRUTOR_LOG_JSON_ENABLED: ${BRUTOR_LOG_JSON_ENABLED:-false}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${BRUTOR_ADMIN_CONSOLE_PORT:-3002}:3002"
     depends_on:
@@ -363,6 +598,175 @@ services:
     networks:
       - brutor-network
 
+  # ===========================================================================
+  # Optional: workload identity with SPIRE (profile spire).
+  #
+  #   ./start.sh --with-spire        (.\start.ps1 -WithSpire on Windows)
+  #
+  # A SPIRE Server for the trust domain brutor.local, its OIDC Discovery
+  # Provider, a SPIRE Agent and a sample agent that authenticates to the core
+  # gateway with a JWT-SVID instead of an API key. Without the profile none of
+  # them exists and the package is the seven services above. The start script
+  # does what Compose cannot: it generates the agent's single-use join token
+  # on the server, writes the server's CA bundle for the agent
+  # (spire/runtime/bundle.pem), creates the sample agent's registration entry
+  # and registers the issuer, an AI System and the agent's identity with the
+  # control plane. A plain `docker compose --profile spire up` does none of
+  # that.
+  #
+  # The issuer is https://spire-oidc:8443, https only. The gateway verifies
+  # the profile's workload credentials (JWT-SVIDs, and X.509-SVIDs with the
+  # mTLS override, docker-compose.mtls.yml) against the trust domain's
+  # bundle, which it fetches from the SPIRE Server's bundle endpoint
+  # https://spire-server:8444 and refreshes as SPIRE rotates its CA. Both
+  # endpoints serve TLS with a certificate of the installation's CA (the
+  # install-ca job), which the gateway and the control plane trust
+  # (BRUTOR_EXTRA_CA_FILE). They are reached inside this network, which is
+  # why BRUTOR_OUTBOUND_ALLOW_HOSTS always carries spire-oidc and
+  # spire-server (a name that does not resolve without the profile allows
+  # nothing).
+  # ===========================================================================
+  # The SPIRE Server. Its bundle endpoint (server.conf, bundle_endpoint) on
+  # https://spire-server:8444 serves the trust domain's bundle with the
+  # certificate and key the install-ca job signs for spire-server
+  # (spire-server-tls, read-only; uid 1000, the user the image runs as,
+  # reads the key). Not published on this machine.
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
+    profiles: ["spire"]
+    restart: unless-stopped
+    command: ["-config", "/opt/spire/conf/server/server.conf"]
+    configs:
+      - source: spire-server-conf
+        target: /opt/spire/conf/server/server.conf
+    volumes:
+      - spire-server-data:/var/lib/spire/server
+      - spire-server-socket:/tmp/spire-server/private
+      - spire-server-tls:/run/spire-server/tls:ro
+    depends_on:
+      install-ca:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/opt/spire/bin/spire-server", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    networks:
+      - brutor-network
+
+  # Publishes the server's JWT signing keys; the gateway reads them at
+  # https://spire-oidc:8443/keys. TLS only, with the certificate and key the
+  # install-ca job signs for it (spire-oidc-tls, read-only; the provider
+  # reloads them when they are renewed). Not published on this machine. The
+  # image carries no shell and no health probe of its own: Compose reports
+  # it running, and the gateway's fetch of its keys is the real check.
+  spire-oidc:
+    image: ghcr.io/spiffe/oidc-discovery-provider:1.15.5@sha256:8889641f0eaec84bb42ea1445dff71c0a6a2cfd2a3cfbbee63d17578aaaec7fc
+    profiles: ["spire"]
+    restart: unless-stopped
+    command: ["-config", "/opt/spire/conf/oidc-discovery-provider.conf"]
+    configs:
+      - source: spire-oidc-conf
+        target: /opt/spire/conf/oidc-discovery-provider.conf
+    volumes:
+      - spire-server-socket:/tmp/spire-server/private
+      - spire-oidc-tls:/run/spire-oidc/tls:ro
+    depends_on:
+      install-ca:
+        condition: service_completed_successfully
+      spire-server:
+        condition: service_healthy
+    networks:
+      - brutor-network
+
+  # Attests the sample agent by its user id (the unix workload attestor),
+  # reading the caller's process in the process namespace the sample agent
+  # shares with it. The join token is single-use and expires in ten minutes:
+  # the start script generates it and passes it once; from then on the agent
+  # renews its identity from its data volume.
+  spire-agent:
+    image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+    profiles: ["spire"]
+    restart: unless-stopped
+    command: ["-config", "/opt/spire/conf/agent/agent.conf", "-joinToken", "${SPIRE_JOIN_TOKEN:-}"]
+    configs:
+      - source: spire-agent-conf
+        target: /opt/spire/conf/agent/agent.conf
+      - source: spire-trust-bundle
+        target: /run/spire/bundle/bundle.pem
+    volumes:
+      - spire-agent-data:/var/lib/spire/agent
+      - spire-agent-socket:/tmp/spire-agent/public
+    depends_on:
+      spire-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/opt/spire/bin/spire-agent", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    networks:
+      - brutor-network
+
+  # The sample agent: one LLM call through the core gateway, authenticated
+  # with its JWT-SVID (the brutor-agent-auth SDK), then it ends its run and
+  # prints the run's id. It runs once and exits. Built from
+  # spire/sample-agent/, never pulled. It runs as uid 10201, the uid its
+  # registration entry names, in the SPIRE Agent's process namespace.
+  spire-sample-agent:
+    image: brutor-agent-control-local/spire-sample-agent:source
+    pull_policy: build
+    build:
+      context: ./spire/sample-agent
+      dockerfile: Dockerfile
+    profiles: ["spire"]
+    restart: "no"
+    pid: "service:spire-agent"
+    environment:
+      SPIFFE_ENDPOINT_SOCKET: unix:///tmp/spire-agent/public/api.sock
+      BRUTOR_GATEWAY_URL: http://core:8100
+      BRUTOR_TENANT_ID: default
+      # The model to call; empty: the first model the gateway lists for the
+      # agent.
+      SPIRE_SAMPLE_MODEL: ${SPIRE_SAMPLE_MODEL:-}
+    volumes:
+      - spire-agent-socket:/tmp/spire-agent/public:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      spire-agent:
+        condition: service_healthy
+      core:
+        condition: service_healthy
+    networks:
+      - brutor-network
+
+# The Valkey users' passwords (.env), mounted into the redis container only,
+# under /run/secrets.
+secrets:
+  # The egress proxy's username:password (BRUTOR_OUTBOUND_PROXY_CREDENTIALS
+  # in .env), mounted where BRUTOR_OUTBOUND_PROXY is read.
+  brutor-proxy-credentials:
+    environment: BRUTOR_OUTBOUND_PROXY_CREDENTIALS
+  redis-core-password:
+    environment: REDIS_CORE_PASSWORD
+  redis-control-plane-password:
+    environment: REDIS_CONTROL_PLANE_PASSWORD
+
+configs:
+  spire-server-conf:
+    file: ./spire/server.conf
+  spire-agent-conf:
+    file: ./spire/agent.conf
+  spire-oidc-conf:
+    file: ./spire/oidc-discovery-provider.conf
+  # Written by the start script (spire/runtime/ is not part of the package).
+  spire-trust-bundle:
+    file: ./spire/runtime/bundle.pem
+
 networks:
   # A fixed name, not prefixed with the project, so that containers started
   # outside this file (the demo system, your own MCP servers and agents) can
@@ -375,10 +779,54 @@ networks:
     driver: bridge
     internal: true
 
+# Every volume has a fixed name: the names of one installation on this
+# machine (there is one: the ports and the network brutor-network are fixed
+# too). The Enterprise Edition's package (deploy/compose/enterprise in the
+# source tree) declares each volume it shares with this one under the same
+# key, with the same name and nothing else, so that it starts on this
+# installation's data: the move to the Enterprise Edition
+# (README.md, "Community Edition to Enterprise Edition"). Compose asks to recreate
+# a volume whose declaration differs from the one it was made with, so the
+# two declarations are held equal by the package tests.
 volumes:
   postgres_data:
+    name: brutor-postgres-data
   redis_data:
-  control_logs:
-  control_data:
+    name: brutor-redis-data
+  # The installation's CA (the install-ca job): the CA and its key, Valkey's
+  # certificate and key, the SPIRE OIDC Discovery Provider's and the SPIRE
+  # Server bundle endpoint's (made with or without the spire profile), the
+  # trust file for the clients.
+  install_ca:
+    name: brutor-install-ca
+  valkey_tls:
+    name: brutor-valkey-tls
+  spire-oidc-tls:
+    name: brutor-spire-oidc-tls
+  spire-server-tls:
+    name: brutor-spire-server-tls
+  ca_trust:
+    name: brutor-ca-trust
+  # Your own CA certificates (docker compose cp into install-ca:/tls/extra).
+  extra_trust:
+    name: brutor-extra-trust
+  control_plane_logs:
+    name: brutor-control-plane-logs
+  control_plane_data:
+    name: brutor-control-plane-data
   # The core gateway's media store (BRUTOR_MEDIA_FILESYSTEM_DIR).
-  brutor-media:
+  media:
+    name: brutor-media
+  # The core gateway's audit spill (BRUTOR_AUDIT_WAL_DIR).
+  audit_wal:
+    name: brutor-audit-wal
+  # The spire profile: the server's datastore and keys, the agent's identity,
+  # and the two API sockets.
+  spire-server-data:
+    name: brutor-spire-server-data
+  spire-server-socket:
+    name: brutor-spire-server-socket
+  spire-agent-data:
+    name: brutor-spire-agent-data
+  spire-agent-socket:
+    name: brutor-spire-agent-socket

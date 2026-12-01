@@ -31,9 +31,9 @@ use brutor_gateway_core::services::semantic_policy::{self, Judge, JudgeVerdict, 
 
 use crate::common;
 
-const T: &str = "tenant-sjr";
+pub(crate) const T: &str = "tenant-sjr";
 const RG: &str = "rg-sjr";
-const MODEL: &str = "m-sjr";
+pub(crate) const MODEL: &str = "m-sjr";
 const JUDGE_MODEL_NAME: &str = "m-sjr-judge";
 
 /// The production judge's request, answered by the application under test.
@@ -73,9 +73,9 @@ impl Judge for RelayJudge {
         ));
         // On a task of its own: the judge's call is another request, not a
         // frame on the caller's stack.
-        let resp = tokio::spawn(app.oneshot(req))
+        // The router's error type is `Infallible`: the response is all it returns.
+        let Ok(resp) = tokio::spawn(app.oneshot(req))
             .await
-            .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("judge model returned {}", resp.status()));
@@ -91,14 +91,14 @@ impl Judge for RelayJudge {
     }
 }
 
-struct World {
-    app: Router,
+pub(crate) struct World {
+    pub(crate) app: Router,
     judge: Arc<RelayJudge>,
-    key: String,
+    pub(crate) key: String,
     _mock: MockServer,
 }
 
-async fn world(pool: &PgPool) -> World {
+pub(crate) async fn world(pool: &PgPool) -> World {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(wm_path("/chat/completions"))
@@ -146,7 +146,7 @@ async fn world(pool: &PgPool) -> World {
     }
 }
 
-async fn rows(pool: &PgPool, want: usize) -> Vec<Value> {
+pub(crate) async fn rows(pool: &PgPool, want: usize) -> Vec<Value> {
     let mut rows: Vec<Value> = Vec::new();
     for _ in 0..160 {
         rows = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(
@@ -419,8 +419,8 @@ async fn seed_card(pool: &PgPool, id: &str, name: &str, url: Option<&str>) {
     }
     sqlx::query(
         "INSERT INTO agent_card_capabilities \
-         (id, agent_card_id, capability_name, handler_type, enabled) \
-         VALUES ($1, $2, 'echo', 'noop', true)",
+         (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ($1, $2, 'echo', 'multi_turn_demo', 'demo', true)",
     )
     .bind(format!("cap-{id}"))
     .bind(id)
@@ -519,7 +519,8 @@ async fn the_judges_call_for_a_script_run_over_mcp_is_a_step_of_its_run(pool: Pg
     .await;
     common::seed_server_config(&pool, "sc-sjr-skills", T, "ms-sjr-skills").await;
     common::bind_server_config_to_rg(&pool, "sc-sjr-skills", RG).await;
-    common::seed_agent_skill(&pool, "sk-sjr-mcp", T, "sjr-report", "# report", "Reports").await;
+    common::seed_agent_skill_draft(&pool, "sk-sjr-mcp", T, "sjr-report", "# report", "Reports")
+        .await;
     common::bind_skill_to_rg(&pool, "sk-sjr-mcp", RG).await;
     sqlx::query(
         "INSERT INTO agent_skill_scripts \
@@ -531,6 +532,7 @@ async fn the_judges_call_for_a_script_run_over_mcp_is_a_step_of_its_run(pool: Pg
     .execute(&pool)
     .await
     .expect("script");
+    common::publish_seeded_skill(&pool, "sk-sjr-mcp").await;
 
     let (status, body) = post(
         &w,

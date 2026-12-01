@@ -30,8 +30,8 @@ REPO = Path(__file__).resolve().parents[1]
 # What every start needs. The database is a port nothing listens on.
 BASE_ENVIRONMENT = {
     "DATABASE_URL": "postgresql://nobody:nothing@127.0.0.1:1/none",
-    "JWT_SECRET": "entry-point-test-jwt-secret-0123456789abcdef",
     "ENCRYPTION_KEY": "entry-point-test-encryption-key-0123456789ab",
+    "BRUTOR_CORS_ORIGINS": "https://admin.entry-point.test",
 }
 
 _BOOTSTRAP = r"""

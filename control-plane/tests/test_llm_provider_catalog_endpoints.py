@@ -12,8 +12,6 @@ test_llm_catalog_endpoints.py). Covers the browse-only
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -25,6 +23,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.llm_provider_catalog import (
     create_llm_provider_catalog_router,
@@ -41,7 +40,6 @@ from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 @pytest.fixture()
@@ -62,6 +60,8 @@ def harness():
     import app.database.models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, future=True)
 
     def override_get_db():
@@ -84,7 +84,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
 
     client = TestClient(app)
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         tid = "t1"

@@ -90,6 +90,9 @@ impl McpServerCache {
             return Ok(None);
         };
 
+        // Its price table is compiled at load, so a call through the cache
+        // never compiles one (`tool_pricing::for_server`).
+        let _ = server.pricing();
         let server = Arc::new(server);
         let g = &self.generation;
         insert_fresh(&self.servers, key, server.clone(), g, started).await;
@@ -242,6 +245,9 @@ impl McpServerCache {
             region: None,
             protocol_version: None,
             dialect: None,
+            tool_pricing: None,
+            trusted_fact_source: false,
+            service_oauth_client_id: None,
         };
         self.servers
             .insert(format!("{tenant_id}:{server_id}"), Arc::new(server))

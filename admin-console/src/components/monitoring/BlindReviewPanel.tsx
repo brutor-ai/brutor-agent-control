@@ -34,6 +34,10 @@ import {
     type HumanResult,
 } from '../../lib/evidenceSurfaceTypes';
 import { HelpTip } from '../ui/HelpTip';
+import { Pagination } from '../ui/Pagination';
+
+/** Reviews per page; the server pages the queue (`limit` + `offset` against `total`). */
+const REVIEWS_PAGE_SIZE = 50;
 
 interface Props {
     checkId: string;
@@ -117,17 +121,19 @@ export default function BlindReviewPanel({ checkId }: Props) {
     const [week, setWeek] = useState('');
     const [sampling, setSampling] = useState(false);
     const [sampleNote, setSampleNote] = useState('');
+    const [offset, setOffset] = useState(0);
 
     const loader = useCallback(async () => {
-        const r = await gatewayClient.listCheckReviews(checkId, { status: 'pending' });
+        const r = await gatewayClient.listCheckReviews(checkId, { status: 'pending', limit: REVIEWS_PAGE_SIZE, offset });
         return {
             // Only the blind projection is kept in state.
             pending: r.items.filter((i) => i.status === 'pending').map(blindRow),
+            total: r.total,
             counts: r.counts,
             agreement: r.agreement,
         };
-    }, [gatewayClient, checkId]);
-    const { data, error, reload, setData } = useKeyedLoad(`reviews:${checkId}`, loader, 'Failed to load the review queue');
+    }, [gatewayClient, checkId, offset]);
+    const { data, error, reload, setData } = useKeyedLoad(`reviews:${checkId}:${offset}`, loader, 'Failed to load the review queue');
 
     const draftFor = (id: string): Draft => drafts[id] ?? { result: '', score: '' };
 
@@ -149,6 +155,7 @@ export default function BlindReviewPanel({ checkId }: Props) {
                     ? {
                           ...prev,
                           pending: prev.pending.filter((p) => p.id !== row.id),
+                          total: Math.max(0, prev.total - 1),
                           agreement: res.agreement,
                           counts: { ...prev.counts, pending: Math.max(0, (prev.counts.pending ?? 1) - 1), graded: (prev.counts.graded ?? 0) + 1 },
                       }
@@ -294,6 +301,17 @@ export default function BlindReviewPanel({ checkId }: Props) {
                         );
                     })}
                 </ul>
+            )}
+
+            {data && data.total > 0 && (
+                <Pagination
+                    offset={offset}
+                    pageSize={REVIEWS_PAGE_SIZE}
+                    total={data.total}
+                    onChange={setOffset}
+                    testIdPrefix="review-queue"
+                    noun="pending reviews"
+                />
             )}
 
             {graded.length > 0 && (

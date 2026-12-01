@@ -38,6 +38,7 @@ from fastapi.testclient import TestClient
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.services.tenant.tenant_service import TenantService
+from tests.guardrail_payloads import surfaces
 
 
 CONFIGS_URL = "/v1/admin/guardrails/configs"
@@ -164,17 +165,14 @@ def client(monkeypatch):
 
     app = FastAPI()
     app.include_router(
-        gr.create_guardrails_router(
-            types.SimpleNamespace(),
-            BrutorLogger("test"),
-        ),
+        gr.create_guardrails_router(BrutorLogger("test")),
         prefix="/v1",
     )
     return TestClient(app)
 
 
 def _post(client, *, builtin=None, providers=None):
-    body = {"name": "test-config"}
+    body = {"name": "test-config", "surfaces": surfaces(chat_input=True)}
     if builtin is not None:
         body["builtin"] = builtin
     if providers is not None:
@@ -189,7 +187,7 @@ def _is_provider_rejection(resp) -> bool:
         detail = resp.json().get("detail", {})
     except Exception:
         return False
-    return isinstance(detail, dict) and detail.get("error") == "guardrail_provider_incomplete"
+    return isinstance(detail, dict) and detail.get("code") == "guardrail_provider_incomplete"
 
 
 def _assert_rejected(resp):

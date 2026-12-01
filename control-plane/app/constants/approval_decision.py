@@ -26,9 +26,14 @@ ALREADY_RESOLVED = "already_resolved"
 #: It stopped being pending between the read and the write (a concurrent decision).
 NO_LONGER_PENDING = "no_longer_pending"
 NOT_FOUND = "not_found"
+#: The administrator raised the request (separation of duties): nothing was changed.
+SELF_APPROVAL_REFUSED = "self_approval_refused"
 
 DECIDED = (APPROVED, REJECTED)
-OUTCOMES = (APPROVED, REJECTED, EXPIRED, ALREADY_RESOLVED, NO_LONGER_PENDING, NOT_FOUND)
+OUTCOMES = (
+    APPROVED, REJECTED, EXPIRED, ALREADY_RESOLVED, NO_LONGER_PENDING, NOT_FOUND,
+    SELF_APPROVAL_REFUSED,
+)
 
 #: What each decision yields when it is made.
 DECISION_OUTCOME = {APPROVE: APPROVED, REJECT: REJECTED}

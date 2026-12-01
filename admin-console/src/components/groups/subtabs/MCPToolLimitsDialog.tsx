@@ -58,7 +58,7 @@ const FREQUENCY_FIELDS: {
         help: {
             title: 'Calls per minute (token-bucket refill rate)',
             algorithm:
-                'Sustained rate ceiling enforced by a token bucket. One token per call; the bucket refills at this rate. Combined with Burst (bucket size). Counter is per-tool, per-resource-group, exact across gateway replicas.',
+                'Sustained rate ceiling enforced by a token bucket. One token per call; the bucket refills at this rate. Combined with Burst (bucket size). Counter is per-tool, per-resource-group, exact across gateway instances.',
             whenToUse:
                 'Protect against runaway agents, scrapers, and short-window abuse. Tighter values for tools that are expensive or hit fragile downstream APIs (databases, slow upstream MCPs, paid third-party APIs).',
             example:

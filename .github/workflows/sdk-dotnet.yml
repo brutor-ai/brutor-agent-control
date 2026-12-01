@@ -1,0 +1,133 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The .NET agent authentication helper (sdk/dotnet: Brutor.AgentAuth,
+# Brutor.AgentAuth.Spiffe, Brutor.AgentAuth.Aws) on Linux, macOS and Windows:
+# the licence headers, locked restores, the format check, the Release build
+# (warnings are errors, the public API listed), the tests on .NET 8 and .NET 10
+# with coverage (they read byte copies of the gateway's shared token exchange
+# and DPoP proof cases, held equal to the gateway's here, so a change to either
+# file runs them too; the mutual TLS tests make real TLS 1.3 handshakes on
+# loopback against a fake SPIFFE Workload API, where the platform's server TLS
+# has TLS 1.3: Linux and Windows), the packages packed and their contents
+# scanned for private references and secrets, no vulnerable package, and the
+# licences of everything the packages install. The SDK is the one global.json
+# pins. No repository secret. Nothing is published here:
+# sdk-dotnet-publish.yml publishes from a release tag.
+
+name: SDK (.NET)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sdk/dotnet/**"
+      - "core-gateway/tests/fixtures/token_exchange_cases.json"
+      - "core-gateway/tests/fixtures/dpop_proof_cases.json"
+      - ".github/workflows/sdk-dotnet.yml"
+  pull_request:
+    paths:
+      - "sdk/dotnet/**"
+      - "core-gateway/tests/fixtures/token_exchange_cases.json"
+      - "core-gateway/tests/fixtures/dpop_proof_cases.json"
+      - ".github/workflows/sdk-dotnet.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  CI: "true"
+  GITLEAKS_VERSION: "8.30.1"
+  # sha256 of gitleaks_8.30.1_linux_x64.tar.gz, from the release's checksums file.
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+defaults:
+  run:
+    shell: bash
+    working-directory: sdk/dotnet
+
+jobs:
+  test:
+    timeout-minutes: 30
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # On the checked-out tree, before anything is built into it.
+      - name: Licence headers
+        working-directory: .
+        run: python3 scripts/licence_headers.py check sdk/dotnet --edition community
+
+      - name: The shared cases are the gateway's
+        run: |
+          for f in token_exchange_cases.json dpop_proof_cases.json; do
+            cmp "tests/fixtures/$f" "$GITHUB_WORKSPACE/core-gateway/tests/fixtures/$f"
+          done
+
+      # The SDK global.json pins, and the .NET 8 runtimes the net8.0 tests run on.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: sdk/dotnet/global.json
+          dotnet-version: "8.0.x"
+
+      - name: Restore (locked)
+        run: dotnet restore Brutor.AgentAuth.slnx --locked-mode
+
+      - name: Format
+        run: dotnet format Brutor.AgentAuth.slnx --verify-no-changes --no-restore
+
+      - name: Build (Release, warnings are errors)
+        run: dotnet build Brutor.AgentAuth.slnx -c Release --no-restore
+
+      - name: Tests (.NET 8 and .NET 10, coverage reported)
+        run: dotnet test --project tests/Brutor.AgentAuth.Tests -c Release --no-build --coverage --coverage-output-format cobertura
+
+      - name: No vulnerable package
+        run: |
+          set -euo pipefail
+          dotnet list Brutor.AgentAuth.slnx package --vulnerable --include-transitive | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then echo "::error::dotnet list reports vulnerable packages (above)"; exit 1; fi
+
+      - name: Licences of everything the packages install
+        run: python3 scripts/check_licences.py
+
+      - name: Pack
+        run: dotnet pack Brutor.AgentAuth.slnx -c Release --no-build -o "$RUNNER_TEMP/packages"
+
+      # The packed assemblies name no build machine path (no PDB path, no home or checkout directory).
+      - name: Scan the packages for a build path
+        run: python3 scripts/scan_nupkg.py "$RUNNER_TEMP"/packages/*.nupkg
+
+      - name: Install gitleaks
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+
+      # What NuGet would publish, unpacked: no private reference, no secret.
+      - name: Scan the packages
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for pkg in "$RUNNER_TEMP"/packages/*.nupkg; do
+            dir="$RUNNER_TEMP/unpacked/$(basename "$pkg" .nupkg)"
+            mkdir -p "$dir" && unzip -q "$pkg" -d "$dir"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/private_references.py" "$RUNNER_TEMP/unpacked" --declared "$GITHUB_WORKSPACE/scripts/private_references.json"
+          /tmp/gitleaks dir --redact --no-banner --exit-code 1 "$RUNNER_TEMP/unpacked"

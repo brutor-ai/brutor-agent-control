@@ -1,0 +1,84 @@
+{
+  "name": "@brutor-ai/agent-auth",
+  "version": "0.2.0",
+  "description": "Workload identity for agents calling Brutor Agent Control: a short-lived token from the platform the agent runs on, bound to a key (DPoP) or presented over mutual TLS",
+  "license": "Apache-2.0",
+  "author": "Brutor AI Ltd.",
+  "homepage": "https://docs.brutor.ai/build-an-agent/identity/sdk-typescript/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brutor-ai/brutor-agent-control.git",
+    "directory": "sdk/typescript/brutor-agent-auth"
+  },
+  "keywords": [
+    "workload identity",
+    "spiffe",
+    "oauth",
+    "token exchange",
+    "agents",
+    "dpop",
+    "mtls"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist/",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
+    "type-check": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint --max-warnings 0 .",
+    "test": "vitest run",
+    "coverage": "vitest run --coverage",
+    "check:env-registry": "node scripts/env-registry.mjs --check",
+    "check:pack": "node scripts/check-pack.mjs",
+    "check:licences": "node scripts/check-licences.mjs",
+    "check:package": "publint --strict && attw --pack . --profile esm-only",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@aws-sdk/credential-providers": "^3.1000.0",
+    "@grpc/grpc-js": "^1.14.0",
+    "@smithy/signature-v4": "^5.7.0"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/credential-providers": {
+      "optional": true
+    },
+    "@grpc/grpc-js": {
+      "optional": true
+    },
+    "@smithy/signature-v4": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@aws-sdk/credential-providers": "3.1175.0",
+    "@eslint/js": "10.0.1",
+    "@grpc/grpc-js": "1.14.7",
+    "@smithy/signature-v4": "5.7.5",
+    "@types/node": "22.20.5",
+    "@vitest/coverage-v8": "4.1.12",
+    "eslint": "10.15.0",
+    "publint": "0.3.25",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.73.0",
+    "vitest": "4.1.12"
+  }
+}

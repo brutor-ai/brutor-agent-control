@@ -1,0 +1,268 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Publishes the .NET agent authentication helper (sdk/dotnet: Brutor.AgentAuth,
+# Brutor.AgentAuth.Spiffe and Brutor.AgentAuth.Aws, one version) to nuget.org,
+# author-signed with Brutor's code-signing certificate:
+#
+#   1. build: on the tagged commit, the gates again (headers, locked restore,
+#      format, Release build, tests, vulnerable packages, licences), then the
+#      packages packed and their contents scanned for private references and
+#      secrets;
+#   2. sign: nuget-sign.yml author-signs every package through the key vault
+#      (the private key never leaves its HSM), with an RFC 3161 timestamp, and
+#      verifies each signature against the pinned certificate fingerprint
+#      (scripts/nuget-certificate.sha256) before it hands the packages back;
+#   3. publish: in the protected environment nuget-community, the signed
+#      packages are pushed with a short-lived key from NuGet trusted publishing
+#      (GitHub's OIDC token; no NuGet key is stored anywhere), then downloaded
+#      from nuget.org and verified again: Brutor's author signature, the pinned
+#      fingerprint and nuget.org's repository countersignature. The
+#      verification output is kept with the run for the release record.
+#
+# Author signing is controlled by the repository variable NUGET_AUTHOR_SIGNING,
+# failing closed: only the exact value `disabled` skips step 2, and then step 3
+# pushes the packed packages and verifies nuget.org's repository signature only,
+# stating in the run summary that the author signature is off. Unset, `required`
+# or any other value is today's behaviour: signed, or no release.
+#
+# It runs only on a release tag sdk-dotnet/Brutor.AgentAuth/v<version> (a
+# dispatch from any other ref does nothing). Only the public repository can
+# publish: the trusted-publishing policy of the nuget.org account brutorai names
+# it, this workflow file and the environment, and nuget.org refuses a Brutor.*
+# package signed by any certificate but the one registered on the account. The
+# tag must name the version of sdk/dotnet/Directory.Build.props.
+#
+# nuget.org side, once: a trusted publishing policy for the account brutorai with
+# this repository, sdk-dotnet-publish.yml and the environment nuget-community;
+# the code-signing certificate registered on the account. GitHub side: the
+# environment nuget-community (required reviewer: the owner), the variables
+# nuget-sign.yml names, or NUGET_AUTHOR_SIGNING=disabled until the certificate
+# is registered. No repository secret.
+
+name: SDK (.NET) publish
+
+on:
+  push:
+    tags:
+      - "sdk-dotnet/Brutor.AgentAuth/v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  CI: "true"
+  PACKAGES: "Brutor.AgentAuth Brutor.AgentAuth.Spiffe Brutor.AgentAuth.Aws"
+  GITLEAKS_VERSION: "8.30.1"
+  # sha256 of gitleaks_8.30.1_linux_x64.tar.gz, from the release's checksums file.
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  build:
+    timeout-minutes: 30
+    name: Build the packages
+    if: startsWith(github.ref, 'refs/tags/sdk-dotnet/Brutor.AgentAuth/v')
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: sdk/dotnet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag names the version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)
+          if [ "$REF_NAME" != "sdk-dotnet/Brutor.AgentAuth/v$version" ]; then
+            echo "::error::tag $REF_NAME does not name version $version of Directory.Build.props"
+            exit 1
+          fi
+
+      - name: Licence headers and the shared cases
+        run: |
+          set -euo pipefail
+          (cd "$GITHUB_WORKSPACE" && python3 scripts/licence_headers.py check sdk/dotnet --edition community)
+          for f in token_exchange_cases.json dpop_proof_cases.json; do
+            cmp "tests/fixtures/$f" "$GITHUB_WORKSPACE/core-gateway/tests/fixtures/$f"
+          done
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: sdk/dotnet/global.json
+          dotnet-version: "8.0.x"
+
+      - name: The gates
+        run: |
+          set -euo pipefail
+          dotnet restore Brutor.AgentAuth.slnx --locked-mode
+          dotnet format Brutor.AgentAuth.slnx --verify-no-changes --no-restore
+          dotnet build Brutor.AgentAuth.slnx -c Release --no-restore
+          dotnet test --project tests/Brutor.AgentAuth.Tests -c Release --no-build
+          dotnet list Brutor.AgentAuth.slnx package --vulnerable --include-transitive | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then echo "::error::dotnet list reports vulnerable packages (above)"; exit 1; fi
+          python3 scripts/check_licences.py
+
+      - name: Pack
+        run: dotnet pack Brutor.AgentAuth.slnx -c Release --no-build -o "$RUNNER_TEMP/packages"
+
+      # The packed assemblies name no build machine path (no PDB path, no home or checkout directory).
+      - name: Scan the packages for a build path
+        run: python3 scripts/scan_nupkg.py "$RUNNER_TEMP"/packages/*.nupkg
+
+      - name: Install gitleaks
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+
+      - name: Exactly the three packages, scanned
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)
+          expected=$(for p in $PACKAGES; do echo "$p.$version.nupkg"; done | sort)
+          actual=$(find "$RUNNER_TEMP/packages" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort)
+          [ "$expected" = "$actual" ] || { echo "::error::packed: $actual"; exit 1; }
+          for pkg in "$RUNNER_TEMP"/packages/*.nupkg; do
+            dir="$RUNNER_TEMP/unpacked/$(basename "$pkg" .nupkg)"
+            mkdir -p "$dir" && unzip -q "$pkg" -d "$dir"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/private_references.py" "$RUNNER_TEMP/unpacked" --declared "$GITHUB_WORKSPACE/scripts/private_references.json"
+          /tmp/gitleaks dir --redact --no-banner --exit-code 1 "$RUNNER_TEMP/unpacked"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brutor-agentauth-nupkg
+          path: ${{ runner.temp }}/packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 7
+
+  # Author signing is required unless the owner has set the repository variable
+  # NUGET_AUTHOR_SIGNING to exactly `disabled` (scripts/nuget_signature.py mode:
+  # unset or any other value is `required`, and a release without the pinned
+  # certificate then stops at the signing job, naming the reason).
+  author-signing:
+    timeout-minutes: 5
+    name: Author signing (NUGET_AUTHOR_SIGNING)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/sdk-dotnet/Brutor.AgentAuth/v')
+    runs-on: ubuntu-24.04
+    outputs:
+      author: ${{ steps.mode.outputs.author }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Required unless the owner turned it off
+        id: mode
+        env:
+          NUGET_AUTHOR_SIGNING: ${{ vars.NUGET_AUTHOR_SIGNING }}
+        run: python3 scripts/nuget_signature.py mode "$NUGET_AUTHOR_SIGNING" --output "$GITHUB_OUTPUT"
+
+  sign:
+    name: Author-sign and verify
+    needs: [build, author-signing]
+    if: startsWith(github.ref, 'refs/tags/sdk-dotnet/Brutor.AgentAuth/v') && needs.author-signing.outputs.author == 'required'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/nuget-sign.yml
+    with:
+      packages: brutor-agentauth-nupkg
+
+  publish:
+    timeout-minutes: 30
+    name: Publish to nuget.org
+    needs: [build, author-signing, sign]
+    # Signed packages when author signing is required; the packed ones only when it is
+    # `disabled` and the signing job was skipped for that reason. Anything else does not publish.
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/sdk-dotnet/Brutor.AgentAuth/v')
+      && needs.build.result == 'success' && needs.author-signing.result == 'success'
+      && ((needs.author-signing.outputs.author == 'required' && needs.sign.result == 'success')
+          || (needs.author-signing.outputs.author == 'disabled' && needs.sign.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    environment:
+      name: nuget-community
+      url: https://www.nuget.org/packages/Brutor.AgentAuth
+    permissions:
+      contents: read
+      id-token: write        # NuGet trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: sdk/dotnet/global.json
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.author-signing.outputs.author == 'disabled' && 'brutor-agentauth-nupkg' || needs.sign.outputs.signed }}
+          path: ${{ runner.temp }}/nupkg
+
+      # A short-lived push key for this run from GitHub's OIDC token: no NuGet key is stored.
+      - name: NuGet trusted publishing
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: brutorai
+
+      - name: Push the packages
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          for pkg in "$RUNNER_TEMP"/nupkg/*.nupkg; do
+            dotnet nuget push "$pkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+          done
+
+      # What nuget.org serves: Brutor's author signature (the pinned certificate) and nuget.org's
+      # repository countersignature; with author signing `disabled`, nuget.org's repository
+      # signature only, and the run summary says so.
+      - name: Verify the packages nuget.org serves
+        env:
+          AUTHOR: ${{ needs.author-signing.outputs.author }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME##*/v}"
+          mkdir -p "$RUNNER_TEMP/served"
+          for id in $PACKAGES; do
+            lower=$(echo "$id" | tr '[:upper:]' '[:lower:]')
+            url="https://api.nuget.org/v3-flatcontainer/$lower/$version/$lower.$version.nupkg"
+            for _ in $(seq 1 30); do curl -fsSL -o "$RUNNER_TEMP/served/$id.nupkg" "$url" && break; sleep 20; done
+            dotnet nuget verify --all -v detailed "$RUNNER_TEMP/served/$id.nupkg" > "$RUNNER_TEMP/served/$id.verify.txt" 2>&1 || { cat "$RUNNER_TEMP/served/$id.verify.txt"; exit 1; }
+            if [ "$AUTHOR" = disabled ]; then
+              python3 scripts/nuget_signature.py check-repository "$RUNNER_TEMP/served/$id.verify.txt" --owner brutorai
+            else
+              python3 scripts/nuget_signature.py check "$RUNNER_TEMP/served/$id.verify.txt" --pin scripts/nuget-certificate.sha256 --repository
+            fi
+          done
+          if [ "$AUTHOR" = disabled ]; then
+            {
+              echo "### Author signature: off"
+              echo
+              echo "NUGET_AUTHOR_SIGNING=disabled: $PACKAGES $version were pushed without Brutor's author signature."
+              echo "Verified: each package nuget.org serves carries nuget.org's repository signature, owner brutorai (dotnet nuget verify --all)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Author signature: Brutor's pinned certificate, timestamped, and nuget.org's repository countersignature" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-verification
+          path: ${{ runner.temp }}/served/*.verify.txt
+          if-no-files-found: error
+          retention-days: 90

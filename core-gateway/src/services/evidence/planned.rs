@@ -122,7 +122,7 @@ pub fn dispatching(
         effect_type: effect_type.into(),
         root_task_id,
         consumed_approval_request_id: crate::middleware::run_end::consumed_approval(),
-        timestamp: chrono::Utc::now(),
+        timestamp: brutor_time::UtcDateTime::now(),
     };
     let pool = pool.clone();
     let rg = rg_id.map(str::to_owned);

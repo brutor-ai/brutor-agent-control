@@ -1,0 +1,241 @@
+{
+  "schema": "brutor/spiffe-id-cases/1",
+  "reasons": ["too_long", "scheme", "query_or_fragment", "trust_domain_empty", "trust_domain_too_long", "trust_domain_char", "path_trailing_slash", "path_empty_segment", "path_dot_segment", "path_char"],
+  "valid": [
+    {
+      "name": "spiffe://example.org/workload",
+      "id": "spiffe://example.org/workload",
+      "trust_domain": "example.org",
+      "path": "/workload",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://acme.com/ns/loans/sa/screener",
+      "id": "spiffe://acme.com/ns/loans/sa/screener",
+      "trust_domain": "acme.com",
+      "path": "/ns/loans/sa/screener",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://a-b_c.d/x.y-z_9",
+      "id": "spiffe://a-b_c.d/x.y-z_9",
+      "trust_domain": "a-b_c.d",
+      "path": "/x.y-z_9",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://123.example/x",
+      "id": "spiffe://123.example/x",
+      "trust_domain": "123.example",
+      "path": "/x",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://example.org/Foo/Bar",
+      "id": "spiffe://example.org/Foo/Bar",
+      "trust_domain": "example.org",
+      "path": "/Foo/Bar",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://example.org",
+      "id": "spiffe://example.org",
+      "trust_domain": "example.org",
+      "path": "",
+      "has_path": false
+    },
+    {
+      "name": "spiffe://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... (266 bytes)",
+      "id": "spiffe://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x",
+      "trust_domain": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "/x",
+      "has_path": true
+    },
+    {
+      "name": "spiffe://example.org/aaaaaaaaaaaaaaaaaaa... (2048 bytes)",
+      "id": "spiffe://example.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "trust_domain": "example.org",
+      "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "has_path": true
+    }
+  ],
+  "invalid": [
+    {
+      "name": "SPIFFE://example.org/x",
+      "id": "SPIFFE://example.org/x",
+      "reason": "scheme"
+    },
+    {
+      "name": "https://example.org/x",
+      "id": "https://example.org/x",
+      "reason": "scheme"
+    },
+    {
+      "name": "spiffe:/example.org/x",
+      "id": "spiffe:/example.org/x",
+      "reason": "scheme"
+    },
+    {
+      "name": "spiffe:///x",
+      "id": "spiffe:///x",
+      "reason": "trust_domain_empty"
+    },
+    {
+      "name": "spiffe://",
+      "id": "spiffe://",
+      "reason": "trust_domain_empty"
+    },
+    {
+      "name": "spiffe://Example.org/x",
+      "id": "spiffe://Example.org/x",
+      "reason": "trust_domain_char"
+    },
+    {
+      "name": "spiffe://example.org:8080/x",
+      "id": "spiffe://example.org:8080/x",
+      "reason": "trust_domain_char"
+    },
+    {
+      "name": "spiffe://user@example.org/x",
+      "id": "spiffe://user@example.org/x",
+      "reason": "trust_domain_char"
+    },
+    {
+      "name": "spiffe://exa%41mple.org/x",
+      "id": "spiffe://exa%41mple.org/x",
+      "reason": "trust_domain_char"
+    },
+    {
+      "name": "spiffe://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... (267 bytes)",
+      "id": "spiffe://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x",
+      "reason": "trust_domain_too_long"
+    },
+    {
+      "name": "spiffe://example.org/aaaaaaaaaaaaaaaaaaa... (2049 bytes)",
+      "id": "spiffe://example.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "too_long"
+    },
+    {
+      "name": "spiffe://example.org/",
+      "id": "spiffe://example.org/",
+      "reason": "path_trailing_slash"
+    },
+    {
+      "name": "spiffe://example.org/x/",
+      "id": "spiffe://example.org/x/",
+      "reason": "path_trailing_slash"
+    },
+    {
+      "name": "spiffe://example.org//x",
+      "id": "spiffe://example.org//x",
+      "reason": "path_empty_segment"
+    },
+    {
+      "name": "spiffe://example.org/./x",
+      "id": "spiffe://example.org/./x",
+      "reason": "path_dot_segment"
+    },
+    {
+      "name": "spiffe://example.org/../x",
+      "id": "spiffe://example.org/../x",
+      "reason": "path_dot_segment"
+    },
+    {
+      "name": "spiffe://example.org/x/..",
+      "id": "spiffe://example.org/x/..",
+      "reason": "path_dot_segment"
+    },
+    {
+      "name": "spiffe://example.org/x?y=1",
+      "id": "spiffe://example.org/x?y=1",
+      "reason": "query_or_fragment"
+    },
+    {
+      "name": "spiffe://example.org/x#f",
+      "id": "spiffe://example.org/x#f",
+      "reason": "query_or_fragment"
+    },
+    {
+      "name": "spiffe://example.org?x",
+      "id": "spiffe://example.org?x",
+      "reason": "query_or_fragment"
+    },
+    {
+      "name": "spiffe://example.org/x%20y",
+      "id": "spiffe://example.org/x%20y",
+      "reason": "path_char"
+    },
+    {
+      "name": "spiffe://example.org/x y",
+      "id": "spiffe://example.org/x y",
+      "reason": "path_char"
+    },
+    {
+      "name": "spiffe://example.org/ü",
+      "id": "spiffe://example.org/ü",
+      "reason": "path_char"
+    },
+    {
+      "name": "SPIFFE://example.org/x?y",
+      "id": "SPIFFE://example.org/x?y",
+      "reason": "scheme"
+    },
+    {
+      "name": "spiffe://Example.org/x?y",
+      "id": "spiffe://Example.org/x?y",
+      "reason": "query_or_fragment"
+    },
+    {
+      "name": "spiffe://Example.org/x/",
+      "id": "spiffe://Example.org/x/",
+      "reason": "trust_domain_char"
+    }
+  ],
+  "subject_cases": [
+    {
+      "id": "spiffe://example.org/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "ok"
+    },
+    {
+      "id": "spiffe://acme.com/ns/loans/sa/screener",
+      "issuer_trust_domain": "acme.com",
+      "expect": "ok"
+    },
+    {
+      "id": "spiffe://example.org",
+      "issuer_trust_domain": "example.org",
+      "expect": "no_path"
+    },
+    {
+      "id": "spiffe://other.org/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "trust_domain_mismatch"
+    },
+    {
+      "id": "spiffe://example.org.evil/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "trust_domain_mismatch"
+    },
+    {
+      "id": "spiffe://sub.example.org/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "trust_domain_mismatch"
+    },
+    {
+      "id": "spiffe://Example.org/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "trust_domain_char"
+    },
+    {
+      "id": "spiffe://example.org/",
+      "issuer_trust_domain": "example.org",
+      "expect": "path_trailing_slash"
+    },
+    {
+      "id": "https://example.org/workload",
+      "issuer_trust_domain": "example.org",
+      "expect": "scheme"
+    }
+  ]
+}

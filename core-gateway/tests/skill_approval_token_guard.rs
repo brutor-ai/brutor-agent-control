@@ -57,6 +57,57 @@ fn header_readings(code: &str) -> usize {
         .count()
 }
 
+/// How often `code` takes a request's set of approvals as an async
+/// handler's extractor (a parameter `…: RequestApprovals` by value, the
+/// Community extractor that reads the headers). A struct field of the type
+/// is not a taking.
+fn extractor_takings(code: &str) -> usize {
+    let mut n = 0;
+    let mut in_signature = false;
+    for l in code
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(code)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+    {
+        if l.contains("async fn ") {
+            in_signature = true;
+        }
+        if in_signature {
+            let flat = l.replace(' ', "");
+            let params = flat
+                .split_once("async fn")
+                .map_or(flat.as_str(), |(_, p)| p);
+            n += params
+                .split([',', '(', ')'])
+                .filter(|p| p.ends_with(":RequestApprovals"))
+                .count();
+        }
+        if in_signature && (l.starts_with(')') || l.ends_with('{')) {
+            in_signature = false;
+        }
+    }
+    n
+}
+
+/// Every `.rs` file under `dir` that takes the extractor, with its count.
+fn takers(dir: &Path, root: &Path, out: &mut Vec<(String, usize)>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            takers(&path, root, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let n = extractor_takings(&fs::read_to_string(&path).expect("read"));
+            if n > 0 {
+                let rel = path.strip_prefix(root).expect("under the root");
+                out.push((rel.display().to_string(), n));
+            }
+        }
+    }
+}
+
 fn scan(
     dir: &Path,
     root: &Path,
@@ -133,8 +184,14 @@ fn every_gate_of_a_request_shares_the_requests_approvals() {
 
     // One reading of the headers per route handler: the external MCP path
     // and the system-server path, A2A outbound and inbound, the v1.0
-    // request context, the skill route. A second reading inside one handler
-    // is a second set, which does not know what the first redeemed.
+    // request context, the skill route, and the model call's question in
+    // the preflight every model route runs once (`LlmAsk::of`). A second
+    // reading inside one handler is a second set, which does not know what
+    // the first redeemed.
+    //
+    // The run resolution reads them too, before any gate, only to find the
+    // held run an approved retry naming no run joins: it redeems nothing
+    // and hands its set to no gate (pinned below).
     readings.sort();
     assert_eq!(
         readings,
@@ -143,8 +200,47 @@ fn every_gate_of_a_request_shares_the_requests_approvals() {
             ("src/routes/a2a_v1.rs".to_string(), 1),
             ("src/routes/mcp.rs".to_string(), 2),
             ("src/routes/skills.rs".to_string(), 1),
+            ("src/services/llm_preflight.rs".to_string(), 1),
+            ("src/services/run_identity.rs".to_string(), 1),
         ],
         "a request's approval tokens are read once, by its route"
+    );
+    // The extractor reads the headers too (`impl FromRequestParts for
+    // RequestApprovals`): the way an extension's route takes the request's
+    // one set. No Community route takes it (each reads once, pinned above),
+    // and each Enterprise handler that does takes it once.
+    let mut community_takers = Vec::new();
+    takers(&community.join("src"), &community, &mut community_takers);
+    assert!(
+        community_takers.is_empty(),
+        "a Community handler takes the approvals extractor beside its pinned reading: \
+         {community_takers:?}"
+    );
+    if let Some(enterprise) = roots::tree("enterprise") {
+        let mut theirs = Vec::new();
+        takers(&enterprise.join("src"), &enterprise, &mut theirs);
+        theirs.sort();
+        assert_eq!(
+            theirs,
+            vec![("src/routes/runtime_hooks.rs".to_string(), 2)],
+            "an Enterprise route's approvals: the Decision API's evaluate and report, once each"
+        );
+    }
+    let preflight =
+        fs::read_to_string(community.join("src/services/llm_preflight.rs")).expect("read");
+    assert!(
+        preflight
+            .split_whitespace()
+            .collect::<String>()
+            .contains("approvals:crate::services::agent_approval::RequestApprovals::from_headers(headers),view:options.chat_view.view(),"),
+        "src/services/llm_preflight.rs: the model call's one set is not its question's (`LlmAsk::of`)"
+    );
+    let identity =
+        fs::read_to_string(community.join("src/services/run_identity.rs")).expect("read");
+    assert!(
+        resolution_only_finds_the_run(&identity),
+        "src/services/run_identity.rs: the run resolution's reading of the approval tokens does \
+         more than find the held run (`resume_held_run`)"
     );
 
     // Each surface that builds a skill execution hands it the request's set.
@@ -205,4 +301,49 @@ fn the_scan_finds_an_empty_set_and_counts_a_reading() {
         ),
         2
     );
+}
+
+/// The run resolution reads the tokens in `resume_held_run` only, and only
+/// hands their values to the lookup of the held run.
+fn resolution_only_finds_the_run(src: &str) -> bool {
+    let code: String = src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(src)
+        .split_whitespace()
+        .collect();
+    code.matches("RequestApprovals::from_headers(").count() == 1
+        && code.contains(
+            "letapprovals=crate::services::agent_approval::RequestApprovals::from_headers(headers);\
+             resume_held_run_with(state,auth,tenant_id,approvals.tokens(),run).await;}",
+        )
+        && code.matches("approvals.").count() == 1
+}
+
+#[test]
+fn the_resolution_rule_catches_a_set_handed_on() {
+    let shipped = "async fn resume_held_run(state: &AppState, auth: &AuthContext, headers: &HeaderMap, \
+                   tenant_id: &str, run: &mut RunResolution) {\n\
+                   let approvals = crate::services::agent_approval::RequestApprovals::from_headers(headers);\n\
+                   resume_held_run_with(state, auth, tenant_id, approvals.tokens(), run).await;\n}\n";
+    assert!(resolution_only_finds_the_run(shipped));
+    let redeemed = format!("{shipped}fn more() {{ approvals.redeem(x); }}");
+    assert!(!resolution_only_finds_the_run(&redeemed));
+    let twice = format!(
+        "{shipped}fn other() {{ let a = crate::services::agent_approval::RequestApprovals::from_headers(h); }}"
+    );
+    assert!(!resolution_only_finds_the_run(&twice));
+}
+
+/// The extractor scan sees a handler that takes the set by value, in any
+/// path form, and not a borrowed set, a shared one or a struct's field.
+#[test]
+fn the_extractor_scan_sees_a_handler_taking_the_set() {
+    let taking = "pub(crate) async fn report(\n    State(state): State<S>,\n    approvals: RequestApprovals,\n    body: Bytes,\n) -> Response {\n";
+    assert_eq!(extractor_takings(taking), 1);
+    let pathed = "async fn h(a: crate::services::agent_approval::RequestApprovals) -> R {\n";
+    assert_eq!(extractor_takings(pathed), 1);
+    let not = "pub struct Ask {\n    approvals: crate::services::agent_approval::RequestApprovals,\n}\n\
+               async fn g(\n    approvals: &RequestApprovals,\n    shared: &Arc<RequestApprovals>,\n) {\n";
+    assert_eq!(extractor_takings(not), 0);
 }

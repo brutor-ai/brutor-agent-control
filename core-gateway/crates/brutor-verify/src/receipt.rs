@@ -17,10 +17,10 @@
 //! receipts ([`head_grade`]); a timestamp proves *when*, not that anyone
 //! else holds the head in an append-only structure.
 
+use brutor_cose::key::PublicKey;
 use brutor_cose::merkle::leaf_hash;
 use brutor_cose::receipt::verify_receipt;
 use brutor_cose::sign1::CoseSign1;
-use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 
 pub const KIND_SCITT: &str = "scitt";
@@ -100,12 +100,13 @@ pub fn grade_scitt(receipt: &[u8], statement: &[u8], pinned_key: Option<&str>) -
     let Some(pin) = pinned_key.map(str::trim).filter(|p| !p.is_empty()) else {
         return Graded::fail("unverified", "witness has no pinned key");
     };
-    let key = hex::decode(pin)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        .and_then(|b| VerifyingKey::from_bytes(&b).ok());
-    let Some(key) = key else {
-        return Graded::fail("invalid", "pinned key is not a 32-byte Ed25519 key in hex");
+    // An Ed25519 key (64 hex) or a P-256 SubjectPublicKeyInfo (182 hex);
+    // the receipt must be signed with the pinned key's algorithm.
+    let Ok(key) = PublicKey::from_kid_hex(pin) else {
+        return Graded::fail(
+            "invalid",
+            "pinned key is not an Ed25519 key (64 hex) or a P-256 SubjectPublicKeyInfo (182 hex)",
+        );
     };
     let sha_stmt: [u8; 32] = Sha256::digest(statement).into();
     let sig_structure = CoseSign1::decode(statement)
@@ -217,7 +218,7 @@ mod tests {
     fn scitt_grades() {
         use brutor_cose::merkle::{inclusion_path, tree_hash};
         use brutor_cose::receipt::{InclusionProof, build_receipt};
-        let witness = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let witness = brutor_cose::LocalKey::ed25519(&[7u8; 32]);
         let statement = b"a statement".to_vec();
         let leaves = vec![leaf_hash(b"x"), leaf_hash(&statement), leaf_hash(b"y")];
         let proof = InclusionProof {
@@ -226,7 +227,7 @@ mod tests {
             path: inclusion_path(1, &leaves),
         };
         let r = build_receipt(&proof, &tree_hash(&leaves), &witness, Some(1_800_000_000)).unwrap();
-        let pin = hex::encode(witness.verifying_key().to_bytes());
+        let pin = witness.public_key().kid_hex();
         let g = grade_scitt(&r, &statement, Some(&pin));
         assert_eq!(g.verdict, "witnessed", "{:?}", g.errors);
         assert_eq!(
@@ -237,6 +238,17 @@ mod tests {
         assert_eq!(grade_scitt(&r, &statement, None).verdict, "unverified");
         assert_eq!(grade_scitt(&r, &statement, Some("zz")).verdict, "invalid");
         assert_eq!(detect_kind(&r), KIND_SCITT);
+
+        // A witness that signs with ES256, pinned by its P-256 SPKI.
+        let es = brutor_cose::LocalKey::p256(&[7u8; 32]).unwrap();
+        let r = build_receipt(&proof, &tree_hash(&leaves), &es, None).unwrap();
+        let es_pin = es.public_key().kid_hex();
+        assert_eq!(
+            grade_scitt(&r, &statement, Some(&es_pin)).verdict,
+            "witnessed"
+        );
+        // The Ed25519 pin does not verify the ES256 receipt.
+        assert_eq!(grade_scitt(&r, &statement, Some(&pin)).verdict, "invalid");
     }
 
     #[test]

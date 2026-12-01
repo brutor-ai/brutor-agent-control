@@ -32,7 +32,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import re
@@ -134,7 +133,7 @@ def own_run(h, sid, *, minutes_ago=60.0, state="completed"):
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
         started_at=at, ended_at=at, terminal_state=state, **work_outcome(state), finalized_by="explicit",
-        is_replay=False, action_count=3, llm_call_count=3, chain_integrity="intact",
+ action_count=3, llm_call_count=3, chain_integrity="intact",
     )))
     return rid
 

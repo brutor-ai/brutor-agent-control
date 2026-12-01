@@ -136,7 +136,7 @@
                 },
                 {
                   "id": "a2a-tenant-key",
-                  "label": "Signing Key",
+                  "label": "Signing Keys",
                   "icon": "KeyRound"
                 }
               ]
@@ -315,6 +315,12 @@
           "requiresTenantAdmin": true
         },
         {
+          "id": "exchange-rates",
+          "label": "Exchange rates",
+          "icon": "ArrowLeftRight",
+          "requiresPermission": "currency_rate:read"
+        },
+        {
           "id": "system",
           "label": "System",
           "icon": "ServerCog",
@@ -364,6 +370,11 @@
               "id": "system-logs",
               "label": "Logs",
               "icon": "FileText"
+            },
+            {
+              "id": "system-usage-dead-letters",
+              "label": "Usage Dead Letters",
+              "icon": "ArchiveRestore"
             },
             {
               "id": "system-maintenance",
@@ -517,6 +528,14 @@
       "prefixes": [
         "config:"
       ],
+      "edition": null
+    },
+    {
+      "name": "exchange-rates",
+      "ids": [
+        "exchange-rates"
+      ],
+      "prefixes": [],
       "edition": null
     },
     {
@@ -676,6 +695,7 @@
         "system-tasks",
         "system-sessions",
         "system-logs",
+        "system-usage-dead-letters",
         "system-maintenance"
       ],
       "prefixes": [],
@@ -731,6 +751,7 @@
     "compliance-transparency": "compliance",
     "config": "config",
     "config:target": "config",
+    "exchange-rates": "exchange-rates",
     "governance": null,
     "groups": "groups",
     "groups-create": "groups",
@@ -764,6 +785,7 @@
     "my-profile": null,
     "platform-licence": null,
     "platform-overview": null,
+    "platform-prompt-cache": null,
     "platform-settings": null,
     "policies": null,
     "policy-section": null,
@@ -784,6 +806,7 @@
     "system-overview": "system",
     "system-sessions": "system",
     "system-tasks": "system",
+    "system-usage-dead-letters": "system",
     "tenant-licence": null,
     "tenants": null,
     "traffic-import": null,

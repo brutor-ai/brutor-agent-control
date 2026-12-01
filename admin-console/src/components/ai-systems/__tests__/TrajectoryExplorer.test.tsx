@@ -163,6 +163,7 @@ describe('TrajectoryExplorer', () => {
 
 describe('two-column layout', () => {
     const hit = {
+        proxy_log_id: 'pl-1',
         correlation_id: 'c-1',
         timestamp: '2026-08-24T18:08:36Z',
         proxy_type: 'mcp',
@@ -230,13 +231,13 @@ describe('observed-vocabulary prefill', () => {
         total: 2,
         actions: [
             {
-                correlation_id: 'c1', timestamp: '2026-08-20T10:00:00Z', proxy_type: 'mcp',
+                proxy_log_id: 'pl-c1', correlation_id: 'c1', timestamp: '2026-08-20T10:00:00Z', proxy_type: 'mcp',
                 mcp_capability_name: 'crm_update_deal_stage', llm_model_used: null,
                 step_name: 'settle', root_task_id: 'root-77',
                 guardrail_blocked: false, argument_policy_denied: false, step_id: 's9',
             },
             {
-                correlation_id: 'c2', timestamp: '2026-08-20T09:00:00Z', proxy_type: 'llm',
+                proxy_log_id: 'pl-c2', correlation_id: 'c2', timestamp: '2026-08-20T09:00:00Z', proxy_type: 'llm',
                 mcp_capability_name: null, llm_model_used: 'gpt-5.2',
                 step_name: 'research', root_task_id: 'root-42',
                 guardrail_blocked: false, argument_policy_denied: false, step_id: null,
@@ -250,7 +251,7 @@ describe('observed-vocabulary prefill', () => {
         // No Search click — the mount sweep fills the table.
         expect(await screen.findByText('crm_update_deal_stage')).toBeInTheDocument();
         expect(mockSearch).toHaveBeenCalledWith(
-            expect.objectContaining({ ai_system_id: 'sys-1', limit: 200 })
+            expect.objectContaining({ ai_system_id: 'sys-1', limit: 100, offset: 0 })
         );
     });
 
@@ -281,6 +282,31 @@ describe('observed-vocabulary prefill', () => {
         await waitFor(() => {
             expect(screen.queryByText('crm_update_deal_stage')).toBeNull();
         });
+    });
+
+    it('reaches the actions past the first page of the search it shows', async () => {
+        const all = Array.from({ length: 130 }, (_, i) => ({
+            proxy_log_id: `pl-${i}`, correlation_id: `c-${i}`, timestamp: '2026-08-20T10:00:00Z', proxy_type: 'mcp',
+            mcp_capability_name: `tool_${i}`, llm_model_used: null, step_name: null, root_task_id: `root-${i}`,
+            guardrail_blocked: false, argument_policy_denied: false, step_id: null,
+        }));
+        mockSearch.mockImplementation((q: { offset: number; limit: number }) =>
+            Promise.resolve({ actions: all.slice(q.offset, q.offset + q.limit), total: all.length, limit: q.limit, offset: q.offset }),
+        );
+        render(<TrajectoryExplorer aiSystemId="sys-1" />);
+        expect(await screen.findByText('tool_0')).toBeInTheDocument();
+        expect(screen.queryByText('tool_129')).toBeNull();
+        expect(screen.getByTestId('trajectory-actions-page')).toHaveTextContent('Page 1 of 2');
+
+        await userEvent.click(screen.getByTestId('trajectory-actions-next'));
+
+        expect(await screen.findByText('tool_129')).toBeInTheDocument();
+        expect(mockSearch).toHaveBeenLastCalledWith({ ai_system_id: 'sys-1', period_hours: 168, limit: 100, offset: 100 });
+        expect(screen.getByTestId('trajectory-actions-range')).toHaveTextContent('Showing 101–130 of 130 actions.');
+
+        // A new search starts on its first page.
+        await userEvent.click(screen.getByTestId('trajectory-search'));
+        await waitFor(() => expect(mockSearch).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 100, offset: 0 })));
     });
 
     it('explains what the tab is when the help marker is clicked', async () => {

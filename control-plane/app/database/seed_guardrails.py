@@ -107,7 +107,6 @@ def seed_guardrails(
             # ----- Surface toggles -----
             mcp_input_enabled=True,
             mcp_output_enabled=True,
-            mcp_registration_enabled=True,
             skill_input_enabled=True,
             skill_output_enabled=True,
 

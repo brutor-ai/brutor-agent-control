@@ -6,10 +6,15 @@
 /**
  * SkillSourcesTab — git-sourced skill repositories admin UI.
  *
- * Operators paste a GitHub URL; the Rust scheduler in gateway-core
- * walks it on a 1h cadence and discovers SKILL.md files. This tab
+ * Operators paste a GitHub URL; the Control Plane's sync scheduler
+ * walks it on its cadence and discovers SKILL.md files. This tab
  * lets the admin register sources, edit them, watch sync status, and
  * trigger immediate refreshes.
+ *
+ * Credential: a source reads its repository with the tenant's own GitHub
+ * token, saved here (write-only: never shown again), or with none for a
+ * public repository. The table shows its state (not set, valid, invalid)
+ * and the scope GitHub reported when it was last tested.
  *
  * Polling: while any source has status === 'syncing' the table
  * re-fetches every 3 s until everyone is idle/failed. Sync is fast
@@ -26,10 +31,13 @@ import {
     CheckCircle2,
     Clock,
     GitBranch,
+    KeyRound,
 } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
 import type {
+    SkillSourceCredential,
+    SkillSourceCredentialState,
     SkillSourceResponse,
     SkillSourceCreateRequest,
     SkillSourceUpdateRequest,
@@ -59,6 +67,58 @@ const STATUS_CLASSES: Record<SkillSyncStatus, string> = {
     idle: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-900',
     syncing: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-200 dark:border-sky-900',
     failed: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-200 dark:border-rose-900',
+};
+const CREDENTIAL_LABEL: Record<SkillSourceCredentialState, string> = {
+    not_set: 'Not set',
+    valid: 'Valid',
+    invalid: 'Invalid',
+};
+const CREDENTIAL_CLASSES: Record<SkillSourceCredentialState, string> = {
+    not_set: 'bg-surface-alt text-muted border-default',
+    valid: STATUS_CLASSES.idle,
+    invalid: STATUS_CLASSES.failed,
+};
+
+/** "Reads owner/repo (private) · pull, push": what GitHub said the credential may do. */
+function scopeLine(credential: SkillSourceCredential): string | null {
+    const scope = credential.scope;
+    if (!scope) return null;
+    const visibility = scope.repository_private ? 'private' : 'public';
+    const permissions = scope.permissions?.length ? ` · ${scope.permissions.join(', ')}` : '';
+    return `Reads ${scope.repository} (${visibility})${permissions}`;
+}
+
+/** The credential's state, kind and scope. Never its value: the API does not return it. */
+const CredentialSummary: React.FC<{ source: SkillSourceResponse }> = ({ source }) => {
+    const credential = source.credential;
+    const state = credential.state;
+    const line = scopeLine(credential);
+    return (
+        <div className="space-y-0.5">
+            <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-md border ${CREDENTIAL_CLASSES[state]}`}
+                title={credential.ref ? `Reference ${credential.ref}` : undefined}
+            >
+                <KeyRound className="w-3 h-3" />
+                {state === 'not_set' && source.platform_token_allowed
+                    ? 'Not set · platform token (allow-listed public repository)'
+                    : CREDENTIAL_LABEL[state]}
+            </span>
+            {credential.token_kind && <div className="text-xs text-muted">{credential.token_kind}</div>}
+            {line && <div className="text-xs text-muted">{line}</div>}
+            {credential.scope?.token_scopes && credential.scope.token_scopes.length > 0 && (
+                <div className="text-xs text-muted">Scopes: {credential.scope.token_scopes.join(', ')}</div>
+            )}
+            {credential.scope?.expires_at && (
+                <div className="text-xs text-muted">Expires {credential.scope.expires_at}</div>
+            )}
+            {state === 'invalid' && credential.error && (
+                <div className="text-xs text-rose-700 dark:text-rose-300 max-w-xs" title={credential.error}>
+                    {credential.error}
+                </div>
+            )}
+        </div>
+    );
 };
 
 
@@ -187,6 +247,7 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                             <tr>
                                 <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Name</th>
                                 <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Repository</th>
+                                <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Credential</th>
                                 <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Status</th>
                                 <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Skills</th>
                                 <th className={`px-3 py-2 ${TABLE_TH_TYPE}`}>Last synced</th>
@@ -224,6 +285,9 @@ export const SkillSourcesTab: React.FC<Props> = ({ onSyncComplete }) => {
                                             @ {s.git_ref}
                                             {s.subpath ? ` · ${s.subpath}` : ''}
                                         </div>
+                                    </td>
+                                    <td className="px-3 py-2 align-top">
+                                        <CredentialSummary source={s} />
                                     </td>
                                     <td className="px-3 py-2 align-top">
                                         <span
@@ -350,8 +414,28 @@ const SkillSourceEditModal: React.FC<ModalProps> = ({
     const [intervalSecs, setIntervalSecs] = useState(
         source?.sync_interval_seconds ?? 3600,
     );
+    // Write-only: never filled from the source, which does not carry it.
+    const [githubToken, setGithubToken] = useState('');
+    const [clearToken, setClearToken] = useState(false);
+    const [credential, setCredential] = useState<SkillSourceCredential | null>(source?.credential ?? null);
+    const [testing, setTesting] = useState(false);
     const [saving, setSaving] = useState(false);
     const [err, setErr] = useState<string | null>(null);
+    const hasStoredCredential = credential !== null && credential.state !== 'not_set';
+
+    const handleTest = async () => {
+        if (!source) return;
+        setTesting(true);
+        setErr(null);
+        try {
+            const tested = await gatewayClient.testSkillSourceCredential(source.id);
+            setCredential(tested.credential);
+        } catch (e) {
+            setErr(errMsg(e) || 'Test failed');
+        } finally {
+            setTesting(false);
+        }
+    };
 
     const handleSave = async () => {
         setSaving(true);
@@ -364,6 +448,11 @@ const SkillSourceEditModal: React.FC<ModalProps> = ({
                     enabled,
                     sync_interval_seconds: intervalSecs,
                     auto_publish: autoPublish,
+                    ...(clearToken
+                        ? { clear_github_token: true }
+                        : githubToken
+                          ? { github_token: githubToken }
+                          : {}),
                 };
                 await gatewayClient.updateSkillSource(source.id, body);
             } else {
@@ -375,6 +464,7 @@ const SkillSourceEditModal: React.FC<ModalProps> = ({
                     enabled,
                     sync_interval_seconds: intervalSecs,
                     auto_publish: autoPublish,
+                    ...(githubToken ? { github_token: githubToken } : {}),
                 };
                 await gatewayClient.createSkillSource(body);
             }
@@ -456,6 +546,55 @@ const SkillSourceEditModal: React.FC<ModalProps> = ({
                                 placeholder="skills/"
                             />
                         </div>
+                    </div>
+                    <div>
+                        <label htmlFor="skill-source-github-token" className="block text-sm font-medium mb-1">
+                            GitHub token {isEdit ? '(rotate)' : '(optional for a public repository)'}
+                        </label>
+                        <input
+                            id="skill-source-github-token"
+                            type="password"
+                            autoComplete="off"
+                            value={githubToken}
+                            onChange={(e) => setGithubToken(e.target.value)}
+                            disabled={clearToken}
+                            className="w-full px-2 py-1.5 text-sm border border-default rounded bg-input disabled:opacity-60"
+                        />
+                        <p className="text-xs text-muted mt-0.5">
+                            Required for a private repository. A token with read access to this
+                            repository&apos;s contents only is enough. It is tested against the repository
+                            before it is saved, stored encrypted and never shown again.
+                            {hasStoredCredential && ' Leave empty to keep the stored token.'}
+                        </p>
+                        {isEdit && credential && (
+                            <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+                                <span>
+                                    {CREDENTIAL_LABEL[credential.state]}
+                                    {credential.state === 'invalid' && credential.error ? `: ${credential.error}` : ''}
+                                    {credential.state === 'valid' && scopeLine(credential) ? ` · ${scopeLine(credential)}` : ''}
+                                </span>
+                                {hasStoredCredential && (
+                                    <button
+                                        type="button"
+                                        onClick={asyncHandler(handleTest, 'click')}
+                                        disabled={testing || saving}
+                                        className="px-2 py-1 border border-default rounded hover:bg-surface-alt disabled:opacity-50"
+                                    >
+                                        {testing ? 'Testing…' : 'Test credential'}
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                        {isEdit && hasStoredCredential && (
+                            <label className="flex items-center gap-2 text-sm mt-2">
+                                <input
+                                    type="checkbox"
+                                    checked={clearToken}
+                                    onChange={(e) => setClearToken(e.target.checked)}
+                                />
+                                Remove the stored token (a public repository only)
+                            </label>
+                        )}
                     </div>
                     <div>
                         <label className="block text-sm font-medium mb-1">

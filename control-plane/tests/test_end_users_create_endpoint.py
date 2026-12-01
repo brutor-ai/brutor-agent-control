@@ -20,8 +20,6 @@ import os
 import uuid
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -31,6 +29,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.end_users import create_end_user_router
 from app.core.admin_user.permissions import Permission
@@ -49,6 +48,7 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.database.models.end_user import EndUser
+from app.database.models.end_user_idp_link import EndUserIdpLink
 from app.database.models.end_user_group import (
     EndUserGroup,
     end_user_group_members,
@@ -60,7 +60,6 @@ from app.database.models.resource_group import ResourceGroup
 from app.database.models.resource_group_membership import ResourceGroupMembership
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -70,6 +69,7 @@ REQUIRED_TABLES = [
     SystemAdmin.__table__,
     TenantAdmin.__table__,
     EndUser.__table__,
+    EndUserIdpLink.__table__,
     SystemAdminSession.__table__,
     TenantAdminSession.__table__,
     SystemAdminAuditLog.__table__,
@@ -145,6 +145,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -166,7 +167,7 @@ def harness():
     app.dependency_overrides[get_db] = override_get_db
 
     client = TestClient(app)
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
 
     setup = SessionFactory()
     try:
@@ -267,5 +268,37 @@ def test_create_end_user_without_groups_has_no_membership(harness):
             .count()
         )
         assert count == 0
+    finally:
+        s.close()
+
+
+def test_a_username_or_address_taken_in_another_case_is_taken(harness):
+    """`Alice` and `alice` are one name, `Alice@Example.com` and
+    `alice@example.com` one address: the second is refused (409), and the
+    first keeps the form it was created with."""
+    token = harness.login("admin1")
+
+    def create(username, email):
+        return harness.client.post(
+            "/v1/admin/end-users",
+            headers=harness.bearer(token),
+            json={"username": username, "email": email, "password": "Password123!", "send_welcome_email": False},
+        )
+
+    r = create("Alice", "Alice@Example.com")
+    assert r.status_code in (200, 201), r.text
+    for username, email, what in (
+        ("alice", "other@example.com", "Username"),
+        ("ALICE", "other2@example.com", "Username"),
+        ("bob", "alice@EXAMPLE.com", "Email"),
+    ):
+        r = create(username, email)
+        assert r.status_code == 409, (username, email, r.text)
+        assert what in r.text
+    s = harness.SessionFactory()
+    try:
+        from app.database.models.end_user import EndUser
+
+        assert [(u.username, u.email) for u in s.query(EndUser).all()] == [("Alice", "Alice@Example.com")]
     finally:
         s.close()

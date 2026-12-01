@@ -148,8 +148,7 @@ def run(h, sid, aid, version, at, name="demo"):
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=T1, root_task_id=f"root-{rid}", ai_system_id=sid,
         actor_type="agent_identity", actor_id=aid, agent_id=aid, started_at=at, ended_at=at,
-        terminal_state="completed", finalized_by="explicit", is_replay=False,
-        action_count=2, llm_call_count=1, chain_integrity="intact",
+        terminal_state="completed", finalized_by="explicit", action_count=2, llm_call_count=1, chain_integrity="intact",
         agent_impl_name=name, agent_impl_version=version,
     )))
 

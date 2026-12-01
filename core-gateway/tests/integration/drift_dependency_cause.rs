@@ -11,7 +11,7 @@
 //! the contract hash moved and flags semantic changes; this pins the core
 //! side of that contract against the real schema.
 
-use chrono::{Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sqlx::PgPool;
 use ulid::Ulid;
@@ -20,13 +20,7 @@ use brutor_gateway_core::services::drift::cause::find_dependency_change;
 
 use super::common;
 
-async fn snapshot(
-    pool: &PgPool,
-    tenant: &str,
-    server: &str,
-    at: chrono::DateTime<Utc>,
-    is_change: bool,
-) {
+async fn snapshot(pool: &PgPool, tenant: &str, server: &str, at: UtcDateTime, is_change: bool) {
     sqlx::query(
         "INSERT INTO mcp_capability_snapshots \
          (id, tenant_id, mcp_server_id, snapshot_at, capabilities, trigger, content_hash, is_change) \
@@ -37,7 +31,7 @@ async fn snapshot(
     .bind(server)
     .bind(at)
     .bind(json!({"tools": [{"name": "get_order", "inputSchema": {}}]}).to_string())
-    .bind(format!("{:064x}", at.timestamp()))
+    .bind(format!("{:064x}", at.unix_seconds()))
     .bind(is_change)
     .execute(pool)
     .await
@@ -59,12 +53,26 @@ async fn seed_bound_server(pool: &PgPool, tenant: &str, rg: &str) -> String {
 async fn a_baseline_or_refresh_snapshot_is_not_a_dependency_change(pool: PgPool) {
     let (t, rg) = ("t-dep-cause", "rg-dep-cause");
     let srv = seed_bound_server(&pool, t, rg).await;
-    let change_point = crate::common::db_now() - Duration::hours(1);
+    let change_point = crate::common::db_now() - SignedDuration::from_hours(1);
 
     // First-ever snapshot (baseline) and a representation-only row, both
     // inside the window, neither a semantic change.
-    snapshot(&pool, t, &srv, change_point - Duration::minutes(30), false).await;
-    snapshot(&pool, t, &srv, change_point + Duration::minutes(5), false).await;
+    snapshot(
+        &pool,
+        t,
+        &srv,
+        change_point - SignedDuration::from_mins(30),
+        false,
+    )
+    .await;
+    snapshot(
+        &pool,
+        t,
+        &srv,
+        change_point + SignedDuration::from_mins(5),
+        false,
+    )
+    .await;
 
     assert!(
         find_dependency_change(&pool, t, rg, change_point)
@@ -79,21 +87,32 @@ async fn a_baseline_or_refresh_snapshot_is_not_a_dependency_change(pool: PgPool)
 async fn a_real_contract_change_is_still_attributed(pool: PgPool) {
     let (t, rg) = ("t-dep-cause-2", "rg-dep-cause-2");
     let srv = seed_bound_server(&pool, t, rg).await;
-    let change_point = crate::common::db_now() - Duration::hours(1);
+    let change_point = crate::common::db_now() - SignedDuration::from_hours(1);
 
-    snapshot(&pool, t, &srv, change_point - Duration::minutes(30), false).await;
-    let changed_at = change_point + Duration::minutes(2);
+    snapshot(
+        &pool,
+        t,
+        &srv,
+        change_point - SignedDuration::from_mins(30),
+        false,
+    )
+    .await;
+    let changed_at = change_point + SignedDuration::from_mins(2);
     snapshot(&pool, t, &srv, changed_at, true).await;
     // A later non-change row must not shadow the change.
-    snapshot(&pool, t, &srv, change_point + Duration::minutes(20), false).await;
+    snapshot(
+        &pool,
+        t,
+        &srv,
+        change_point + SignedDuration::from_mins(20),
+        false,
+    )
+    .await;
 
     let cause = find_dependency_change(&pool, t, rg, change_point)
         .await
         .unwrap()
         .expect("the flagged change is the cause");
     assert_eq!(cause.mcp_server_id, srv);
-    assert_eq!(
-        cause.changed_at.timestamp_micros(),
-        changed_at.timestamp_micros()
-    );
+    assert_eq!(cause.changed_at.unix_micros(), changed_at.unix_micros());
 }

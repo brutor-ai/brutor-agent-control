@@ -1,0 +1,2549 @@
+{
+  "schema": "brutor/grant-constraint-cases/1",
+  "about": "Grant constraints (agent_grants.constraints): what the Control Plane accepts at save (validation_cases: the same problems in both planes) and what the gateway enforces (enforcement_cases: an agent with default_deny and one allow grant on every target: '*', and '*/*' for an mcp_tool grant, which names its server). A stored constraint the gateway cannot read denies the matched grant.",
+  "action_types": [
+    "a2a_call",
+    "llm_call",
+    "mcp_tool",
+    "skill_exec"
+  ],
+  "keys": {
+    "a2a_call": [
+      "deny_tool_risk",
+      "max_delegation_depth",
+      "rate",
+      "time_window"
+    ],
+    "llm_call": [
+      "max_delegation_depth",
+      "rate",
+      "time_window"
+    ],
+    "mcp_tool": [
+      "deny_tool_risk",
+      "max_delegation_depth",
+      "rate",
+      "time_window"
+    ],
+    "skill_exec": [
+      "deny_tool_risk",
+      "max_delegation_depth",
+      "rate",
+      "time_window"
+    ]
+  },
+  "risk_classes": [
+    "destructive",
+    "idempotent",
+    "open_world",
+    "read_only"
+  ],
+  "rate_windows": [
+    "hour",
+    "day",
+    "month"
+  ],
+  "rate_window_default": "hour",
+  "max_delegation_depth": {
+    "min": 0,
+    "max": 32
+  },
+  "rate_max": {
+    "min": 1,
+    "max": 1000000000
+  },
+  "validation_cases": [
+    {
+      "name": "a2a_call: none",
+      "action_type": "a2a_call",
+      "constraints": null,
+      "expect": "ok"
+    },
+    {
+      "name": "a2a_call: empty object",
+      "action_type": "a2a_call",
+      "constraints": {},
+      "expect": "ok"
+    },
+    {
+      "name": "a2a_call: every common key",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 300,
+          "window": "hour"
+        },
+        "time_window": {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        },
+        "max_delegation_depth": 2
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "a2a_call: the documented max_depth",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_depth": 2
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_depth",
+            "problem": "unknown constraint; the delegation depth cap is max_delegation_depth"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a2a_call: an unknown key",
+      "action_type": "a2a_call",
+      "constraints": {
+        "burst": 5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "burst",
+            "problem": "unknown constraint; a a2a_call grant takes deny_tool_risk, max_delegation_depth, rate, time_window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a2a_call: deny_tool_risk",
+      "action_type": "a2a_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "llm_call: none",
+      "action_type": "llm_call",
+      "constraints": null,
+      "expect": "ok"
+    },
+    {
+      "name": "llm_call: empty object",
+      "action_type": "llm_call",
+      "constraints": {},
+      "expect": "ok"
+    },
+    {
+      "name": "llm_call: every common key",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 300,
+          "window": "hour"
+        },
+        "time_window": {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        },
+        "max_delegation_depth": 2
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "llm_call: the documented max_depth",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_depth": 2
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_depth",
+            "problem": "unknown constraint; the delegation depth cap is max_delegation_depth"
+          }
+        ]
+      }
+    },
+    {
+      "name": "llm_call: an unknown key",
+      "action_type": "llm_call",
+      "constraints": {
+        "burst": 5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "burst",
+            "problem": "unknown constraint; a llm_call grant takes max_delegation_depth, rate, time_window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "llm_call: deny_tool_risk outside MCP",
+      "action_type": "llm_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "applies to mcp_tool, skill_exec and a2a_call grants only: a llm_call target has no risk classes"
+          }
+        ]
+      }
+    },
+    {
+      "name": "mcp_tool: none",
+      "action_type": "mcp_tool",
+      "constraints": null,
+      "expect": "ok"
+    },
+    {
+      "name": "mcp_tool: empty object",
+      "action_type": "mcp_tool",
+      "constraints": {},
+      "expect": "ok"
+    },
+    {
+      "name": "mcp_tool: every common key",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 300,
+          "window": "hour"
+        },
+        "time_window": {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        },
+        "max_delegation_depth": 2
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "mcp_tool: the documented max_depth",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_depth": 2
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_depth",
+            "problem": "unknown constraint; the delegation depth cap is max_delegation_depth"
+          }
+        ]
+      }
+    },
+    {
+      "name": "mcp_tool: an unknown key",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "burst": 5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "burst",
+            "problem": "unknown constraint; a mcp_tool grant takes deny_tool_risk, max_delegation_depth, rate, time_window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "skill_exec: none",
+      "action_type": "skill_exec",
+      "constraints": null,
+      "expect": "ok"
+    },
+    {
+      "name": "skill_exec: empty object",
+      "action_type": "skill_exec",
+      "constraints": {},
+      "expect": "ok"
+    },
+    {
+      "name": "skill_exec: every common key",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 300,
+          "window": "hour"
+        },
+        "time_window": {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        },
+        "max_delegation_depth": 2
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "skill_exec: the documented max_depth",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_depth": 2
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_depth",
+            "problem": "unknown constraint; the delegation depth cap is max_delegation_depth"
+          }
+        ]
+      }
+    },
+    {
+      "name": "skill_exec: an unknown key",
+      "action_type": "skill_exec",
+      "constraints": {
+        "burst": 5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "burst",
+            "problem": "unknown constraint; a skill_exec grant takes deny_tool_risk, max_delegation_depth, rate, time_window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "skill_exec: deny_tool_risk",
+      "action_type": "skill_exec",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "mcp_tool: deny_tool_risk",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "mcp_tool: every key",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "open_world",
+          "destructive"
+        ],
+        "rate": {
+          "max": 1
+        },
+        "max_delegation_depth": 0,
+        "time_window": {
+          "start": "22:00",
+          "end": "06:00"
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "rate without window",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 5
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "rate window hour",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "window": "hour"
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "rate window day",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "window": "day"
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "rate window month",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "window": "month"
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "depth 0",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "depth 32",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 32
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "depth -1",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": -1
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth 33",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 33
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth a string",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": "2"
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth a fraction",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 2.5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth a float",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 2.0
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth true",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": true
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth null",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": null
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "depth a list",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": [
+          2
+        ]
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "max_delegation_depth",
+            "problem": "must be a whole number from 0 to 32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max 0",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 0,
+          "window": "hour"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max -1",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": -1
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max a string",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": "5"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max a float",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 5.0
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max true",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": true
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max too large",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 1000000001
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate.max at the top",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 1000000000
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "rate without max",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "window": "day"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.max",
+            "problem": "is required"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate window week",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "window": "week"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.window",
+            "problem": "must be hour, day or month"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate window null",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "window": null
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.window",
+            "problem": "must be hour, day or month"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate unknown field",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 5,
+          "burst": 2
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate.burst",
+            "problem": "unknown field; rate takes max and window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate a number",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": 5
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate",
+            "problem": "must be an object with max and, optionally, window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rate null",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": null
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "rate",
+            "problem": "must be an object with max and, optionally, window"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deny_tool_risk empty",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": []
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "must be a non-empty list of distinct risk classes: destructive, idempotent, open_world, read_only"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deny_tool_risk unknown class",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "dangerous"
+        ]
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "must be a non-empty list of distinct risk classes: destructive, idempotent, open_world, read_only"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deny_tool_risk repeated",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive",
+          "destructive"
+        ]
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "must be a non-empty list of distinct risk classes: destructive, idempotent, open_world, read_only"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deny_tool_risk a string",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": "destructive"
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "must be a non-empty list of distinct risk classes: destructive, idempotent, open_world, read_only"
+          }
+        ]
+      }
+    },
+    {
+      "name": "time_window empty",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {}
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "time_window overnight",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "start": "22:00",
+          "end": "06:00"
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "time_window days only",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            0,
+            6
+          ]
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "days empty",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": []
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.days",
+            "problem": "must be a non-empty list of distinct whole numbers from 0 (Sunday) to 6 (Saturday)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "days 7",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            7
+          ]
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.days",
+            "problem": "must be a non-empty list of distinct whole numbers from 0 (Sunday) to 6 (Saturday)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "days repeated",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            1,
+            1
+          ]
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.days",
+            "problem": "must be a non-empty list of distinct whole numbers from 0 (Sunday) to 6 (Saturday)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "days names",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            "mon"
+          ]
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.days",
+            "problem": "must be a non-empty list of distinct whole numbers from 0 (Sunday) to 6 (Saturday)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "days negative",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            -1
+          ]
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.days",
+            "problem": "must be a non-empty list of distinct whole numbers from 0 (Sunday) to 6 (Saturday)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "start one-digit hour",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "start": "9:00"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.start",
+            "problem": "must be a time HH:MM from 00:00 to 23:59"
+          }
+        ]
+      }
+    },
+    {
+      "name": "end 24:00",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "end": "24:00"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.end",
+            "problem": "must be a time HH:MM from 00:00 to 23:59"
+          }
+        ]
+      }
+    },
+    {
+      "name": "start minutes 60",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "start": "09:60"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.start",
+            "problem": "must be a time HH:MM from 00:00 to 23:59"
+          }
+        ]
+      }
+    },
+    {
+      "name": "start a number",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "start": 900
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.start",
+            "problem": "must be a time HH:MM from 00:00 to 23:59"
+          }
+        ]
+      }
+    },
+    {
+      "name": "start with seconds",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "start": "09:00:00"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.start",
+            "problem": "must be a time HH:MM from 00:00 to 23:59"
+          }
+        ]
+      }
+    },
+    {
+      "name": "time_window unknown field",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "tz": "Europe/London"
+        }
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window.tz",
+            "problem": "unknown field; time_window takes days, start and end"
+          }
+        ]
+      }
+    },
+    {
+      "name": "time_window a string",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": "09:00-17:00"
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "time_window",
+            "problem": "must be an object with days, start and end (each optional)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "constraints a list",
+      "action_type": "llm_call",
+      "constraints": [],
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "constraints",
+            "problem": "must be an object or null"
+          }
+        ]
+      }
+    },
+    {
+      "name": "constraints a string",
+      "action_type": "llm_call",
+      "constraints": "rate",
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "constraints",
+            "problem": "must be an object or null"
+          }
+        ]
+      }
+    },
+    {
+      "name": "several problems",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_depth": 1,
+        "rate": {
+          "max": 0,
+          "window": "week"
+        },
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "expect": {
+        "code": "grant_constraints_invalid",
+        "problems": [
+          {
+            "key": "deny_tool_risk",
+            "problem": "applies to mcp_tool, skill_exec and a2a_call grants only: a llm_call target has no risk classes"
+          },
+          {
+            "key": "max_depth",
+            "problem": "unknown constraint; the delegation depth cap is max_delegation_depth"
+          },
+          {
+            "key": "rate.max",
+            "problem": "must be a whole number from 1 to 1000000000"
+          },
+          {
+            "key": "rate.window",
+            "problem": "must be hour, day or month"
+          }
+        ]
+      }
+    }
+  ],
+  "enforcement_cases": [
+    {
+      "name": "a2a_call: depth at the cap",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 2,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: depth over the cap",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 3,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 3 exceeds cap 2"
+    },
+    {
+      "name": "a2a_call: depth cap 0 at the root",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: depth cap 0 one hop down",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 1,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 1 exceeds cap 0"
+    },
+    {
+      "name": "a2a_call: rate under the limit",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: rate at the limit",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 2,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 2/hour exceeded"
+    },
+    {
+      "name": "a2a_call: rate of one, the first call",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: rate of one, the second call",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 1/hour exceeded"
+    },
+    {
+      "name": "a2a_call: inside the time window",
+      "action_type": "a2a_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: outside the time window",
+      "action_type": "a2a_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T18:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "a2a_call: on another day",
+      "action_type": "a2a_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            4
+          ]
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "a2a_call: unreadable, a depth that is a string",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": "2"
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "a2a_call: unreadable, a negative depth",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_delegation_depth": -1
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "a2a_call: unreadable, rate.max 0",
+      "action_type": "a2a_call",
+      "constraints": {
+        "rate": {
+          "max": 0
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "a2a_call: unreadable, the documented max_depth",
+      "action_type": "a2a_call",
+      "constraints": {
+        "max_depth": 2
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "a2a_call: unreadable, an unknown key",
+      "action_type": "a2a_call",
+      "constraints": {
+        "burst": 5
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "a2a_call: unreadable, not an object",
+      "action_type": "a2a_call",
+      "constraints": [
+        "rate"
+      ],
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "action_type": "a2a_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "a2a_call: a agent card capability that declares no risk classes",
+      "request": {
+        "depth": 0,
+        "risk": null,
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: tool_risk_unknown"
+    },
+    {
+      "action_type": "a2a_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "a2a_call: a agent card capability declared destructive",
+      "request": {
+        "depth": 0,
+        "risk": [
+          "destructive"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: tool risk 'destructive' denied"
+    },
+    {
+      "action_type": "a2a_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "a2a_call: a agent card capability declared read-only",
+      "request": {
+        "depth": 0,
+        "risk": [
+          "read_only",
+          "idempotent"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "a2a_call: no constraints",
+      "action_type": "a2a_call",
+      "constraints": null,
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: depth at the cap",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 2,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: depth over the cap",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 3,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 3 exceeds cap 2"
+    },
+    {
+      "name": "llm_call: depth cap 0 at the root",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: depth cap 0 one hop down",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 1,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 1 exceeds cap 0"
+    },
+    {
+      "name": "llm_call: rate under the limit",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: rate at the limit",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 2,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 2/hour exceeded"
+    },
+    {
+      "name": "llm_call: rate of one, the first call",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: rate of one, the second call",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 1/hour exceeded"
+    },
+    {
+      "name": "llm_call: inside the time window",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "llm_call: outside the time window",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T18:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "llm_call: on another day",
+      "action_type": "llm_call",
+      "constraints": {
+        "time_window": {
+          "days": [
+            4
+          ]
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "llm_call: unreadable, a depth that is a string",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": "2"
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: unreadable, a negative depth",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_delegation_depth": -1
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: unreadable, rate.max 0",
+      "action_type": "llm_call",
+      "constraints": {
+        "rate": {
+          "max": 0
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: unreadable, the documented max_depth",
+      "action_type": "llm_call",
+      "constraints": {
+        "max_depth": 2
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: unreadable, an unknown key",
+      "action_type": "llm_call",
+      "constraints": {
+        "burst": 5
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: unreadable, not an object",
+      "action_type": "llm_call",
+      "constraints": [
+        "rate"
+      ],
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: deny_tool_risk outside MCP is unreadable",
+      "action_type": "llm_call",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "llm_call: no constraints",
+      "action_type": "llm_call",
+      "constraints": null,
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: depth at the cap",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 2,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: depth over the cap",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 3,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 3 exceeds cap 2"
+    },
+    {
+      "name": "mcp_tool: depth cap 0 at the root",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: depth cap 0 one hop down",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 1,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 1 exceeds cap 0"
+    },
+    {
+      "name": "mcp_tool: rate under the limit",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: rate at the limit",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 2,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 2/hour exceeded"
+    },
+    {
+      "name": "mcp_tool: rate of one, the first call",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: rate of one, the second call",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 1/hour exceeded"
+    },
+    {
+      "name": "mcp_tool: inside the time window",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: outside the time window",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T18:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "mcp_tool: on another day",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "time_window": {
+          "days": [
+            4
+          ]
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "mcp_tool: unreadable, a depth that is a string",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": "2"
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: unreadable, a negative depth",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_delegation_depth": -1
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: unreadable, rate.max 0",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "rate": {
+          "max": 0
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: unreadable, the documented max_depth",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "max_depth": 2
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: unreadable, an unknown key",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "burst": 5
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: unreadable, not an object",
+      "action_type": "mcp_tool",
+      "constraints": [
+        "rate"
+      ],
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "mcp_tool: a destructive tool",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "request": {
+        "depth": 0,
+        "risk": [
+          "destructive",
+          "open_world"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: tool risk 'destructive' denied"
+    },
+    {
+      "name": "mcp_tool: a read-only tool",
+      "action_type": "mcp_tool",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "request": {
+        "depth": 0,
+        "risk": [
+          "read_only",
+          "idempotent"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "mcp_tool: no constraints",
+      "action_type": "mcp_tool",
+      "constraints": null,
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: depth at the cap",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 2,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: depth over the cap",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": 2
+      },
+      "request": {
+        "depth": 3,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 3 exceeds cap 2"
+    },
+    {
+      "name": "skill_exec: depth cap 0 at the root",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: depth cap 0 one hop down",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": 0
+      },
+      "request": {
+        "depth": 1,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: delegation depth 1 exceeds cap 0"
+    },
+    {
+      "name": "skill_exec: rate under the limit",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: rate at the limit",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 2,
+          "window": "hour"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 2,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 2/hour exceeded"
+    },
+    {
+      "name": "skill_exec: rate of one, the first call",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: rate of one, the second call",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 1
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 1,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: rate limit 1/hour exceeded"
+    },
+    {
+      "name": "skill_exec: inside the time window",
+      "action_type": "skill_exec",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: outside the time window",
+      "action_type": "skill_exec",
+      "constraints": {
+        "time_window": {
+          "days": [
+            3
+          ],
+          "start": "09:00",
+          "end": "17:00"
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T18:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "skill_exec: on another day",
+      "action_type": "skill_exec",
+      "constraints": {
+        "time_window": {
+          "days": [
+            4
+          ]
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent default-deny: no matching grant"
+    },
+    {
+      "name": "skill_exec: unreadable, a depth that is a string",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": "2"
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "skill_exec: unreadable, a negative depth",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_delegation_depth": -1
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "skill_exec: unreadable, rate.max 0",
+      "action_type": "skill_exec",
+      "constraints": {
+        "rate": {
+          "max": 0
+        }
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "skill_exec: unreadable, the documented max_depth",
+      "action_type": "skill_exec",
+      "constraints": {
+        "max_depth": 2
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "skill_exec: unreadable, an unknown key",
+      "action_type": "skill_exec",
+      "constraints": {
+        "burst": 5
+      },
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "name": "skill_exec: unreadable, not an object",
+      "action_type": "skill_exec",
+      "constraints": [
+        "rate"
+      ],
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraints unreadable"
+    },
+    {
+      "action_type": "skill_exec",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "skill_exec: a skill that declares no risk classes",
+      "request": {
+        "depth": 0,
+        "risk": null,
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: tool_risk_unknown"
+    },
+    {
+      "action_type": "skill_exec",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "skill_exec: a skill declared destructive",
+      "request": {
+        "depth": 0,
+        "risk": [
+          "destructive"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "deny",
+      "reason_prefix": "agent grant constraint: tool risk 'destructive' denied"
+    },
+    {
+      "action_type": "skill_exec",
+      "constraints": {
+        "deny_tool_risk": [
+          "destructive"
+        ]
+      },
+      "name": "skill_exec: a skill declared read-only",
+      "request": {
+        "depth": 0,
+        "risk": [
+          "read_only",
+          "idempotent"
+        ],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    },
+    {
+      "name": "skill_exec: no constraints",
+      "action_type": "skill_exec",
+      "constraints": null,
+      "request": {
+        "depth": 0,
+        "risk": [],
+        "prior_calls_in_window": 0,
+        "now": "2026-11-18T10:00:00Z"
+      },
+      "expect": "allow",
+      "reason_prefix": null
+    }
+  ]
+}

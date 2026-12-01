@@ -32,7 +32,7 @@
 //! ## Timestamps
 //!
 //! Spec mandates ISO 8601 UTC with millisecond precision
-//! (`YYYY-MM-DDTHH:MM:SS.sssZ`). The `chrono::DateTime<Utc>` default
+//! (`YYYY-MM-DDTHH:MM:SS.sssZ`). The `UtcDateTime` default
 //! emits nanoseconds, which is over-precise but spec-compatible
 //! (spec says "at least" millisecond); we truncate on round-trip
 //! helpers below to stay canonical.
@@ -47,9 +47,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 
+pub mod card_trust;
 pub mod errors;
 pub mod guardrail;
 pub mod jcs;
@@ -256,7 +257,7 @@ pub struct TaskStatus {
     pub message: Option<Message>,
     /// ISO 8601 timestamp (spec: millisecond precision minimum).
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<UtcDateTime>,
 }
 
 /// `Task` — see proto `message Task`.
@@ -720,7 +721,7 @@ pub struct ListTasksRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub history_length: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub status_timestamp_after: Option<DateTime<Utc>>,
+    pub status_timestamp_after: Option<UtcDateTime>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub include_artifacts: Option<bool>,
 }

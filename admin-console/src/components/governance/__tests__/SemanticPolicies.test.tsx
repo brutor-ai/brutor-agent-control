@@ -348,7 +348,8 @@ describe('SemanticPoliciesTab', () => {
         fireEvent.keyDown(input, { key: 'Enter' });
         await waitFor(() => expect(gatewayClient.deleteSemanticPolicy).toHaveBeenCalledWith('p1'));
         await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Policy Deleted', '"no-pii" has been deleted.'));
-        expect(screen.queryByText('no-pii')).toBeNull();
+        // The row goes once the reload has rendered, not when the delete was called.
+        await waitFor(() => expect(screen.queryByText('no-pii')).toBeNull());
         expect(screen.getByText('tenant-wide-warn')).toBeInTheDocument();
     });
 

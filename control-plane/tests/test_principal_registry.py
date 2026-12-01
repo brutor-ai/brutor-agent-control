@@ -48,7 +48,8 @@ from app.composition.routers import ROUTERS
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.database.models.admin import SystemAdminSession, TenantAdminSession
-from tests.admin_endpoint_harness import JWT_SECRET, build_admin_harness
+from tests.issuer_tokens import read_session, reissue_session, session_token
+from tests.admin_endpoint_harness import build_admin_harness
 from tests.app_factory import edition_under_test
 from tests.principal_matrix import admin_routes, community_app, community_principals, key, sweep
 
@@ -111,7 +112,7 @@ def h():
 
 @pytest.fixture(scope="module")
 def auth():
-    return UnifiedAuthService(jwt_secret=JWT_SECRET)
+    return UnifiedAuthService()
 
 
 def _token(h, tenant=None):
@@ -119,15 +120,10 @@ def _token(h, tenant=None):
     return headers["Authorization"].split(" ", 1)[1]
 
 
-def _reissue(token, **claims):
-    """The token's claims, changed, signed with the real secret. `None` drops a claim."""
-    payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    for name, value in claims.items():
-        if value is None:
-            payload.pop(name, None)
-        else:
-            payload[name] = value
-    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+def _reissue(h, token, **claims):
+    """The session's claims, changed, signed again by the `admin-session`
+    issuer with its real key. `None` drops a claim."""
+    return reissue_session(h.Factory, token, **claims)
 
 
 # =============================================================================
@@ -228,11 +224,11 @@ class TestVerifyTokenDispatch:
         {"typ": "Admin"},
         {"typ": None, "admin_type": None},
     ])
-    @pytest.mark.parametrize("who", sorted(PRINCIPALS.names()))  # every registered principal
+    @pytest.mark.parametrize("who", sorted(n for n in PRINCIPALS.names() if PRINCIPALS.get(n).find_admin))  # every principal with sessions
     def test_a_live_session_with_an_unknown_or_missing_type_is_refused(self, h, auth, who, claims):
         """The session is real and active; only what the token says it is
         changed. Nothing is read as a default principal."""
-        token = _reissue(_token(h, "t1" if who == "tenant" else None), **claims)
+        token = _reissue(h, _token(h, "t1" if who == "tenant" else None), **claims)
         db = self._db(h)
         try:
             assert auth.verify_token(token, db) is None
@@ -244,7 +240,7 @@ class TestVerifyTokenDispatch:
     def test_a_tenant_session_presented_as_a_system_administrator_is_refused(self, h, auth):
         """The verifier of the type the token claims is asked, against its
         own sessions table: a tenant session id is not a system session."""
-        token = _reissue(_token(h, "t1"), admin_type="system")
+        token = _reissue(h, _token(h, "t1"), admin_type="system")
         db = self._db(h)
         try:
             assert auth.verify_token(token, db) is None
@@ -253,7 +249,7 @@ class TestVerifyTokenDispatch:
 
 
     def test_a_tenant_token_naming_another_tenant_is_refused(self, h, auth):
-        token = _reissue(_token(h, "t1"), tenant_id="t2")
+        token = _reissue(h, _token(h, "t1"), tenant_id="t2")
         db = self._db(h)
         try:
             assert auth.verify_token(token, db) is None
@@ -291,11 +287,8 @@ class TestVerifyTokenDispatch:
 
     def test_a_principal_of_an_extension_is_verified_by_its_own_verifier(self, h, auth):
         robot = SimpleNamespace(id="r1", username="robot", is_active=True)
-        token = jwt.encode(
-            {"typ": "admin", "admin_type": "robot", "user_id": "r1", "jti": str(uuid.uuid4()),
-             "exp": datetime.now(timezone.utc) + timedelta(minutes=5)},
-            JWT_SECRET, algorithm="HS256",
-        )
+        token = session_token(h.Factory, {"typ": "admin", "admin_type": "robot", "user_id": "r1",
+                                          "jti": str(uuid.uuid4())})
         db = self._db(h)
         try:
             assert auth.verify_token(token, db) is None  # nobody registered it
@@ -311,9 +304,9 @@ class TestVerifyTokenDispatch:
         try:
             fresh = auth.login_tenant_admin("admin_t2", "Secret123!", "t2", db)["access_token"]
             db.commit()
-            jti = jwt.decode(fresh, JWT_SECRET, algorithms=["HS256"])["jti"]
+            jti = read_session(db, fresh)["jti"]
             for claims in ({"admin_type": "system"}, {"admin_type": "robot"}, {"admin_type": None}, {"typ": None}):
-                assert auth.logout(_reissue(fresh, **claims), db) is False
+                assert auth.logout(_reissue(h, fresh, **claims), db) is False
                 assert db.query(TenantAdminSession).filter_by(id=jti).one().is_active is True
             assert auth.logout(fresh, db) is True
             assert db.query(TenantAdminSession).filter_by(id=jti).one().is_active is False

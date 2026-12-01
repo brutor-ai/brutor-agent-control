@@ -14,9 +14,10 @@ case). Better to fail loudly here than to ship a stripped response.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
 
 from app.database.models.audit_export_destination import (
     DEST_TYPE_S3,
@@ -55,6 +56,21 @@ FIELD_ALLOWLIST_DESCRIPTION = (
 
 # destination type -> (keys it needs, keys it may also carry). A secret is
 # named as a caller sends it; its stored form is never accepted.
+PRESET_DESCRIPTION = (
+    "null: no preset (the allow-list applies). `abuse_detection`: metadata only, for a partner's abuse "
+    "detection: every column the audit chain seals, the chain columns and the `chain` block (rows stay "
+    "verifiable), the metering columns, and `source_network`, `network_class`, `network_label`; never "
+    "`client_ip`, `user_agent`, e-mail or user names, headers, bodies, free text, labels, caller-asserted "
+    "correlation ids or request shape. A preset and a `field_allowlist` are refused together "
+    "(422 `preset_with_field_allowlist`)."
+)
+ADDRESS_HMAC_DESCRIPTION = (
+    "With the preset only (422 `address_hmac_needs_preset`): add `client_ip_hmac`, the HMAC-SHA256 of the "
+    "client address under a key the control plane generates and never shows. Rows of one address can be "
+    "linked without the address. false on an update removes the key."
+)
+
+
 CONFIG_KEYS: Dict[str, tuple] = {
     DEST_TYPE_S3: (
         ("bucket", "access_key_id", "secret_access_key"),
@@ -67,9 +83,9 @@ CONFIG_KEYS: Dict[str, tuple] = {
 CONFIG_DESCRIPTION = (
     "Configuration of the destination, by `destination_type`. `s3`: `bucket`, "
     "`access_key_id`, `secret_access_key`, and optionally `prefix`, `region`, "
-    "`endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (http or https), "
+    "`endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), "
     "and optionally `headers` (an object of strings) and `bearer_token`. "
-    "`splunk_hec`: `url` (http or https), `token`, and optionally `index`, "
+    "`splunk_hec`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), `token`, and optionally `index`, "
     "`sourcetype`, `source`, `host`. Any other key is refused. "
     "`secret_access_key`, `bearer_token`, `token` and a webhook's `headers` "
     "(they carry credentials) are secrets: they are stored encrypted and never "
@@ -92,7 +108,7 @@ def _is_http_url(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     parts = urlsplit(value.strip())
-    return parts.scheme in ("http", "https") and bool(parts.netloc)
+    return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
 
 
 def validate_destination_config(
@@ -131,10 +147,18 @@ def validate_destination_config(
                 problems.append("config.headers must be an object of header name to string value")
         elif value is not None and not isinstance(value, str):
             problems.append(f"config.{key} must be a string")
-    if "url" in required and config.get("url") and not _is_http_url(config["url"]):
-        problems.append("config.url must be an http or https URL")
-    if config.get("endpoint_url") and not _is_http_url(config["endpoint_url"]):
-        problems.append("config.endpoint_url must be an http or https URL")
+    from app.services.audit_export.backends import plaintext_refusal
+
+    for key in ("url", "endpoint_url"):
+        value = config.get(key)
+        if not value or not isinstance(value, str):
+            continue
+        if not _is_http_url(value):
+            problems.append(f"config.{key} must be an https URL")
+            continue
+        refusal = plaintext_refusal(value)
+        if refusal:
+            problems.append(f"config.{key}: {refusal}")
     if problems:
         raise ValueError("; ".join(problems))
     return config
@@ -159,8 +183,10 @@ def validate_field_allowlist(value: Optional[List[str]]) -> Optional[List[str]]:
     return value
 
 
-class CreateAuditExportDestinationRequest(BaseModel):
+class CreateAuditExportDestinationRequest(BrutorModel):
     """POST /v1/admin/audit-export-destinations body."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(
         ...,
@@ -194,6 +220,9 @@ class CreateAuditExportDestinationRequest(BaseModel):
         ),
     )
 
+    preset: Optional[Literal["abuse_detection"]] = Field(None, description=PRESET_DESCRIPTION)
+    address_hmac: bool = Field(False, description=ADDRESS_HMAC_DESCRIPTION)
+
     @field_validator("destination_type")
     @classmethod
     def _type_must_be_allowed(cls, v: str) -> str:
@@ -217,7 +246,7 @@ class CreateAuditExportDestinationRequest(BaseModel):
         return validate_field_allowlist(v)
 
 
-class UpdateAuditExportDestinationRequest(BaseModel):
+class UpdateAuditExportDestinationRequest(BrutorModel):
     """PATCH /v1/admin/audit-export-destinations/{id} body.
 
     All fields optional — only present fields are updated. Note:
@@ -234,6 +263,15 @@ class UpdateAuditExportDestinationRequest(BaseModel):
     config: Optional[Dict[str, Any]] = Field(None, description=CONFIG_UPDATE_DESCRIPTION)
     field_allowlist: Optional[List[str]] = Field(None, description=FIELD_ALLOWLIST_DESCRIPTION)
     interval_seconds: Optional[int] = Field(None, ge=MIN_INTERVAL_SECONDS)
+    preset: Optional[Literal["abuse_detection"]] = Field(None, description=PRESET_DESCRIPTION)
+    address_hmac: Optional[bool] = Field(None, description=ADDRESS_HMAC_DESCRIPTION)
+    rotate_address_hmac_key: Optional[bool] = Field(
+        None,
+        description=(
+            "true: replace the address key with a new one (the preset only). Rows exported before and after "
+            "the rotation can no longer be linked by address."
+        ),
+    )
 
     @field_validator("field_allowlist")
     @classmethod
@@ -241,7 +279,7 @@ class UpdateAuditExportDestinationRequest(BaseModel):
         return validate_field_allowlist(v)
 
 
-class AuditExportDestinationResponse(BaseModel):
+class AuditExportDestinationResponse(BrutorModel):
     """GET / POST / PATCH response shape. Mirrors `to_dict()`."""
 
     id: str
@@ -259,6 +297,10 @@ class AuditExportDestinationResponse(BaseModel):
         ),
     )
     field_allowlist: Optional[List[str]] = Field(..., description=FIELD_ALLOWLIST_DESCRIPTION)
+    preset: Optional[str] = Field(None, description=PRESET_DESCRIPTION)
+    has_address_hmac_key: bool = Field(
+        False, description="The destination hashes client addresses (the key itself is never returned)"
+    )
     interval_seconds: int
     last_exported_at: Optional[str] = Field(
         ...,
@@ -276,12 +318,12 @@ class AuditExportDestinationResponse(BaseModel):
     created_by: Optional[str]
 
 
-class AuditExportDestinationListResponse(BaseModel):
+class AuditExportDestinationListResponse(BrutorModel):
     destinations: List[AuditExportDestinationResponse]
     total: int
 
 
-class RunResultResponse(BaseModel):
+class RunResultResponse(BrutorModel):
     """POST .../run-now response — what just happened."""
 
     destination_id: str

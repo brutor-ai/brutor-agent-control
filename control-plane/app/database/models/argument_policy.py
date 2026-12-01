@@ -27,21 +27,26 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     JSON,
     String,
     Table,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from sqlalchemy.sql import func
 
+from app.composition.edition import schema_values_check
+from app.composition.hooks import ARGUMENT_POLICY_SURFACES, vocabulary
 from app.database import Base
+from app.services.policy_revisions import CK_REVISION
+from app.services.mcp_targets import POLICY_TARGET_CHECK
 
 
 # Surfaces — keep in sync with the analyzer wires in
 # brutor-gateway-core (llm_governance.rs, routes/mcp.rs, routes/skills.rs)
-# and the CHECK constraint in migration `a056_argument_policies`.
+# and the CHECK constraint `ck_argument_policies_surface` below.
 SURFACE_LLM_TOOL_CALLS = "llm_output_tool_calls"
 SURFACE_MCP_INPUT = "mcp_input"
 SURFACE_SKILL_INPUT = "skill_input"
@@ -114,6 +119,12 @@ resource_group_argument_policies = Table(
 )
 
 
+#: A skill name or a glob of one: the characters of a skill name and the two
+#: wildcards (the gateway's `run_policy::scoped::skill_glob_ok`).
+DURING_SKILL_PATTERN = r"^[a-z0-9*?-]{1,128}$"
+DURING_SKILL_CHECK = f"during_skill IS NULL OR during_skill ~ '{DURING_SKILL_PATTERN}'"
+
+
 class ArgumentPolicy(Base):
     """Single source of truth for one AST-aware argument policy."""
 
@@ -144,6 +155,15 @@ class ArgumentPolicy(Base):
     # Mirrors migration `a175_arg_policy_approval` — an ORM narrower than the column silently
     # truncates on some drivers and errors on others.
     severity = Column(String(32), nullable=False, default="deny", server_default="deny")
+    # The row's revision: 1 when created, one more on every write
+    # (`version_id_col` below; `app/services/policy_revisions.py`). The
+    # gateway names it beside the id in every decision the policy judged.
+    revision = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    # A skill name, or a glob of one (`*`, `?`): when set, the policy applies
+    # only while an activation of a skill it names scopes the call (the
+    # gateway's `run_policy::scoped`); NULL: a baseline policy, applied
+    # always.
+    during_skill = Column(String(255), nullable=True)
 
     created_at = Column(
         DateTime(timezone=True),
@@ -166,8 +186,10 @@ class ArgumentPolicy(Base):
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "name", name="uq_argument_policies_tenant_name"),
+        # The Community surfaces and the ones only an Enterprise feature
+        # writes (`app/composition/edition.py`).
         CheckConstraint(
-            "surface IN ('llm_output_tool_calls','mcp_input','skill_input')",
+            schema_values_check("surface", ALLOWED_SURFACES, "argument_policies.surface"),
             name="ck_argument_policies_surface",
         ),
         CheckConstraint(
@@ -188,7 +210,27 @@ class ArgumentPolicy(Base):
             "tenant_id",
             "surface",
         ),
+        CheckConstraint(CK_REVISION, name="ck_argument_policies_revision"),
+        CheckConstraint(
+            DURING_SKILL_CHECK,
+            name="ck_argument_policies_during_skill",
+        ).ddl_if(dialect="postgresql"),
+        # An `mcp_input` policy names the server whose tool it judges
+        # (`app/services/mcp_targets.py`; migration `mct1_mcp_server_targets`).
+        CheckConstraint(POLICY_TARGET_CHECK, name="ck_argument_policies_mcp_target").ddl_if(
+            dialect="postgresql"
+        ),
     )
+    __mapper_args__ = {"version_id_col": revision}
+
+    @validates("surface")
+    def _v_surface(self, _key, value):
+        # The Community surfaces and the ones a composed feature registered:
+        # the feature writes its own through the model.
+        accepted = vocabulary(ARGUMENT_POLICY_SURFACES).all
+        if value not in accepted:
+            raise ValueError(f"Invalid surface {value!r}; expected one of {list(accepted)}")
+        return value
 
     def to_dict(self) -> dict:
         # Materialise the relationship once — both `group_ids` (used by
@@ -196,7 +238,7 @@ class ArgumentPolicy(Base):
         # GroupTreeDisplay component) read from the same list so they
         # never drift.
         groups = list(self.groups or [])
-        return {
+        out = {
             "id": self.id,
             "tenant_id": self.tenant_id,
             "name": self.name,
@@ -209,6 +251,7 @@ class ArgumentPolicy(Base):
             "rules": self.rules,
             "enabled": self.enabled,
             "severity": self.severity,
+            "revision": self.revision,
             "group_ids": [g.id for g in groups],
             "groups": [
                 {
@@ -223,6 +266,11 @@ class ArgumentPolicy(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+        # Only a skill-scoped policy names its skill: a baseline policy's
+        # content (and so its contract fingerprint) is what it always was.
+        if self.during_skill is not None:
+            out["during_skill"] = self.during_skill
+        return out
 
     def __repr__(self) -> str:
         return (

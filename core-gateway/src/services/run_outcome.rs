@@ -62,6 +62,66 @@ pub const METADATA_OUTCOME_CONFORMANCE: &str = "brutor.outcome.conformance";
 /// OTel root-span attribute read by the OTel inlet (same grammar).
 pub const OTEL_OUTCOME_ID_ATTRIBUTE: &str = "brutor.outcome.id";
 
+/// Response header on an A2A delegate's reply: what its outcome rests on
+/// (records, as of when, under which ruleset, until when). On the reply the
+/// gateway relays it carries the gateway's normalised text instead.
+pub const OUTCOME_BASIS_HEADER: &str = "X-Brutor-Outcome-Basis";
+/// Response header the gateway adds: the basis judged against the
+/// delegate's contract.
+pub const OUTCOME_BASIS_CONFORMANCE_HEADER: &str = "X-Brutor-Outcome-Basis-Conformance";
+/// Response header on a delegate's reply: a detached JWS over its basis.
+/// Never relayed to the caller.
+pub const OUTCOME_BASIS_SIGNATURE_HEADER: &str = "X-Brutor-Outcome-Basis-Signature";
+/// Final A2A `Task` metadata key of the basis (beside `brutor.outcome.id`).
+pub const METADATA_OUTCOME_BASIS: &str = "brutor.outcome.basis";
+/// Final A2A `Task` metadata key the gateway adds: the basis conformance.
+pub const METADATA_OUTCOME_BASIS_CONFORMANCE: &str = "brutor.outcome.basis_conformance";
+/// Final A2A `Task` metadata key of the delegate's signature over its basis.
+pub const METADATA_OUTCOME_BASIS_SIGNATURE: &str = "brutor.outcome.basis_signature";
+
+/// `outcome_basis_conformance`, mirrored in the control plane.
+pub mod basis_conformance {
+    pub const NONE: &str = "none";
+    pub const OK: &str = "ok";
+    pub const CAPPED: &str = "capped";
+    pub const MISSING: &str = "missing";
+    pub const INVALID: &str = "invalid";
+    pub const ALL: [&str; 5] = [NONE, OK, CAPPED, MISSING, INVALID];
+}
+
+/// The verdicts on a delegate's signature over its basis.
+pub mod basis_signature {
+    pub const VERIFIED: &str = "verified";
+    pub const INVALID: &str = "invalid";
+    pub const ABSENT: &str = "absent";
+    pub const ALL: [&str; 3] = [VERIFIED, INVALID, ABSENT];
+}
+
+/// The basis fields, in the canonical order every list of them is written in.
+pub const BASIS_FIELDS: [&str; 4] = ["record", "as_of", "ruleset", "expires"];
+/// Longest basis value (UTF-8 bytes, after trimming).
+pub const MAX_BASIS_BYTES: usize = 1024;
+/// Most records one basis names.
+pub const MAX_BASIS_RECORDS: usize = 8;
+pub const MAX_RECORD_KIND: usize = 64;
+pub const MAX_RECORD_ID: usize = 128;
+pub const MAX_RECORD_VERSION: usize = 64;
+pub const MAX_RULESET_NAME: usize = 64;
+pub const MAX_RULESET_VERSION: usize = 64;
+/// How far ahead of the gateway's clock an `as_of` may be.
+pub const AS_OF_FUTURE_SKEW_SECONDS: i64 = 60;
+/// The longest a basis is valid for: a run's lifetime, and the cap of an
+/// outcome whose catalogue entry declares no basis.
+pub const MAX_VALIDITY_SECONDS: i64 = 86_400;
+/// The `typ` of the delegate's signature over its basis.
+pub const BASIS_SIGNATURE_TYP: &str = "brutor-outcome-basis+jws";
+/// The only signature algorithms accepted.
+pub const BASIS_SIGNATURE_ALGS: [&str; 2] = ["ES256", "EdDSA"];
+/// Longest signature value (bytes, after trimming).
+pub const MAX_BASIS_SIGNATURE_BYTES: usize = 2048;
+/// Most keys a card registers for its outcome signatures.
+pub const MAX_OUTCOME_SIGNING_KEYS: usize = 8;
+
 /// Longest `<outcome>` or `<variant>` part.
 pub const MAX_PART_LEN: usize = 48;
 /// Column width of every stored outcome id (`VARCHAR(128)`). A reported value
@@ -226,6 +286,84 @@ struct DeclaredOutcome {
     counts_toward_baseline: bool,
     /// Empty = the outcome is reported bare.
     variants: BTreeSet<String>,
+    /// What a delegate must report its outcome rests on (every variant).
+    basis: Option<BasisSpec>,
+}
+
+/// A catalogue outcome's `basis` that does not read: the outcome declares
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableBasisSpec;
+
+/// A catalogue outcome's `basis`: the fields a delegate must report, how
+/// long at most a caller may rely on the basis, and whether the delegate
+/// must sign it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasisSpec {
+    /// Basis fields, in the canonical order of [`BASIS_FIELDS`]; 1 to 4.
+    pub require: Vec<&'static str>,
+    /// 1 to [`MAX_VALIDITY_SECONDS`].
+    pub max_validity_seconds: i64,
+    /// The basis must carry a signature that verifies.
+    pub require_signature: bool,
+}
+
+impl BasisSpec {
+    /// Read a catalogue outcome's `basis` by the control plane's rules.
+    /// `Ok(None)`: absent or `null`. `Err`: present but unreadable (the
+    /// outcome then declares nothing).
+    pub fn from_value(v: Option<&Value>) -> Result<Option<BasisSpec>, UnreadableBasisSpec> {
+        let obj = match v {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Object(o)) => o,
+            Some(_) => return Err(UnreadableBasisSpec),
+        };
+        if obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "require" | "max_validity_seconds" | "require_signature"
+            )
+        }) {
+            return Err(UnreadableBasisSpec);
+        }
+        let require = obj
+            .get("require")
+            .and_then(Value::as_array)
+            .ok_or(UnreadableBasisSpec)?;
+        let mut named = BTreeSet::new();
+        for f in require {
+            let f = f
+                .as_str()
+                .filter(|f| BASIS_FIELDS.contains(f))
+                .ok_or(UnreadableBasisSpec)?;
+            if !named.insert(f) {
+                return Err(UnreadableBasisSpec);
+            }
+        }
+        if named.is_empty() {
+            return Err(UnreadableBasisSpec);
+        }
+        let seconds = obj
+            .get("max_validity_seconds")
+            .filter(|v| v.is_u64() || v.is_i64())
+            .and_then(Value::as_i64)
+            .filter(|s| (1..=MAX_VALIDITY_SECONDS).contains(s))
+            .ok_or(UnreadableBasisSpec)?;
+        let require_signature = match obj.get("require_signature") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(UnreadableBasisSpec),
+        };
+        Ok(Some(BasisSpec {
+            require: BASIS_FIELDS
+                .iter()
+                .copied()
+                .filter(|f| named.contains(f))
+                .collect(),
+            max_validity_seconds: seconds,
+            require_signature,
+        }))
+    }
 }
 
 /// The `outcomes` section of a contract closure, reduced to what judging
@@ -271,15 +409,28 @@ impl Catalogue {
             let Some(variants) = variants else {
                 continue;
             };
+            // A basis that cannot be read declares nothing (fail closed).
+            let Ok(basis) = BasisSpec::from_value(e.get("basis")) else {
+                continue;
+            };
             outcomes.insert(
                 id.to_string(),
                 DeclaredOutcome {
                     counts_toward_baseline: counts,
                     variants,
+                    basis,
                 },
             );
         }
         Some(Catalogue { outcomes })
+    }
+
+    /// The basis spec of a declared id (the outcome's, for every variant);
+    /// `None` for an undeclared id or an outcome that declares no basis.
+    pub fn basis_for(&self, id: &str) -> Option<&BasisSpec> {
+        self.lookup(id)?;
+        let outcome = id.split_once('.').map_or(id, |(o, _)| o);
+        self.outcomes.get(outcome)?.basis.as_ref()
     }
 
     /// Whether a well-formed id is declared, and if so whether it counts.
@@ -433,7 +584,7 @@ pub struct CallFacts {
     /// When the call was logged — orders a failing step against the
     /// delegated calls whose segments carry a cause.
     #[serde(default)]
-    pub at: Option<chrono::DateTime<chrono::Utc>>,
+    pub at: Option<brutor_time::UtcDateTime>,
     pub proxy_type: String,
     pub proxy_subtype: Option<String>,
     pub http_status_code: Option<i32>,

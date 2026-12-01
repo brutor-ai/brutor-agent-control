@@ -179,7 +179,10 @@ class SemanticCacheConfig(Base):
 
     max_entries = Column(
         Integer, default=10000,
-        comment="Maximum number of cached entries per resource group in Qdrant",
+        comment=(
+            "Most semantic entries each resource group using this configuration keeps in "
+            "Qdrant (its own, not the shared pool); the oldest go first. NULL: no count bound"
+        ),
     )
 
     # =========================================================================
@@ -321,6 +324,7 @@ class SemanticCacheConfig(Base):
                 "enabled": self.semantic_match_enabled,
                 "similarity_threshold": self.similarity_threshold,
                 "ttl_seconds": self.semantic_match_ttl_seconds,
+                "max_entries": self.max_entries,
             },
             "time_bucketing": self.time_bucketing,
             "exclusions": {
@@ -332,6 +336,7 @@ class SemanticCacheConfig(Base):
                 "enabled": self.shared_pool_enabled,
                 "contribute": self.shared_pool_contribute,
                 "consume": self.shared_pool_consume,
+                "model_filter": self.shared_pool_model_filter,
             },
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

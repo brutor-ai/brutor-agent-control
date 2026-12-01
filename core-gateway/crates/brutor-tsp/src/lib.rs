@@ -490,8 +490,8 @@ fn has_time_stamping_eku(cert: &Certificate) -> bool {
 
 fn verify_rsa(key: &[u8], h: HashAlg, msg: &[u8], sig: &[u8]) -> Result<(), String> {
     use rsa::pkcs1::DecodeRsaPublicKey;
-    use rsa::{Pkcs1v15Sign, RsaPublicKey};
-    let pk = RsaPublicKey::from_pkcs1_der(key).map_err(|e| format!("RSA_KEY: {e}"))?;
+    use rsa::{Pkcs1v15Sign, PublicKey};
+    let pk = PublicKey::from_pkcs1_der(key).map_err(|e| format!("RSA_KEY: {e}"))?;
     let scheme = match h {
         HashAlg::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
         HashAlg::Sha384 => Pkcs1v15Sign::new::<Sha384>(),

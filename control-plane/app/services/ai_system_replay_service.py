@@ -74,7 +74,6 @@ class RunRecord:
     terminal_state: Optional[str] = None
     action_count: Optional[int] = None
     tool_set_signature: Optional[str] = None
-    total_cost_usd: float = 0.0
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -249,13 +248,32 @@ def coverage_gaps(
     return sorted(k for k in build_strata(runs) if k not in present)
 
 
+def case_criticality(run: RunRecord) -> str:
+    """Whether a case frozen from `run` is critical.
+
+    A run in which a step was refused (`policy_denial_count`) or held for a
+    person (`approval_request_count`) is one where a control, or a human,
+    already decided something in production. A contract that makes such a run
+    end differently overturns that decision, and the lifecycle gate requires
+    zero `outcome_changed` on critical cases whatever the pass rate: one of
+    these must not be averaged away by thirty quiet ones. Every other run is
+    `normal`. An operator changes either way per case (`PATCH .../cases/{id}`).
+    """
+    from app.database.models.ai_system_replay import CRITICALITY_CRITICAL, CRITICALITY_NORMAL
+
+    decided = any(
+        (run.extra.get(key) or 0) > 0
+        for key in ("policy_denial_count", "approval_request_count")
+    )
+    return CRITICALITY_CRITICAL if decided else CRITICALITY_NORMAL
+
+
 def trajectory_of(run: RunRecord) -> Dict[str, Any]:
     """The recorded shape a replay is diffed against."""
     return {
         "terminal_state": run.terminal_state,
         "action_count": run.action_count,
         "tool_set_signature": run.tool_set_signature,
-        "total_cost_usd": run.total_cost_usd,
         **{k: v for k, v in run.extra.items() if k != "request"},
     }
 
@@ -268,6 +286,7 @@ __all__ = [
     "RunRecord",
     "SelectedCase",
     "build_strata",
+    "case_criticality",
     "coverage",
     "coverage_gaps",
     "select_cases",

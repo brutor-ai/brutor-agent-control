@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -44,6 +46,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import validates
 
@@ -138,6 +141,37 @@ class RunIntervention(Base, ResourceAuthorshipMixin):
         server_default=STATUS_REQUESTED,
     )
 
+    # An abort can also hold the run's principal: the gateway then refuses
+    # that principal's side-effecting steps in every run, not only this one,
+    # until a person restores it. The CHECK below keeps the four columns
+    # coherent: a hold names its principal and only a hold names one, only a
+    # hold can be restored, and a restoration records both when and by whom.
+    hold_principal = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "The abort also held the run's principal: its side-effecting steps are "
+            "refused until a person restores it"
+        ),
+    )
+    held_principal_ref = Column(
+        String(512),
+        nullable=True,
+        comment="The principal held (principal_ref of the run's first step)",
+    )
+    principal_restored_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When a person restored the held principal",
+    )
+    principal_restored_by = Column(
+        String(255),
+        nullable=True,
+        comment="Who restored it (administrator user name)",
+    )
+
     created_at = Column(
         DateTime(timezone=True),
         nullable=False,
@@ -157,6 +191,20 @@ class RunIntervention(Base, ResourceAuthorshipMixin):
         # the same instruction, not a new one.
         UniqueConstraint("tenant_id", "root_task_id", name="uq_run_interventions_run"),
         Index("ix_run_interventions_tenant_status", "tenant_id", "status"),
+        CheckConstraint(
+            "hold_principal = (held_principal_ref IS NOT NULL) "
+            "AND (principal_restored_at IS NULL OR hold_principal) "
+            "AND ((principal_restored_at IS NULL) = (principal_restored_by IS NULL))",
+            name="ck_run_interventions_hold_principal",
+        ),
+        # The principals held now: what the gateway asks before a
+        # side-effecting step.
+        Index(
+            "ix_run_interventions_held_principal",
+            "tenant_id",
+            "held_principal_ref",
+            postgresql_where=text("hold_principal AND principal_restored_at IS NULL"),
+        ),
     )
 
     @validates("action")
@@ -197,6 +245,12 @@ class RunIntervention(Base, ResourceAuthorshipMixin):
             # "Did it actually bite?" is the question an operator asks next,
             # so answer it rather than making them infer it.
             "took_effect": self.first_blocked_at is not None,
+            "hold_principal": bool(self.hold_principal),
+            "held_principal_ref": self.held_principal_ref,
+            "principal_restored_at": (
+                self.principal_restored_at.isoformat() if self.principal_restored_at else None
+            ),
+            "principal_restored_by": self.principal_restored_by,
         }
         data.update(self.authorship_dict())
         return data

@@ -88,6 +88,8 @@ function history(overrides: Partial<ResponseHistory> = {}): ResponseHistory {
     return {
         responses: [],
         total: 0,
+        limit: 50,
+        offset: 0,
         acted_count: 0,
         pending_count: 0,
         ...overrides,
@@ -323,6 +325,22 @@ describe('ResponsePolicyPanel', () => {
     });
 
     // -- history ----------------------------------------------------------
+
+    it('reaches the findings past the first page of the response history', async () => {
+        const all: ResponseHistory['responses'] = Array.from({ length: 60 }, (_, i) => ({
+            drift_event_id: `d${i}`, drift_class: 'behavioural' as const, severity: 'high' as const, acted: false, actions: [], refusals: [],
+        }));
+        mockHistory.mockImplementation((_id: string, q: { limit: number; offset: number }) =>
+            Promise.resolve(history({ responses: all.slice(q.offset, q.offset + q.limit), total: 60, limit: q.limit, offset: q.offset })),
+        );
+        render(<ResponsePolicyPanel aiSystemId="sys-1" />);
+        expect(await screen.findByTestId('response-d0')).toBeInTheDocument();
+        expect(screen.queryByTestId('response-d59')).toBeNull();
+        fireEvent.click(screen.getByTestId('response-history-next'));
+        expect(await screen.findByTestId('response-d59')).toBeInTheDocument();
+        expect(mockHistory).toHaveBeenLastCalledWith('sys-1', { limit: 50, offset: 50 });
+        expect(screen.getByTestId('response-history-range')).toHaveTextContent('Showing 51–60 of 60 findings.');
+    });
 
     it('shows refusals as prominently as actions', async () => {
         // Without this, "no policy matched" and "the loop is down" look the

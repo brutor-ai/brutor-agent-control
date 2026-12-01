@@ -8,22 +8,35 @@
 //! [`admission`] engine, exact across every Core pod.
 //!
 //! The gateway does not run without Redis (main refuses to start). A Redis
-//! that errors refuses the requests whose limits it holds (fail closed);
-//! there is no per-pod fallback, which would silently multiply every limit by
-//! the replica count. `UsageState::new(None)` is the in-process store the
-//! tests run on (`mem_kv`), under the same keys.
+//! that errors or does not answer refuses the requests whose limits it holds
+//! (fail closed, `503 limits_unavailable`); a per-replica counter would
+//! silently multiply every limit by the replica count. The one exception is
+//! the installation's explicit choice to keep serving
+//! (`BRUTOR_LIMITS_WITHOUT_REDIS=divide_by_replicas`): each replica then
+//! admits against its share of each limit and marks the rows so admitted
+//! ([`store`], [`degraded`]). `UsageState::new(None)` is the in-process store
+//! the tests run on (`mem_kv`), under the same keys.
 
-use chrono::{DateTime, Datelike, Utc};
+use brutor_time::UtcDateTime;
 use dashmap::DashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod admission;
+pub mod audit_watermark;
+mod degraded;
+pub mod depth_floor;
+mod durable;
 mod mem_kv;
+pub mod run_ledger;
+pub mod scope_ops;
+pub mod skill_activations;
+pub mod store;
 
 pub use admission::{
     Actual, Admission, Dim, DimKind, Fallback, Finish, HOLD_LEASE_MS, HOLD_RENEW_SECS, HoldGuard,
-    Measure, Redirect, Shape, Verdict,
+    Measure, OpenMode, Redirect, Shape, Verdict,
 };
+pub use durable::{DurableState, ReservedKey, Settled};
 
 /// Fixed-window quota granularity. `Hour`/`Day` are rolling windows aligned to
 /// the Unix epoch (so `Day` boundaries fall on UTC midnight); `Month` is a true
@@ -61,10 +74,10 @@ impl QuotaWindow {
     /// key so the counter auto-rolls at the window boundary. `Hour`/`Day` divide
     /// the epoch timestamp (matching the legacy `now_secs / secs()` scheme);
     /// `Month` is `year*12 + month0` so December→January rolls correctly.
-    pub fn index(self, now: DateTime<Utc>) -> i64 {
+    pub fn index(self, now: UtcDateTime) -> i64 {
         match self {
-            QuotaWindow::Hour => now.timestamp() / 3600,
-            QuotaWindow::Day => now.timestamp() / 86400,
+            QuotaWindow::Hour => now.unix_seconds() / 3600,
+            QuotaWindow::Day => now.unix_seconds() / 86400,
             QuotaWindow::Month => now.year() as i64 * 12 + now.month0() as i64,
         }
     }
@@ -127,10 +140,86 @@ pub const RUN_TTL_SECS: u64 = 86_400;
 
 /// Every per-run key. Kept in one list so a keep-alive cannot extend some of
 /// a run's counters and let the others lapse.
-const RUN_FIELDS: [&str; 6] = ["t0", "paused", "calls", "tokens", "cost", "actions"];
+const RUN_FIELDS: [&str; 8] = [
+    "t0",
+    "paused",
+    "calls",
+    "tokens",
+    "cost",
+    "actions",
+    RUN_FIELD_COST_CEILING,
+    RUN_FIELD_REQUIRE_PRICES,
+];
+
+/// The field of a run's strictest cost ceiling (micro-USD): the lowest
+/// `max_cost_per_run_usd` of every AI System that has taken a step in the
+/// run ([`UsageState::run_strictest`]).
+pub const RUN_FIELD_COST_CEILING: &str = "cost_ceiling";
+
+/// The field of the price kinds a run requires a declared price for (a
+/// bit set, `tool_pricing::KindSet`): every kind any AI System that has
+/// taken a step in the run requires ([`UsageState::run_strictest`]).
+pub const RUN_FIELD_REQUIRE_PRICES: &str = "require_prices";
+
+/// The lower of two ceilings, either of which may be absent.
+fn strictest_of(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Lower a run's cost ceiling to the caller's own, add the price kinds the
+/// caller requires to the run's, and answer both, in one atomic step.
+/// KEYS[1] the ceiling, KEYS[2] the required kinds; ARGV[1] the caller's own
+/// ceiling (-1: none), ARGV[2] the TTL, ARGV[3] the caller's required kinds
+/// (bits, 0: none). Answers `{ceiling or -1, kinds}`. A key that exists
+/// lives at least the TTL more, as the run's counters do with every step; a
+/// longer TTL (a run parked on a human) is kept.
+const RUN_CEILING_LUA: &str = r#"
+local ttl = tonumber(ARGV[2])
+local function hold(key, value, existed)
+  if existed then
+    redis.call('SET', key, tostring(value), 'KEEPTTL')
+  else
+    redis.call('SET', key, tostring(value), 'EX', ttl)
+  end
+end
+local function refresh(key)
+  local cur = redis.call('TTL', key)
+  if cur >= 0 and cur < ttl then redis.call('EXPIRE', key, ttl) end
+end
+local v = tonumber(redis.call('GET', KEYS[1]) or '')
+local own = tonumber(ARGV[1])
+if own >= 0 and (v == nil or own < v) then
+  hold(KEYS[1], own, v ~= nil)
+  v = own
+end
+if v ~= nil then refresh(KEYS[1]) else v = -1 end
+local k = tonumber(redis.call('GET', KEYS[2]) or '')
+local add = tonumber(ARGV[3])
+local merged = bit.bor(k or 0, add)
+if k == nil or merged ~= k then
+  if merged ~= 0 then hold(KEYS[2], merged, k ~= nil) end
+end
+if merged ~= 0 then refresh(KEYS[2]) end
+return {v, merged}
+"#;
+
+/// What a run is held to, the strictest of every AI System that has taken
+/// a step in it ([`UsageState::run_strictest`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunStrictest {
+    /// The lowest cost ceiling declared (micro-USD); `None`: none declared.
+    pub ceiling: Option<i64>,
+    /// Every price kind a declared price is required for.
+    pub required: crate::services::tool_pricing::KindSet,
+}
 
 pub struct UsageState {
-    redis: Option<redis::aio::ConnectionManager>,
+    /// The shared store, through the one connection every caller uses
+    /// (its deadline, no call while it is known unreachable).
+    redis: Option<store::StoreConn>,
     /// Run clocks for `new(None)` (tests): start and paused time. The run's
     /// counted terms live in `mem` under their Redis keys.
     mem_run: DashMap<String, MemRun>,
@@ -140,6 +229,10 @@ pub struct UsageState {
     /// Admission holds this replica owns: renewed while it lives, ended by
     /// settle or by their guard (see `admission`).
     live_holds: DashMap<String, std::sync::Arc<admission::LiveHold>>,
+    /// Whether the shared store answers, what to do when it does not, and
+    /// this replica's identity among the live ones. Shared with every
+    /// clone of the store's connection ([`Self::store_conn`]).
+    store: std::sync::Arc<store::StoreState>,
 }
 
 /// One run's accumulated spend, as the gate sees it.
@@ -175,6 +268,13 @@ impl RunUsage {
     }
 }
 
+/// The store's clock (Unix ms), for tests that read what an admission
+/// wrote at the clock.
+#[doc(hidden)]
+pub fn now_ms_for_tests() -> i64 {
+    now_epoch_ms()
+}
+
 pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -199,16 +299,118 @@ impl MemRun {
 
 impl UsageState {
     pub fn new(redis: Option<redis::aio::ConnectionManager>) -> Self {
+        let store = std::sync::Arc::new(store::StoreState::new(store::WithoutRedis::Refuse));
         Self {
-            redis,
+            redis: redis.map(|m| store::StoreConn::new(m, store.clone())),
             mem_run: DashMap::new(),
             mem: mem_kv::MemKv::default(),
             live_holds: DashMap::new(),
+            store,
         }
+    }
+
+    /// The same store, with what to do while Redis cannot be reached
+    /// (`BRUTOR_LIMITS_WITHOUT_REDIS`).
+    pub fn without_redis(mut self, mode: store::WithoutRedis) -> Self {
+        let state = std::sync::Arc::new(store::StoreState::new(mode));
+        self.redis = self.redis.take().map(|c| c.recording_into(state.clone()));
+        self.store = state;
+        self
+    }
+
+    /// The store's connection, for every other caller of Redis: one view of
+    /// whether the store answers, one deadline. `None` without Redis.
+    pub fn store_conn(&self) -> Option<store::StoreConn> {
+        self.redis.clone()
     }
 
     pub fn has_redis(&self) -> bool {
         self.redis.is_some()
+    }
+
+    /// Whether the shared store answers and what the gateway does when it
+    /// does not.
+    pub fn store(&self) -> &store::StoreState {
+        &self.store
+    }
+
+    /// What readiness and health report of the limits store.
+    pub fn limits_status(&self) -> store::LimitsStatus {
+        self.store.status()
+    }
+
+    /// Ask the shared store for a sign of life, and keep what it says.
+    /// Returns whether it answered. Without Redis (tests) it always does.
+    pub async fn probe_store(&self) -> bool {
+        let Some(redis) = self.redis.as_ref() else {
+            return true;
+        };
+        // Asked even while the store is known unreachable: this is how an
+        // outage ends.
+        let mut conn = redis.without_short_circuit();
+        match redis::cmd("PING").query_async::<String>(&mut conn).await {
+            Ok(_) => {
+                self.store.note_reachable();
+                true
+            }
+            Err(e) => {
+                self.store.note_unreachable(&e);
+                false
+            }
+        }
+    }
+
+    /// One look at the limits store, every [`store::WATCH_EVERY`]: count the
+    /// live replicas, ask Redis for a sign of life, and raise (again, while
+    /// it lasts) or resolve the system alert. Returns whether Redis
+    /// answered.
+    pub async fn watch_store(&self, db: &sqlx::PgPool) -> bool {
+        match store::count_live_replicas(db).await {
+            Ok(n) => self.store.record_census(n),
+            Err(e) => tracing::warn!(error = %e, "the live replicas could not be counted"),
+        }
+        let was_reachable = self.store.is_reachable();
+        // The status of the outage as it was, for an alert of one that is
+        // over by the time this looks.
+        let before = self.store.status();
+        let answered = self.probe_store().await;
+        let began = self.store.take_outage_seen();
+        self.store.prune();
+        let status = if answered {
+            before
+        } else {
+            self.store.status()
+        };
+        let alert =
+            crate::services::system_alerts::SystemAlertInput::limits_store_unavailable(&status);
+        if (!answered || began)
+            && let Err(e) = crate::services::system_alerts::raise(db, alert.clone()).await
+        {
+            tracing::error!(error = %e, "the limits store alert could not be raised");
+        }
+        if answered
+            && (began || !was_reachable)
+            && let Err(e) = crate::services::system_alerts::resolve_recovered(
+                db,
+                &alert,
+                "auto-resolved: the limits store answers again",
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "the limits store alert could not be resolved");
+        }
+        answered
+    }
+
+    /// `e` came from the shared store: keep it, and say whether the call may
+    /// go to this replica's own store instead (the store is unreachable and
+    /// the installation chose to divide).
+    fn store_failed(&self, e: &redis::RedisError) -> bool {
+        if !store::is_unreachable(e) {
+            return false;
+        }
+        self.store.note_unreachable(e);
+        self.store.mode() == store::WithoutRedis::DivideByReplicas
     }
 
     fn current_minute_key() -> String {
@@ -344,6 +546,397 @@ impl UsageState {
         Self::run_key(tenant_id, run_id, field)
     }
 
+    /// A tenant's principal hold epoch (`run_intervention::HOLD_EPOCH_KEY_PREFIX`):
+    /// 0 when the control plane never moved it. `Err` when the store cannot
+    /// be reached.
+    pub async fn principal_hold_epoch(&self, tenant_id: &str) -> Result<i64, redis::RedisError> {
+        let key = format!(
+            "{}{tenant_id}",
+            crate::services::run_intervention::HOLD_EPOCH_KEY_PREFIX
+        );
+        match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                let v: Option<i64> =
+                    store::within_deadline(redis::cmd("GET").arg(&key).query_async(&mut conn))
+                        .await?;
+                Ok(v.unwrap_or(0))
+            }
+            None => Ok(self.mem.lock(now_epoch_ms()).get_int(&key)),
+        }
+    }
+
+    /// Move a tenant's hold epoch, as the control plane does after it holds
+    /// or restores a principal. Tests (and the in-memory twin) only.
+    #[doc(hidden)]
+    pub async fn bump_principal_hold_epoch(
+        &self,
+        tenant_id: &str,
+    ) -> Result<i64, redis::RedisError> {
+        let key = format!(
+            "{}{tenant_id}",
+            crate::services::run_intervention::HOLD_EPOCH_KEY_PREFIX
+        );
+        match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                store::within_deadline(redis::cmd("INCR").arg(&key).query_async(&mut conn)).await
+            }
+            None => {
+                let mut tx = self.mem.lock(now_epoch_ms());
+                tx.incr_floor(&key, 1, None, false);
+                Ok(tx.get_int(&key))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Open runs per principal
+    //
+    // One sorted set per principal: member = the run's root, score = when
+    // the entry expires (ms). Admitted as `DimKind::Open`; closed here.
+    // -----------------------------------------------------------------------
+
+    /// The open-run set of `principal_ref` in `tenant_id`.
+    pub fn open_runs_key(tenant_id: &str, principal_ref: &str) -> String {
+        format!("brutor:openruns:{tenant_id}:{principal_ref}")
+    }
+
+    /// Close `root` in `principal_ref`'s open-run set: the run ended, was
+    /// finalised or aborted, and frees its slot. `Err` when the store cannot
+    /// be reached (the caller logs it; the entry then lapses at its expiry).
+    pub async fn close_open_run(
+        &self,
+        tenant_id: &str,
+        principal_ref: &str,
+        root: &str,
+    ) -> Result<bool, redis::RedisError> {
+        let key = Self::open_runs_key(tenant_id, principal_ref);
+        match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                let removed: i64 = store::within_deadline(
+                    redis::cmd("ZREM")
+                        .arg(&key)
+                        .arg(root)
+                        .query_async(&mut conn),
+                )
+                .await?;
+                Ok(removed > 0)
+            }
+            None => {
+                let mut tx = self.mem.lock(now_epoch_ms());
+                let present = tx.zscore(&key, root).is_some();
+                tx.zrem(&key, root);
+                Ok(present)
+            }
+        }
+    }
+
+    /// Extend `root`'s entry in `principal_ref`'s open runs to at least
+    /// `secs` from now, if it is open (`ZADD XX GT`): a held run stays
+    /// open while it waits on a person. Never adds an entry.
+    pub async fn extend_open_run(
+        &self,
+        tenant_id: &str,
+        principal_ref: &str,
+        root: &str,
+        secs: u64,
+    ) -> Result<(), redis::RedisError> {
+        let key = Self::open_runs_key(tenant_id, principal_ref);
+        let now = now_epoch_ms();
+        let until = now + i64::try_from(secs).unwrap_or(i64::MAX / 2_000) * 1000;
+        match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                let script = redis::Script::new(
+                    r#"
+                    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+                    local n = redis.call('ZADD', KEYS[1], 'XX', 'GT', 'CH', ARGV[2], ARGV[3])
+                    local ttl = tonumber(ARGV[2]) - tonumber(ARGV[1])
+                    if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) end
+                    return n
+                    "#,
+                );
+                let mut inv = script.prepare_invoke();
+                inv.key(&key).arg(now).arg(until).arg(root);
+                store::within_deadline(inv.invoke_async::<i64>(&mut conn)).await?;
+                Ok(())
+            }
+            None => {
+                let mut tx = self.mem.lock(now);
+                tx.zrem_upto(&key, now);
+                if tx.zscore(&key, root).is_some_and(|s| s < until) {
+                    tx.zadd(&key, root, until);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The expiry (ms) of `root`'s open entry in `principal_ref`'s set, if
+    /// it is open at `now` (ms). A reading for tests and operators, never a
+    /// decision: the admission decides.
+    pub async fn open_run_expiry(
+        &self,
+        tenant_id: &str,
+        principal_ref: &str,
+        root: &str,
+        now: i64,
+    ) -> Result<Option<i64>, redis::RedisError> {
+        let key = Self::open_runs_key(tenant_id, principal_ref);
+        let score = match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                let s: Option<f64> = store::within_deadline(
+                    redis::cmd("ZSCORE")
+                        .arg(&key)
+                        .arg(root)
+                        .query_async(&mut conn),
+                )
+                .await?;
+                s.map(|s| s as i64)
+            }
+            None => self.mem.lock(now).zscore(&key, root),
+        };
+        Ok(score.filter(|s| *s > now))
+    }
+
+    /// How many runs `principal_ref` holds open at `now` (ms). A reading,
+    /// never a decision.
+    pub async fn open_runs_at(
+        &self,
+        tenant_id: &str,
+        principal_ref: &str,
+        now: i64,
+    ) -> Result<i64, redis::RedisError> {
+        let key = Self::open_runs_key(tenant_id, principal_ref);
+        match self.redis.as_ref() {
+            Some(redis) => {
+                let mut conn = redis.clone();
+                store::within_deadline(
+                    redis::cmd("ZCOUNT")
+                        .arg(&key)
+                        .arg(format!("({now}"))
+                        .arg("+inf")
+                        .query_async(&mut conn),
+                )
+                .await
+            }
+            None => {
+                let mut tx = self.mem.lock(now);
+                tx.zrem_upto(&key, now);
+                Ok(tx.zcard(&key))
+            }
+        }
+    }
+
+    /// What the run is held to after this step: its cost ceiling lowered to
+    /// `own` (the ceiling the AI System taking this step declares; `None`
+    /// when it declares none), and the price kinds it requires a declared
+    /// price for, with `own_required` added (the kinds this system's
+    /// envelope requires).
+    ///
+    /// A run spans every system it delegates to, and every one of them adds
+    /// to the run's one set of counters. So every step of the run is judged
+    /// against the lowest ceiling any system in it has declared, not only
+    /// against its own: a delegate that declares none cannot spend without
+    /// limit inside a run whose root declared one, and a root cannot loosen
+    /// what a delegate tightened. A price requirement follows the run the
+    /// same way: once a system that requires prices has taken a step, every
+    /// later step of the run, on any hop, is held to it. The lowering, the
+    /// adding and the read are one atomic step on the shared keyspace, so
+    /// two replicas cannot each keep the looser of two.
+    ///
+    /// `Err` when the shared keyspace cannot be reached: the caller refuses
+    /// (fail closed).
+    pub async fn run_strictest(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        own: Option<i64>,
+        own_required: crate::services::tool_pricing::KindSet,
+    ) -> Result<RunStrictest, redis::RedisError> {
+        use crate::services::tool_pricing::KindSet;
+        let key = Self::run_key(tenant_id, run_id, RUN_FIELD_COST_CEILING);
+        let kinds_key = Self::run_key(tenant_id, run_id, RUN_FIELD_REQUIRE_PRICES);
+        let own = own.map(|o| o.max(0));
+        // Degraded: the strictest of the run as this replica last saw it, its
+        // own store's and the caller's own. What another replica added since
+        // is not known here; every one of this replica's steps is held to
+        // what it knows.
+        let mut seen = None;
+        let mut seen_kinds = KindSet::EMPTY;
+        if let Some(redis) = self.redis.as_ref() {
+            let mut conn = redis.clone();
+            let answer = match self.store.known_unreachable() {
+                Some(e) => Err(e),
+                None => {
+                    store::within_deadline(
+                        redis::Script::new(RUN_CEILING_LUA)
+                            .key(&key)
+                            .key(&kinds_key)
+                            .arg(own.unwrap_or(-1))
+                            .arg(RUN_TTL_SECS)
+                            .arg(i64::from(own_required.bits()))
+                            .invoke_async::<(i64, i64)>(&mut conn),
+                    )
+                    .await
+                }
+            };
+            match answer {
+                Ok((v, kinds)) => {
+                    self.store.note_reachable();
+                    if v >= 0 {
+                        self.store.saw(&key, v as f64, RUN_TTL_SECS);
+                    }
+                    if kinds > 0 {
+                        self.store.saw(&kinds_key, kinds as f64, RUN_TTL_SECS);
+                    }
+                    return Ok(RunStrictest {
+                        ceiling: (v >= 0).then_some(v),
+                        required: KindSet::from_bits(kinds),
+                    });
+                }
+                Err(e) if self.store_failed(&e) => {
+                    let (ledger, ledger_kinds) = self.ledger_strictest(tenant_id, run_id);
+                    seen = strictest_of(
+                        self.store
+                            .last_seen
+                            .get(&key)
+                            .map(|s| s.value.round() as i64),
+                        ledger,
+                    );
+                    seen_kinds = self
+                        .store
+                        .last_seen
+                        .get(&kinds_key)
+                        .map(|s| KindSet::from_bits(s.value.round() as i64))
+                        .unwrap_or_default()
+                        .union(KindSet::from_bits(ledger_kinds));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut tx = self.mem.lock(now_epoch_ms());
+        let ttl_ms = RUN_TTL_SECS as i64 * 1000;
+        let stored = match (tx.exists(&key).then(|| tx.get_int(&key)), seen) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let strictest = match (stored, own) {
+            (Some(v), Some(o)) => Some(v.min(o)),
+            (v, o) => v.or(o),
+        };
+        if let Some(v) = strictest {
+            tx.set_int(&key, v, Some(ttl_ms));
+        }
+        let stored_kinds = if tx.exists(&kinds_key) {
+            KindSet::from_bits(tx.get_int(&kinds_key))
+        } else {
+            KindSet::EMPTY
+        };
+        let required = stored_kinds.union(seen_kinds).union(own_required);
+        if !required.is_empty() {
+            tx.set_int(&kinds_key, i64::from(required.bits()), Some(ttl_ms));
+        }
+        Ok(RunStrictest {
+            ceiling: strictest,
+            required,
+        })
+    }
+
+    /// The run's strictest cost ceiling and required price kinds as the
+    /// durable run ledger's last read found them, while this replica admits
+    /// on its own store: those of every group that took a step in the run
+    /// (`usage_state::run_ledger`). Nothing for a run the read does not name.
+    fn ledger_strictest(&self, tenant_id: &str, run_id: &str) -> (Option<i64>, i64) {
+        self.store
+            .run_ledger()
+            .and_then(|l| l.strictest(tenant_id, run_id))
+            .unwrap_or((None, 0))
+    }
+
+    /// What [`Self::run_strictest`] would answer, without lowering the run's
+    /// ceiling or adding to its required kinds: what an evaluation of a step
+    /// reads (it writes nothing). The same degraded reading: a store that
+    /// failed answers what this replica last saw.
+    pub async fn peek_run_strictest(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        own: Option<i64>,
+        own_required: crate::services::tool_pricing::KindSet,
+    ) -> Result<RunStrictest, redis::RedisError> {
+        use crate::services::tool_pricing::KindSet;
+        let key = Self::run_key(tenant_id, run_id, RUN_FIELD_COST_CEILING);
+        let kinds_key = Self::run_key(tenant_id, run_id, RUN_FIELD_REQUIRE_PRICES);
+        let own = own.map(|o| o.max(0));
+        let local = |this: &Self, key: &str| {
+            let mut tx = this.mem.lock(now_epoch_ms());
+            tx.exists(key).then(|| tx.get_int(key))
+        };
+        let (stored, stored_kinds) = if let Some(redis) = self.redis.as_ref() {
+            let mut conn = redis.clone();
+            let answer = match self.store.known_unreachable() {
+                Some(e) => Err(e),
+                None => {
+                    store::within_deadline(
+                        redis::cmd("MGET")
+                            .arg(&key)
+                            .arg(&kinds_key)
+                            .query_async::<(Option<i64>, Option<i64>)>(&mut conn),
+                    )
+                    .await
+                }
+            };
+            match answer {
+                Ok((v, k)) => (v.filter(|v| *v >= 0), k.unwrap_or(0)),
+                Err(e) if self.store_failed(&e) => {
+                    let seen =
+                        |k: &str| self.store.last_seen.get(k).map(|s| s.value.round() as i64);
+                    let (ledger, ledger_kinds) = self.ledger_strictest(tenant_id, run_id);
+                    let ceiling = strictest_of(strictest_of(local(self, &key), seen(&key)), ledger);
+                    let kinds = local(self, &kinds_key).unwrap_or(0)
+                        | seen(&kinds_key).unwrap_or(0)
+                        | ledger_kinds;
+                    (ceiling, kinds)
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            (local(self, &key), local(self, &kinds_key).unwrap_or(0))
+        };
+        Ok(RunStrictest {
+            ceiling: match (stored, own) {
+                (Some(v), Some(o)) => Some(v.min(o)),
+                (v, o) => v.or(o),
+            },
+            required: KindSet::from_bits(stored_kinds).union(own_required),
+        })
+    }
+
+    /// The current values of `keys` (0 for a key that does not exist), read
+    /// in one round trip and written nowhere: what an evaluation's would-be
+    /// admission (`limits::would_admit`) judges counter dimensions against.
+    /// `Err` when the store cannot be read: the evaluation cannot decide.
+    pub async fn peek_counters(&self, keys: &[&str]) -> Result<Vec<i64>, redis::RedisError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(redis) = self.redis.as_ref() {
+            if let Some(e) = self.store.known_unreachable() {
+                return Err(e);
+            }
+            let mut conn = redis.clone();
+            let values: Vec<Option<i64>> =
+                store::within_deadline(redis::cmd("MGET").arg(keys).query_async(&mut conn)).await?;
+            return Ok(values.into_iter().map(|v| v.unwrap_or(0)).collect());
+        }
+        let mut tx = self.mem.lock(now_epoch_ms());
+        Ok(keys.iter().map(|k| tx.get_int(k)).collect())
+    }
+
     /// Read the run's usage so far, establishing its start clock on first
     /// touch. Called by the gate BEFORE the upstream request.
     ///
@@ -355,47 +948,52 @@ impl UsageState {
         tenant_id: &str,
         run_id: &str,
     ) -> Result<RunUsage, redis::RedisError> {
+        self.run_usage_with(tenant_id, run_id, true).await
+    }
+
+    /// [`Self::run_usage`] without starting the run's clock: what an
+    /// evaluation of a step reads (it writes nothing). A run whose clock has
+    /// not started reads as a run of age 0, as the step that starts it would.
+    pub async fn peek_run_usage(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunUsage, redis::RedisError> {
+        self.run_usage_with(tenant_id, run_id, false).await
+    }
+
+    async fn run_usage_with(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        start_clock: bool,
+    ) -> Result<RunUsage, redis::RedisError> {
         let now_ms = now_epoch_ms();
 
         if self.redis.is_some() {
-            let t0_key = Self::run_key(tenant_id, run_id, "t0");
-            // First writer wins: the run's clock starts at its first
-            // governed call, not at whichever pod happens to serve hop N.
-            self.set_nx_with_ttl(&t0_key, &now_ms.to_string(), RUN_TTL_SECS)
-                .await;
-            let t0 = self.try_get_i64(&t0_key).await?;
-            let paused = self
-                .try_get_i64(&Self::run_key(tenant_id, run_id, "paused"))
-                .await?
-                .max(0);
-            let calls = self
-                .try_get_i64(&Self::run_key(tenant_id, run_id, "calls"))
-                .await?;
-            let tokens = self
-                .try_get_i64(&Self::run_key(tenant_id, run_id, "tokens"))
-                .await?;
-            let micros = self
-                .try_get_i64(&Self::run_key(tenant_id, run_id, "cost"))
-                .await?;
-            return Ok(RunUsage {
-                calls,
-                tokens,
-                cost_usd: micros as f64 / 1_000_000.0,
-                age_secs: if t0 > 0 {
-                    (now_ms - t0 - paused).max(0) / 1000
-                } else {
-                    0
-                },
-                started_ms: t0.max(0),
-                paused_ms: paused,
-            });
+            return match self
+                .shared_run_usage(tenant_id, run_id, start_clock, now_ms)
+                .await
+            {
+                // The installation divides its limits by the replicas: the
+                // run as this replica's own store and the durable run ledger
+                // know it (`degraded`).
+                Err(e) if self.store_failed(&e) => self
+                    .degraded_run_usage(tenant_id, run_id, start_clock, now_ms)
+                    .ok_or(e),
+                r => r,
+            };
         }
 
         let key = format!("{}:{}", tenant_id, run_id);
-        let entry = self.mem_run.entry(key).or_insert_with(MemRun::new);
-        let elapsed_ms = entry.started.elapsed().as_millis() as i64;
-        let paused_ms = entry.paused_ms;
-        drop(entry);
+        let (elapsed_ms, paused_ms) = if start_clock {
+            let entry = self.mem_run.entry(key).or_insert_with(MemRun::new);
+            (entry.started.elapsed().as_millis() as i64, entry.paused_ms)
+        } else {
+            self.mem_run.get(&key).map_or((0, 0), |entry| {
+                (entry.started.elapsed().as_millis() as i64, entry.paused_ms)
+            })
+        };
         let mut tx = self.mem.lock(now_ms);
         let calls = tx.get_int(&Self::run_key(tenant_id, run_id, "calls"));
         let tokens = tx.get_int(&Self::run_key(tenant_id, run_id, "tokens"));
@@ -407,6 +1005,49 @@ impl UsageState {
             age_secs: (elapsed_ms - paused_ms).max(0) / 1000,
             started_ms: now_ms - elapsed_ms,
             paused_ms,
+        })
+    }
+
+    /// [`Self::run_usage_with`] on the shared store.
+    async fn shared_run_usage(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        start_clock: bool,
+        now_ms: i64,
+    ) -> Result<RunUsage, redis::RedisError> {
+        let t0_key = Self::run_key(tenant_id, run_id, "t0");
+        // First writer wins: the run's clock starts at its first
+        // governed call, not at whichever pod happens to serve hop N.
+        if start_clock {
+            self.set_nx_with_ttl(&t0_key, &now_ms.to_string(), RUN_TTL_SECS)
+                .await;
+        }
+        let t0 = self.try_get_i64(&t0_key).await?;
+        let paused = self
+            .try_get_i64(&Self::run_key(tenant_id, run_id, "paused"))
+            .await?
+            .max(0);
+        let calls = self
+            .try_get_i64(&Self::run_key(tenant_id, run_id, "calls"))
+            .await?;
+        let tokens = self
+            .try_get_i64(&Self::run_key(tenant_id, run_id, "tokens"))
+            .await?;
+        let micros = self
+            .try_get_i64(&Self::run_key(tenant_id, run_id, "cost"))
+            .await?;
+        Ok(RunUsage {
+            calls,
+            tokens,
+            cost_usd: micros as f64 / 1_000_000.0,
+            age_secs: if t0 > 0 {
+                (now_ms - t0 - paused).max(0) / 1000
+            } else {
+                0
+            },
+            started_ms: t0.max(0),
+            paused_ms: paused,
         })
     }
 
@@ -434,26 +1075,25 @@ impl UsageState {
     pub async fn run_backdate_start(&self, tenant_id: &str, run_id: &str, by_ms: i64) {
         if self.redis.is_some() {
             let key = Self::run_key(tenant_id, run_id, "t0");
-            if let Some(t0) = self.get_i64_opt(&key).await.filter(|t| *t > 0) {
-                if let Some(ref redis) = self.redis {
-                    let mut conn = redis.clone();
-                    let _: Result<(), _> = redis::cmd("SET")
-                        .arg(&key)
-                        .arg(t0 - by_ms)
-                        .arg("KEEPTTL")
-                        .query_async(&mut conn)
-                        .await;
-                }
+            if let Some(t0) = self.get_i64_opt(&key).await.filter(|t| *t > 0)
+                && let Some(ref redis) = self.redis
+            {
+                let mut conn = redis.clone();
+                let _: Result<(), _> = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(t0 - by_ms)
+                    .arg("KEEPTTL")
+                    .query_async(&mut conn)
+                    .await;
             }
             return;
         }
-        if let Some(mut entry) = self.mem_run.get_mut(&format!("{}:{}", tenant_id, run_id)) {
-            if let Some(earlier) = entry
+        if let Some(mut entry) = self.mem_run.get_mut(&format!("{}:{}", tenant_id, run_id))
+            && let Some(earlier) = entry
                 .started
                 .checked_sub(std::time::Duration::from_millis(by_ms.max(0) as u64))
-            {
-                entry.started = earlier;
-            }
+        {
+            entry.started = earlier;
         }
     }
 
@@ -475,27 +1115,42 @@ impl UsageState {
         let paused_ms = paused_ms.max(0);
         if let Some(ref redis) = self.redis {
             let mut conn = redis.clone();
+            // One script: the figure only grows, and the key is never without
+            // an expiry. An existing key keeps its own (a longer one, set for
+            // a hold, is kept) and lives at least `keep` more; a new one is
+            // written with it. ARGV: paused ms, keep (s).
             let script = redis::Script::new(
                 r#"
                 local cur = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
                 local new = tonumber(ARGV[1])
+                local keep = tonumber(ARGV[2]) * 1000
                 if new > cur then
-                    redis.call('SET', KEYS[1], new)
+                    if redis.call('EXISTS', KEYS[1]) == 1 then
+                        redis.call('SET', KEYS[1], new, 'KEEPTTL')
+                    else
+                        redis.call('SET', KEYS[1], new, 'PX', keep)
+                    end
+                end
+                local left = redis.call('PTTL', KEYS[1])
+                if left == -1 or (left >= 0 and left < keep) then
+                    redis.call('PEXPIRE', KEYS[1], keep)
                 end
                 return 0
                 "#,
             );
+            let keep = keep_alive_secs.max(RUN_TTL_SECS);
             let key = Self::run_key(tenant_id, run_id, "paused");
             let result: Result<i64, _> = script
                 .key(&key)
                 .arg(paused_ms)
+                .arg(keep)
                 .invoke_async(&mut conn)
                 .await;
             if let Err(e) = result {
                 tracing::debug!(key, error = %e, "Redis run pause update failed");
             }
-            self.run_keep_alive(tenant_id, run_id, keep_alive_secs.max(RUN_TTL_SECS))
-                .await;
+            // The run's other keys live as long.
+            self.run_keep_alive(tenant_id, run_id, keep).await;
             return;
         }
         if let Some(mut entry) = self.mem_run.get_mut(&format!("{}:{}", tenant_id, run_id)) {
@@ -508,8 +1163,8 @@ impl UsageState {
     /// Called when a hold is raised (for the hold window plus the normal run
     /// TTL) and when one is redeemed. Only ever lengthens a TTL, and only on
     /// keys that exist — a keep-alive must not create a `t0` and start a
-    /// clock the run never started. Redis-only: the per-pod fallback holds
-    /// no TTL, it is dropped when the run finalizes.
+    /// clock the run never started. Redis-only: the in-process store holds
+    /// no TTL for runs, it is dropped when the run finalizes.
     pub async fn run_keep_alive(&self, tenant_id: &str, run_id: &str, secs: u64) {
         let Some(ref redis) = self.redis else {
             return;
@@ -519,8 +1174,8 @@ impl UsageState {
             r#"
             local ttl = tonumber(ARGV[1])
             for i, k in ipairs(KEYS) do
-                -- -2: no such key (never create one); -1: no expiry yet
-                -- (the pause key right after its first SET).
+                -- -2: no such key (never create one); -1: no expiry (no
+                -- writer of the run's keys leaves one so; kept as a repair).
                 local cur = redis.call('TTL', k)
                 if cur == -1 or (cur >= 0 and cur < ttl) then
                     redis.call('EXPIRE', k, ttl)
@@ -600,15 +1255,28 @@ impl UsageState {
     ) -> Result<bool, redis::RedisError> {
         if let Some(ref redis) = self.redis {
             let mut conn = redis.clone();
-            let r: Option<String> = redis::cmd("SET")
-                .arg(key)
-                .arg(value)
-                .arg("NX")
-                .arg("EX")
-                .arg(ttl_secs)
-                .query_async(&mut conn)
-                .await?;
-            return Ok(r.is_some());
+            let r = match self.store.known_unreachable() {
+                Some(e) => Err(e),
+                None => {
+                    store::within_deadline(
+                        redis::cmd("SET")
+                            .arg(key)
+                            .arg(value)
+                            .arg("NX")
+                            .arg("EX")
+                            .arg(ttl_secs)
+                            .query_async::<Option<String>>(&mut conn),
+                    )
+                    .await
+                }
+            };
+            match r {
+                Ok(r) => return Ok(r.is_some()),
+                // Degraded: the ledger's value seeds this replica's own
+                // store, which the degraded admission then bases on.
+                Err(e) if self.store_failed(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
         let mut tx = self.mem.lock(now_epoch_ms());
         if tx.exists(key) {
@@ -616,6 +1284,44 @@ impl UsageState {
         }
         tx.set_int(key, value, Some(ttl_secs as i64 * 1000));
         Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Rate credits (an agent grant's rate counts a held call once)
+    // -----------------------------------------------------------------------
+
+    /// Keep a rate credit at `key` for `ttl_secs`: a held call was counted,
+    /// and its approved retry takes the credit instead of counting again.
+    pub async fn set_rate_credit(&self, key: &str, ttl_secs: u64) -> Result<(), redis::RedisError> {
+        if let Some(ref redis) = self.redis {
+            let mut conn = redis.clone();
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg(1)
+                .arg("EX")
+                .arg(ttl_secs.max(1))
+                .query_async(&mut conn)
+                .await?;
+            return Ok(());
+        }
+        let mut tx = self.mem.lock(now_epoch_ms());
+        tx.set_int(key, 1, Some(ttl_secs.max(1) as i64 * 1000));
+        Ok(())
+    }
+
+    /// Take the rate credit at `key`: `true` for exactly one taker however
+    /// many replicas ask at once (one `DEL` on the shared store), `false`
+    /// when there is none. `Err` when the store cannot be reached.
+    pub async fn take_rate_credit(&self, key: &str) -> Result<bool, redis::RedisError> {
+        if let Some(ref redis) = self.redis {
+            let mut conn = redis.clone();
+            let n: i64 = redis::cmd("DEL").arg(key).query_async(&mut conn).await?;
+            return Ok(n == 1);
+        }
+        let mut tx = self.mem.lock(now_epoch_ms());
+        let had = tx.exists(key);
+        tx.del(key);
+        Ok(had)
     }
 
     // -----------------------------------------------------------------------
@@ -738,15 +1444,21 @@ impl UsageState {
     // refactor. Redis is the live oracle; `usage_logs` remains the durable
     // ledger. All amounts are i64 (cost carried as micro-USD by callers) so a
     // single integer API covers tokens / requests / cost without float drift.
-    // Redis-down → per-pod in-memory fallback (best-effort; the reconcile job
-    // heals drift from the ledger).
+    // A Redis error refuses what these counters must admit; the reconcile
+    // job heals the counters from the ledger afterwards.
     // -----------------------------------------------------------------------
 
     /// The full key of a cumulative counter in `window`'s CURRENT index.
     /// Admission dimensions use exactly this key, so whatever reads a counter
     /// sees what the admission reserved.
     pub fn usage_key(counter_key: &str, window: QuotaWindow) -> String {
-        Self::usage_redis_key(counter_key, window, window.index(Utc::now()))
+        Self::usage_redis_key(counter_key, window, window.index(UtcDateTime::now()))
+    }
+
+    /// The full key of a cumulative counter in the index of `window` that
+    /// holds `now`.
+    pub fn usage_key_at(counter_key: &str, window: QuotaWindow, now: UtcDateTime) -> String {
+        Self::usage_redis_key(counter_key, window, window.index(now))
     }
 
     fn usage_redis_key(counter_key: &str, window: QuotaWindow, idx: i64) -> String {
@@ -763,11 +1475,23 @@ impl UsageState {
         match self.redis.as_ref() {
             Some(redis) => {
                 let mut conn = redis.clone();
-                let result: Result<Option<i64>, _> =
-                    redis::cmd("GET").arg(&key).query_async(&mut conn).await;
+                // Under the store's deadline, and not asked at all while the
+                // store is known unreachable: a paused Redis must not hold
+                // the call that reads it.
+                let result: Result<Option<i64>, _> = match self.store.known_unreachable() {
+                    Some(e) => Err(e),
+                    None => {
+                        store::within_deadline(redis::cmd("GET").arg(&key).query_async(&mut conn))
+                            .await
+                    }
+                };
                 match result {
-                    Ok(v) => Some(v.unwrap_or(0)),
+                    Ok(v) => {
+                        self.store.note_reachable();
+                        Some(v.unwrap_or(0))
+                    }
                     Err(e) => {
+                        self.store_failed(&e);
                         tracing::warn!(key = %key, error = %e, "try_read_usage: Redis read failed — caller will fall back to ledger");
                         None
                     }
@@ -1045,7 +1769,7 @@ impl UsageState {
 /// failed increment only costs counter accuracy (the cold-start seed heals it),
 /// never enforcement.
 pub async fn shadow_settle(
-    mut conn: redis::aio::ConnectionManager,
+    mut conn: store::StoreConn,
     counter_key: String,
     window: QuotaWindow,
     delta: i64,
@@ -1053,7 +1777,7 @@ pub async fn shadow_settle(
     if delta == 0 {
         return;
     }
-    let idx = window.index(Utc::now());
+    let idx = window.index(UtcDateTime::now());
     let key = UsageState::usage_redis_key(&counter_key, window, idx);
     let script = redis::Script::new(SETTLE_LUA);
     let result: Result<i64, _> = script
@@ -1069,24 +1793,143 @@ pub async fn shadow_settle(
 
 #[cfg(test)]
 mod tests {
+
+    const NO_KIND: crate::services::tool_pricing::KindSet =
+        crate::services::tool_pricing::KindSet::EMPTY;
+
+    #[tokio::test]
+    async fn a_runs_price_requirement_is_every_kind_any_step_required() {
+        use crate::services::tool_pricing::{KindSet, PriceKind};
+        let state = UsageState::new(None);
+        let r = state.run_strictest("t", "r", None, NO_KIND).await.unwrap();
+        assert!(r.required.is_empty());
+        let r = state
+            .run_strictest("t", "r", Some(5_000), KindSet::TOOL_PRICES)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.ceiling,
+            Some(5_000),
+            "set in the same step as the ceiling"
+        );
+        assert_eq!(r.required, KindSet::TOOL_PRICES);
+        let r = state.run_strictest("t", "r", None, NO_KIND).await.unwrap();
+        assert_eq!(
+            r.required,
+            KindSet::TOOL_PRICES,
+            "a delegate with none is held to it"
+        );
+        let r = state
+            .run_strictest("t", "r", None, KindSet::RESOURCE_PRICES)
+            .await
+            .unwrap();
+        assert!(
+            PriceKind::ALL.iter().all(|k| r.required.contains(*k)),
+            "added, never removed"
+        );
+        assert!(
+            state
+                .run_strictest("t", "other", None, NO_KIND)
+                .await
+                .unwrap()
+                .required
+                .is_empty(),
+            "another run has its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runs_cost_ceiling_is_the_strictest_any_step_declared() {
+        let state = UsageState::new(None);
+        assert_eq!(
+            state
+                .run_strictest("t", "r", None, NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            None
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "r", Some(5_000), NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            Some(5_000),
+            "the first ceiling is the run's"
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "r", None, NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            Some(5_000),
+            "a step with none of its own is held to it"
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "r", Some(9_000), NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            Some(5_000),
+            "a looser one does not loosen it"
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "r", Some(2_000), NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            Some(2_000),
+            "a stricter one lowers it"
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "r", None, NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            Some(2_000)
+        );
+        assert_eq!(
+            state
+                .run_strictest("t", "other", None, NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            None,
+            "another run has its own"
+        );
+        assert_eq!(
+            state
+                .run_strictest("t2", "r", None, NO_KIND)
+                .await
+                .unwrap()
+                .ceiling,
+            None,
+            "another tenant's run of the same id has its own"
+        );
+    }
     use super::*;
-    use chrono::TimeZone;
+    use brutor_time::UtcDateTime;
 
     // -----------------------------------------------------------------------
-    // Reserve/commit usage-counter substrate (in-memory fallback path).
+    // Reserve/commit usage-counter substrate (the in-process store).
     // -----------------------------------------------------------------------
 
     #[test]
     fn window_index_day_matches_epoch_division() {
-        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let now = UtcDateTime::from_unix(1_700_000_000, 0).unwrap();
         assert_eq!(QuotaWindow::Day.index(now), 1_700_000_000 / 86400);
         assert_eq!(QuotaWindow::Hour.index(now), 1_700_000_000 / 3600);
     }
 
     #[test]
     fn window_index_month_is_calendar_and_rolls() {
-        let dec = Utc.with_ymd_and_hms(2025, 12, 15, 0, 0, 0).unwrap();
-        let jan = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let dec = UtcDateTime::from_ymd_hms(2025, 12, 15, 0, 0, 0).unwrap();
+        let jan = UtcDateTime::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
         assert_eq!(QuotaWindow::Month.index(dec), 2025 * 12 + 11);
         assert_eq!(QuotaWindow::Month.index(jan), 2026 * 12);
         assert_eq!(

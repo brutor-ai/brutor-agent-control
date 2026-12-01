@@ -41,35 +41,12 @@
     <meta name="twitter:description" content="Administration console for Brutor Agent Control" />
     <meta name="twitter:image" content="/twitter-image.png" />
 
-    <!-- Theme flash prevention.
-         Runs before first paint, so it cannot import anything. It reads the
-         stored preference, the JSON object the shared ThemeProvider writes
-         ({"theme":"dark","fontSize":"medium"}), and applies its theme when
-         it is one the console offers.
-         No stored preference (first login) or anything else is dark, the
-         console's default theme. -->
-    <script>
-        (function() {
-            try {
-                var raw = localStorage.getItem('admin-theme');
-                var theme = raw ? (JSON.parse(raw) || {}).theme : 'dark';
-                if (theme !== 'light' && theme !== 'dark') {
-                    theme = 'dark';
-                }
-                document.documentElement.setAttribute('data-theme', theme);
-            } catch (e) {
-                document.documentElement.setAttribute('data-theme', 'dark');
-            }
-        })();
-    </script>
-
-    <!-- Preload critical resources -->
-    <link rel="preload" href="/src/styles/globals.css" as="style" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-
-    <!-- DNS Prefetch for external resources -->
-    <link rel="dns-prefetch" href="//cdnjs.cloudflare.com" />
+    <!-- The first script: the page's nonce for the style elements the
+         console creates, the default Trusted Types policy and the theme
+         before first paint (public/page-security.js). Every script and
+         style element of the page carries the nonce of its response: the
+         build writes a placeholder on each (html.cspNonce), nginx the value. -->
+    <script src="/page-security.js"></script>
 
     <!-- Inline critical CSS to prevent FOUC -->
     <style>
@@ -83,6 +60,17 @@
 
         #root {
             min-height: 100vh;
+        }
+
+        /* The page without JavaScript. */
+        .no-script {
+            padding: 40px;
+            text-align: center;
+            font-family: sans-serif;
+        }
+
+        .no-script h1 {
+            color: #dc2626;
         }
 
         /* Loading spinner styles */
@@ -146,8 +134,8 @@
 <body>
 <!-- No JavaScript fallback -->
 <noscript>
-    <div style="padding: 40px; text-align: center; font-family: sans-serif;">
-        <h1 style="color: #dc2626;">JavaScript Required</h1>
+    <div class="no-script">
+        <h1>JavaScript Required</h1>
         <p>Brutor Agent Control Admin Console requires JavaScript to function properly.</p>
         <p>Please enable JavaScript in your browser settings and refresh the page.</p>
     </div>
@@ -165,60 +153,11 @@
     </div>
 </div>
 
-<!-- Environment detection script -->
-<script>
-    // Set environment class for conditional styling
-    document.documentElement.className += ' env-' + (location.hostname === 'localhost' ? 'development' : 'production');
-
-    // Mark when React has loaded
-    window.addEventListener('load', function() {
-        document.body.classList.add('react-loaded');
-    });
-
-    // Performance monitoring
-    if ('performance' in window) {
-        window.addEventListener('load', function() {
-            setTimeout(function() {
-                var timing = performance.timing;
-                var loadTime = timing.loadEventEnd - timing.navigationStart;
-                console.info('Page load time:', loadTime + 'ms');
-            }, 0);
-        });
-    }
-</script>
-
 <!-- Environment var script, this must load before React -->
 <script src="/env-config.js"></script>
 
 <!-- Main application script -->
 <script type="module" src="/src/index.tsx"></script>
 
-<!-- Service Worker registration (production only) -->
-<script>
-    if ('serviceWorker' in navigator && location.hostname !== 'localhost') {
-        window.addEventListener('load', function() {
-            navigator.serviceWorker.register('/sw.js')
-                .then(function(registration) {
-                    console.info('SW registered: ', registration);
-                })
-                .catch(function(registrationError) {
-                    console.error('SW registration failed: ', registrationError);
-                });
-        });
-    }
-</script>
-
-<!-- Error tracking for production -->
-<script>
-    // Global error handler
-    window.addEventListener('error', function(e) {
-        console.error('Global error:', e.error);
-    });
-
-    // Unhandled promise rejection handler
-    window.addEventListener('unhandledrejection', function(e) {
-        console.error('Unhandled promise rejection:', e.reason);
-    });
-</script>
 </body>
 </html>

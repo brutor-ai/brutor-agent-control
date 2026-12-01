@@ -103,42 +103,54 @@ pub fn set_string_at_path(v: &mut Value, path: &JsonPath, new_value: &str) -> bo
             }
         }
         JsonSegment::Index(i) => {
-            if let Some(a) = cur.as_array_mut() {
-                if let Some(slot) = a.get_mut(*i) {
-                    *slot = Value::String(new_value.to_string());
-                    return true;
-                }
+            if let Some(a) = cur.as_array_mut()
+                && let Some(slot) = a.get_mut(*i)
+            {
+                *slot = Value::String(new_value.to_string());
+                return true;
             }
         }
     }
     false
 }
 
-/// Concatenate the leaves' values with `\n` so the detector sees
-/// one input. The separator MUST be the same one `split_redacted`
-/// uses on the way back.
-pub const REDACT_SEPARATOR: &str = "\n";
-
+/// Concatenate the leaves' values ([`write_back::join`](super::write_back::join))
+/// so the detector sees one input; [`split_redacted`] is the inverse.
 pub fn join_for_detector(leaves: &[StringLeaf]) -> String {
-    leaves
-        .iter()
-        .map(|l| l.value.as_str())
-        .collect::<Vec<_>>()
-        .join(REDACT_SEPARATOR)
+    super::write_back::join(leaves.iter().map(|l| l.value.as_str()))
 }
 
-/// Split the detector's redacted output back into per-leaf
-/// strings. Returns `Some(parts)` only when the split count
-/// matches the leaf count exactly — the caller must treat any
-/// mismatch as "redaction failed, forward original" so the body
-/// can't end up partially mutated.
-pub fn split_redacted(redacted: &str, expected: usize) -> Option<Vec<&str>> {
-    let parts: Vec<&str> = redacted.split(REDACT_SEPARATOR).collect();
-    if parts.len() == expected {
-        Some(parts)
-    } else {
-        None
+/// Split the detector's redacted output back into per-leaf strings, the
+/// exact inverse of [`join_for_detector`]
+/// ([`write_back::split_back`](super::write_back::split_back): a leaf
+/// spanning several lines stays one leaf). `None` when it does not line up
+/// with the leaves: the caller refuses the content, never forwards the
+/// original.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
+pub fn split_redacted(redacted: &str, leaves: &[StringLeaf]) -> Option<Vec<String>> {
+    super::write_back::split_back(leaves.iter().map(|l| l.value.as_str()), redacted, "body")
+}
+
+/// Write a redaction of [`join_for_detector`] back onto `leaves` of
+/// `value`. `false`, and `value` untouched, when it cannot be split back
+/// onto them or a leaf's path no longer resolves: the caller refuses.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
+pub fn apply_redactions_to_leaves(
+    value: &mut Value,
+    leaves: &[StringLeaf],
+    redacted: &str,
+) -> bool {
+    let Some(parts) = split_redacted(redacted, leaves) else {
+        return false;
+    };
+    let mut out = value.clone();
+    for (leaf, part) in leaves.iter().zip(parts) {
+        if !set_string_at_path(&mut out, &leaf.path, &part) {
+            return false;
+        }
     }
+    *value = out;
+    true
 }
 
 /// Convenience wrapper: walk a JSON body, find a subtree by name
@@ -163,22 +175,20 @@ pub fn extract_subtree_for_check(
 }
 
 /// Splice redacted leaves back under a top-level subtree key and
-/// re-serialise. Returns the new body bytes, or `None` if the
-/// split count mismatches the leaf count or any path-splice
-/// fails — in either case the caller forwards the original body.
+/// re-serialise. Returns the new body bytes, or `None` when the redaction
+/// cannot be written back ([`apply_redactions_to_leaves`]): the caller then
+/// refuses the request, never forwards the original body.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
 pub fn apply_redactions_to_subtree(
     original_body: &[u8],
     subtree_key: &str,
     leaves: &[StringLeaf],
     redacted: &str,
 ) -> Option<Vec<u8>> {
-    let parts = split_redacted(redacted, leaves.len())?;
     let mut parsed: Value = serde_json::from_slice(original_body).ok()?;
     let subtree = parsed.get_mut(subtree_key)?;
-    for (leaf, part) in leaves.iter().zip(parts.iter()) {
-        if !set_string_at_path(subtree, &leaf.path, part) {
-            return None;
-        }
+    if !apply_redactions_to_leaves(subtree, leaves, redacted) {
+        return None;
     }
     serde_json::to_vec(&parsed).ok()
 }
@@ -299,15 +309,32 @@ mod tests {
             },
         ];
         let joined = join_for_detector(&leaves);
-        let parts = split_redacted(&joined, leaves.len()).unwrap();
+        let parts = split_redacted(&joined, &leaves).unwrap();
         assert_eq!(parts, vec!["alpha", "beta", "gamma"]);
     }
 
     #[test]
     fn split_count_mismatch_returns_none() {
         // Detector deleted a newline somehow.
+        let leaves = leaves_of(&json!(["alpha", "beta", "gamma"]));
         let merged = "alpha beta\ngamma";
-        assert!(split_redacted(merged, 3).is_none());
+        assert!(split_redacted(merged, &leaves).is_none());
+    }
+
+    /// A leaf spanning several lines stays one leaf, an empty one keeps its
+    /// place. The split wanted one line per leaf, so a multi-line argument
+    /// never matched and the original was forwarded unredacted.
+    #[test]
+    fn a_multi_line_or_empty_leaf_is_redacted_in_place() {
+        let mut v = json!({"a": "", "q": "line one\nmail 4242"});
+        let leaves = leaves_of(&v);
+        let redacted = join_for_detector(&leaves).replace("4242", "[R]");
+        assert!(apply_redactions_to_leaves(&mut v, &leaves, &redacted));
+        assert_eq!(v, json!({"a": "", "q": "line one\nmail [R]"}));
+        // A redaction that cannot be mapped back leaves the value untouched.
+        let before = v.clone();
+        assert!(!apply_redactions_to_leaves(&mut v, &leaves, "[R]"));
+        assert_eq!(v, before);
     }
 
     #[test]
@@ -336,7 +363,7 @@ mod tests {
             .iter()
             .map(|l| format!("{}[REDACTED]", l.value))
             .collect::<Vec<_>>()
-            .join(REDACT_SEPARATOR);
+            .join("\n");
         let new_body = apply_redactions_to_subtree(body, "params", &leaves, &redacted).unwrap();
         let parsed: Value = serde_json::from_slice(&new_body).unwrap();
         assert_eq!(parsed["params"]["arguments"]["query"], "SELECT 1[REDACTED]");

@@ -1,5 +1,5 @@
 {
-  "$comment": "Every environment variable of the Admin Console, defined once. src/env.ts reads the application's (at build time through Vite, at run time through window._env_, which docker-entrypoint.sh writes from the container's environment); scripts/tool-env.mjs reads the build tools'. The README table and .env.example are generated from this file (node scripts/gen-env-docs.mjs) and held to it by src/__tests__/envRegistry.test.ts. The Enterprise package adds its own in enterprise/envRegistry.json.",
+  "$comment": "Every environment variable of the Admin Console, defined once. src/env.ts reads the application's (at build time through Vite, at run time through window._env_, which docker-entrypoint.sh writes from the container's environment); scripts/tool-env.mjs reads the build tools' (read_by tool); docker-entrypoint.sh reads the container's own (read_by container: the security headers it renders and its logging), and vite preview the headers' too. The README table and .env.example are generated from this file (node scripts/gen-env-docs.mjs) and held to it by src/__tests__/envRegistry.test.ts. The Enterprise package adds its own in enterprise/envRegistry.json.",
   "schema_version": 1,
   "component": "admin-console",
   "variables": [
@@ -37,15 +37,59 @@
       "example": "true"
     },
     {
+      "name": "BRUTOR_CSP_REPORT_ONLY_ENABLED",
+      "build_name": null,
+      "read_by": "container",
+      "type": "boolean",
+      "default": "false",
+      "edition": "both",
+      "description": "Send the console's Content-Security-Policy report-only (Content-Security-Policy-Report-Only) instead of enforcing it, for a rollout: violations are reported to the Control Plane (POST /v1/csp-reports, written to its log) and nothing is blocked. Framing, plugins and the base address stay refused either way. Read by the image's entrypoint; the development server always reports only.",
+      "accepted": "one of true, false, 1, 0, yes, no, on, off",
+      "example": "true"
+    },
+    {
+      "name": "BRUTOR_HSTS_PRELOAD_ENABLED",
+      "build_name": null,
+      "read_by": "container",
+      "type": "boolean",
+      "default": "false",
+      "edition": "both",
+      "description": "Add `preload` to the console's Strict-Transport-Security header (max-age two years, includeSubDomains), asking to be listed in the browsers' HSTS preload list. Only for a domain whose every host serves HTTPS: the listing covers the whole registrable domain and is slow to undo. Read by the image's entrypoint.",
+      "accepted": "one of true, false, 1, 0, yes, no, on, off",
+      "example": "true"
+    },
+    {
+      "name": "BRUTOR_LOG_JSON_ENABLED",
+      "build_name": null,
+      "read_by": "container",
+      "type": "boolean",
+      "default": "false",
+      "edition": "both",
+      "description": "Write the container's log (nginx's access and error log, and the start script's lines) as JSON lines, one object per line with timestamp, level, logger and message, for a log collector. Off: nginx's text format. The other Brutor services read the same switch. A value that is not a switch stops the container at start.",
+      "accepted": "one of true, false, 1, 0, yes, no, on, off",
+      "example": "true"
+    },
+    {
       "name": "BRUTOR_CONTROL_PLANE_DOCUMENTS_DIR",
       "build_name": null,
       "read_by": "tool",
       "type": "path",
       "default": null,
       "edition": "both",
-      "description": "For the contract scripts and the tests that check their output: a directory holding the Control Plane's two OpenAPI documents under their own file names, read instead of the sibling Control Plane working tree; and, for the permission list written with --documents-dir, its two permission modules at their Control Plane paths. Unset: the sibling working tree.",
+      "description": "For the contract scripts and the tests that check their output: a directory holding the Control Plane's two OpenAPI documents under their own file names, read instead of the sibling Control Plane working tree; and, for the permission list and its test, the two permission modules at their Control Plane paths. Unset: the sibling working tree.",
       "accepted": "a directory",
       "example": "/tmp/control-plane-documents"
+    },
+    {
+      "name": "BRUTOR_TEST_SIBLINGS",
+      "build_name": null,
+      "read_by": "tool",
+      "type": "string",
+      "default": null,
+      "edition": "both",
+      "description": "For the tests that read a sibling component (the Control Plane, the gateway core) beside the console: `required` makes a sibling that is not there a failure instead of a skip (the private repository's CI sets it); unset or `optional`, such a test is skipped and says so.",
+      "accepted": "optional or required",
+      "example": "required"
     },
     {
       "name": "PRIVATE_REFERENCES_REPORT",

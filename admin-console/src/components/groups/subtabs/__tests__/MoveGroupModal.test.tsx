@@ -29,6 +29,8 @@ vi.mock('../../../../hooks/useGateway', () => ({
     useGateway: () => ({
         fetchGroupHierarchyTree: mockFetchGroupHierarchyTree,
         updateResourceGroup: mockUpdateResourceGroup,
+        // A move is previewed first; the floor rises in none of these cases.
+        gatewayClient: { previewResourceGroupUpdate: () => Promise.resolve([]) },
     }),
 }));
 

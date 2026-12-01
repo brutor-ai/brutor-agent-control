@@ -7,8 +7,8 @@
  * Admin console stylesheet.
  *
  * Theme tokens, the reset, layout primitives and shared component classes
- * all come from `brutor-ui-style` (vendored into src/ui-style — edit that
- * package and run `npm run sync`, never edit the vendored copy).
+ * all come from `@brutor/ui-style` (the `ui-style/` workspace of this
+ * repository).
  *
  * This file is for admin-console-specific rules only, and holds none:
  * a rule shared with the portal belongs in the package, and Tailwind
@@ -21,7 +21,7 @@
 
 /* Shared design system — must come after Tailwind's layers so the token
    variables are defined before any utility reads them. */
-@import '../ui-style/css/index.css';
+@import '@brutor/ui-style/css/index.css';
 
 /* ── Composition category colours ─────────────────────────
  *

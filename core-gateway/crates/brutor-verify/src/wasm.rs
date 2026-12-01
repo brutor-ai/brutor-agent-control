@@ -200,3 +200,33 @@ pub fn verify_receipt_b64(receipt_b64: &str, statement_b64: &str, kind: &str, pi
     let pin = Some(pin.trim()).filter(|p| !p.is_empty());
     out(&crate::verify_receipt(&receipt, &statement, kind, pin))
 }
+
+/// Verify an exported audit chain (see [`crate::audit::verify_audit_chain`]).
+/// `keys`: the trusted audit public keys, as a JSON array of hex strings or
+/// hex separated by commas or whitespace (Ed25519 raw or SPKI, P-256 SPKI).
+#[wasm_bindgen]
+pub fn verify_audit_chain_json(chain: &str, keys: &str) -> String {
+    let v: Value = match serde_json::from_str(chain) {
+        Ok(v) => v,
+        Err(e) => {
+            return out(&input_error(
+                "audit_chain",
+                format!("chain is not JSON: {e}"),
+            ));
+        }
+    };
+    out(&crate::audit::verify_audit_chain(&v, &audit_keys(keys)))
+}
+
+fn audit_keys(keys: &str) -> Vec<String> {
+    if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(keys) {
+        return a
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect();
+    }
+    keys.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}

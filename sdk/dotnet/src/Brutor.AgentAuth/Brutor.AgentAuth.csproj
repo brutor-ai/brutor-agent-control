@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>Brutor.AgentAuth</RootNamespace>
+    <PackageId>Brutor.AgentAuth</PackageId>
+    <Description>Workload identity for agents calling Brutor Agent Control: a short-lived token from the platform the agent runs on, bound to a key (DPoP) or presented over mutual TLS. Sources: SPIFFE (Brutor.AgentAuth.Spiffe), a projected token file, GitHub Actions, GCP, Microsoft Entra and AWS IAM (Brutor.AgentAuth.Aws).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
+    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
+    <InternalsVisibleTo Include="Brutor.AgentAuth.Tests" />
+    <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="" />
+  </ItemGroup>
+</Project>

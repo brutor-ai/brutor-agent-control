@@ -1,10 +1,10 @@
 [project]
 name = "brutor-agent-control-plane"
-version = "0.11.32"
+version = "0.11.33"
 description = "Brutor Agent Control: the control plane (Community Edition)"
 license = "Apache-2.0"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     # ---------------------------------------------------------------------
     # The COMMUNITY Edition's dependencies: what the
@@ -12,8 +12,8 @@ dependencies = [
     # `main.py` import, and nothing else. `tests/test_packaging.py` scans the
     # imports and holds this list to them in both directions. The libraries
     # only Enterprise Edition code imports (docker, kubernetes, qdrant-client,
-    # aiohttp, croniter, python-dateutil) are dependencies of
-    # the Enterprise package: `enterprise/pyproject.toml`.
+    # croniter, python-dateutil) are dependencies of the Enterprise package:
+    # `enterprise/pyproject.toml`.
     # ---------------------------------------------------------------------
     # Core FastAPI and web framework
     # Upper-bounded on purpose. `tests/test_community_openapi_snapshot.py` compares the
@@ -70,6 +70,8 @@ dependencies = [
     # Upper bound: see the note on `fastapi` above — this is the other
     # half of the OpenAPI schema generator.
     "pydantic[email]>=2.5.0,<2.14.0",
+    # Imported by name (`PydanticCustomError`); pydantic pins the exact release.
+    "pydantic-core>=2.14.5,<3",
     "pyjwt>=2.10.1",
     "python-dotenv>=1.1.1",
     "python-ulid>=2.7.0,<3.0.0",
@@ -79,11 +81,16 @@ dependencies = [
     # chosen in 0.8.0 and pinned byte-for-byte by the regression suite under
     # tests/test_*crypto*:
     #   - PyNaCl       — libsodium-backed Ed25519
-    #                    (a2a/card_signing.py)
+    #                    (a2a/card_signing.py), and XChaCha20-Poly1305 to
+    #                    read a run handle for support (services/run_handle.py)
     #   - pycryptodome — AES-128-CBC primitive
     #                    (oauth/encryption_service.py Fernet impl)
     # plus stdlib `hmac` + `hashlib` for PBKDF2-SHA256 and HMAC-SHA256.
-    # pyca/cryptography is present through `pyjwt[crypto]` (see `mcp` above).
+    # pyca/cryptography: the installation's CA and the server certificates
+    # it signs (app/services/install_ca.py, the package's install-ca job).
+    # It also arrives through `pyjwt[crypto]` (see `mcp` above); declared
+    # because that module imports it by name.
+    "cryptography>=44.0.0",
     "pynacl>=1.5.0",
     "pycryptodome>=3.20.0",
     # Note on `authlib`: removed in 0.8.0 — it was a declared dep that
@@ -132,6 +139,12 @@ dependencies = [
     # Use the C-loader for speed and ruamel-free for stable round-tripping
     # of comments isn't needed — the importer canonicalizes.
     "PyYAML>=6.0",
+    # The keyring's PKCS#11 key backend (app/services/keyring/providers/pkcs11.py):
+    # an HSM's or SoftHSM's module, loaded at run time; imported only when a
+    # PKCS#11 key is configured. MIT; its one dependency, asn1crypto, MIT.
+    # The keyring's other provider backends use boto3 (AWS KMS) and httpx
+    # (Cloud KMS, Key Vault, Vault Transit), already here.
+    "python-pkcs11>=0.10.1,<0.11",
 ]
 
 # Build backend. Without this, pip falls back to setuptools' flat-layout
@@ -160,7 +173,8 @@ include = ["app*"]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
+    # 9.0.3: PYSEC-2026-1845 (the /tmp/pytest-of-{user} directories) is fixed there.
+    "pytest>=9.0.3",
     "pytest-asyncio>=1.0.0",
     "pytest-cov>=6.0.0",
     # Imported by the suite (schema checks). It also arrives with `mcp`; the
@@ -242,5 +256,6 @@ markers = [
     # request refuse — a write the suite's shared SQLite connection keeps
     # and a server loses. Takes reason="...".
     "refusal_keeps_write: the test declares a write that the shared SQLite connection keeps and a server would lose",
+    "builds_malformed_refusal: the test builds a refusal of another shape on purpose (the guard's own tests)",
 ]
 

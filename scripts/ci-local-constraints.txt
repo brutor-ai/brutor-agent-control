@@ -1,0 +1,3 @@
+# PyYAML for scripts/ci_local.py (the workflows are YAML); scripts/ci-local.sh installs the hashed
+# lock beside this file into a virtual environment of its own.
+PyYAML==6.0.3

@@ -13,25 +13,34 @@ impl LlmAdapter for DatabricksAdapter {
         "databricks"
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("max_completion_tokens", &["/max_tokens"])]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        _model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // max_completion_tokens → max_tokens
-        if let Some(mct) = obj.remove("max_completion_tokens") {
-            if !obj.contains_key("max_tokens") {
-                obj.insert("max_tokens".into(), mct);
-            }
+        if let Some(mct) = obj.remove("max_completion_tokens")
+            && !obj.contains_key("max_tokens")
+        {
+            obj.insert("max_tokens".into(), mct);
         }
 
         // Strip name from user messages
         if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
             for msg in messages.iter_mut() {
                 let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                if role == "user" {
-                    if let Some(msg_obj) = msg.as_object_mut() {
-                        msg_obj.remove("name");
-                    }
+                if role == "user"
+                    && let Some(msg_obj) = msg.as_object_mut()
+                {
+                    msg_obj.remove("name");
                 }
             }
         }
+        Ok(())
     }
 
     // Provider-wide drop list migrated to
@@ -59,7 +68,9 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_completion_tokens".into(), json!(4096));
 
-        DatabricksAdapter.transform_request(&mut obj, &model);
+        DatabricksAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(4096)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -72,7 +83,9 @@ mod tests {
         obj.insert("max_completion_tokens".into(), json!(4096));
         obj.insert("max_tokens".into(), json!(2048));
 
-        DatabricksAdapter.transform_request(&mut obj, &model);
+        DatabricksAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(2048)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -91,7 +104,9 @@ mod tests {
             ]),
         );
 
-        DatabricksAdapter.transform_request(&mut obj, &model);
+        DatabricksAdapter
+            .transform_request(&mut obj, &model)
+            .unwrap();
 
         let msgs = obj.get("messages").unwrap().as_array().unwrap();
         // user message: name stripped

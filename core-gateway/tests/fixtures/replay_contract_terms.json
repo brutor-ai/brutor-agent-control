@@ -1,0 +1,209 @@
+{
+  "schema": "brutor/replay-contract-terms/1",
+  "comment": "The terms of a contract's closure that a replay evaluates (core-gateway src/services/replay/contract.rs), as the Control Plane mints them (app/services/ai_system_closure.py). Both test against this file: the core reads `closure` into `expect` and refuses a closure that lacks any key in `terms`; the Control Plane's resolved closure states every key in `terms` with the type given. A path ending in [] is every element of that list; agent_grants is absent from a closure whose members hold no grant.",
+  "closure_schema_version": 5,
+  "terms": [
+    {
+      "path": "",
+      "keys": {
+        "schema_version": "integer",
+        "autonomy_level": "text"
+      }
+    },
+    {
+      "path": "ai_system",
+      "keys": {
+        "id": "text"
+      }
+    },
+    {
+      "path": "composition.llm_models[]",
+      "keys": {
+        "name": "text",
+        "model_name": "text"
+      }
+    },
+    {
+      "path": "composition.mcp_servers[]",
+      "keys": {
+        "mcp_server_id": "text|null",
+        "virtual_server_id": "text|null"
+      }
+    },
+    {
+      "path": "composition.agent_identities[]",
+      "keys": {
+        "id": "text",
+        "default_deny": "boolean",
+        "autonomy_level": "text|null"
+      }
+    },
+    {
+      "path": "agent_grants[]",
+      "keys": {
+        "id": "text",
+        "agent_id": "text",
+        "action_type": "text",
+        "target": "text",
+        "effect": "text",
+        "constraints": "object|null",
+        "expires_at": "text|null"
+      }
+    }
+  ],
+  "closure": {
+    "schema_version": 5,
+    "ai_system": {
+      "id": "sys-credit",
+      "name": "Credit screening",
+      "system_kind": "agent",
+      "owner": "risk-team",
+      "intended_use": "Screen credit applications",
+      "intended_client_labels": null,
+      "intended_client_systems": null,
+      "eu_ai_act_risk_tier": "high",
+      "phi_resource": false,
+      "baseline_opt_out": false,
+      "run_idle_timeout_seconds": null
+    },
+    "identity_policy": null,
+    "inheritance_chain": [
+      "sys-credit",
+      "org-root"
+    ],
+    "inherits_from_parent": true,
+    "autonomy_level": "approval_required",
+    "composition": {
+      "llm_models": [
+        {
+          "id": "m-1",
+          "name": "Primary",
+          "model_name": "gpt-4o",
+          "provider_id": "prov-1",
+          "bound_via": "sys-credit",
+          "inherited": false,
+          "portal_visible": false,
+          "auto_bound": false,
+          "limits": {}
+        }
+      ],
+      "mcp_servers": [
+        {
+          "id": "sc-crm",
+          "name": "crm",
+          "mcp_server_id": "ms-crm",
+          "virtual_server_id": null,
+          "bound_via": "org-root",
+          "inherited": true,
+          "limits": {}
+        },
+        {
+          "id": "sc-v",
+          "name": "bundle",
+          "mcp_server_id": null,
+          "virtual_server_id": "vs-bundle",
+          "bound_via": "sys-credit",
+          "inherited": false,
+          "limits": {}
+        }
+      ],
+      "skills": [],
+      "agent_identities": [
+        {
+          "id": "agent-screen",
+          "name": "screening-agent",
+          "role": null,
+          "enforcement_mode": "enforce",
+          "autonomy_level": "restricted",
+          "default_deny": true
+        },
+        {
+          "id": "agent-open",
+          "name": "open-agent",
+          "role": null,
+          "enforcement_mode": "enforce",
+          "autonomy_level": null,
+          "default_deny": false
+        }
+      ],
+      "guardrails": [],
+      "argument_policies": [],
+      "cache_configs": []
+    },
+    "response_policies": [],
+    "limits": {
+      "llm": {},
+      "mcp": {},
+      "skill": {},
+      "media": {}
+    },
+    "governance": {
+      "llm": {},
+      "mcp": {},
+      "skill": {},
+      "media": {}
+    },
+    "agent_grants": [
+      {
+        "id": "grant-1",
+        "agent_id": "agent-screen",
+        "agent_name": "screening-agent",
+        "action_type": "mcp_tool",
+        "target": "ms-crm/crm.*",
+        "effect": "allow",
+        "constraints": {
+          "rate": {
+            "max": 10,
+            "window": "hour"
+          }
+        },
+        "expires_at": "2026-12-01T00:00:00+00:00"
+      },
+      {
+        "id": "grant-2",
+        "agent_id": "agent-screen",
+        "agent_name": "screening-agent",
+        "action_type": "llm_call",
+        "target": "*",
+        "effect": "approval_required",
+        "constraints": null,
+        "expires_at": null
+      }
+    ]
+  },
+  "expect": {
+    "ai_system_id": "sys-credit",
+    "autonomy": "approval_required",
+    "models_bound": [
+      "Primary",
+      "gpt-4o"
+    ],
+    "models_not_bound": [
+      "m-1",
+      "gpt-5"
+    ],
+    "servers_bound": [
+      "ms-crm",
+      "vs-bundle"
+    ],
+    "servers_not_bound": [
+      "sc-crm",
+      "sc-v"
+    ],
+    "agents": {
+      "agent-screen": {
+        "default_deny": true,
+        "autonomy": "restricted",
+        "grants": [
+          "grant-1",
+          "grant-2"
+        ]
+      },
+      "agent-open": {
+        "default_deny": false,
+        "autonomy": "approval_required",
+        "grants": []
+      }
+    }
+  }
+}

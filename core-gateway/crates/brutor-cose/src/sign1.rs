@@ -10,7 +10,7 @@
 
 use crate::CoseError;
 use crate::cbor::{self, Value, as_bytes, as_i64, bytes, int, map_get};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use crate::key::{CoseSigner, LocalKey, PublicKey};
 
 pub const TAG_SIGN1: u64 = 18;
 
@@ -75,30 +75,63 @@ pub fn sig_structure(protected_bytes: &[u8], payload: &[u8]) -> Result<Vec<u8>, 
     ]))
 }
 
-/// Sign with Ed25519 (alg −8). `protected` must already be a canonical
-/// map (use [`cbor::canonical_map`]) and must carry label 1 = −8; this
-/// function inserts it when absent so callers cannot mis-declare.
-pub fn sign_ed25519(
+/// The protected header a signer's statement carries: `protected` with
+/// the signer's algorithm (label 1) and `kid` (label 4) in place of any the
+/// caller gave, so neither can be mis-declared.
+fn protected_for(
+    protected: Vec<(Value, Value)>,
+    key: &PublicKey,
+) -> Result<(Value, Vec<u8>), CoseError> {
+    let mut entries: Vec<(Value, Value)> = protected
+        .into_iter()
+        .filter(|(k, _)| !matches!(as_i64(k), Some(label::ALG) | Some(label::KID)))
+        .collect();
+    entries.push((int(label::ALG), int(key.alg())));
+    entries.push((int(label::KID), bytes(&key.kid())));
+    let map = cbor::canonical_map(entries)?;
+    let encoded = cbor::encode(&map)?;
+    Ok((map, encoded))
+}
+
+/// Sign a COSE_Sign1 with `signer` (a local key or one a key backend
+/// holds). The protected header gets the signer's `alg` and `kid`
+/// ([`crate::key`]). The signature is checked under the signer's public
+/// half before it is returned: a signature that does not verify is never
+/// carried by a statement ([`CoseError::UnverifiableSignature`]). An ES256
+/// signature is put in its low-S form.
+pub async fn sign(
     protected: Vec<(Value, Value)>,
     unprotected: Vec<(Value, Value)>,
     payload: Option<&[u8]>,
-    key: &SigningKey,
+    signer: &dyn CoseSigner,
 ) -> Result<CoseSign1, CoseError> {
-    let mut entries: Vec<(Value, Value)> = protected
-        .into_iter()
-        .filter(|(k, _)| as_i64(k) != Some(label::ALG))
-        .collect();
-    entries.push((int(label::ALG), int(alg::EDDSA)));
-    let protected_map = cbor::canonical_map(entries)?;
-    let protected_bytes = cbor::encode(&protected_map)?;
-    let sig = key.sign(&sig_structure(&protected_bytes, payload.unwrap_or(&[]))?);
+    let key = signer.public_key();
+    let (protected_map, protected_bytes) = protected_for(protected, key)?;
+    let tbs = sig_structure(&protected_bytes, payload.unwrap_or(&[]))?;
+    let mut signature = signer.sign(&tbs).await?;
+    if key.alg() == alg::ES256 && signature.len() == 64 {
+        signature = crate::key::normalize_es256(&signature)?;
+    }
+    key.verify(&tbs, &signature)
+        .map_err(|_| CoseError::UnverifiableSignature)?;
     Ok(CoseSign1 {
         protected_bytes,
         protected: protected_map,
         unprotected: cbor::canonical_map(unprotected)?,
         payload: payload.map(|p| p.to_vec()),
-        signature: sig.to_bytes().to_vec(),
+        signature,
     })
+}
+
+/// [`sign`] with a key in this process, which never waits.
+pub fn sign_local(
+    protected: Vec<(Value, Value)>,
+    unprotected: Vec<(Value, Value)>,
+    payload: Option<&[u8]>,
+    key: &LocalKey,
+) -> Result<CoseSign1, CoseError> {
+    crate::key::ready(sign(protected, unprotected, payload, key))
+        .ok_or_else(|| CoseError::Signer("a local key did not sign at once".into()))?
 }
 
 impl CoseSign1 {
@@ -195,15 +228,13 @@ impl CoseSign1 {
             .and_then(cbor::as_text)
     }
 
-    /// Verify an Ed25519 signature. For a detached payload the caller
+    /// Verify the signature under `key`. The protected header's algorithm
+    /// must be the key's: a key never verifies under an algorithm the
+    /// statement does not declare. For a detached payload the caller
     /// supplies the bytes; for an attached one `detached` is ignored.
-    pub fn verify_ed25519(
-        &self,
-        key: &VerifyingKey,
-        detached: Option<&[u8]>,
-    ) -> Result<(), CoseError> {
+    pub fn verify(&self, key: &PublicKey, detached: Option<&[u8]>) -> Result<(), CoseError> {
         let a = self.alg().ok_or(CoseError::MissingAlg)?;
-        if a != alg::EDDSA {
+        if a != key.alg() {
             return Err(CoseError::UnsupportedAlg(a));
         }
         let payload: &[u8] = match (&self.payload, detached) {
@@ -211,16 +242,17 @@ impl CoseSign1 {
             (None, Some(d)) => d,
             (None, None) => return Err(CoseError::DetachedPayload),
         };
-        let sig = Signature::from_slice(&self.signature).map_err(|_| CoseError::BadSignature)?;
-        key.verify(&sig_structure(&self.protected_bytes, payload)?, &sig)
-            .map_err(|_| CoseError::BadSignature)
+        key.verify(
+            &sig_structure(&self.protected_bytes, payload)?,
+            &self.signature,
+        )
     }
 
-    /// The Ed25519 key carried in `kid`, when it is a raw 32-byte key.
-    pub fn kid_as_ed25519(&self) -> Result<VerifyingKey, CoseError> {
-        let k = self.kid().ok_or(CoseError::BadKid)?;
-        let arr: [u8; 32] = k.try_into().map_err(|_| CoseError::BadKid)?;
-        VerifyingKey::from_bytes(&arr).map_err(|_| CoseError::BadKid)
+    /// The key the `kid` names, under the algorithm the protected header
+    /// declares ([`PublicKey::from_kid`]).
+    pub fn kid_key(&self) -> Result<PublicKey, CoseError> {
+        let a = self.alg().ok_or(CoseError::MissingAlg)?;
+        PublicKey::from_kid(a, self.kid().ok_or(CoseError::BadKid)?)
     }
 
     /// Attach receipts (RFC 9943 Transparent Statement, unprotected 394)
@@ -257,10 +289,9 @@ impl CoseSign1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
 
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32])
+    fn key() -> LocalKey {
+        LocalKey::ed25519(&[7u8; 32])
     }
 
     #[test]
@@ -268,49 +299,46 @@ mod tests {
         let k = key();
         let protected = vec![
             (int(label::CONTENT_TYPE), cbor::text("text/plain")),
-            (int(label::KID), bytes(k.verifying_key().as_bytes())),
+            (int(label::KID), bytes(&k.public_key().kid())),
         ];
-        let s = sign_ed25519(protected, vec![], Some(b"hello"), &k).unwrap();
+        let s = sign_local(protected, vec![], Some(b"hello"), &k).unwrap();
         let raw = s.encode().unwrap();
         assert_eq!(raw[0], 0xd2); // tag 18
         let d = CoseSign1::decode(&raw).unwrap();
         assert_eq!(d.alg(), Some(alg::EDDSA));
         assert_eq!(d.content_type(), Some("text/plain"));
-        d.verify_ed25519(&k.verifying_key(), None).unwrap();
-        assert_eq!(d.kid_as_ed25519().unwrap(), k.verifying_key());
+        d.verify(k.public_key(), None).unwrap();
+        assert_eq!(d.kid_key().unwrap(), *k.public_key());
 
-        let det = sign_ed25519(vec![], vec![], None, &k).unwrap();
+        let det = sign_local(vec![], vec![], None, &k).unwrap();
         // Detached: sign over an empty payload slot means "no payload bytes";
         // real callers pass the bytes at both sign and verify time.
-        assert!(det.verify_ed25519(&k.verifying_key(), None).is_err());
+        assert!(det.verify(k.public_key(), None).is_err());
     }
 
     #[test]
     fn detached_payload_signs_the_real_bytes() {
         let k = key();
         let root = [9u8; 32];
-        let mut s = sign_ed25519(vec![], vec![], Some(&root), &k).unwrap();
+        let mut s = sign_local(vec![], vec![], Some(&root), &k).unwrap();
         s.payload = None; // detach for the wire
         let raw = s.encode().unwrap();
         let d = CoseSign1::decode(&raw).unwrap();
         assert!(d.payload.is_none());
-        d.verify_ed25519(&k.verifying_key(), Some(&root)).unwrap();
-        assert!(
-            d.verify_ed25519(&k.verifying_key(), Some(&[8u8; 32]))
-                .is_err()
-        );
+        d.verify(k.public_key(), Some(&root)).unwrap();
+        assert!(d.verify(k.public_key(), Some(&[8u8; 32])).is_err());
     }
 
     #[test]
     fn tamper_breaks_signature() {
         let k = key();
-        let s = sign_ed25519(vec![], vec![], Some(b"x"), &k).unwrap();
+        let s = sign_local(vec![], vec![], Some(b"x"), &k).unwrap();
         let mut raw = s.encode().unwrap();
         let n = raw.len();
         raw[n - 1] ^= 0x01;
         let d = CoseSign1::decode(&raw).unwrap();
         assert!(matches!(
-            d.verify_ed25519(&k.verifying_key(), None),
+            d.verify(k.public_key(), None),
             Err(CoseError::BadSignature)
         ));
     }
@@ -318,7 +346,7 @@ mod tests {
     #[test]
     fn receipts_attach_without_touching_protected() {
         let k = key();
-        let s = sign_ed25519(
+        let s = sign_local(
             vec![(int(label::KID), bytes(&[1u8; 32]))],
             vec![],
             Some(b"p"),
@@ -332,8 +360,93 @@ mod tests {
         assert_eq!(t.protected_bytes, before);
         assert_eq!(t.receipts(), vec![vec![1, 2, 3], vec![4]]);
         let d = CoseSign1::decode(&t.encode().unwrap()).unwrap();
-        d.verify_ed25519(&k.verifying_key(), None).unwrap();
+        d.verify(k.public_key(), None).unwrap();
         assert_eq!(d.receipts().len(), 2);
+    }
+
+    fn es256() -> crate::key::LocalKey {
+        crate::key::LocalKey::p256(&[9u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn es256_round_trip_declares_alg_and_kid_from_the_signer() {
+        let k = es256();
+        // A caller's own alg and kid are replaced by the signer's.
+        let protected = vec![
+            (int(label::ALG), int(alg::EDDSA)),
+            (int(label::KID), bytes(&[1u8; 32])),
+        ];
+        let s = sign_local(protected, vec![], Some(b"hello"), &k).unwrap();
+        let d = CoseSign1::decode(&s.encode().unwrap()).unwrap();
+        assert_eq!(d.alg(), Some(alg::ES256));
+        assert_eq!(d.kid().unwrap(), k.public_key().kid().as_slice());
+        assert_eq!(d.signature.len(), 64);
+        let key = d.kid_key().unwrap();
+        d.verify(&key, None).unwrap();
+        // Low-S form: s <= n/2.
+        let sig = p256::ecdsa::Signature::from_slice(&d.signature).unwrap();
+        assert_eq!(sig.normalize_s(), sig);
+    }
+
+    #[test]
+    fn verify_refuses_a_key_of_another_algorithm() {
+        let p = es256();
+        let s = sign_local(vec![], vec![], Some(b"x"), &p).unwrap();
+        let ed = key().public_key().clone();
+        assert!(matches!(
+            s.verify(&ed, None),
+            Err(CoseError::UnsupportedAlg(-7))
+        ));
+    }
+
+    /// A signer whose answers do not verify under the public half it names
+    /// (a misconfigured backend, a key swapped behind a reference).
+    struct Lying(crate::key::LocalKey, crate::key::LocalKey);
+    impl crate::key::CoseSigner for Lying {
+        fn public_key(&self) -> &crate::key::PublicKey {
+            self.0.public_key()
+        }
+        fn sign<'a>(&'a self, m: &'a [u8]) -> crate::key::SignFuture<'a> {
+            self.1.sign(m)
+        }
+    }
+
+    #[test]
+    fn a_signature_that_does_not_verify_is_never_returned() {
+        let lying = Lying(es256(), crate::key::LocalKey::p256(&[10u8; 32]).unwrap());
+        let r = crate::key::ready(sign(vec![], vec![], Some(b"x"), &lying)).unwrap();
+        assert!(matches!(r, Err(CoseError::UnverifiableSignature)));
+        let lying = Lying(
+            crate::key::LocalKey::ed25519(&[1u8; 32]),
+            crate::key::LocalKey::ed25519(&[2u8; 32]),
+        );
+        let r = crate::key::ready(sign(vec![], vec![], Some(b"x"), &lying)).unwrap();
+        assert!(matches!(r, Err(CoseError::UnverifiableSignature)));
+    }
+
+    #[test]
+    fn kid_key_follows_the_declared_algorithm() {
+        let ed = key();
+        let s = sign_local(vec![], vec![], Some(b"x"), &ed).unwrap();
+        assert_eq!(s.kid_key().unwrap(), *ed.public_key());
+        // Rewrite the header to ES256 over the same Ed25519 kid: refused.
+        let forged = sign_local(vec![], vec![], Some(b"x"), &ed).unwrap();
+        let mut entries = match forged.protected.clone() {
+            Value::Map(e) => e,
+            _ => unreachable!(),
+        };
+        for (k, v) in entries.iter_mut() {
+            if as_i64(k) == Some(label::ALG) {
+                *v = int(alg::ES256);
+            }
+        }
+        let protected_bytes = cbor::encode(&Value::Map(entries.clone())).unwrap();
+        let f = CoseSign1 {
+            protected_bytes,
+            protected: Value::Map(entries),
+            ..forged
+        };
+        assert!(matches!(f.kid_key(), Err(CoseError::BadKid)));
     }
 
     #[test]

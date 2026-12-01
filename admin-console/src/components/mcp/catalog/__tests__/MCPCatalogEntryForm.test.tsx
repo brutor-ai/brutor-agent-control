@@ -174,6 +174,15 @@ describe('MCPCatalogEntryForm', () => {
             expect(p.remote_config).toBeUndefined();
         });
 
+        it('containerized: the directories the image writes to are sent as writable_paths', () => {
+            renderForm();
+            type('My MCP Server', 'Box');
+            fireEvent.click(screen.getByLabelText('Containerized'));
+            type('mcp/fetch:latest', 'mcp/box:1');
+            type('/home/app/.cache /data', ' /home/app/.cache   /var/lib/box ');
+            expect(payload().containerized_config).toMatchObject({ writable_paths: ['/home/app/.cache', '/var/lib/box'] });
+        });
+
         it('removed rows do not reach the payload', () => {
             renderForm();
             type('My MCP Server', 'x');
@@ -231,8 +240,19 @@ describe('MCPCatalogEntryForm', () => {
             } as unknown as MCPCatalogEntry;
             const view = renderForm(box);
             expect(payload().containerized_config).toEqual({ image: 'i:1', port: 7000, path: '/p', args: ['--x', '1'] });
+            view.unmount();
 
-            view.rerender(<MCPCatalogEntryForm isOpen onClose={onClose} onSave={onSave} />);
+            // An entry's writable paths survive an edit that does not touch them.
+            renderForm({
+                ...box,
+                containerized_config: { image: 'i:1', port: 7000, path: '/p', writable_paths: ['/home/app/.cache'] },
+            });
+            expect(payload().containerized_config).toEqual({
+                image: 'i:1', port: 7000, path: '/p', args: undefined, writable_paths: ['/home/app/.cache'],
+            });
+
+            const again = renderForm(box);
+            again.rerender(<MCPCatalogEntryForm isOpen onClose={onClose} onSave={onSave} />);
             expect(screen.getByText('Add Catalog Entry')).toBeTruthy();
             expect(payload()).toMatchObject({ name: '', slug: '', runtime: 'remote', enabled: true });
         });

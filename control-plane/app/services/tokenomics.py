@@ -132,7 +132,6 @@ def classify_workload(
     base = [
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
         AISystemRun.terminal_state.isnot(None),
         AISystemRun.started_at >= since,
         # A declared "nothing to do" run is no-work overhead, not

@@ -24,8 +24,6 @@ import httpx
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.constants.llm import LLModelMode
@@ -61,7 +59,7 @@ def sent(monkeypatch):
 
     monkeypatch.setattr(llm_models_manager.httpx, "AsyncClient", client)
     monkeypatch.setenv("BRUTOR_GATEWAY_INTERNAL_URL", GATEWAY)
-    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "brk_platform_service_key")
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_platform0123456789abcdef0123456789")
     return requests
 
 
@@ -105,7 +103,6 @@ OPENAI_HOST_ALLOWED = {
     "app/database/models/llm_provider.py",
     "app/api/v1/models/admin/llm_provider.py",
     "app/services/guardrails/provider_probe.py",
-    "app/services/guardrails/guardrails_service.py",
     "enterprise/brutor_enterprise/traffic_import/services/traffic_import/adapters/openai.py",
 }
 

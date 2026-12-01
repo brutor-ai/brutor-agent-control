@@ -59,6 +59,12 @@ pub struct CircuitBreakerRegistry {
     recovery_timeout: Duration,
 }
 
+impl Default for CircuitBreakerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CircuitBreakerRegistry {
     /// Create a new registry with default settings (threshold=5, recovery=30s).
     pub fn new() -> Self {

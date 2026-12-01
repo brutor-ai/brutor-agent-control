@@ -14,7 +14,7 @@
 //! from. So the assertions here are hand-computed rather than
 //! self-referential.
 
-use chrono::Duration;
+use brutor_time::{SignedDuration, UtcDateTime};
 use sqlx::PgPool;
 
 use brutor_gateway_core::services::run_ledger::{
@@ -23,7 +23,6 @@ use brutor_gateway_core::services::run_ledger::{
 
 use super::common;
 
-#[allow(clippy::too_many_arguments)]
 struct Hop<'a> {
     root: &'a str,
     proxy_type: &'a str,
@@ -80,7 +79,7 @@ impl<'a> Hop<'a> {
 }
 
 async fn insert_hop(pool: &PgPool, tenant: &str, id: &str, h: Hop<'_>) {
-    let ts = crate::common::db_now() - Duration::seconds(h.seconds_ago);
+    let ts = crate::common::db_now() - SignedDuration::from_secs(h.seconds_ago);
     sqlx::query(
         "INSERT INTO proxy_logs (
             id, tenant_id, timestamp, proxy_type, end_user_session_id,
@@ -636,12 +635,12 @@ async fn sweeper_closes_an_idle_run_as_abandoned(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys", "agent", None).await;
 
-    // Last hop well past the 120s default.
-    let mut h = Hop::new("r", "llm", 600);
+    // Last hop past the 24-hour default (and inside the sweep's lookback).
+    let mut h = Hop::new("r", "llm", 86_400 + 600);
     h.group_id = Some("sys");
     insert_hop(&pool, t, "s1", h).await;
 
-    let closed = sweep_idle_runs(&pool, 100).await;
+    let closed = sweep_idle_runs(&pool, 100, None).await;
     assert_eq!(closed, 1);
 
     let (state, by): (String, String) = sqlx::query_as(
@@ -667,7 +666,7 @@ async fn sweeper_leaves_a_still_active_run_alone(pool: PgPool) {
     h.group_id = Some("sys");
     insert_hop(&pool, t, "a1", h).await;
 
-    assert_eq!(sweep_idle_runs(&pool, 100).await, 0);
+    assert_eq!(sweep_idle_runs(&pool, 100, None).await, 0);
     let (count,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM ai_system_runs WHERE tenant_id = $1")
             .bind(t)
@@ -678,33 +677,62 @@ async fn sweeper_leaves_a_still_active_run_alone(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn sweeper_honours_a_longer_per_system_window(pool: PgPool) {
+async fn sweeper_keeps_a_run_open_for_the_24_hour_default(pool: PgPool) {
     let t = "t-rl-sweep-window";
     common::seed_tenant(&pool, t).await;
-    // An integration that legitimately pauses for an hour between hops.
-    seed_system(&pool, t, "slow", "integration", Some(3600)).await;
+    // An agent that pauses for an hour between steps, with no window of
+    // its own: its run stays open.
+    seed_system(&pool, t, "slow", "integration", None).await;
 
-    let mut h = Hop::new("r", "llm", 600); // idle past the default, not past 3600
+    let mut h = Hop::new("r", "llm", 3600);
     h.group_id = Some("slow");
     insert_hop(&pool, t, "w1", h).await;
 
     assert_eq!(
-        sweep_idle_runs(&pool, 100).await,
+        sweep_idle_runs(&pool, 100, None).await,
         0,
-        "a system allowed to pause must not be closed on the global default"
+        "a run is abandoned only after the whole 24-hour window"
     );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn sweeper_honours_a_shorter_per_system_window(pool: PgPool) {
+    let t = "t-rl-sweep-short";
+    common::seed_tenant(&pool, t).await;
+    // An application whose runs should close after five minutes.
+    seed_system(&pool, t, "quick", "application", Some(300)).await;
+
+    let mut h = Hop::new("r", "llm", 600);
+    h.group_id = Some("quick");
+    insert_hop(&pool, t, "w1", h).await;
+
+    assert_eq!(sweep_idle_runs(&pool, 100, None).await, 1);
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_per_system_window_cannot_pass_the_24_hour_default(pool: PgPool) {
+    let t = "t-rl-sweep-clamp";
+    common::seed_tenant(&pool, t).await;
+    // A window longer than the platform's is read as the platform's.
+    seed_system(&pool, t, "long", "integration", Some(200_000)).await;
+
+    let mut h = Hop::new("r", "llm", 86_400 + 600);
+    h.group_id = Some("long");
+    insert_hop(&pool, t, "w1", h).await;
+
+    assert_eq!(sweep_idle_runs(&pool, 100, None).await, 1);
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn sweeper_reopens_a_run_when_a_late_hop_lands(pool: PgPool) {
     let t = "t-rl-sweep-late";
     common::seed_tenant(&pool, t).await;
-    seed_system(&pool, t, "sys", "agent", None).await;
+    seed_system(&pool, t, "sys", "agent", Some(120)).await;
 
     let mut h = Hop::new("r", "llm", 900);
     h.group_id = Some("sys");
     insert_hop(&pool, t, "r1", h).await;
-    assert_eq!(sweep_idle_runs(&pool, 100).await, 1);
+    assert_eq!(sweep_idle_runs(&pool, 100, None).await, 1);
 
     // Late hop, itself already idle.
     let mut h = Hop::new("r", "mcp", 300);
@@ -712,7 +740,11 @@ async fn sweeper_reopens_a_run_when_a_late_hop_lands(pool: PgPool) {
     h.tool = Some("search");
     insert_hop(&pool, t, "r2", h).await;
 
-    assert_eq!(sweep_idle_runs(&pool, 100).await, 1, "must re-close it");
+    assert_eq!(
+        sweep_idle_runs(&pool, 100, None).await,
+        1,
+        "must re-close it"
+    );
     let (steps, reopened): (i32, i32) = sqlx::query_as(
         "SELECT action_count, reopened_count FROM ai_system_runs \
          WHERE tenant_id = $1 AND root_task_id = $2",
@@ -730,15 +762,15 @@ async fn sweeper_reopens_a_run_when_a_late_hop_lands(pool: PgPool) {
 async fn sweeper_does_not_re_close_a_settled_run(pool: PgPool) {
     let t = "t-rl-sweep-settled";
     common::seed_tenant(&pool, t).await;
-    seed_system(&pool, t, "sys", "agent", None).await;
+    seed_system(&pool, t, "sys", "agent", Some(120)).await;
 
     let mut h = Hop::new("r", "llm", 900);
     h.group_id = Some("sys");
     insert_hop(&pool, t, "q1", h).await;
 
-    assert_eq!(sweep_idle_runs(&pool, 100).await, 1);
+    assert_eq!(sweep_idle_runs(&pool, 100, None).await, 1);
     assert_eq!(
-        sweep_idle_runs(&pool, 100).await,
+        sweep_idle_runs(&pool, 100, None).await,
         0,
         "a settled run must not churn on every tick"
     );
@@ -761,10 +793,22 @@ async fn sweeper_is_tenant_scoped(pool: PgPool) {
     common::seed_tenant(&pool, t1).await;
     common::seed_tenant(&pool, t2).await;
 
-    insert_hop(&pool, t1, "x1", Hop::new("shared-root", "llm", 900)).await;
-    insert_hop(&pool, t2, "x2", Hop::new("shared-root", "llm", 900)).await;
+    insert_hop(
+        &pool,
+        t1,
+        "x1",
+        Hop::new("shared-root", "llm", 86_400 + 900),
+    )
+    .await;
+    insert_hop(
+        &pool,
+        t2,
+        "x2",
+        Hop::new("shared-root", "llm", 86_400 + 900),
+    )
+    .await;
 
-    sweep_idle_runs(&pool, 100).await;
+    sweep_idle_runs(&pool, 100, None).await;
 
     // The same root_task_id in two tenants must produce two independent
     // runs, not one merged rollup.
@@ -1207,19 +1251,19 @@ async fn insert_hold(pool: &PgPool, h: Hold<'_>) {
     let now = crate::common::db_now();
     sqlx::query(
         "INSERT INTO tool_approval_requests (
-            id, tenant_id, server_name, capability_type, capability_name,
+            originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name,
             requester_type, requester_group_id, status, timeout_seconds,
             expires_at, resolved_at, originating_trace_root_id, created_at
-         ) VALUES ($1, $2, 'srv', 'tool', 'send_email', 'agent', 'rg', $3, 3600,
+         ) VALUES (0, $1, $2, 'srv', 'tool', 'send_email', 'agent', 'rg', $3, 3600,
                    $4, $5, $6, $7)",
     )
     .bind(h.id)
     .bind(h.tenant)
     .bind(h.status)
-    .bind(now - Duration::seconds(h.expires_ago))
-    .bind(h.resolved_ago.map(|s| now - Duration::seconds(s)))
+    .bind(now - SignedDuration::from_secs(h.expires_ago))
+    .bind(h.resolved_ago.map(|s| now - SignedDuration::from_secs(s)))
     .bind(h.root)
-    .bind(now - Duration::seconds(h.created_ago))
+    .bind(now - SignedDuration::from_secs(h.created_ago))
     .execute(pool)
     .await
     .expect("insert_hold");
@@ -1418,9 +1462,15 @@ async fn a_pending_hold_counts_to_now_and_an_expired_one_to_its_expiry(pool: PgP
 
     // The live run clock measures to NOW: the pending hold is still a wait.
     let now = crate::common::db_now();
-    let held = held_ms_between(&pool, t, "root-p", now - Duration::seconds(300), now)
-        .await
-        .expect("held");
+    let held = held_ms_between(
+        &pool,
+        t,
+        "root-p",
+        now - SignedDuration::from_secs(300),
+        now,
+    )
+    .await
+    .expect("held");
     assert_ms(held, 110_000, "pending counts to now for the live clock");
 }
 
@@ -1490,7 +1540,7 @@ async fn a_one_call_run_lasts_as_long_as_its_call(pool: PgPool) {
     let mut only = Hop::new("root-one", "llm", 30);
     only.duration_ms = Some("1500");
     insert_hop(&pool, t, "o1", only).await;
-    let (stamp,): (chrono::DateTime<chrono::Utc>,) =
+    let (stamp,): (UtcDateTime,) =
         sqlx::query_as("SELECT timestamp FROM proxy_logs WHERE tenant_id = $1 AND id = 'o1'")
             .bind(t)
             .fetch_one(&pool)
@@ -1502,7 +1552,7 @@ async fn a_one_call_run_lasts_as_long_as_its_call(pool: PgPool) {
         .expect("run");
     assert_eq!(agg.duration_ms, 1_500);
     assert_eq!(agg.active_duration_ms, 1_500);
-    assert_eq!(agg.started_at, stamp - Duration::milliseconds(1_500));
+    assert_eq!(agg.started_at, stamp - SignedDuration::from_millis(1_500));
     assert_eq!(agg.ended_at, stamp, "the run ends at its last stamp");
 }
 
@@ -1928,4 +1978,97 @@ async fn a_run_of_one_credential_is_not_mixed(pool: PgPool) {
     assert_eq!(min.as_deref(), Some("workload"));
     assert_eq!(mixed, Some(false));
     assert_eq!(refs, Some(serde_json::json!(["token:i:s"])));
+}
+
+// ---------------------------------------------------------------------------
+// The networks of a run
+// ---------------------------------------------------------------------------
+
+async fn set_network(pool: &PgPool, id: &str, network: Option<&str>, class: Option<&str>) {
+    sqlx::query("UPDATE proxy_logs SET source_network = $2, network_class = $3 WHERE id = $1")
+        .bind(id)
+        .bind(network)
+        .bind(class)
+        .execute(pool)
+        .await
+        .expect("set_network");
+}
+
+async fn stored_network_count(pool: &PgPool, tenant: &str) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT source_network_count FROM ai_system_runs \
+          WHERE tenant_id = $1 AND root_task_id = 'r'",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await
+    .expect("run row")
+}
+
+/// A run whose steps came from two /24s counts two networks, a refused
+/// step included (it is where the run tried to act from); the run's
+/// opening row is no step and does not count.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_runs_distinct_networks_are_counted_over_its_steps(pool: PgPool) {
+    let t = "t-rl-net";
+    common::seed_tenant(&pool, t).await;
+    seed_system(&pool, t, "sys", "agent", None).await;
+    let mut h = Hop::new("r", "llm", 40);
+    h.group_id = Some("sys");
+    h.subtype = Some("run_open");
+    insert_hop(&pool, t, "n0", h).await;
+    set_network(&pool, "n0", Some("192.0.2.0/24"), Some("other")).await;
+    for (id, ago, network, success) in [
+        ("n1", 30, "203.0.113.0/24", true),
+        ("n2", 20, "203.0.113.0/24", true),
+        ("n3", 10, "198.51.100.0/24", false),
+    ] {
+        let mut h = Hop::new("r", "mcp", ago);
+        h.group_id = Some("sys");
+        h.success = success;
+        insert_hop(&pool, t, id, h).await;
+        set_network(&pool, id, Some(network), Some("other")).await;
+    }
+    sqlx::query(
+        "UPDATE proxy_logs SET credential_policy_outcome = 'refused', error_type = 'credential_network' \
+          WHERE id = 'n3'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    finalize_run(&pool, t, "r", finalized_by::EXPLICIT, None, None)
+        .await
+        .unwrap()
+        .expect("finalized");
+    assert_eq!(stored_network_count(&pool, t).await, Some(2));
+
+    // A later step from a third network reopens the run: recomputed.
+    let mut h = Hop::new("r", "mcp", 5);
+    h.group_id = Some("sys");
+    insert_hop(&pool, t, "n4", h).await;
+    set_network(&pool, "n4", Some("2001:db8:1::/48"), Some("other")).await;
+    finalize_run(&pool, t, "r", finalized_by::EXPLICIT, None, None)
+        .await
+        .unwrap()
+        .expect("reopened");
+    assert_eq!(stored_network_count(&pool, t).await, Some(3));
+}
+
+/// A run none of whose steps carries a network has an unknown count
+/// (NULL), never zero.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_run_without_a_client_network_has_no_count(pool: PgPool) {
+    let t = "t-rl-net-none";
+    common::seed_tenant(&pool, t).await;
+    seed_system(&pool, t, "sys", "agent", None).await;
+    for (id, ago) in [("x1", 30), ("x2", 20)] {
+        let mut h = Hop::new("r", "llm", ago);
+        h.group_id = Some("sys");
+        insert_hop(&pool, t, id, h).await;
+    }
+    finalize_run(&pool, t, "r", finalized_by::EXPLICIT, None, None)
+        .await
+        .unwrap()
+        .expect("finalized");
+    assert_eq!(stored_network_count(&pool, t).await, None);
 }

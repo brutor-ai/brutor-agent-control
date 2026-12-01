@@ -10,7 +10,7 @@
  * The control plane then answers the password with `requires_2fa_enrollment`
  * and a temp token instead of a session; `useAuth.login` reports that as
  * '2FA_ENROLLMENT_REQUIRED'. Pinned for both forms: the enrolment step is
- * shown, the temp token is what opens setup and verify, the backup codes are
+ * shown, the temp token is what opens setup and verify, the recovery codes are
  * shown BEFORE the session is installed (installing it unmounts the form, and
  * they are shown once), and nothing signs in on a refusal.
  */
@@ -34,7 +34,7 @@ import { SlotProvider } from '../../app/SlotProvider';
 import { FAKE_SIGN_IN_SLOTS } from '../../test/fakeSignIn';
 import {
     describeEnrollmentAtSignIn,
-    describeOneSetupPerTempToken,
+    describeOneSetupPerEnrolment,
     enrollmentSetup,
     setField,
     type EnrollmentForm,
@@ -72,4 +72,4 @@ const COMMUNITY: EnrollmentForm = {
 const mocks = { auth, gatewayClient };
 enrollmentSetup(mocks);
 describeEnrollmentAtSignIn(mocks, [WITH_TENANT_FIELD, COMMUNITY]);
-describeOneSetupPerTempToken(mocks, COMMUNITY);
+describeOneSetupPerEnrolment(mocks, COMMUNITY);

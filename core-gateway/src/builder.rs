@@ -74,7 +74,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 
 use crate::config::{self, AppConfig};
@@ -197,6 +196,18 @@ pub trait Extension: Send + Sync + 'static {
     /// and the rest.
     fn install_state(&self, _state: &mut AppState) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The check that says whether this extension can serve, asked by
+    /// `/ready` and `/health` (`services::readiness`); `None` for an
+    /// extension that is ready whenever it is installed. Asked once, right
+    /// after [`Extension::install_state`], with the state it installed. An
+    /// extension that depends on machinery of its own (worker processes, a
+    /// connection it keeps) returns a check over that machinery's live
+    /// state, so that a gateway whose extension can only refuse answers not
+    /// ready, and ready again when the machinery recovers.
+    fn readiness(&self, _state: &AppState) -> Option<Arc<dyn services::readiness::Readiness>> {
+        None
     }
 
     /// Routes to merge into the application, inside the middleware stack
@@ -384,6 +395,9 @@ impl std::error::Error for AssemblyError {}
 pub struct Gateway {
     pub state: SharedState,
     pub app: Router,
+    /// The mTLS listener's application: `app` plus the routes served on
+    /// that listener alone (`app::mtls_router_with`).
+    pub mtls_app: Router,
     /// The extensions assembled, in order.
     pub extensions: Vec<&'static str>,
     /// Every background task, built-in then extension, in start order.
@@ -540,7 +554,8 @@ impl GatewayBuilder {
 
         // Database connection pool: `BRUTOR_GATEWAY_DB_POOL_SIZE`
         // connections at most.
-        let db_pool = PgPoolOptions::new()
+        // Every checkout is timed (`proxy_db_pool_acquire_wait_seconds`).
+        let db_pool = services::diagnostics::main_pool_options()
             .max_connections(config.db_pool_size)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .idle_timeout(std::time::Duration::from_secs(600))
@@ -594,7 +609,8 @@ impl GatewayBuilder {
         // it each replica would enforce its own copy of every limit, multiplying
         // each by the replica count, so the proxy refuses to start rather than
         // run with limits it cannot hold (fail closed).
-        let redis_pool = connect_redis(config.redis_url.as_deref()).await;
+        let extra_ca = config.extra_ca_pem.as_deref();
+        let redis_pool = connect_redis(config.redis_url.as_deref(), extra_ca).await;
         let redis_pool = match redis_pool {
             Ok(pool) => pool,
             Err(reason) => {
@@ -671,6 +687,14 @@ impl GatewayBuilder {
             //  and refuses cross-origin hops; setting one would
             // replace it.
             .build()?;
+        // The process-wide clients with destination checks and timeouts of
+        // their own: one that cannot be built refuses the start, never a
+        // default client in its place.
+        services::workload_identity::init_jwks_client()?;
+        services::token_service::aws_sts::init_client()?;
+        services::skill_runner_client::init_runner_client().map_err(anyhow::Error::msg)?;
+        // With BRUTOR_OUTBOUND_PROXY: the egress relay runs, or the start ends here.
+        services::outbound_policy::start_egress().map_err(anyhow::Error::msg)?;
         // Built now so a TLS initialisation failure stops startup rather than
         // the first request that fetches a public URL.
         let _ = services::outbound_policy::public_fetch_client();
@@ -686,6 +710,126 @@ impl GatewayBuilder {
             telemetry,
         );
         app_state.instance_lease = instance_lease;
+        // The mTLS listener's partner-finding forward
+        // (BRUTOR_CONTROL_PLANE_INTERNAL_URL): a client that cannot be built
+        // refuses the start.
+        app_state.integration_forward = Arc::new(
+            services::integration_forward::IntegrationForward::new(
+                config.integration_forward.as_ref(),
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+
+        // The installation keyring: the key table's replaces the bootstrap
+        // version before anything is sealed, or the start ends here
+        // (`services::encryption::maintenance`). Its settings are read now so
+        // that a value that does not read stops the start too.
+        services::encryption::maintenance::KeyringConfig::from_env(&env_vars::process())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        services::encryption::maintenance::install_configured(
+            &app_state.encryption,
+            &config.encryption_key,
+            &app_state.db,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("the keyring did not load: {e}"))?;
+        // A keyring whose encrypting version cannot issue run handles (a key
+        // id a handle cannot carry) refuses the start, not the first run.
+        services::run_identity::check_keyring(
+            &services::run_identity::handle_keys(&app_state),
+            services::run_identity::now_secs(),
+        )
+        .map_err(|e| anyhow::anyhow!("the keyring cannot issue run handles: {e}"))?;
+
+        // The session issuer keys (`issuer_signing_keys`): no administrator's
+        // or Portal session verifies without them, so a load that fails
+        // refuses the start. Reloaded on every change and every 30 s (the
+        // `session_issuer_keys_watch` task).
+        let loaded = app_state
+            .credential_verifiers
+            .session_keys()
+            .load(&app_state.db)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        tracing::info!(keys = loaded, "session issuer keys loaded");
+
+        // The forwarded-certificate self-test's settings (its client
+        // certificate, its target): one that cannot be used refuses the
+        // start. The test itself is the `forwarded_self_test` task.
+        let self_test = services::forwarded_self_test::SelfTestConfig::from_settings(
+            &config.tls,
+            &config.public_url,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        services::forwarded_self_test::check(&self_test).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        // The audit spill (`services::audit_wal`): this process's own
+        // directory under BRUTOR_AUDIT_WAL_DIR, locked for its life. A
+        // configured spill that cannot be opened refuses the start, like the
+        // media store: evidence would otherwise have one store fewer than the
+        // operator set up.
+        if let Some(root) = config.audit_wal_dir.clone() {
+            // A few directory operations at start, before anything is
+            // served: blocking here is the start waiting for its spill.
+            let wal = services::audit_wal::AuditWal::open(&root, config.audit_wal_max_bytes)
+                .map_err(|err| {
+                tracing::error!(
+                    "BRUTOR_AUDIT_WAL_DIR: the audit spill cannot be opened ({err}); refusing to start"
+                );
+                anyhow::anyhow!("audit spill init failed: {err}")
+            })?;
+            tracing::info!(
+                dir = %wal.dir().display(),
+                max_bytes = wal.max_bytes(),
+                policy = config.audit_loss_policy.as_str(),
+                "Audit spill: open"
+            );
+            app_state.background_writer =
+                std::mem::take(&mut app_state.background_writer).with_wal(Some(Arc::new(wal)));
+        } else if config.audit_loss_policy == services::audit_admission::LossPolicy::FailClosed {
+            // Under fail_closed a governed call proceeds only once its intent
+            // is on this host's disk (`services::audit_wal::IntentLog`). The
+            // Redis spool is not that (its writes reach disk within a second,
+            // not before the call), and an intent table in Postgres would put a
+            // database round trip in front of every call and still leave the
+            // call waiting on the database it may be recording an outage of.
+            tracing::error!(
+                "BRUTOR_AUDIT_WAL_DIR is required under BRUTOR_AUDIT_LOSS_POLICY=fail_closed: a \
+                 governed call's intent is written there before the call is sent. Refusing to \
+                 start."
+            );
+            anyhow::bail!(
+                "BRUTOR_AUDIT_WAL_DIR is required under BRUTOR_AUDIT_LOSS_POLICY=fail_closed"
+            );
+        } else {
+            tracing::warn!(
+                "Audit spill: none (BRUTOR_AUDIT_WAL_DIR unset), under \
+                 BRUTOR_AUDIT_LOSS_POLICY=shed: no intent is written before a call, and records \
+                 Postgres and the Redis spool refuse are discarded and reported."
+            );
+        }
+        // The audit writer's watermark (the time before which every audit row
+        // this process holds is in Postgres), published for the control
+        // plane's cost day close, under this process's id: the instance
+        // lease's when there is one, else one minted for the process (never
+        // a name the deployment gives an instance, which a restarted process
+        // would share with the one it replaces). The writer starts now, so a stopped
+        // process's spill is read and replayed from the start, not from the
+        // first call.
+        {
+            let instance_id = app_state
+                .instance_lease
+                .as_ref()
+                .map(|l| l.id().to_string())
+                .unwrap_or_else(services::instance_lease::mint_instance_id);
+            app_state.background_writer = std::mem::take(&mut app_state.background_writer)
+                .with_audit_watermark(
+                    app_state.usage_state.clone(),
+                    instance_id,
+                    services::cache::usage_state::audit_watermark::PUBLISH_INTERVAL,
+                );
+            app_state.background_writer.start(&app_state.db);
+        }
 
         // Multimodal Files API backend. The default
         // `InMemoryStorage` is already wired by AppState::new — we
@@ -705,7 +849,7 @@ impl GatewayBuilder {
                     max_bytes: config.media_filesystem_max_bytes,
                     public_url: config.public_url.clone(),
                 },
-                services::media_storage::LinkSigner::from_jwt_secret(&config.jwt_secret),
+                services::media_storage::LinkSigner::from_keyring(app_state.encryption.clone()),
             )
             .await
             .map_err(|err| {
@@ -814,14 +958,17 @@ impl GatewayBuilder {
         // stored key at boot and, on failure, log a single loud, actionable
         // line so the cause is obvious in the first page of logs. Mirrors the
         // control plane's `secret_preflight`.
-        match sqlx::query_as::<_, (String, String)>(
-            "SELECT id, api_key FROM llm_model \
+        match sqlx::query_as::<_, (String, String, String)>(
+            "SELECT id, tenant_id, api_key FROM llm_model \
              WHERE api_key IS NOT NULL AND api_key <> '' LIMIT 1",
         )
         .fetch_optional(&state.db)
         .await
         {
-            Ok(Some((model_id, ciphertext))) => match state.encryption.decrypt(&ciphertext) {
+            Ok(Some((model_id, tenant_id, ciphertext))) => match state.encryption.decrypt_row(
+                services::encryption::Row::new("llm_model", "api_key", &model_id, Some(&tenant_id)),
+                &ciphertext,
+            ) {
                 Ok(_) => tracing::info!("Secret preflight: ENCRYPTION_KEY matches the database"),
                 Err(_) => tracing::error!(
                     model_id = %model_id,
@@ -843,6 +990,20 @@ impl GatewayBuilder {
         // Installed before the background tasks start: the witness retry loop is one of them.
         services::evidence::key::install_encryption(state.encryption.clone());
         services::evidence::key::warn_on_deployment_drift(&state.db).await;
+
+        // The network classification's files (BRUTOR_CLOUD_IP_RANGES_DIR,
+        // BRUTOR_IP_INTEL_MMDB_PATH; more than two databases refused the
+        // start when the environment was read) are loaded before anything
+        // is served, so an identity policy refusing API keys by network
+        // class decides on them from the first call instead of failing
+        // closed until a reload. The `network_classification` task reloads
+        // them when they change.
+        if state.config.network_classification.is_configured() {
+            state
+                .network_classification
+                .load(&state.config.network_classification)
+                .await;
+        }
 
         Ok(gateway)
     }
@@ -943,16 +1104,21 @@ impl GatewayBuilder {
                     extension: ext.name().to_string(),
                     reason: e.to_string(),
                 })?;
+            if let Some(check) = ext.readiness(&app_state) {
+                app_state.readiness.register(ext.name(), check);
+            }
         }
         let state: SharedState = Arc::new(app_state);
 
         let extension_routes: Vec<Router<SharedState>> =
             extensions.iter().filter_map(|e| e.routes()).collect();
-        let app = app::router_with(state.clone(), extension_routes, document)?;
+        let app = app::router_with(state.clone(), extension_routes.clone(), document.clone())?;
+        let mtls_app = app::mtls_router_with(state.clone(), extension_routes, document)?;
 
         Ok(Gateway {
             state,
             app,
+            mtls_app,
             extensions: names,
             tasks: all_tasks,
             installed: extensions,
@@ -1134,13 +1300,24 @@ impl GatewayBuilder {
         gateway.start_tasks();
 
         let app = gateway.app;
+        let mtls_app = gateway.mtls_app;
 
         if let Some(warning) = config.loopback_public_url_warning() {
+            tracing::warn!("{warning}");
+        }
+        if let Some(warning) = config.loopback_mtls_public_url_warning() {
             tracing::warn!("{warning}");
         }
 
         let listener = TcpListener::bind(&config.listen_addr).await?;
         tracing::info!("Listening on {}", config.listen_addr);
+        // The TLS listeners (mTLS, proxy), when configured: bound before
+        // anything is served, so a refusal stops the start.
+        let tls_listeners = crate::mtls::listener::bind_all(
+            &config.tls,
+            state.pop.bundles().clone() as Arc<dyn crate::mtls::CertificateTrust>,
+        )
+        .await?;
 
         // Metrics on a listener of their own, when telemetry exposes them.
         if state.telemetry.prometheus_handle.is_some() {
@@ -1158,6 +1335,20 @@ impl GatewayBuilder {
             });
         }
 
+        // Every listener stops on the one shutdown token and drains its
+        // connections before the background writer drains: the TLS
+        // listeners are served beside the plain one in this task.
+        let tls_served = futures::future::join_all(tls_listeners.into_iter().map(|tls| {
+            // The mTLS listener serves its own application (the
+            // partner findings route besides every public one); the
+            // proxy listener serves the public one.
+            let application = match tls.listener() {
+                crate::mtls::Listener::Mtls => mtls_app.clone(),
+                _ => app.clone(),
+            };
+            tls.serve(application, state.shutdown_token.clone())
+        }));
+
         let shutdown_state = state.clone();
         let shutdown_fut = async move {
             shutdown_signal().await;
@@ -1165,12 +1356,20 @@ impl GatewayBuilder {
             tracing::info!("Cancellation token fired — SSE streams will terminate");
         };
 
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_fut)
-        .await?;
+        let plain_served = async {
+            let served = axum::serve(
+                listener,
+                app.clone()
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_fut)
+            .await;
+            // A plain listener that stopped on an error stops the TLS ones too.
+            state.shutdown_token.cancel();
+            served
+        };
+        let (served, _) = tokio::join!(plain_served, tls_served);
+        served?;
 
         // Every refused-agent-credential record still pending goes to the
         // audit writer before it drains: a stop loses none.
@@ -1284,8 +1483,13 @@ fn merge_openapi(
 /// end, with the reason, so that whatever runs the gateway can restart it.
 const REDIS_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-async fn connect_redis(url: Option<&str>) -> Result<redis::aio::ConnectionManager, String> {
-    connect_redis_within(url, REDIS_CONNECT_DEADLINE).await
+async fn connect_redis(
+    url: Option<&str>,
+    extra_ca: Option<&[u8]>,
+) -> Result<redis::aio::ConnectionManager, String> {
+    // Whether it may evict the limits is the readiness the
+    // `redis_policy_watch` task keeps (`services::redis_policy`).
+    connect_redis_within(url, extra_ca, REDIS_CONNECT_DEADLINE).await
 }
 
 /// Connect to Redis, or say why not, within `deadline`.
@@ -1303,10 +1507,13 @@ async fn connect_redis(url: Option<&str>) -> Result<redis::aio::ConnectionManage
 /// The reasons name no address and no credential.
 async fn connect_redis_within(
     url: Option<&str>,
+    extra_ca: Option<&[u8]>,
     deadline: std::time::Duration,
 ) -> Result<redis::aio::ConnectionManager, String> {
     let url = url.ok_or_else(|| "no Redis URL is configured (REDIS_URL)".to_string())?;
-    let client = redis::Client::open(url)
+    // A `rediss://` URL builds a rustls configuration with the process's
+    // provider: the system's roots, and BRUTOR_EXTRA_CA_FILE's besides.
+    let client = crate::services::extra_ca::redis_client_with(url, extra_ca)
         .map_err(|e| format!("REDIS_URL is not a valid Redis URL ({})", e.category()))?;
     let unanswered = || {
         format!(
@@ -1397,7 +1604,7 @@ mod tests {
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            super::connect_redis_within(Some(&url), deadline),
+            super::connect_redis_within(Some(&url), None, deadline),
         )
         .await
         .expect("connecting to an unanswering Redis did not return in 20 s");
@@ -1425,6 +1632,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reason = super::connect_redis_within(
             Some(&format!("redis://127.0.0.1:{port}/0")),
+            None,
             std::time::Duration::from_secs(5),
         )
         .await
@@ -1438,15 +1646,125 @@ mod tests {
         assert!(reason.contains("could not be reached"), "{reason}");
     }
 
+    /// Connect to Redis at a local listener and return what the client sent
+    /// first, with the result of the connection. The listener accepts one
+    /// connection, reads the first bytes and closes, speaking neither
+    /// protocol. The two sides run in this task (no spawn: the builder's
+    /// spawns are held by tests/task_registry_guard.rs); a client that never
+    /// connects ends the wait after 5 s with nothing received.
+    async fn first_bytes_of(
+        scheme: &str,
+    ) -> (Result<redis::aio::ConnectionManager, String>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let url = format!("{scheme}://127.0.0.1:{port}/0");
+        let five = std::time::Duration::from_secs(5);
+        let server = async {
+            let Ok(Ok((mut stream, _))) = tokio::time::timeout(five, listener.accept()).await
+            else {
+                return Vec::new();
+            };
+            let mut buf = [0u8; 16];
+            let n = match tokio::time::timeout(five, stream.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => 0,
+            };
+            buf[..n].to_vec()
+        };
+        tokio::join!(super::connect_redis_within(Some(&url), None, five), server)
+    }
+
+    /// A `rediss://` URL is accepted and the connection starts with a TLS
+    /// handshake. The redis crate was built without TLS, so such a URL was
+    /// refused as "not a valid Redis URL" and the gateway could not use a
+    /// Redis that requires in-transit encryption (ElastiCache, Memorystore,
+    /// Azure Cache).
+    #[tokio::test]
+    async fn a_rediss_url_is_accepted_and_opens_with_a_tls_handshake() {
+        let (outcome, sent) = first_bytes_of("rediss").await;
+        let reason = outcome
+            .err()
+            .expect("the server speaks no TLS, so no connection was made");
+        assert!(
+            !reason.contains("not a valid Redis URL"),
+            "rediss:// is refused as a URL: {reason}"
+        );
+        // A TLS record: content type 22 (handshake), protocol version 3.x.
+        assert!(
+            sent.len() >= 2 && sent[0] == 0x16 && sent[1] == 0x03,
+            "the client did not open with a TLS handshake: {sent:?}"
+        );
+        assert!(
+            !reason.contains("127.0.0.1"),
+            "the reason names no address: {reason}"
+        );
+    }
+
+    /// A `redis://` URL still speaks plain RESP: the first byte is a RESP
+    /// array, not a TLS record.
+    #[tokio::test]
+    async fn a_redis_url_still_speaks_plain_resp() {
+        let (_, sent) = first_bytes_of("redis").await;
+        assert_eq!(sent.first(), Some(&b'*'), "not plain RESP: {sent:?}");
+    }
+
+    /// A Valkey that speaks TLS only, with a certificate the installation's
+    /// CA signed: the gateway's Redis connection, with BRUTOR_EXTRA_CA_FILE
+    /// read as at a start, trusts it where the case's trust holds that CA
+    /// and refuses it everywhere else (`test_tls::CASES`: the installation's
+    /// CA, the system's roots alone, an unknown CA, and the extra CA added to
+    /// the system's roots rather than replacing them). Each case runs in a
+    /// child process. Skipped without the fixture; a failure where the run
+    /// requires it (`BRUTOR_TEST_TLS=required`).
+    #[tokio::test]
+    async fn a_private_ca_verifies_a_tls_valkey_and_nothing_else_does() {
+        let Some(tls) = crate::test_tls::fixture() else {
+            return;
+        };
+        let test = crate::test_tls::test_path(
+            module_path!(),
+            "a_private_ca_verifies_a_tls_valkey_and_nothing_else_does",
+        );
+        let Some(case) = crate::test_tls::each_case_in_a_child(&tls, &test, &[]) else {
+            return;
+        };
+        let d = std::time::Duration::from_secs(5);
+        let extra = crate::services::extra_ca::pem();
+        match super::connect_redis_within(Some(&tls.redis_url), extra, d).await {
+            Ok(mut manager) => {
+                assert!(case.trusted, "{}: connected ({})", case.name, case.why);
+                let pong: String = redis::cmd("PING").query_async(&mut manager).await.unwrap();
+                assert_eq!(pong, "PONG");
+            }
+            Err(refused) => {
+                assert!(
+                    !case.trusted,
+                    "{}: refused ({}): {refused}",
+                    case.name, case.why
+                );
+                assert!(refused.contains("could not be reached"), "{refused}");
+                // Refused at the certificate, not for any other reason.
+                assert!(refused.contains("certificate"), "{refused}");
+                assert!(
+                    !refused.contains("redis://") && !refused.contains("rediss://"),
+                    "names the URL: {refused}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn no_redis_url_and_a_malformed_one_are_refusals_too() {
         let d = std::time::Duration::from_secs(1);
-        let none = super::connect_redis_within(None, d)
+        let none = super::connect_redis_within(None, None, d)
             .await
             .err()
             .expect("refused");
         assert!(none.contains("no Redis URL"), "{none}");
-        let bad = super::connect_redis_within(Some("not a url"), d)
+        let bad = super::connect_redis_within(Some("not a url"), None, d)
             .await
             .err()
             .expect("refused");

@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Brutor.AgentAuth/Brutor.AgentAuth.csproj" />
+    <Project Path="src/Brutor.AgentAuth.Spiffe/Brutor.AgentAuth.Spiffe.csproj" />
+    <Project Path="src/Brutor.AgentAuth.Aws/Brutor.AgentAuth.Aws.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Brutor.AgentAuth.Tests/Brutor.AgentAuth.Tests.csproj" />
+  </Folder>
+</Solution>

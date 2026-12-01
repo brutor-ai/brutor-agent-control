@@ -11,7 +11,7 @@ use std::time::Duration;
 use brutor_gateway_core::services::media_storage::replicas::{Presence, warning};
 
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    crate::common::test_redis_url()
 }
 
 async fn connection() -> redis::aio::ConnectionManager {
@@ -23,7 +23,9 @@ async fn connection() -> redis::aio::ConnectionManager {
 
 #[tokio::test]
 async fn a_second_instance_is_seen_and_a_silent_one_stops_counting() {
-    let mut redis = connection().await;
+    let mut redis = brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+        connection().await,
+    );
     let key = format!("brutor:test:media-presence:{}", ulid::Ulid::new());
     let presence = Presence::new(key.clone(), Duration::from_secs(90));
     let t0 = 1_000_000_000_000u64;

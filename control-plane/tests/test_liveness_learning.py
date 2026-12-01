@@ -21,7 +21,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -345,27 +344,3 @@ class TestScoping:
 
         p = liveness_learning_service.propose(session, TENANT, SYSTEM)
         assert p.median_gap_seconds == 60
-
-    def test_replays_are_excluded(self, session):
-        add_system(session)
-        add_runs(session, [60] * 20)
-        for i in range(50):
-            session.add(
-                AISystemRun(
-                    id=f"replay-{i}",
-                    tenant_id=TENANT,
-                    root_task_id=f"replay-root-{i}",
-                    ai_system_id=SYSTEM,
-                    started_at=datetime.now(timezone.utc) - timedelta(seconds=i),
-                    terminal_state="completed",
-                    finalized_by="idle",
-                    is_replay=True,
-                )
-            )
-        session.flush()
-
-        p = liveness_learning_service.propose(session, TENANT, SYSTEM)
-        assert p.median_gap_seconds == 60, (
-            "a replay is a simulation against recorded traffic — it never "
-            "happened on a schedule"
-        )

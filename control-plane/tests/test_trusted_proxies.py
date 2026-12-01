@@ -230,6 +230,108 @@ async def test_middleware_ignores_forwarded_headers_by_default(trust):
     assert body == {"client_ip": "127.0.0.1", "scheme": "http", "host": "cp:5050"}
 
 
+# --- a proxy missing from the list ---------------------------------------------------
+
+
+@pytest.fixture
+def strict(monkeypatch):
+    def _set(on):
+        if on:
+            monkeypatch.setenv("BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED", "true")
+        else:
+            monkeypatch.delenv("BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED", raising=False)
+
+    return _set
+
+
+def test_the_strict_variable_is_registered_and_off_by_default(strict):
+    strict(False)
+    assert env_vars.BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED.name == "BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED"
+    assert env_vars.BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED.flag() is False
+
+
+@pytest.mark.parametrize(
+    "header", ["X-Forwarded-For", "Forwarded", "X-Real-IP", "True-Client-IP", "CF-Connecting-IP", "X-Forwarded-Client-Cert"]
+)
+def test_a_forwarded_header_from_an_unlisted_peer_is_detected(header):
+    headers = [(header.lower().encode(), b"198.51.100.7")]
+    for trusted in ("", "10.0.0.0/8"):
+        found = tp.untrusted_forwarding("192.0.2.10", headers, tp.parse_trusted(trusted))
+        assert found == tp.UntrustedForwarding(header=header.lower(), peer="192.0.2.10")
+    # From a listed proxy: believed as the rules say, not reported.
+    assert tp.untrusted_forwarding("10.0.0.2", headers, tp.parse_trusted("10.0.0.0/8")) is None
+
+
+def test_no_forwarded_header_is_nothing_to_report():
+    headers = [(b"x-forwarded-proto", b"https"), (b"via", b"1.1 proxy")]
+    assert tp.untrusted_forwarding("192.0.2.10", headers, tp.parse_trusted("")) is None
+    assert tp.untrusted_forwarding(None, [(b"x-forwarded-for", b"1.2.3.4")], ()) is None
+
+
+def test_the_peer_is_reported_in_canonical_form():
+    found = tp.untrusted_forwarding("::ffff:192.0.2.10", [(b"x-forwarded-for", b"1.2.3.4")], ())
+    assert found is not None and found.peer == "192.0.2.10"
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_proxy_is_logged_and_served(trust, strict, caplog):
+    trust("10.0.0.0/8")
+    strict(False)
+    tp.reset_reports()
+    with caplog.at_level("WARNING"):
+        body = await _call(_probe_app(), "192.0.2.10", [("X-Forwarded-For", "198.51.100.7")])
+        await _call(_probe_app(), "192.0.2.11", [("X-Forwarded-For", "198.51.100.8")])
+    assert body["client_ip"] == "192.0.2.10"
+    warnings = [r for r in caplog.records if "BRUTOR_TRUSTED_PROXIES" in r.getMessage()]
+    assert len(warnings) == 1, "at most once a minute"
+    assert "192.0.2.10" in warnings[0].getMessage()
+
+
+async def _status(app, peer, headers):
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/p",
+        "raw_path": b"/p",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"cp:5050")] + [(k.lower().encode(), v.encode()) for k, v in headers],
+        "client": (peer, 1234),
+        "server": ("cp", 5050),
+    }
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    import json
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], json.loads(body)
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_a_forwarded_header_from_an_unlisted_peer(trust, strict):
+    trust("10.0.0.0/8")
+    strict(True)
+    status, body = await _status(_probe_app(), "192.0.2.10", [("X-Forwarded-For", "198.51.100.7")])
+    assert status == 400
+    assert body["code"] == "forwarded_header_from_untrusted_peer"
+    # A listed proxy, and a request with no forwarded header, are served.
+    status, body = await _status(_probe_app(), "10.0.0.2", [("X-Forwarded-For", "198.51.100.7")])
+    assert (status, body["client_ip"]) == (200, "198.51.100.7")
+    status, body = await _status(_probe_app(), "192.0.2.10", [])
+    assert (status, body["client_ip"]) == (200, "192.0.2.10")
+
+
 def test_helper_resolves_without_the_middleware(trust):
     trust("10.0.0.0/8")
     scope = {

@@ -5,8 +5,11 @@
 # release tag; the version is the tag without its "v"), through
 # package/docker-bake.hcl: the one place the image names, tags and the
 # version and revision labels are written. Every image for one architecture on
-# its native runner, then one manifest per image over both. No repository
-# secret: GITHUB_TOKEN with `packages: write` is all it uses. Each image is
+# its native runner, then one manifest per image over both, then each image
+# signed, its provenance and SBOM attested and verified (sign-images.yml),
+# then a vulnerability report per image (reported, not blocking). No
+# repository secret: GITHUB_TOKEN with `packages: write` and the job's OIDC
+# token are all it uses. Each image is
 # built through the same file on every pull request by its component's
 # workflow.
 
@@ -32,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         arch:
-          - { runner: ubuntu-latest, suffix: amd64 }
+          - { runner: ubuntu-24.04, suffix: amd64 }
           - { runner: ubuntu-24.04-arm, suffix: arm64 }
     runs-on: ${{ matrix.arch.runner }}
     permissions:
@@ -40,20 +43,19 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # The registry of the bake file's REGISTRY variable.
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # adapted: the source builds one image per job with docker/build-push-action; here every image is built and pushed by the bake file, which names them
       - name: Build and push every Community image for this architecture
         env:
           RELEASE: ${{ github.ref_name }}
@@ -67,26 +69,29 @@ jobs:
     needs: community-publish
     timeout-minutes: 15
     name: One manifest per image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    outputs:
+      images: ${{ steps.manifests.outputs.images }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # adapted: the image names are read from the bake file (its --print), never written here
+      # The image names are read from the bake file (its --print), never written here.
       - name: One manifest over both architectures
+        id: manifests
         env:
           RELEASE: ${{ github.ref_name }}
         run: |
@@ -97,3 +102,68 @@ jobs:
             docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
             docker buildx imagetools inspect "$image"
           done
+          echo "images=$(echo "$images" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  # Every image, by digest: a keyless Sigstore signature, its SLSA build
+  # provenance and its CycloneDX SBOM as cosign attestations, pushed to the
+  # registry and verified (sign-images.yml); the SBOMs are attached to the
+  # tag's release.
+  community-sign:
+    needs: community-manifest
+    name: Sign and attest the images
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/sign-images.yml
+    with:
+      images: ${{ needs.community-manifest.outputs.images }}
+      release: ${{ github.ref_name }}
+
+  security-scan:
+    needs: community-manifest
+    timeout-minutes: 30
+    name: Vulnerability report
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.community-manifest.outputs.images) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Run Trivy vulnerability scanner (Table)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.image }}
+          format: 'table'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Generate JSON vulnerability report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.image }}
+          format: 'json'
+          output: 'trivy-results.json'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          ignore-unfixed: true
+
+      - name: Name the report after the image
+        id: report
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          name="${IMAGE##*/}"
+          echo "name=trivy-${name%%:*}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload vulnerability report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.report.outputs.name }}
+          path: trivy-results.json
+          retention-days: 90

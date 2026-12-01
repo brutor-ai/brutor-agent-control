@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -204,51 +203,41 @@ class TestSerialization:
 
 
 # ---------------------------------------------------------------------------
-# allow_local_export three-place parity
+# distribution_enabled: the standard-distribution switch (default off)
 # ---------------------------------------------------------------------------
 
 
-class TestAllowLocalExport:
+class TestDistributionEnabled:
     def test_column_is_boolean_not_null_default_false(self):
-        col = AgentSkill.__table__.columns["allow_local_export"]
+        col = AgentSkill.__table__.columns["distribution_enabled"]
         assert not col.nullable
         assert col.default.arg is False
+        assert "allow_local_export" not in AgentSkill.__table__.columns
 
     def test_to_dict_surfaces_flag(self):
         s = AgentSkill(
             id="s", tenant_id="t1", name="s", description="d", version="1.0.0",
             skill_md_content="# body", skill_md_hash="h",
-            allow_local_export=True,
+            distribution_enabled=True,
         )
-        assert s.to_dict()["allow_local_export"] is True
+        assert s.to_dict()["distribution_enabled"] is True
+        assert "allow_local_export" not in s.to_dict()
 
-    def test_to_dict_defaults_false_when_unset(self):
-        # A skill constructed without the flag serializes it as None until
-        # the DB default applies; the response model coerces the contract.
-        s = AgentSkill(
-            id="s", tenant_id="t1", name="s", description="d", version="1.0.0",
-            skill_md_content="# body", skill_md_hash="h",
-        )
-        assert "allow_local_export" in s.to_dict()
+    def test_create_and_update_do_not_carry_it(self):
+        # Switched only by PUT /{id}/distribution (agent_skill:publish).
+        import pydantic
 
-    def test_create_defaults_off(self):
-        c = AgentSkillCreate(name="my-skill", description="d", skill_md_content="# b")
-        assert c.allow_local_export is False
-
-    def test_create_accepts_opt_in(self):
-        c = AgentSkillCreate(
-            name="my-skill", description="d", skill_md_content="# b",
-            allow_local_export=True,
-        )
-        assert c.allow_local_export is True
-
-    def test_update_is_partial(self):
-        u = AgentSkillUpdate(allow_local_export=True).model_dump(exclude_unset=True)
-        assert u == {"allow_local_export": True}
+        for model, extra in ((AgentSkillCreate, {"name": "my-skill", "description": "d", "skill_md_content": "# b"}),
+                             (AgentSkillUpdate, {})):
+            for field in ("distribution_enabled", "allow_local_export"):
+                assert field not in model.model_fields
+                with pytest.raises(pydantic.ValidationError):
+                    model(**extra, **{field: True})
 
     def test_response_declares_flag_default_false(self):
-        assert "allow_local_export" in AgentSkillResponse.model_fields
-        assert AgentSkillResponse.model_fields["allow_local_export"].default is False
+        assert "distribution_enabled" in AgentSkillResponse.model_fields
+        assert AgentSkillResponse.model_fields["distribution_enabled"].default is False
+        assert "allow_local_export" not in AgentSkillResponse.model_fields
 
 
 # ---------------------------------------------------------------------------

@@ -6,8 +6,9 @@
 //! Common utility functions shared across route handlers (LLM, MCP, batch, etc).
 //! Eliminates duplication of tenant extraction, correlation ID generation
 //! and error response formatting. The caller's address is
-//! `routes::request::ClientIp`.
+//! `routes::request::Caller`.
 
+use crate::services::err_response::ErrResponse;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +22,7 @@ use crate::middleware::tenant::TenantContext;
 /// The error response uses OpenAI-compatible JSON format `{"error": "..."}`.
 pub fn extract_tenant_id(
     tenant: Option<axum::Extension<TenantContext>>,
-) -> Result<String, Response> {
+) -> Result<String, ErrResponse> {
     // 401, not 400: a request that carries no tenant carries no usable
     // credential (the tenant comes from the token, the key or the header),
     // and RFC 6750 clients only refresh-and-retry on 401 with a challenge.
@@ -34,7 +35,7 @@ pub fn extract_tenant_id(
         );
         crate::services::error_envelope::attach_bearer_challenge(&mut resp);
         resp
-    })
+    }).map_err(Into::into)
 }
 
 /// Extract or generate a correlation ID from request headers.

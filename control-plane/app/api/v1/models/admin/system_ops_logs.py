@@ -17,7 +17,8 @@ Pydantic would be a perf trap for a hot streaming path.
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # ---------------------------------------------------------------------------
@@ -31,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field
 LogLevel = Literal["trace", "debug", "info", "warn", "error"]
 
 
-class LogLevelEntry(BaseModel):
+class LogLevelEntry(BrutorModel):
     """One row in the GET /v1/admin/system/logs/levels response.
 
     Surfaces both the LIVE effective level (what the next log call
@@ -63,23 +64,19 @@ class LogLevelEntry(BaseModel):
     )
     override_level: Optional[LogLevel] = Field(
         default=None,
-        description="Persisted override level. NULL when no override row exists.",
+        description="The level stored for every replica. NULL when none is stored.",
     )
     override_at: Optional[str] = Field(
         default=None,
-        description="ISO-8601 timestamp the override was last written.",
+        description="ISO-8601 time the stored level was set. NULL when none is stored.",
     )
     override_by: Optional[str] = Field(
         default=None,
-        description=(
-            "Admin id that applied the override. Currently always NULL — "
-            "attribution lives in the audit log, this surface is a "
-            "snapshot for the Logs page only."
-        ),
+        description="Id of the administrator who stored the level. NULL when none is stored.",
     )
 
 
-class LogLevelListResponse(BaseModel):
+class LogLevelListResponse(BrutorModel):
     """GET /v1/admin/system/logs/levels wrapper."""
 
     model_config = ConfigDict(extra="forbid")
@@ -87,7 +84,7 @@ class LogLevelListResponse(BaseModel):
     items: list[LogLevelEntry]
 
 
-class SetLogLevelRequest(BaseModel):
+class SetLogLevelRequest(BrutorModel):
     """Body for POST /v1/admin/system/logs/levels."""
 
     model_config = ConfigDict(extra="forbid")
@@ -109,9 +106,11 @@ class SetLogLevelRequest(BaseModel):
     scope: Literal["all", "self"] = Field(
         default="all",
         description=(
-            "'all' — fan out via NOTIFY so every replica picks up the change. "
-            "'self' — mutate only the replica that received the request. "
-            "Use 'self' when troubleshooting a single replica under load."
+            "'all': stored, and every replica applies it within seconds and at "
+            "every start. 'self': only the replica that received the request, "
+            "not stored (it holds until a level for the module is stored again "
+            "or the replica restarts). Use 'self' when troubleshooting a single "
+            "replica under load."
         ),
     )
     reason: Optional[str] = Field(
@@ -124,7 +123,7 @@ class SetLogLevelRequest(BaseModel):
     )
 
 
-class SetLogLevelResponse(BaseModel):
+class SetLogLevelResponse(BrutorModel):
     """Echo + effective-state response for the POST endpoint."""
 
     model_config = ConfigDict(extra="forbid")

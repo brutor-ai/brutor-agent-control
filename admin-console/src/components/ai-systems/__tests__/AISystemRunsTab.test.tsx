@@ -92,11 +92,33 @@ const stableGateway = {
     fetchAISystemComposition: vi.fn().mockResolvedValue(COMPOSITION_PAYLOAD),
     // The catalogue labels the outcome tables.
     fetchAISystemOutcomes: mockFetchOutcomes,
+    // The Live runs panel at the top of the Runs section.
+    fetchLiveRuns: vi.fn().mockResolvedValue({ runs: [], total: 0, window_seconds: 1800 }),
 };
 
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => stableGateway,
 }));
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => false }) }));
+vi.mock('../../common/Toast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn(), showToast: vi.fn() }) }));
+
+// The page reads the session for the permissions it offers actions by and
+// for the calls of the run handle and the principal hold.
+const auth = vi.hoisted(() => ({
+    permissions: new Set<string>(),
+    inspectRunHandle: vi.fn(),
+    restoreRunPrincipal: vi.fn(),
+    abortRun: vi.fn(),
+}));
+const session = vi.hoisted(() => ({
+    hasPermission: (p: string) => auth.permissions.has(p),
+    gatewayClient: {
+        inspectRunHandle: (handle: string): unknown => auth.inspectRunHandle(handle),
+        restoreRunPrincipal: (root: string): unknown => auth.restoreRunPrincipal(root),
+        abortRun: (root: string, reason: string, options: unknown): unknown => auth.abortRun(root, reason, options),
+    },
+}));
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => session }));
 
 import { COMPOSITION_PAYLOAD } from './fixtures/compositionPayload';
 import { OVERLAY_RUN } from './fixtures/runOverlay';
@@ -218,7 +240,6 @@ const run: RunSummary = {
     policy_denial_count: 0,
     chain_integrity: 'intact',
     reopened_count: 0,
-    is_replay: false,
     started_at: '2026-07-27T10:00:00Z',
 };
 
@@ -784,6 +805,15 @@ describe('AISystemRunsTab', () => {
         expect(timeline.querySelector('td')?.getAttribute('colspan')).toBe(String(headerCells));
     });
 
+    it('says when the timeline is the first actions of more', async () => {
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        await waitFor(() => expect(mockFetchRuns).toHaveBeenCalled());
+        openRuns();
+        mockFetchRun.mockResolvedValue({ ...run, actions: [], actions_total: 812 });
+        fireEvent.click(screen.getByTestId('run-row-run-1'));
+        expect(await screen.findByTestId('run-actions-capped')).toHaveTextContent('The first 0 of 812 actions are shown.');
+    });
+
     it('names each run by its id, in full and without expanding the row', async () => {
         // Every other surface addresses a run by id — the Actions lookup
         // takes one as input — so the list it came from has to show it, and
@@ -1296,7 +1326,7 @@ describe('AISystemRunsTab', () => {
         // Raw JSON is one click away for anything the grouping did not name.
         fireEvent.click(screen.getByTestId('run-details-raw'));
         expect(screen.getByTestId('run-details-json')).toHaveTextContent('"contract_id": "ctr-7"');
-        fireEvent.click(screen.getByTestId('run-details-close'));
+        fireEvent.keyDown(document, { key: 'Escape' });
         expect(screen.queryByTestId('run-details-dialog')).not.toBeInTheDocument();
     });
 });
@@ -1569,4 +1599,198 @@ describe('AISystemRunsTab — Show on graph (the run overlay)', () => {
         expect(numbers).toEqual(['1', '2', '3', '4', '5', '5a', '5b', '6', '7', '8', '9']);
         expect(screen.getByTestId('action-timeline-5a')).toHaveStyle({ paddingLeft: '16px' });
     });
+
+    it('labels a run by its credential attribution under the actor', async () => {
+        mockFetchRuns.mockResolvedValue({
+            runs: [
+                { ...run, credential_attribution: 'network' },
+                { ...run, id: 'run-w', credential_attribution: 'workload' },
+                { ...run, id: 'run-none' },
+            ],
+            total: 3, limit: 50, offset: 0,
+        });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        await waitFor(() => expect(mockFetchRuns).toHaveBeenCalled());
+        openRuns();
+        expect(await screen.findByTestId('run-attribution-run-1')).toHaveTextContent('Network-attributed');
+        expect(screen.getByTestId('run-attribution-run-w')).toHaveTextContent('Workload-attributed');
+        expect(screen.queryByTestId('run-attribution-run-none')).toBeNull();
+    });
 });
+
+
+describe('AISystemRunsTab — run continuity', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        auth.permissions = new Set();
+        mockIncidentWindows.mockResolvedValue({ windows: [], total: 0 });
+        mockFetchStats.mockResolvedValue(baseStats());
+        mockFetchTimeseries.mockResolvedValue(timeseries());
+        mockFetchRuns.mockResolvedValue({ runs: [run], total: 1, limit: 50, offset: 0 });
+    });
+
+    it('shows the opening of a run in its timeline as no call, unnumbered, with who opened it', async () => {
+        mockFetchRun.mockResolvedValue({
+            ...run,
+            actions: [
+                { id: 'p0', proxy_type: 'run', proxy_subtype: 'run_open', opened_by: 'api', number: '1' },
+                { id: 'p1', proxy_type: 'llm', model: 'gpt-x', number: '2' },
+            ],
+        });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        fireEvent.click(await screen.findByTestId('run-row-run-1'));
+        const opened = await screen.findByTestId('timeline-run-opened');
+        expect(opened).toHaveTextContent('Run opened by the run API');
+        expect(opened).toHaveTextContent('not a call');
+        const timeline = screen.getByTestId('action-timeline');
+        expect(within(timeline).getAllByTestId(/^action-timeline-/).map((li) => li.getAttribute('data-testid'))).toEqual(['action-timeline-2']);
+    });
+
+    it('stops a live run from its details, holding its principal when asked', async () => {
+        mockFetchRuns.mockResolvedValue({ runs: [{ ...run, terminal_state: null }], total: 1, limit: 50, offset: 0 });
+        mockFetchRun.mockResolvedValue({ ...run, terminal_state: null });
+        auth.abortRun.mockResolvedValue({ intervention: {}, already_requested: false });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        fireEvent.click(await screen.findByTestId('run-details-run-1'));
+        fireEvent.click(await screen.findByTestId('run-details-abort'));
+        fireEvent.click(screen.getByTestId('abort-hold-principal'));
+        fireEvent.change(screen.getByTestId('abort-reason'), { target: { value: 'leaking records' } });
+        fireEvent.click(screen.getByTestId('abort-confirm'));
+        await waitFor(() => expect(auth.abortRun).toHaveBeenCalledWith('root-1', 'leaking records', { holdPrincipal: true }));
+    });
+
+    it('offers the handle inspection only to an administrator who may inspect handles', async () => {
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        await screen.findByTestId('run-row-run-1');
+        expect(screen.queryByTestId('run-handle-inspector')).toBeNull();
+    });
+
+    it('inspects a handle and opens the run it names', async () => {
+        auth.permissions = new Set(['run:inspect_handle']);
+        auth.inspectRunHandle.mockResolvedValue({
+            valid: true, result: 'valid', kid: 'k1', keyState: 'active', rootTaskId: 'run-1', delegationDepth: 0,
+            principalRef: 'agent:a1', aiSystemId: 'sys-1', openedBy: 'first_call', issuedAt: null, expiresAt: null, expired: false,
+        });
+        mockFetchRun.mockResolvedValue({ ...run });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        fireEvent.click(await screen.findByTestId('run-handle-inspector-toggle'));
+        fireEvent.change(screen.getByTestId('run-handle-input'), { target: { value: 'brr_v1.k1.abc' } });
+        fireEvent.click(screen.getByTestId('run-handle-inspect'));
+        expect(await screen.findByTestId('run-handle-opened-by')).toHaveTextContent('its first step');
+        fireEvent.click(screen.getByTestId('run-handle-open-run'));
+        await waitFor(() => expect(mockFetchRun).toHaveBeenCalledWith('run-1'));
+        expect(await screen.findByTestId('run-details-dialog')).toBeInTheDocument();
+    });
+
+    it('a routed run opens its details, and closing returns to the Runs route', async () => {
+        mockFetchRun.mockResolvedValue({ ...run, actions: [] });
+        const setActiveTab = vi.fn();
+        render(<AISystemRunsTab aiSystemId="sys-1" setActiveTab={setActiveTab} initialSection="runs" routeOpenRunId="run-1" />);
+        await waitFor(() => expect(mockFetchRun).toHaveBeenCalledWith('run-1'));
+        expect(await screen.findByTestId('run-details-dialog')).toBeInTheDocument();
+        // A dialog that is visible closes on Escape: one press, the moment it shows.
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(setActiveTab).toHaveBeenLastCalledWith('ai-systems:sys-1:runs');
+    });
+
+    it('a routed run that cannot be read says so', async () => {
+        mockFetchRun.mockRejectedValue(new Error('no such run'));
+        render(<AISystemRunsTab aiSystemId="sys-1" initialSection="runs" routeOpenRunId="gone" />);
+        expect(await screen.findByTestId('inspected-run-error')).toHaveTextContent('no such run');
+    });
+
+    it('a routed Contract sub-tab and policy reach the Run policies panel', async () => {
+        render(<AISystemRunsTab aiSystemId="sys-1" initialSection="contract" routeContractSub="run-policies" routePolicyId="kyc" />);
+        expect(await screen.findByTestId('rp-stub')).toHaveTextContent('kyc');
+    });
+});
+
+// Declared tool prices: the run's cost is model spend plus declared tool
+// spend, and the run's priced calls are attributed beside its models.
+describe('AISystemRunsTab — declared tool spend', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        auth.permissions = new Set();
+        mockIncidentWindows.mockResolvedValue({ windows: [], total: 0 });
+        mockFetchStats.mockResolvedValue(baseStats());
+        mockFetchTimeseries.mockResolvedValue(timeseries());
+    });
+
+    const priced = {
+        ...run,
+        total_cost_usd: 1.5,
+        tool_cost_usd: 0.4,
+        model_cost_usd: 1.1,
+        unpriced_tool_call_count: 2,
+        unpriced_by_kind: { tool: 1, resource: 1 },
+    };
+
+    it('the cost cell names the model and tool parts and the unpriced calls', async () => {
+        mockFetchRuns.mockResolvedValue({ runs: [priced], total: 1, limit: 50, offset: 0 });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        const cell = await screen.findByTestId('run-cost-run-1');
+        expect(cell).toHaveTextContent('$1.5000');
+        expect(cell).toHaveAttribute('title', expect.stringContaining('declared tool prices $0.40'));
+        expect(screen.getByTestId('run-cost-unpriced-run-1')).toHaveTextContent('2 unpriced');
+    });
+
+    it('a run from before declared prices shows its total alone', async () => {
+        mockFetchRuns.mockResolvedValue({ runs: [run], total: 1, limit: 50, offset: 0 });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        const cell = await screen.findByTestId('run-cost-run-1');
+        expect(cell).toHaveTextContent('$0.2500');
+        expect(cell.getAttribute('title') ?? '').toBe('');
+        expect(screen.queryByTestId('run-cost-unpriced-run-1')).toBeNull();
+    });
+
+    it('attributes the priced calls by kind, item and target, and marks each action with its price', async () => {
+        mockFetchRuns.mockResolvedValue({ runs: [priced], total: 1, limit: 50, offset: 0 });
+        mockFetchRun.mockResolvedValue({
+            ...priced,
+            actions: [
+                { id: 'a1', proxy_type: 'llm', model: 'gpt-x', number: '1', cost_usd: 1.1 },
+                { id: 'a2', proxy_type: 'mcp', capability: 'screen_entity', target_name: 'Bureau', priced_kind: 'tool', tool_cost_usd: 0.4, number: '2' },
+                { id: 'a3', proxy_type: 'mcp', capability: 'screen_entity', target_name: 'Bureau', priced_kind: 'tool', tool_cost_usd: 0.4, tool_charge_waived: true, success: false, number: '3' },
+                { id: 'a4', proxy_type: 'mcp', capability: 'bureau://reports/7', target_name: 'Bureau', priced_kind: 'resource', tool_unpriced: true, number: '4' },
+            ],
+        });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        fireEvent.click(await screen.findByTestId('run-row-run-1'));
+        const table = await screen.findByTestId('tool-attribution');
+        const rows = within(table).getAllByTestId(/^tool-attribution-row-/);
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toHaveTextContent('Tool calls');
+        expect(rows[0]).toHaveTextContent('screen_entity');
+        expect(rows[0]).toHaveTextContent('Bureau');
+        expect(rows[0]).toHaveTextContent('$0.40');
+        expect(rows[0]).toHaveTextContent('1 not charged');
+        expect(rows[1]).toHaveTextContent('Resource reads');
+        expect(rows[1]).toHaveTextContent('1 unpriced');
+        expect(screen.queryByTestId('action-price-1')).toBeNull();
+        expect(screen.getByTestId('action-price-2')).toHaveTextContent('$0.40');
+        expect(screen.getByTestId('action-price-3')).toHaveTextContent('not charged (charged on success only; the call failed)');
+        expect(screen.getByTestId('action-price-4')).toHaveTextContent('unpriced');
+    });
+
+    it('a run with no priceable call has no tool attribution', async () => {
+        mockFetchRuns.mockResolvedValue({ runs: [run], total: 1, limit: 50, offset: 0 });
+        mockFetchRun.mockResolvedValue({ ...run, actions: [{ id: 'a1', proxy_type: 'llm', model: 'gpt-x', number: '1' }] });
+        render(<AISystemRunsTab aiSystemId="sys-1" />);
+        openRuns();
+        fireEvent.click(await screen.findByTestId('run-row-run-1'));
+        await screen.findByTestId('action-timeline');
+        expect(screen.queryByTestId('tool-attribution')).toBeNull();
+    });
+});
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../RunEventTimeline', () => ({ default: () => null }));
+
+vi.mock('../RunPoliciesPanel', () => ({ default: (p: { selectedPolicyId?: string }) => <div data-testid="rp-stub">{p.selectedPolicyId}</div> }));
+vi.mock('../FactExtractorsPanel', () => ({ default: () => null }));

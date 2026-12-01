@@ -14,7 +14,7 @@ plane refuses at save what the gateway refuses at dispatch:
   gateway reads no `api_key` of such a row;
 * a Vertex AI `provider_config` the gateway could not use: a key it does not
   read, a location or project that is not a name, a service account
-  `gcp_auth` could not parse;
+  the gateway could not obtain a token for;
 * an ENABLED cloud row without its credential (and, on Vertex AI, without a
   project). A row that is switched off is never dispatched: it may be saved
   without, which is how the catalog and the seed hold their cloud rows.
@@ -29,8 +29,6 @@ import re
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin.llm_models import create_llm_models_router
@@ -78,6 +76,17 @@ GCP = {"gcp_project_id": "acme-prod", "gcp_location": "europe-west4", "gcp_crede
 
 
 class Cipher:
+    # The row-bound surface of the service: the row is not part of this
+    # stand-in's output (the row binding is tested on the service itself).
+    def seal_row(self, row, value):
+        return self.encrypt(value)
+
+    def open_row(self, row, value):
+        return self.decrypt(value)
+
+    def reseal_row(self, source, destination, value):
+        return self.encrypt(self.decrypt(value))
+
     def encrypt(self, value: str) -> str:
         return "enc:" + value[::-1]
 
@@ -232,6 +241,8 @@ def test_a_vertex_row_with_its_service_account_and_project_is_saved(h, provider)
         ({**GCP, "gcp_credentials_json": _account(private_key=...)}, "private_key"),
         ({**GCP, "gcp_credentials_json": _account(client_email=...)}, "client_email"),
         ({**GCP, "gcp_credentials_json": _account(token_uri=...)}, "token_uri"),
+        ({**GCP, "gcp_credentials_json": _account(token_uri="y")}, "token_uri"),
+        ({**GCP, "gcp_credentials_json": _account(token_uri="file:///etc/token")}, "token_uri"),
         ({**GCP, "gcp_credentials_json": _account(client_email=5)}, "client_email"),
         ({**GCP, "gcp_credentials_json": _account(project_id=5)}, "project_id"),
         ({**GCP, "gcp_credentials_json": _account(private_key="not a key")}, "private_key"),
@@ -245,10 +256,10 @@ def test_a_vertex_config_the_gateway_could_not_use_is_refused(h, config, why):
     assert _count(h) == 0
 
 
-def test_what_gcp_auth_does_not_check_is_not_checked(h):
-    # No `type`, no `project_id`, unknown fields: `ServiceAccountKey` has
-    # `private_key`, `client_email`, `token_uri` and an optional project.
-    account = json.dumps({"private_key": PEM, "client_email": "x", "token_uri": "y", "extra": [1]})
+def test_what_the_gateway_does_not_check_is_not_checked(h):
+    # No `type`, no `project_id`, unknown fields: the gateway's
+    # `ServiceAccountKey` has `private_key`, `client_email`, `token_uri`.
+    account = json.dumps({"private_key": PEM, "client_email": "x", "token_uri": "https://y.example/t", "extra": [1]})
     r = _create(h, "vertex_ai", provider_config={**GCP, "gcp_credentials_json": account})
     assert r.status_code == 201, r.text
 
@@ -284,6 +295,8 @@ def test_the_response_gives_project_and_location_and_never_the_key(h):
             "aws_secret_access_key": False,
             "aws_session_token": False,
             "gcp_credentials_json": True,
+            "azure_client_secret": False,
+            "azure_client_certificate": False,
         }
     r = _create(h, "bedrock")
     model = r.json()["model"]
@@ -460,9 +473,14 @@ def test_the_vertex_rules_are_the_gateways():
     vertex = squeeze(core_source("services", "anthropic_adapter", "backend", "vertex.rs").read_text(encoding="utf-8"))
     for piece in (
         # The credential: `provider_config`'s `gcp_credentials_json`, parsed
-        # by `gcp_auth`, and nothing else.
+        # by `ServiceAccount::parse` (the fields, a PKCS#8 key, an http(s)
+        # token_uri), and nothing else.
         ".and_then(|creds| creds.gcp_credentials_json)?;",
-        "let provider = gcp_auth::CustomServiceAccount::from_json(account).ok()?;",
+        "struct ServiceAccountKey { client_email: String, private_key: String, private_key_id: Option<String>, "
+        "token_uri: String, }",
+        'if !key.private_key.contains("-----BEGIN PRIVATE KEY-----") { return None; }',
+        'if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() { return None; }',
+        "key: jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes()).ok()?,",
         'if !row_has_a_service_account(model) { return Some(("provider_credential_missing", missing_credential(model))); }',
         # Location and project: the config first, then the metadata; no
         # default of either.
@@ -476,7 +494,7 @@ def test_the_vertex_rules_are_the_gateways():
         "if model.api_url.as_deref().is_some_and(|u| !u.is_empty()) { return None; }",
     ):
         assert piece in vertex, f"the gateway's Vertex AI row check changed ({piece!r})" + read
-    assert "api_key" not in vertex.split("fn row_account")[1].split("fn parse_account")[0].replace(
+    assert "api_key" not in vertex.split("fn row_account")[1].split("fn row_has_a_service_account")[0].replace(
         "A row's `api_key` is not read", ""
     ), read
     # The locations that are not a region have their own host, and pass the
@@ -499,14 +517,22 @@ def test_the_vertex_rules_are_the_gateways():
     # Bedrock Runtime `api_url`, and no default.
     bedrock = squeeze(core_source("services", "anthropic_adapter", "backend", "bedrock.rs").read_text(encoding="utf-8"))
     region = bedrock[bedrock.index("pub(crate) fn region(model: &LlmModel) -> Option<String> {"):][:1300]
-    for piece in (
-        "if let Some(region) = creds.aws_region { return Some(region); }",
+    sources = (
+        # The order: `provider_config`'s `aws_region`, then the metadata's,
+        # then the host of a Bedrock Runtime `api_url`; else none.
+        "if let Some(ref config_json) = model.provider_config && let Ok(creds) = serde_json::from_str::< "
+        "crate::services::cloud_auth::ProviderCredentials, >(config_json) && let Some(region) = creds.aws_region "
+        "{ return Some(region); }",
         '.and_then(|m| m.get("aws_region")) .and_then(|v| v.as_str()) { return Some(region.to_string()); }',
-        'if let Some(start) = url.find("bedrock-runtime.") { let after = &url[start + "bedrock-runtime.".len()..]; '
+        'if let Some(ref url) = model.api_url && let Some(start) = url.find("bedrock-runtime.") { '
+        'let after = &url[start + "bedrock-runtime.".len()..]; '
         "if let Some(end) = after.find('.') { return Some(after[..end].to_string()); } }",
-    ):
+    )
+    for piece in sources:
         assert piece in region, f"BedrockBackend::region changed in the gateway ({piece!r})" + read
-    assert re.search(r"return Some\(after\[\.\.end\]\.to_string\(\)\); \} \} \} None \}", region), (
+    positions = [region.index(piece) for piece in sources]
+    assert positions == sorted(positions), "the gateway reads a Bedrock row's region in another order" + read
+    assert re.search(r"return Some\(after\[\.\.end\]\.to_string\(\)\); \} \} None \}", region), (
         "a Bedrock row has a default region again" + read
     )
     assert "let Some(region) = Self::region(model) else { return Err(format!( \"provider_endpoint_invalid: " in bedrock, read

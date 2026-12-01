@@ -19,6 +19,7 @@ mod cloudflare;
 mod cohere;
 mod databricks;
 mod deepseek;
+pub(crate) mod drop_paths;
 mod gemini;
 mod groq;
 mod minimax;
@@ -28,12 +29,15 @@ mod ollama;
 mod openai;
 pub(crate) mod openai_family;
 mod openrouter;
+#[cfg(test)]
+mod parameter_guard;
 mod perplexity;
 mod replicate;
 mod together;
 mod xai;
 
 pub use anthropic::{AnthropicAdapter, AnthropicStreamNormalizer};
+pub(crate) use gemini::{PartKind as GeminiPartKind, part_kind as gemini_part_kind};
 
 // ---------------------------------------------------------------------------
 // Traits
@@ -82,11 +86,26 @@ pub trait LlmAdapter: Send + Sync {
 
     /// Transform the request body from OpenAI format to the provider's native
     /// format. Called after model defaults and system prompt injection.
-    fn transform_request(&self, _obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {}
+    ///
+    /// A parameter is never removed silently: it is sent as it came,
+    /// translated to the provider's own field (and declared in
+    /// [`translated_params`](Self::translated_params)), left out because its
+    /// value has no effect or the gateway itself filled it in
+    /// ([`drop_or_refuse`]), or refused with [`UnsupportedParameter`].
+    /// `tests/adapter_parameter_guard.rs` holds every adapter to this.
+    fn transform_request(
+        &self,
+        _obj: &mut serde_json::Map<String, Value>,
+        _model: &LlmModel,
+    ) -> Result<(), UnsupportedParameter> {
+        Ok(())
+    }
 
-    /// Parameter names that this provider does not accept.
-    /// These are dropped when `drop_params` is true on the model.
-    fn unsupported_params(&self) -> &'static [&'static str] {
+    /// The caller parameters this adapter translates into the provider's own
+    /// fields: `(parameter, JSON pointers in the translated body any of which
+    /// carries it)`. Read by the parameter guard to tell a translation from a
+    /// silent drop.
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
         &[]
     }
 
@@ -103,8 +122,250 @@ pub trait LlmAdapter: Send + Sync {
     }
 
     /// Normalize a non-streaming response body from the provider's native
-    /// format to OpenAI chat completion format. No-op by default.
-    fn normalize_response(&self, _body: &mut Value) {}
+    /// format to OpenAI chat completion format. No-op by default. An answer
+    /// that carries something the OpenAI shape cannot hold is refused, never
+    /// shortened.
+    fn normalize_response(&self, _body: &mut Value) -> Result<(), UnmappableResponse> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameters a provider cannot take, and answers the OpenAI shape cannot hold
+// ---------------------------------------------------------------------------
+
+/// A request parameter the provider cannot honour. The request is answered
+/// `400 unsupported_parameter` instead of being sent without it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct UnsupportedParameter {
+    /// The parameter, as the caller named it.
+    pub param: String,
+    /// What the caller reads.
+    pub message: String,
+}
+
+impl UnsupportedParameter {
+    /// The provider refused `param` for `model`, saying `provider_message`.
+    pub fn rejected_by_provider(param: &str, model: &LlmModel, provider_message: &str) -> Self {
+        Self {
+            param: param.to_string(),
+            message: format!(
+                "`{param}` was refused by the provider of model '{}' ({}): {provider_message} \
+                 Remove it from the request, or ask an administrator to add it to the model's \
+                 dropped parameters.",
+                model.model_name, model.provider
+            ),
+        }
+    }
+
+    /// `param` cannot be sent to `model`, because `why`.
+    pub fn new(param: &str, model: &LlmModel, why: &str) -> Self {
+        Self {
+            param: param.to_string(),
+            message: format!(
+                "`{param}` is not supported by model '{}' ({}): {why}. Remove it from the \
+                 request, or ask an administrator to add it to the model's dropped parameters.",
+                model.model_name, model.provider
+            ),
+        }
+    }
+
+    /// The `400` body, in the OpenAI error shape.
+    pub fn body(&self) -> Value {
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "unsupported_parameter",
+                "param": self.param,
+                "message": self.message,
+            }
+        })
+    }
+}
+
+/// A provider answer carrying something the OpenAI shape cannot hold.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the provider's answer cannot be represented in the OpenAI shape: {0}")]
+pub struct UnmappableResponse(pub String);
+
+/// The OpenAI error code of a refused response part, in a stream.
+pub const UNMAPPABLE_RESPONSE_CODE: &str = "unsupported_response_part";
+
+/// Request-body note from `providers::prepare_request` to the adapters: the
+/// top-level parameters the gateway filled in from the model row's defaults
+/// (the caller did not send them). Removed before any send.
+pub const INJECTED_PARAMS_MARKER: &str = "brutor_injected_params";
+
+/// Whether the gateway, not the caller, put `param` into the body.
+pub(crate) fn injected(obj: &serde_json::Map<String, Value>, param: &str) -> bool {
+    obj.get(INJECTED_PARAMS_MARKER)
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(param)))
+}
+
+/// Parameters that never change the answer — `user` identifies the end user
+/// to the provider's abuse monitoring, `stream_options` asks for a usage
+/// chunk the gateway reports anyway — and may be left out for a provider
+/// with no such field.
+pub const NO_EFFECT_PARAMS: [&str; 2] = ["user", "stream_options"];
+
+/// Remove `param` where that loses nothing: its value has no effect
+/// (`inert`), it is one of the [`NO_EFFECT_PARAMS`], or the gateway filled it
+/// in from the model's defaults (the model's settings name a default the
+/// model cannot take). A value the caller chose is refused with `why`.
+pub fn drop_or_refuse(
+    obj: &mut serde_json::Map<String, Value>,
+    param: &str,
+    inert: impl Fn(&Value) -> bool,
+    model: &LlmModel,
+    why: &str,
+) -> Result<(), UnsupportedParameter> {
+    let Some(value) = obj.get(param) else {
+        return Ok(());
+    };
+    if value.is_null() || inert(value) || NO_EFFECT_PARAMS.contains(&param) {
+        obj.remove(param);
+        return Ok(());
+    }
+    if injected(obj, param) {
+        // Deterministic for every request to this model, so `debug!`.
+        tracing::debug!(
+            model = %model.model_name,
+            provider = %model.provider,
+            param,
+            "the model's default for this parameter is not sent: {why}"
+        );
+        obj.remove(param);
+        return Ok(());
+    }
+    Err(UnsupportedParameter::new(param, model, why))
+}
+
+/// A text-completion parameter on a provider served through chat: removed
+/// where its value has no effect, refused where the caller chose one.
+pub(crate) fn unsupported_on_chat(
+    obj: &mut serde_json::Map<String, Value>,
+    param: &str,
+    inert: impl Fn(&Value) -> bool,
+    model: &LlmModel,
+) -> Result<(), UnsupportedParameter> {
+    drop_or_refuse(
+        obj,
+        param,
+        inert,
+        model,
+        "this provider serves text completions through chat, which has no such field",
+    )
+}
+
+/// The parameter a provider's `400` refuses, when its error says so.
+///
+/// The shapes recognised: OpenAI and the OpenAI-compatible APIs
+/// (`error.code` `unsupported_parameter` / `unknown_parameter` /
+/// `unsupported_value` with `error.param`, or "Unrecognized request argument
+/// supplied: x" / "Unsupported parameter: 'x'"), Anthropic and other
+/// Pydantic-validated APIs ("x: Extra inputs are not permitted", "`x` is
+/// deprecated for this model"), and Google ("Unknown name \"x\""). Returns
+/// `(parameter, the provider's message)`.
+pub fn rejected_parameter(status: u16, body: &Value) -> Option<(String, String)> {
+    if status != 400 && status != 422 {
+        return None;
+    }
+    let error = body.get("error").unwrap_or(body);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("message").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        code,
+        "unsupported_parameter" | "unknown_parameter" | "unsupported_value"
+    ) && let Some(param) = error
+        .get("param")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+    {
+        return Some((param.to_string(), message));
+    }
+    let quoted_after = |marker: &str| -> Option<String> {
+        let rest = &message[message.find(marker)? + marker.len()..];
+        let rest = rest.trim_start();
+        let (open, close) = match rest.chars().next()? {
+            '\'' => ('\'', '\''),
+            '"' => ('"', '"'),
+            '`' => ('`', '`'),
+            _ => {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'))
+                    .collect();
+                return (!name.is_empty()).then_some(name);
+            }
+        };
+        let inner = rest.strip_prefix(open)?;
+        Some(inner[..inner.find(close)?].to_string())
+    };
+    let param = quoted_after("Unrecognized request argument supplied:")
+        .or_else(|| quoted_after("Unsupported parameter:"))
+        .or_else(|| quoted_after("Unknown name"))
+        .or_else(|| {
+            // "x: Extra inputs are not permitted" / "x.y: Extra inputs …"
+            let at = message.find(": Extra inputs are not permitted")?;
+            let name = message[..at].rsplit([' ', '\n']).next()?;
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .or_else(|| {
+            // "`temperature` is deprecated for this model."
+            let at = message.find("` is deprecated for this model")?;
+            let name = &message[..at];
+            Some(name[name.rfind('`')? + 1..].to_string())
+        })?;
+    // The top-level field is the parameter the caller sent.
+    let param = param
+        .split(['.', '['])
+        .next()
+        .unwrap_or(&param)
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .to_string();
+    (!param.is_empty()).then_some((param, message))
+}
+
+/// `inert` predicates for [`drop_or_refuse`].
+pub mod inert {
+    use serde_json::Value;
+
+    /// Any value: the parameter is only ever left out where it has no effect.
+    pub fn never(_: &Value) -> bool {
+        false
+    }
+    /// `false`.
+    pub fn is_false(v: &Value) -> bool {
+        v.as_bool() == Some(false)
+    }
+    /// `true`.
+    pub fn is_true(v: &Value) -> bool {
+        v.as_bool() == Some(true)
+    }
+    /// The number zero.
+    pub fn is_zero(v: &Value) -> bool {
+        v.as_f64() == Some(0.0)
+    }
+    /// The number one.
+    pub fn is_one(v: &Value) -> bool {
+        v.as_f64() == Some(1.0)
+    }
+    /// An empty object, array or string.
+    pub fn is_empty(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => o.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 /// Stateful converter for streaming SSE events.
@@ -160,7 +421,7 @@ pub fn get_adapter(provider: &str) -> &'static dyn LlmAdapter {
         "groq" => &GroqAdapter,
         "together_ai" | "fireworks_ai" | "deepinfra" => &TogetherFireworksAdapter,
         "ollama" | "lm_studio" => &OllamaAdapter,
-        "bedrock" => &BedrockAdapter,
+        "bedrock" | "bedrock_converse" => &BedrockAdapter,
         "azure" | "azure_ai" => &AzureAdapter,
         "mistral" | "codestral" => &MistralAdapter,
         "xai" => &XaiAdapter,
@@ -218,11 +479,11 @@ pub(crate) fn filter_schema_constraints(schema: &mut Value) {
         }
 
         // Recurse into properties
-        if let Some(props) = obj.get_mut("properties") {
-            if let Some(props_obj) = props.as_object_mut() {
-                for (_, v) in props_obj.iter_mut() {
-                    filter_schema_constraints(v);
-                }
+        if let Some(props) = obj.get_mut("properties")
+            && let Some(props_obj) = props.as_object_mut()
+        {
+            for (_, v) in props_obj.iter_mut() {
+                filter_schema_constraints(v);
             }
         }
         // Recurse into items
@@ -230,11 +491,11 @@ pub(crate) fn filter_schema_constraints(schema: &mut Value) {
             filter_schema_constraints(items);
         }
         // Recurse into $defs
-        if let Some(defs) = obj.get_mut("$defs") {
-            if let Some(defs_obj) = defs.as_object_mut() {
-                for (_, v) in defs_obj.iter_mut() {
-                    filter_schema_constraints(v);
-                }
+        if let Some(defs) = obj.get_mut("$defs")
+            && let Some(defs_obj) = defs.as_object_mut()
+        {
+            for (_, v) in defs_obj.iter_mut() {
+                filter_schema_constraints(v);
             }
         }
         // Recurse into anyOf/allOf/oneOf
@@ -265,10 +526,10 @@ pub(crate) fn strip_strict_from_tools(obj: &mut serde_json::Map<String, Value>) 
         for tool in tools.iter_mut() {
             if let Some(tool_obj) = tool.as_object_mut() {
                 tool_obj.remove("strict");
-                if let Some(func) = tool_obj.get_mut("function") {
-                    if let Some(func_obj) = func.as_object_mut() {
-                        func_obj.remove("strict");
-                    }
+                if let Some(func) = tool_obj.get_mut("function")
+                    && let Some(func_obj) = func.as_object_mut()
+                {
+                    func_obj.remove("strict");
                 }
             }
         }
@@ -288,6 +549,16 @@ pub(crate) fn content_to_blocks(content: Value) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Note `names` as filled in by the gateway from the model's defaults, as
+/// `providers::prepare_request` does.
+#[cfg(test)]
+pub(crate) fn mark_injected(obj: &mut serde_json::Map<String, Value>, names: &[&str]) {
+    obj.insert(
+        INJECTED_PARAMS_MARKER.into(),
+        Value::Array(names.iter().map(|n| Value::String(n.to_string())).collect()),
+    );
+}
 
 #[cfg(test)]
 pub(crate) fn make_test_model(provider: &str, model_name: &str) -> LlmModel {
@@ -488,6 +759,79 @@ mod tests {
     fn get_adapter_replicate_databricks() {
         assert_eq!(get_adapter("replicate").provider_name(), "replicate");
         assert_eq!(get_adapter("databricks").provider_name(), "databricks");
+    }
+
+    // -----------------------------------------------------------------------
+    // rejected_parameter: a provider's 400 that names a parameter
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_providers_refusal_of_a_parameter_is_recognised_in_every_shape() {
+        let cases = [
+            // OpenAI: code + param.
+            (
+                json!({"error": {"message": "Unsupported parameter: 'temperature' is not supported with this model.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_parameter"}}),
+                "temperature",
+            ),
+            (
+                json!({"error": {"message": "Unsupported value: 'reasoning_effort' does not support 'xhigh'.", "param": "reasoning_effort", "code": "unsupported_value"}}),
+                "reasoning_effort",
+            ),
+            // OpenAI-compatible without a code.
+            (
+                json!({"error": {"message": "Unrecognized request argument supplied: verbosity", "type": "invalid_request_error", "param": null, "code": null}}),
+                "verbosity",
+            ),
+            // Anthropic (Pydantic).
+            (
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "store: Extra inputs are not permitted"}}),
+                "store",
+            ),
+            (
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "`temperature` is deprecated for this model."}}),
+                "temperature",
+            ),
+            // Google.
+            (
+                json!({"error": {"code": 400, "message": "Invalid JSON payload received. Unknown name \"metadata\": Cannot find field.", "status": "INVALID_ARGUMENT"}}),
+                "metadata",
+            ),
+            // A nested field names the top-level parameter.
+            (
+                json!({"error": {"message": "tools.0.custom.strict: Extra inputs are not permitted"}}),
+                "tools",
+            ),
+        ];
+        for (body, param) in cases {
+            let (found, message) =
+                rejected_parameter(400, &body).unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(found, param, "{body}");
+            assert!(!message.is_empty());
+        }
+    }
+
+    #[test]
+    fn other_errors_are_not_taken_for_a_refused_parameter() {
+        for (status, body) in [
+            (
+                400,
+                json!({"error": {"message": "This model's maximum context length is 8192 tokens."}}),
+            ),
+            (
+                400,
+                json!({"error": {"message": "Your request was rejected by the safety system."}}),
+            ),
+            (
+                429,
+                json!({"error": {"message": "Rate limit", "param": "x", "code": "unsupported_parameter"}}),
+            ),
+            (
+                500,
+                json!({"error": {"message": "store: Extra inputs are not permitted"}}),
+            ),
+        ] {
+            assert_eq!(rejected_parameter(status, &body), None, "{status} {body}");
+        }
     }
 
     // -----------------------------------------------------------------------

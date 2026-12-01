@@ -1,0 +1,8 @@
+# The build tools of the witness image, pinned: they build psycopg-c's C
+# extension (its sdist requires setuptools 83.0.0 exactly) and capsule-anchor
+# (setuptools and wheel) in the image's environment, with no build isolation,
+# so that nothing is fetched unhashed. They are removed from the environment
+# before it ships. The hashed lock is build-constraints.hashes.txt:
+#   python3 scripts/hash_pins.py write witness/build-constraints.txt
+setuptools==83.0.0
+wheel==0.48.0

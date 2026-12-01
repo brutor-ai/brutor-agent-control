@@ -18,16 +18,22 @@ Mirrors the pattern used by `audit_export_scheduler` and
   * Per-source failures are caught and recorded on the row via
     `record_error()`; the loop never dies on one bad repo.
   * Per-tick beacon written FIRST so the badge doesn't flap.
+  * Each source reads its repository with its own credential, or the
+    platform token for an allow-listed public repository, or none
+    (`credentials.py`); every sync is audited with the reference of the
+    credential it used, never its value.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Sequence
+from typing import Any, List, Optional, Sequence
 
 import httpx
+from app.services.outbound_http import outbound_async_client
 
 from app.core.logging_system import BrutorLogger
 from app.database import SessionLocal
@@ -35,9 +41,12 @@ from app.database.models.scheduler_runtime_state import (
     SCHEDULER_SKILL_SOURCE_SYNC,
 )
 from app.services.scheduler_leader import run_as_leader
-from app.services.skill_source_sync.frontmatter import (
-    FrontmatterError,
-    parse_skill_md,
+from app.services.skill_source_sync import credentials
+from app.services.skill_source_sync.credentials import (
+    CredentialRefused,
+    CredentialRejected,
+    RepositoryNotVisible,
+    ResolvedCredential,
 )
 from app.services.skill_source_sync.github_walker import (
     GithubError,
@@ -53,7 +62,6 @@ from app.services.skill_source_sync.github_walker import (
     fetch_tree,
     find_skill_md_paths,
     parse_github_url,
-    resolve_token_from_env,
     skill_dir_of,
     tree_size_of_skill,
 )
@@ -148,7 +156,7 @@ async def _run_due_sources() -> None:
     # httpx.AsyncClient + connection-pool. One client per tick gives
     # GitHub's TCP/TLS overhead a chance to amortise across sibling
     # blob fetches; reopening per-source would be measurably slower.
-    async with httpx.AsyncClient(
+    async with outbound_async_client(
         follow_redirects=True,
         timeout=httpx.Timeout(30.0),
         # GitHub asks API clients to set a UA. Some endpoints
@@ -214,14 +222,30 @@ async def _sync_one_source(
     """
     # Step 1 — claim the row. If is_due() raced and another scheduler
     # already started this one, the CAS short-circuits.
-    claimed = await asyncio.to_thread(_claim_source, source_id)
-    if not claimed:
+    claim = await asyncio.to_thread(_claim_source, source_id)
+    if not claim:
         return
-    repo_url, git_ref, subpath, token = claimed
+    credential = claim.credential
+    token = credential.token
+    subpath = claim.subpath
 
     try:
-        # Step 2 + 3 — walk GitHub.
-        owner, repo = parse_github_url(repo_url)
+        # Step 2 + 3 — walk GitHub. First what GitHub says of the
+        # repository to this credential: a repository it cannot see is
+        # refused before anything of it is asked for, and the platform
+        # token reads only one GitHub reports public.
+        owner, repo = parse_github_url(claim.repo_url)
+        repository = f"{owner}/{repo}"
+        try:
+            access = await credentials.fetch_repo_access(client, owner, repo, token)
+        except (RepositoryNotVisible, CredentialRejected) as e:
+            if isinstance(e, CredentialRejected) and credential.source == credentials.SOURCE_TENANT:
+                await asyncio.to_thread(_mark_credential_invalid, source_id, credential.ref, str(e))
+            raise CredentialRefused(
+                credentials.refusal_for(e, credential.source, repository) + ". Nothing was read."
+            ) from None
+        credentials.check_for_sync(access, credential, repository)
+        git_ref = claim.git_ref
         commit_sha, entries = await fetch_tree(
             client, owner, repo, git_ref, token
         )
@@ -233,6 +257,7 @@ async def _sync_one_source(
             await asyncio.to_thread(
                 _finish_or_error,
                 source_id,
+                credential,
                 commit_sha=commit_sha,
                 error_message=(
                     "no SKILL.md files found"
@@ -259,6 +284,19 @@ async def _sync_one_source(
                     context={"source_id": source_id, "path": skill_md_entry.path, "reason": e.reason},
                 )
                 continue
+            except SkillRefused as e:
+                # A skill the sync cannot take whole (a file too large or that
+                # could not be downloaded, a SKILL.md that is not UTF-8):
+                # reported on the source with the other refusals, never
+                # ingested with a file missing; the others go on.
+                from app.api.v1.endpoints.admin.skill_sources import refused_line
+
+                refused.append(refused_line(skill_md_entry.path, str(e), e.reason))
+                _brutor_log.warning(
+                    "skill_source_sync: refused one skill",
+                    context={"source_id": source_id, "path": skill_md_entry.path, "reason": e.reason},
+                )
+                continue
             except GithubRateLimitedError:
                 # Rate limit is a hard stop — don't try the next
                 # skill, abort the whole source. The outer `except
@@ -266,12 +304,14 @@ async def _sync_one_source(
                 # row and the next tick (after the limit resets)
                 # picks up where we left off.
                 raise
-            except (FrontmatterError, GithubError) as e:
-                # One bad skill shouldn't tank the whole sync. Log
-                # and move on; the operator can fix the SKILL.md and
-                # the next tick will pick it up.
+            except GithubError as e:
+                # One skill that could not be downloaded: reported on the
+                # source, the next tick tries again; the others go on.
+                from app.api.v1.endpoints.admin.skill_sources import refused_line
+
+                refused.append(refused_line(skill_md_entry.path, str(e)[:300], "skill_fetch_failed"))
                 _brutor_log.warning(
-                    "skill_source_sync: skipped one skill",
+                    "skill_source_sync: refused one skill (download failed)",
                     context={
                         "source_id": source_id,
                         "path": skill_md_entry.path,
@@ -285,6 +325,7 @@ async def _sync_one_source(
         await asyncio.to_thread(
             _ingest_and_finish,
             source_id,
+            credential,
             commit_sha,
             discovered_list,
             refused,
@@ -293,26 +334,28 @@ async def _sync_one_source(
     except GithubRateLimitedError as e:
         # Special-case rate-limit so it shows up clearly in the
         # Sources tab. Logging at WARN (not ERROR) because the
-        # operator can fix this by setting BRUTOR_GITHUB_TOKEN —
+        # tenant can fix this by saving a credential on the source —
         # paging on-call isn't appropriate.
         log.warning(
             "skill_source_sync: %s hit GitHub rate limit — "
-            "set BRUTOR_GITHUB_TOKEN to raise the limit",
+            "a credential saved on the source raises the limit",
             source_id,
         )
         await asyncio.to_thread(
             _finish_or_error,
             source_id,
+            credential,
             commit_sha=None,
             error_message=str(e),
         )
     except GithubError as e:
         # Hard GitHub-level failure (404 repo, malformed JSON, etc.) —
         # record it on the row, no commit_sha to stamp because we
-        # never got one.
+        # never got one. A refusal by the credential rules lands here too.
         await asyncio.to_thread(
             _finish_or_error,
             source_id,
+            credential,
             commit_sha=None,
             error_message=str(e),
         )
@@ -325,16 +368,38 @@ async def _sync_one_source(
         await asyncio.to_thread(
             _finish_or_error,
             source_id,
+            credential,
             commit_sha=None,
             error_message=f"unexpected: {type(e).__name__}: {str(e)[:500]}",
         )
 
 
-def _claim_source(source_id: str) -> Optional[tuple]:
-    """CAS the row to `syncing` and return (repo_url, git_ref,
-    subpath, token) for the walker. Returns None if the row vanished
-    or was already claimed (race against another scheduler — should
-    not happen in single-replica mode but we handle it cheaply)."""
+@dataclass(frozen=True)
+class _Claim:
+    repo_url: str
+    git_ref: str
+    subpath: Optional[str]
+    credential: ResolvedCredential
+
+
+def _encryption_service() -> Any:
+    """The installation's encryption service, or None where there is no
+    key (a stored credential then cannot be read, and is not replaced)."""
+    from app.services.config_manager import ConfigManager
+    from app.services.oauth.encryption_service import EncryptionService
+
+    try:
+        return EncryptionService(config_manager=ConfigManager(validate=False))
+    except ValueError:
+        return None
+
+
+def _claim_source(source_id: str) -> Optional[_Claim]:
+    """CAS the row to `syncing` and return what the walker needs, with the
+    credential it reads with. Returns None if the row vanished, was
+    already claimed (race against another scheduler — should not happen
+    in single-replica mode but we handle it cheaply), or its credential
+    refuses the sync (recorded on the row and audited)."""
     from app.database.models.skill_source import (
         SYNC_STATUS_IDLE,
         SkillSource,
@@ -353,33 +418,111 @@ def _claim_source(source_id: str) -> Optional[tuple]:
             return None
         row.begin_sync()
         db.commit()
-        # Resolve the token here so we don't have to re-open a
-        # session in the async path. Returns None today (no secrets
-        # manager integration); the token field on the row is a
-        # `secret_ref` string, not the raw token.
-        token = _resolve_github_token(row)
-        return (row.repo_url, row.git_ref or "main", row.subpath, token)
+        # Resolved here so the async path opens no session. The token
+        # stays in memory for the walk and is never written anywhere.
+        try:
+            credential = credentials.resolve_for_sync(row, _encryption_service())
+        except CredentialRefused as refusal:
+            from app.database.models.skill_source import CREDENTIAL_INVALID
+
+            row.record_error(str(refusal))
+            row.last_sync_credential_ref = row.credential_ref
+            # A credential that cannot be decrypted is shown invalid, with
+            # the reason, until it is saved again.
+            if row.credential_status != CREDENTIAL_INVALID:
+                row.credential_status = CREDENTIAL_INVALID
+                row.credential_error = str(refusal)[:2000]
+                row.credential_checked_at = datetime.now(timezone.utc)
+            db.commit()
+            _audit_sync(
+                db,
+                row,
+                credential_ref=row.credential_ref,
+                credential_source=credentials.SOURCE_TENANT,
+                success=False,
+                error=str(refusal),
+            )
+            return None
+        return _Claim(
+            repo_url=row.repo_url,
+            git_ref=row.git_ref or "main",
+            subpath=row.subpath,
+            credential=credential,
+        )
     finally:
         db.close()
 
 
-def _resolve_github_token(row) -> Optional[str]:
-    """Resolve the GitHub token for this source.
+def _mark_credential_invalid(source_id: str, credential_ref: str, reason: str) -> None:
+    """GitHub rejected the source's credential during a sync: shown invalid
+    until it is replaced or tested again. A credential rotated meanwhile is
+    left alone."""
+    from app.database.models.skill_source import CREDENTIAL_INVALID, SkillSource
 
-    Priority order:
-      1. `row.github_token_secret_ref` via Secrets Manager (TODO —
-         stubbed; tracked separately).
-      2. `BRUTOR_GITHUB_TOKEN` env var —
-         global fallback that covers the common single-tenant case.
+    db = SessionLocal()
+    try:
+        row = db.query(SkillSource).filter(SkillSource.id == source_id).first()
+        if row is None or row.credential_ref != credential_ref:
+            return
+        row.credential_status = CREDENTIAL_INVALID
+        row.credential_error = reason[:2000]
+        row.credential_checked_at = datetime.now(timezone.utc)
+        db.commit()
+    finally:
+        db.close()
 
-    The unauthenticated 60/h limit isn't sustainable for any
-    repo with more than a couple of skills — Anthropic's skills
-    repo alone needs 150+ blob fetches per sync. Operators with
-    NO token configured will hit the cap on the first run; we
-    surface that as a clear `GithubRateLimitedError` in the row's
-    sync_error field so it shows up in the Sources tab.
-    """
-    return resolve_token_from_env()
+
+def _audit_sync(
+    db,
+    source,
+    *,
+    credential_ref: Optional[str],
+    credential_source: str,
+    success: bool,
+    commit_sha: Optional[str] = None,
+    discovered_count: Optional[int] = None,
+    error: Optional[str] = None,
+) -> None:
+    """One row in the tenant's audit trail per sync: which credential it
+    read with, by reference. The scheduler is the actor."""
+    from app.constants.admin import AdminType
+    from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
+
+    details = {
+        "actor": f"skill-source-sync:{source.id}",
+        "repo_url": source.repo_url,
+        "git_ref": source.git_ref,
+        "credential_ref": credential_ref,
+        "credential_source": credential_source,
+    }
+    if commit_sha:
+        details["commit_sha"] = commit_sha
+    if discovered_count is not None:
+        details["discovered_count"] = discovered_count
+    if error:
+        details["error"] = error[:500]
+    try:
+        UnifiedAdminAuditLogger().log(
+            action="skill_source_sync",
+            db=db,
+            admin_id=None,
+            admin_type=AdminType.TENANT_ADMIN_TYPE,
+            success=success,
+            resource_type="skill_source",
+            resource_id=source.id,
+            tenant_id=source.tenant_id,
+            details=details,
+        )
+    except Exception:  # noqa: BLE001 — never fail a sync on its audit
+        log.exception("skill_source_sync: audit of %s failed", source.id)
+
+
+class SkillRefused(ValueError):
+    """A discovered skill the sync cannot take whole, with the reason."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 async def _build_discovered_skill(
@@ -407,7 +550,7 @@ async def _build_discovered_skill(
     # the blob download.
     size_err = check_size_caps(skill_md_entry, "skill_md")
     if size_err:
-        raise GithubError(size_err)
+        raise SkillRefused("skill_md_too_large", size_err)
     # The whole skill against the per-skill limit, from the tree's sizes,
     # before any of it is downloaded.
     skill_dir = skill_dir_of(skill_md_entry.path)
@@ -416,35 +559,30 @@ async def _build_discovered_skill(
 
     raw = await fetch_blob(client, owner, repo, skill_md_entry.sha, token)
     try:
-        body_text = raw.decode("utf-8")
+        skill_md_text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise GithubError(
-            f"SKILL.md at {skill_md_entry.path} is not valid UTF-8: {e}"
-        ) from e
+        raise SkillRefused("skill_md_encoding", (
+            f"SKILL.md at {skill_md_entry.path} is not UTF-8 (an invalid byte at offset {e.start})")) from e
 
-    fm, body = parse_skill_md(body_text)
-    name = fm.get("name")
-    description = fm.get("description")
-    if not name or not isinstance(name, str):
-        raise FrontmatterError(
-            f"SKILL.md frontmatter is missing required `name` field"
-        )
-    if not description or not isinstance(description, str):
-        raise FrontmatterError(
-            f"SKILL.md frontmatter is missing required `description` field"
-        )
+    # Sibling files. Skill dir is the parent of SKILL.md. The skill's
+    # `brutor.skill.yaml` is its settings, read by the ingest, never a file.
+    from app.services.agent_skill_format.sidecar import SIDECAR_FILENAME
 
-    # Clamp at the spec's published caps so we don't hit the
-    # varchar overflow we hit in the Rust implementation. The
-    # frontmatter parser doesn't enforce these — the Pydantic
-    # model would, but raising here gives a nicer error.
-    if len(name) > 64:
-        name = name[:64]
-    if len(description) > 1024:
-        description = description[:1021] + "..."
-
-    # Sibling files. Skill dir is the parent of SKILL.md.
     siblings = collect_sibling_files(entries, skill_dir) if skill_dir else []
+    settings_path = f"{skill_dir}/{SIDECAR_FILENAME}" if skill_dir else SIDECAR_FILENAME
+    settings_text: Optional[str] = None
+    settings_entry = next((e for e in (siblings if skill_dir else entries) if e.path == settings_path), None)
+    if settings_entry is not None:
+        size_err = check_size_caps(settings_entry, "skill_md")
+        if size_err:
+            raise SkillRefused("sidecar_too_large", f"{settings_path}: {size_err}")
+        raw_settings = await fetch_blob(client, owner, repo, settings_entry.sha, token)
+        try:
+            settings_text = raw_settings.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise SkillRefused("sidecar_encoding", f"{settings_path} is not UTF-8 (an invalid byte at offset "
+                                                   f"{e.start})") from e
+        siblings = [s for s in siblings if s.path != settings_path]
 
     files: list = []
     for s in siblings:
@@ -455,33 +593,17 @@ async def _build_discovered_skill(
         kind = classify_sibling(s.path, skill_dir)
         size_err = check_size_caps(s, kind)
         if size_err:
-            _brutor_log.warning(
-                "skill_source_sync: skipped sibling file (too large)",
-                context={"path": s.path, "error": size_err},
-            )
-            continue
-        try:
-            raw_blob = await fetch_blob(client, owner, repo, s.sha, token)
-        except GithubRateLimitedError:
-            # Don't keep hammering — every remaining call will fail
-            # the same way until the limit resets. Propagate so
-            # `_sync_one_source` can record the error on the row and
-            # bail. We preserve any sibling blobs already fetched for
-            # this skill in `files` but they'll be discarded along
-            # with the skill itself (no partial discoveries).
-            raise
-        except GithubError as e:
-            _brutor_log.warning(
-                "skill_source_sync: skipped sibling file (fetch failed)",
-                context={"path": s.path, "error": str(e)[:200]},
-            )
-            continue
+            # A skill is synced whole or not at all: a skill missing one of
+            # its files would not be what the repository holds.
+            raise SkillRefused("archive_file_too_large", f"{s.path}: {size_err}")
+        # A rate limit propagates (every remaining call would fail the same
+        # way until it resets); any other failure refuses this skill.
+        raw_blob = await fetch_blob(client, owner, repo, s.sha, token)
         # decode_blob_for_storage returns the EFFECTIVE kind it
         # decided on (may differ from the classifier's guess when a
         # binary tarball / image is committed under scripts/ or
         # references/). The decoder auto-demotes to "asset" rather
-        # than dropping the file. Authoring smell on the source side
-        # but we preserve the file so the operator can reorganise.
+        # than dropping the file.
         content, encoding, effective_kind = decode_blob_for_storage(
             raw_blob, kind
         )
@@ -507,24 +629,19 @@ async def _build_discovered_skill(
     # Again from what was downloaded (GitHub does not always state a size).
     from app.services import agent_skill_size
 
-    check_skill_total(name, agent_skill_size.discovered_bytes(body, files))
+    check_skill_total(label, agent_skill_size.discovered_bytes(skill_md_text, files))
 
     return DiscoveredSkill(
         skill_path=skill_md_entry.path,
-        name=name,
-        description=description,
-        version=fm.get("version") if isinstance(fm.get("version"), str) else None,
-        license=fm.get("license") if isinstance(fm.get("license"), str) else None,
-        compatibility=fm.get("compatibility"),
-        allowed_tools=fm.get("allowed_tools"),
-        skill_metadata=fm.get("metadata") if isinstance(fm.get("metadata"), dict) else None,
-        skill_md_body=body,
+        skill_md=skill_md_text,
+        settings=settings_text,
         files=files,
     )
 
 
 def _ingest_and_finish(
     source_id: str,
+    credential: ResolvedCredential,
     commit_sha: str,
     discovered_list: list,
     refused: Sequence[str] = (),
@@ -564,7 +681,17 @@ def _ingest_and_finish(
             commit_sha=commit_sha,
             discovered_count=len(discovered_list),
         )
+        source.last_sync_credential_ref = credential.ref
         db.commit()
+        _audit_sync(
+            db,
+            source,
+            credential_ref=credential.ref,
+            credential_source=credential.source,
+            success=True,
+            commit_sha=commit_sha,
+            discovered_count=len(discovered_list),
+        )
         log.info(
             "skill_source_sync: %s synced — created=%d updated=%d "
             "unchanged=%d skipped=%d",
@@ -580,6 +707,7 @@ def _ingest_and_finish(
 
 def _finish_or_error(
     source_id: str,
+    credential: ResolvedCredential,
     *,
     commit_sha: Optional[str],
     error_message: Optional[str],
@@ -599,7 +727,17 @@ def _finish_or_error(
             source.record_error(error_message)
         elif commit_sha:
             source.finish_sync(commit_sha=commit_sha, discovered_count=0)
+        source.last_sync_credential_ref = credential.ref
         db.commit()
+        _audit_sync(
+            db,
+            source,
+            credential_ref=credential.ref,
+            credential_source=credential.source,
+            success=not error_message,
+            commit_sha=commit_sha,
+            error=error_message,
+        )
     finally:
         db.close()
 
@@ -636,7 +774,7 @@ def trigger_sync_now(source_id: str) -> asyncio.Task:
     async def _run_one_off() -> None:
         # Local httpx client — we don't share the tick loop's
         # client because the lifecycles are independent.
-        async with httpx.AsyncClient(
+        async with outbound_async_client(
             follow_redirects=True,
             timeout=httpx.Timeout(30.0),
             headers={"User-Agent": "brutor-skill-source-sync/1.0"},

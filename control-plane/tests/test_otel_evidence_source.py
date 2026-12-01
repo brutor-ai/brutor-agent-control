@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -52,8 +51,7 @@ def _run(i: int, chain: str, source: str, state: str = "completed") -> AISystemR
     return AISystemRun(
         id=f"run-{i}", tenant_id=TENANT, root_task_id=f"otel:{i:032x}", ai_system_id=SYS,
         started_at=_now() - timedelta(minutes=i), ended_at=_now() - timedelta(minutes=i, seconds=-30),
-        terminal_state=state, finalized_by="terminal", is_replay=False,
-        chain_integrity=chain, source=source, action_count=3, total_cost_usd=0,
+        terminal_state=state, finalized_by="terminal", chain_integrity=chain, source=source, action_count=3, total_cost_usd=0,
     )
 
 
@@ -166,7 +164,7 @@ def test_not_covered_names_ingested_runs():
 
     gaps = _not_covered(
         runs={"total_runs": 6, "observed_pct": 1.0, "asserted_pct": 0.0, "external_pct": 0.5},
-        suite=None, conf=SimpleNamespace(scope_note=""),
+        suite=None, conf=SimpleNamespace(scope_note=""), frameworks={},
     )
     hit = [g for g in gaps if "ingested from external telemetry" in g]
     assert len(hit) == 1, gaps
@@ -179,7 +177,7 @@ def test_not_covered_is_silent_when_everything_was_proxied():
 
     gaps = _not_covered(
         runs={"total_runs": 6, "observed_pct": 1.0, "asserted_pct": 0.0, "external_pct": 0.0},
-        suite=None, conf=SimpleNamespace(scope_note=""),
+        suite=None, conf=SimpleNamespace(scope_note=""), frameworks={},
     )
     assert not any("external telemetry" in g for g in gaps)
 

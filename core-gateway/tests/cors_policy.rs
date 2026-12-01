@@ -31,7 +31,7 @@ fn app() -> Router {
         .route("/health", get(ok))
         .route("/v1/proxy/mcp/srv", get(ok).post(ok))
         .route("/.well-known/oauth-protected-resource", get(ok))
-        .layer(cors::layer(&cors::parse_origins(Some(PORTAL))))
+        .layer(cors::layer(&cors::parse_origins(PORTAL).unwrap()))
 }
 
 async fn preflight(app: Router, path: &str, origin: &str) -> axum::http::Response<Body> {
@@ -107,17 +107,33 @@ async fn a_configured_origin_can() {
 }
 
 #[tokio::test]
-async fn protocol_routes_stay_open_to_any_origin() {
+async fn protocol_routes_stay_open_to_any_origin_without_credentials() {
     for path in ["/v1/proxy/mcp/srv", "/.well-known/oauth-protected-resource"] {
         let r = preflight(app(), path, EVIL).await;
-        assert_eq!(acao(&r).as_deref(), Some(EVIL), "{path}");
+        assert_eq!(acao(&r).as_deref(), Some("*"), "{path}");
+        assert!(
+            r.headers()
+                .get("access-control-allow-credentials")
+                .is_none(),
+            "{path}"
+        );
     }
 }
 
+/// Credentials go to a listed origin, on every route, and to no other.
 #[tokio::test]
-async fn no_route_allows_credentials() {
+async fn only_a_listed_origin_is_allowed_credentials() {
     for path in ["/v1/portal/models", "/v1/proxy/mcp/srv", "/health"] {
         let r = preflight(app(), path, PORTAL).await;
+        assert_eq!(acao(&r).as_deref(), Some(PORTAL), "{path}");
+        assert_eq!(
+            r.headers()
+                .get("access-control-allow-credentials")
+                .map(|v| v.to_str().unwrap()),
+            Some("true"),
+            "{path}"
+        );
+        let r = preflight(app(), path, EVIL).await;
         assert!(
             r.headers()
                 .get("access-control-allow-credentials")

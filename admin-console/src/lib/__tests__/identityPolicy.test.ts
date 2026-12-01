@@ -19,6 +19,7 @@ import {
     IDENTITY_POLICY_MANAGE,
     IDENTITY_POLICY_READ,
     POLICY_FIELDS,
+    agentUnableText,
     fieldsBelowFloor,
     identityPolicyDefaultOf,
     keyMintRefusal,
@@ -28,7 +29,9 @@ import {
     parseIdentityPolicy,
     parseIdentityPolicyResponse,
     policyRefusal,
+    presentabilityOf,
     sourceText,
+    unmetReasonsOf,
     validatePolicy,
     type IdentityPolicy,
     type IdentityPolicyResponse,
@@ -41,6 +44,8 @@ const DEVELOPMENT: IdentityPolicy = {
     allowed_issuers: null,
     max_token_lifetime_s: 3600,
     max_key_ttl_days: null,
+    network_findings_include_workload: false,
+    key_refused_network_classes: [],
 };
 
 const PRODUCTION: IdentityPolicy = { ...DEVELOPMENT, mode: 'enforce', min_assurance: 'workload', allow_user_keys: false };
@@ -125,6 +130,15 @@ describe('parseIdentityPolicyResponse', () => {
         expect(() => parseIdentityPolicyResponse(answer({ sources: { mode: { kind: 'default' } } }))).toThrow(/identity policy/i);
         expect(() => parseIdentityPolicyResponse(answer({ policy: { mode: 'audit' } }))).toThrow(/identity policy/i);
         expect(() => parseIdentityPolicyResponse('nope')).toThrow(/identity policy/i);
+    });
+});
+
+describe('parseIdentityPolicyResponse: the compliance profile blocks', () => {
+    it("reads the framework blocks the high-risk decision reads with the tier, and none when they are absent", () => {
+        const korea = { korea: { classification: 'high_impact' } };
+        expect(parseIdentityPolicyResponse(answer({ compliance_frameworks: korea })).compliance_frameworks).toEqual(korea);
+        expect(parseIdentityPolicyResponse(answer()).compliance_frameworks).toEqual({});
+        expect(parseIdentityPolicyResponse(answer({ compliance_frameworks: { korea: 'x' } })).compliance_frameworks).toEqual({});
     });
 });
 
@@ -392,5 +406,51 @@ describe('identityPolicyDefaultOf', () => {
 
     it('refuses a stored default it cannot read', () => {
         expect(() => identityPolicyDefaultOf({ identity_policy_default: { ...PRODUCTION } })).toThrow(/tenant identity default/i);
+    });
+});
+
+describe('presentabilityOf and unmetReasonsOf', () => {
+    const requirement = {
+        key: 'workload_identity_enforced',
+        satisfied: false,
+        unmet_reasons: ['required_level_not_presentable', 'credentials_below_level'],
+        presentability: {
+            required: 'bound_key',
+            stage: 'active',
+            lowered_by: ['gate_exception'],
+            installation_offers_level: true,
+            offered_forms: [{ form: 'network_bound_key', level: 'bound_key', credential_kind: 'api_key', label: 'network-bound API key' }, { form: 'x', level: 'nonsense' }],
+            forms_at_level: ['network_bound_key'],
+            agents_total: 3,
+            agents_unable: [
+                { agent_id: 'a1', name: 'partner', idp_server_id: null, group_id: 'g', reason: 'below_level', required: 'bound_key', required_differs: false, reaches: 'key', forms: ['api_key'], forms_not_offered: [] },
+                { agent_id: 'a2', name: 'k8s', idp_server_id: 'idp-k8s', group_id: 'g', reason: 'issuer_not_allowed', required: 'workload', required_differs: true, reaches: null, forms: [], forms_not_offered: [] },
+                { agent_id: 'a3', name: 'broken', group_id: 'g', reason: 'made_up', required: 'bound_key' },
+            ],
+            agents_unable_total: 3,
+            docs_url: 'https://docs.brutor.ai/x',
+        },
+    };
+
+    it('reads the reasons and the answer, leaving out what it cannot read', () => {
+        expect(unmetReasonsOf(requirement)).toEqual(['required_level_not_presentable', 'credentials_below_level']);
+        const p = presentabilityOf(requirement);
+        expect(p?.required).toBe('bound_key');
+        expect(p?.lowered_by).toEqual(['gate_exception']);
+        expect(p?.offered_forms.map((f) => f.form)).toEqual(['network_bound_key']);
+        expect(p?.agents_unable.map((a) => a.agent_id)).toEqual(['a1', 'a2']);
+        expect(p?.agents_unable_total).toBe(3);
+    });
+
+    it('says why each agent cannot present it', () => {
+        const [partner, k8s] = presentabilityOf(requirement)!.agents_unable;
+        expect(agentUnableText(partner)).toBe('reaches Key at most (api_key)');
+        expect(agentUnableText(k8s)).toBe('its identity provider idp-k8s is not an allowed issuer; its group requires Workload');
+    });
+
+    it('is null without an answer, or with one it cannot read', () => {
+        expect(presentabilityOf({ key: 'x', satisfied: false })).toBeNull();
+        expect(presentabilityOf({ presentability: { required: 'nonsense', stage: 'active', installation_offers_level: false } })).toBeNull();
+        expect(unmetReasonsOf({})).toEqual([]);
     });
 });

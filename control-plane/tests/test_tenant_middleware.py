@@ -24,12 +24,28 @@ from app.database.models.tenant import Tenant
 from app.middleware.tenant import TenantMiddleware
 from app.services import auth_read_model
 from app.services.tenant.tenant_service import TenantContext
-from tests.admin_endpoint_harness import JWT_SECRET, build_admin_harness
+from tests.admin_endpoint_harness import build_admin_harness
+from tests.issuer_tokens import session_token
 
 
-def _token(secret: str = JWT_SECRET, **claims) -> dict:
-    claims.setdefault("exp", int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()))
-    return {"Authorization": f"Bearer {jwt.encode(claims, secret, algorithm='HS256')}"}
+#: The harness's sessions: a token is signed with its `admin-session` key.
+_HARNESS = {}
+
+
+def _token(*, forged: bool = False, expired: bool = False, **claims) -> dict:
+    """An administrator's session token with `claims`, signed by the
+    `admin-session` issuer; `forged`: the same claims under a key the issuer
+    never had; `expired`: issued long enough ago that it has expired."""
+    claims = {"typ": "admin", "jti": "s-1", **claims}
+    if forged:
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        now = int(datetime.now(timezone.utc).timestamp())
+        token = jwt.encode({**claims, "iat": now, "exp": now + 3600}, ec.generate_private_key(ec.SECP256R1()),
+                           algorithm="ES256", headers={"typ": "brutor-admin+jwt", "kid": "unknown"})
+    else:
+        token = session_token(_HARNESS["factory"], claims, expired=expired)
+    return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture(scope="module")
@@ -43,6 +59,7 @@ def db_harness():
         s.get(Tenant, "t2").is_default = True
 
     harness.seed(seed)
+    _HARNESS["factory"] = harness.Factory
     yield harness
     harness.close()
 
@@ -115,11 +132,11 @@ class TestResolutionOrder:
         assert r.headers["X-Tenant-ID"] == "t1"
 
     def test_a_forged_token_cannot_name_a_tenant(self, client):
-        r = client.get("/v1/echo", headers={**_token(secret="wrong", tenant_id="t1"), "X-Tenant-ID": "t2"})
+        r = client.get("/v1/echo", headers={**_token(forged=True, tenant_id="t1"), "X-Tenant-ID": "t2"})
         assert r.json()["state"] == "t2" and r.json()["source"] == "header"
 
     def test_an_expired_token_cannot_name_a_tenant(self, client):
-        headers = _token(tenant_id="t1", exp=int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()))
+        headers = _token(tenant_id="t1", expired=True)
         r = client.get("/v1/echo", headers={**headers, "X-Tenant-ID": "t2"})
         assert r.json()["state"] == "t2"
 

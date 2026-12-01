@@ -17,7 +17,7 @@ This is the CLEAN version for fresh installations - no legacy JSON fields
 from datetime import datetime, timezone
 from typing import Dict, Any, List
 
-from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Text, JSON, Integer, Float, Index, UniqueConstraint, LargeBinary, text
+from sqlalchemy import BigInteger, Column, String, Boolean, DateTime, ForeignKey, Text, JSON, Integer, Float, Index, UniqueConstraint, LargeBinary, text
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 
@@ -51,11 +51,12 @@ class SystemAdmin(Base):
 
     # Status
     is_active = Column(Boolean, default=True, nullable=False)
-    is_locked = Column(Boolean, default=False, nullable=False)
-    failed_login_attempts = Column(Integer, default=0, nullable=False)
-    # When a lock set by failed sign-ins ends (`app/core/admin_user/lockout.py`).
-    # NULL with `is_locked`: a lock without an end.
-    locked_until = Column(DateTime(timezone=True), nullable=True)
+    # Wrong answers never lock an account (`app/core/admin_user/lockout.py`);
+    # an account is stopped by deactivating it, which refuses its sessions too.
+    failed_login_attempts = Column(
+        Integer, default=0, nullable=False,
+        comment="Consecutive failed sign-ins, shown to administrators; decides nothing",
+    )
 
     # Permissions (JSON for system admins - they don't use TenantRole)
     # System admins typically just have ["system:admin"] permission
@@ -70,23 +71,23 @@ class SystemAdmin(Base):
     # 2FA / TOTP — mirrors the TenantAdmin fields below so the same
     # /admin/users/me/2fa/* endpoints work for both admin types.
     # Nullable: 2FA is opt-in; an admin that hasn't enrolled has
-    # NULL for secret/verified_at/backup_codes and enabled=false.
+    # NULL for secret/verified_at and enabled=false. Recovery codes are rows of
+    # `admin_recovery_codes`.
     totp_secret = Column(Text, nullable=True, comment="Encrypted TOTP shared secret. Null until /2fa/setup runs.")
     totp_enabled = Column(Boolean, default=False, nullable=False, comment="True once a verification code has been accepted.", server_default=text("false"))
     totp_verified_at = Column(DateTime(timezone=True), nullable=True, comment="When 2FA was first verified.")
-    backup_codes = Column(JSON, nullable=True, comment="Hashed one-time backup codes. Each successful use pops one.")
+    totp_last_step = Column(BigInteger, nullable=True, comment="The RFC 6238 time step of the last TOTP code accepted: a code of that step or an earlier one is refused (a code is good once)")
 
     # Relationships
     sessions = relationship("SystemAdminSession", back_populates="admin", cascade="all, delete-orphan")
     audit_logs = relationship("SystemAdminAuditLog", back_populates="admin")
 
     __table_args__ = (
-        UniqueConstraint('username', name='uix_system_admins_username'),
-        UniqueConstraint('email', name='uix_system_admins_email'),
+        # Unique without regard to case, as every lookup compares
+        # (`app/database/names.py`).
+        Index('uix_system_admins_username', text('lower(username)'), unique=True),
+        Index('uix_system_admins_email', text('lower(email)'), unique=True),
         Index('ix_system_admins_active', 'is_active'),
-        Index('ix_system_admins_locked', 'is_locked'),
-        Index('ix_system_admins_username', 'username'),
-        Index('ix_system_admins_email', 'email'),
         Index('ix_system_admins_created', 'created_at'),
         {'comment': 'Platform-level system administrators (no tenant association)'}
     )
@@ -117,7 +118,7 @@ class SystemAdmin(Base):
             "email": self.email,
             "full_name": self.full_name,
             "is_active": self.is_active,
-            "is_locked": lockout.currently_locked(self),
+            "failed_sign_ins": self.failed_login_attempts or 0,
             "roles": ["super_admin"] if "system:admin" in self.permissions else [],
             "permissions": self.permissions or [],
             "last_login": self.last_login.isoformat() if self.last_login else None,
@@ -270,11 +271,12 @@ class TenantAdmin(Base):
 
     # Status
     is_active = Column(Boolean, default=True, nullable=False)
-    is_locked = Column(Boolean, default=False, nullable=False)
-    failed_login_attempts = Column(Integer, default=0, nullable=False)
-    # When a lock set by failed sign-ins ends (`app/core/admin_user/lockout.py`).
-    # NULL with `is_locked`: a lock without an end.
-    locked_until = Column(DateTime(timezone=True), nullable=True)
+    # Wrong answers never lock an account (`app/core/admin_user/lockout.py`);
+    # an account is stopped by deactivating it, which refuses its sessions too.
+    failed_login_attempts = Column(
+        Integer, default=0, nullable=False,
+        comment="Consecutive failed sign-ins, shown to administrators; decides nothing",
+    )
 
     # Audit fields
     last_login = Column(DateTime(timezone=True), nullable=True)
@@ -293,7 +295,7 @@ class TenantAdmin(Base):
     totp_secret = Column(Text, nullable=True, comment="Encrypted TOTP secret key")
     totp_enabled = Column(Boolean, default=False, nullable=False, comment="Whether 2FA is active")
     totp_verified_at = Column(DateTime(timezone=True), nullable=True, comment="When 2FA was first verified")
-    backup_codes = Column(JSON, nullable=True, comment="Hashed one-time backup codes")
+    totp_last_step = Column(BigInteger, nullable=True, comment="The RFC 6238 time step of the last TOTP code accepted: a code of that step or an earlier one is refused (a code is good once)")
 
     # Set when the account's password was generated for it (the first
     # administrator of a tenant created without credentials): until the
@@ -334,13 +336,12 @@ class TenantAdmin(Base):
     audit_logs = relationship("TenantAdminAuditLog", back_populates="admin")
 
     __table_args__ = (
-        UniqueConstraint('tenant_id', 'username', name='uix_tenant_admins_tenant_username'),
-        UniqueConstraint('tenant_id', 'email', name='uix_tenant_admins_tenant_email'),
+        # Unique within the tenant without regard to case, as every lookup
+        # compares (`app/database/names.py`).
+        Index('uix_tenant_admins_tenant_username', 'tenant_id', text('lower(username)'), unique=True),
+        Index('uix_tenant_admins_tenant_email', 'tenant_id', text('lower(email)'), unique=True),
         Index('ix_tenant_admins_tenant_active', 'tenant_id', 'is_active'),
-        Index('ix_tenant_admins_tenant_username', 'tenant_id', 'username'),
-        Index('ix_tenant_admins_tenant_email', 'tenant_id', 'email'),
         Index('ix_tenant_admins_tenant_role', 'tenant_id', 'role_id'),
-        Index('ix_tenant_admins_tenant_locked', 'tenant_id', 'is_locked'),
         Index('ix_tenant_admins_tenant_failed_logins', 'tenant_id', 'failed_login_attempts'),
         Index('ix_tenant_admins_tenant_created', 'tenant_id', 'created_at'),
         Index('ix_tenant_admins_idp_lookup', 'tenant_id', 'idp_server_id', 'idp_subject'),
@@ -398,7 +399,7 @@ class TenantAdmin(Base):
             "email": self.email,
             "full_name": self.full_name,
             "is_active": self.is_active,
-            "is_locked": lockout.currently_locked(self),
+            "failed_sign_ins": self.failed_login_attempts or 0,
             "role_id": self.role_id,
             "role_name": self.role.name if self.role else None,
             "roles": [self.role.name] if self.role else [],

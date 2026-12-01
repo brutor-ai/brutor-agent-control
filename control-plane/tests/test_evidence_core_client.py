@@ -27,7 +27,8 @@ class _Recorder:
         self.status, self.body, self.text, self.exc = status, body, text, exc
         self.calls: List[Dict[str, Any]] = []
 
-    def __call__(self, method, url, *, json=None, headers=None, timeout=None):
+    def __call__(self, service, method, url, *, json=None, headers=None, timeout=None):
+        assert service == "core-gateway", service
         self.calls.append(
             {"method": method, "url": url, "json": json, "headers": headers, "timeout": timeout}
         )
@@ -45,11 +46,11 @@ class _Recorder:
 @pytest.fixture()
 def core(monkeypatch):
     monkeypatch.setenv("BRUTOR_GATEWAY_INTERNAL_URL", BASE)
-    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "hc-key")
+    monkeypatch.setenv("BRUTOR_GATEWAY_SERVICE_API_KEY", "sk_brutor_api_hc0123456789abcdef0123456789abcdef")
 
     def install(**kw) -> _Recorder:
         rec = _Recorder(**kw)
-        monkeypatch.setattr(core_client.httpx, "request", rec)
+        monkeypatch.setattr(core_client, "first_party_request", rec)
         return rec
 
     return install
@@ -70,7 +71,7 @@ class TestRequestShape:
             "records": [{"record_type": "ai.brutor.declaration"}],
         }
         assert call["timeout"] == core_client.SEAL_TIMEOUT_SECONDS
-        assert call["headers"]["Authorization"] == "Bearer hc-key"
+        assert call["headers"]["Authorization"] == "Bearer sk_brutor_api_hc0123456789abcdef0123456789abcdef"
 
     def test_force_tree_head_encodes_tenant(self, core):
         rec = core(body={"issued": False, "head": None})
@@ -238,7 +239,10 @@ class TestErrorMapping:
         core(exc=httpx.ConnectError("connection refused"))
         out = call()
         assert out["error"] == "core_unreachable"
-        assert "connection refused" in out["detail"]
+        # The failure's class is named; the transport's own text (a host, a
+        # port, a path) stays in the log and never reaches the answer.
+        assert "ConnectError" in out["detail"]
+        assert "connection refused" not in out["detail"]
 
     def test_timeout_is_core_unreachable(self, core):
         core(exc=httpx.ReadTimeout("timed out"))

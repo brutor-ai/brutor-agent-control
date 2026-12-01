@@ -9,6 +9,7 @@
 //! Internally these endpoints translate Anthropic ↔ OpenAI format and delegate
 //! to the same chat-completion pipeline used by `/v1/proxy/llm/chat/completions`.
 
+use crate::services::err_response::ErrResponse;
 use std::time::Instant;
 
 use axum::Router;
@@ -23,7 +24,6 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::middleware::tenant::TenantContext;
 use crate::routes::route_helpers;
-use crate::services::call_chain::{derive_tenant_key, parse_or_mint};
 use crate::services::llm_preflight::PreflightOptions;
 use crate::services::proxy_logger::{
     self, body_preview, extract_user_agent, populate_llm_request_fields,
@@ -31,15 +31,6 @@ use crate::services::proxy_logger::{
 use crate::services::{
     SharedState, auth, llm_preflight, llm_router, providers, proxy_metrics, usage,
 };
-
-/// Header getter for `parse_or_mint`'s closure contract. Mirrors the
-/// `llm.rs` and `mcp.rs` helpers — see `routes/llm.rs:header_value`.
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from)
-}
 
 /// Safety ceiling for streaming responses (64 MB).
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -363,10 +354,9 @@ fn apply_anthropic_chat_view_back(
         .find(|m| m.role == "system")
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_str())
+        && !sys.is_empty()
     {
-        if !sys.is_empty() {
-            obj.insert("system".to_string(), Value::String(sys.to_string()));
-        }
+        obj.insert("system".to_string(), Value::String(sys.to_string()));
     }
 }
 
@@ -386,10 +376,9 @@ pub(crate) fn openai_to_anthropic_response(openai_resp: &Value) -> Value {
     if let Some(text) = message
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str())
+        && !text.is_empty()
     {
-        if !text.is_empty() {
-            content.push(json!({"type": "text", "text": text}));
-        }
+        content.push(json!({"type": "text", "text": text}));
     }
 
     // Tool calls → tool_use blocks
@@ -772,7 +761,7 @@ pub(crate) fn openai_chunk_to_anthropic_events(
 )]
 pub(crate) async fn messages(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Json(mut anthropic_body): Json<Value>,
@@ -781,7 +770,7 @@ pub(crate) async fn messages(
     let correlation_id = route_helpers::extract_correlation_id(&headers);
     let tenant_id = match extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Extract model name from the Anthropic body BEFORE deciding pipeline
@@ -802,42 +791,64 @@ pub(crate) async fn messages(
 
     // Preflight: auth → model resolution → access check → quota enforcement
     let pf_body = anthropic_body.to_string();
-    // Mint the call chain BEFORE preflight so the run-level ceilings can
-    // see which run this call belongs to and which delegation hop it is.
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), &tenant_id);
-    let (call_chain, current_task_id, trace_continuity) =
-        parse_or_mint(|n| header_value(&headers, n), &tenant_key);
-    let current_task_id_str = current_task_id.to_string();
-
-    // Where this call sits in its run — the run the pre-flight run controls
-    // check, and the run every refusal or block row of this request lands on.
-    let run_attr = crate::services::llm_refusal::RunAttribution::chain(
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
-    );
-    let pf = match llm_preflight::run_preflight(
+    // The preflight resolves the run once the caller is authenticated and
+    // judged; the run-level ceilings are checked on it.
+    let chain_key = crate::services::run_identity::chain_signing_key(&state, &tenant_id);
+    let pf = match Box::pin(llm_preflight::run_preflight(
         &state,
         &headers,
         &tenant_id,
         &correlation_id,
         model_name.as_deref(),
         None,
-        &PreflightOptions::with_guardrails(run_attr.clone()),
+        &PreflightOptions::with_guardrails()
+            .chat_view(llm_preflight::ChatView::Anthropic(&anthropic_body)),
         anthropic_error,
-        client_addr.ip(),
+        &client_addr,
         Some(llm_preflight::anthropic_usage_limit_response),
         Some(&pf_body),
-    )
+    ))
     .await
     {
         Ok(pf) => pf,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let auth_ctx = pf.auth_ctx;
     let model = pf.model;
     let target_group = pf.target_group;
+    // The run the preflight resolved: every row and response of this
+    // request carries it.
+    let run = pf.run;
+    let call_chain = run.chain.clone();
+    let current_task_id = run.current_task_id;
+    let trace_continuity = run.trace_continuity;
+    let current_task_id_str = current_task_id.to_string();
+    let run_attr = run.run_attribution();
+    let acting_group_id = target_group.as_ref().map(|g| g.id.clone());
+    // What the policy attachments passed on is what every later step judges
+    // and what is forwarded.
+    let attachments = pf.attachments;
+    if let Some(view) = &pf.transformed_messages
+        && let Err(llm_preflight::chat_view::Unsupported(detail)) =
+            llm_preflight::chat_view::write_anthropic(&mut anthropic_body, view)
+    {
+        return llm_preflight::refuse_inexpressible(
+            &state,
+            &crate::services::llm_refusal::RefusalScope::new(
+                &auth_ctx,
+                &headers,
+                &correlation_id,
+                "/v1/messages",
+                &run_attr,
+            ),
+            "request",
+            crate::services::policy_attachments::AttachmentPoint::PreModelCall,
+            detail,
+            anthropic_error,
+        )
+        .await;
+    }
     // The output this call was admitted for (every token and spend cap's
     // room): bound `max_tokens` — and a `thinking` budget inside it — before
     // the body is forwarded or translated.
@@ -845,13 +856,10 @@ pub(crate) async fn messages(
         crate::services::llm_governance::apply_output_ceiling(&mut anthropic_body, ceiling);
     }
 
-    // Call chain. Parse the inbound delegation
-    // headers (or mint a fresh root) so this Anthropic-API request is
-    // stitched into the same multi-step trace as the rest of the
-    // gateway. The chain headers are then propagated onto every
-    // upstream send via OUTBOUND_CHAIN_HEADERS.scope below.
-    let trace_root_kind =
-        proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, call_chain.depth == 0);
+    // The run's chain is propagated onto every upstream send via
+    // OUTBOUND_CHAIN_HEADERS.scope below, so this Anthropic-API request is
+    // stitched into the same multi-step trace as the rest of the gateway.
+    let trace_root_kind = proxy_logger::root_kind_for_auth(&auth_ctx.auth_type, run.is_root_step());
 
     // Agent authorization, the autonomy kill switch and
     // semantic policy. This surface is mounted, takes the same API keys and
@@ -875,20 +883,20 @@ pub(crate) async fn messages(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         anthropic_error,
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
-    let outbound_chain_owned: Vec<(&'static str, String)> = call_chain
-        .to_header_pairs(&tenant_key)
-        .into_iter()
-        .collect();
+    let outbound_chain_owned: Vec<(&'static str, String)> = chain_key
+        .as_ref()
+        .map(|key| {
+            call_chain.to_header_pairs(key, &crate::services::a2a_delegation::Issue::unbound())
+        })
+        .unwrap_or_default();
 
     // Guardrails — extract text from Anthropic body directly (works for both paths)
     let input_text = crate::services::anthropic_adapter::extract_input_text(&anthropic_body);
@@ -909,7 +917,15 @@ pub(crate) async fn messages(
             &run_attr,
         )
         .started(start),
-        &input_text,
+        llm_preflight::RedactableInput {
+            text: &input_text,
+            write_back: |r| {
+                crate::services::anthropic_adapter::apply_redactions_to_input(
+                    &mut anthropic_body,
+                    r,
+                )
+            },
+        },
         // Anthropic-native /v1/messages input. MUST be the per-mode token
         // `chat_input` — `"llm"` has no `surface_enabled` arm, so input
         // guardrails (prompt-injection, PII, banned words) would be silently
@@ -920,12 +936,8 @@ pub(crate) async fn messages(
     )
     .await
     {
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
         Ok(Some(redaction)) => {
-            crate::services::anthropic_adapter::apply_redactions_to_input(
-                &mut anthropic_body,
-                &redaction.content,
-            );
             input_pii_redacted = redaction.pii;
         }
         Ok(None) => {}
@@ -953,16 +965,14 @@ pub(crate) async fn messages(
         &headers,
         &correlation_id,
         start,
-        &call_chain,
-        &current_task_id_str,
-        trace_continuity,
+        &run,
         trace_root_kind,
         anthropic_error,
     )
     .await
     {
         Ok(o) => o,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let provider_region_for_audit = residency.provider_region;
     let residency_decision = residency.decision;
@@ -1004,7 +1014,7 @@ pub(crate) async fn messages(
         .await
         {
             Ok(_caps) => apply_anthropic_chat_view_back(&mut anthropic_body, &gov_view),
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         }
     }
 
@@ -1042,7 +1052,7 @@ pub(crate) async fn messages(
                     }
                 }
                 Ok(false) => {}
-                Err(resp) => return resp,
+                Err(resp) => return resp.into(),
             }
         }
         tracing::debug!(
@@ -1052,50 +1062,50 @@ pub(crate) async fn messages(
         );
 
         if wants_stream {
-            return crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
-                .scope(
-                    outbound_chain_owned.clone(),
-                    crate::services::anthropic_adapter::forward_native_streaming(
-                        &state,
-                        &headers,
-                        anthropic_body,
-                        &model,
-                        &auth_ctx,
-                        &tenant_id,
-                        target_group.as_ref(),
-                        &correlation_id,
-                        start,
-                        // Native /v1/messages client speaks Anthropic SSE —
-                        // verbatim passthrough is what it wants.
-                        false,
-                        input_pii_redacted,
-                        residency_decision.clone(),
-                        provider_region_for_audit.clone(),
-                        run_attr.clone(),
-                    ),
-                )
-                .await;
+            return Box::pin(crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
+                outbound_chain_owned.clone(),
+                crate::services::anthropic_adapter::forward_native_streaming(
+                    &state,
+                    &headers,
+                    anthropic_body,
+                    &model,
+                    &auth_ctx,
+                    &tenant_id,
+                    target_group.as_ref(),
+                    &correlation_id,
+                    start,
+                    // Native /v1/messages client speaks Anthropic SSE —
+                    // verbatim passthrough is what it wants.
+                    false,
+                    input_pii_redacted,
+                    residency_decision.clone(),
+                    provider_region_for_audit.clone(),
+                    run_attr.clone(),
+                    attachments.clone(),
+                ),
+            ))
+            .await;
         } else {
-            return crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
-                .scope(
-                    outbound_chain_owned.clone(),
-                    crate::services::anthropic_adapter::forward_native_non_streaming(
-                        &state,
-                        &headers,
-                        anthropic_body,
-                        &model,
-                        &auth_ctx,
-                        &tenant_id,
-                        target_group.as_ref(),
-                        &correlation_id,
-                        start,
-                        input_pii_redacted,
-                        residency_decision.clone(),
-                        provider_region_for_audit.clone(),
-                        run_attr.clone(),
-                    ),
-                )
-                .await;
+            return Box::pin(crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
+                outbound_chain_owned.clone(),
+                crate::services::anthropic_adapter::forward_native_non_streaming(
+                    &state,
+                    &headers,
+                    anthropic_body,
+                    &model,
+                    &auth_ctx,
+                    &tenant_id,
+                    target_group.as_ref(),
+                    &correlation_id,
+                    start,
+                    input_pii_redacted,
+                    residency_decision.clone(),
+                    provider_region_for_audit.clone(),
+                    run_attr.clone(),
+                    attachments.clone(),
+                ),
+            ))
+            .await;
         }
     }
 
@@ -1115,15 +1125,25 @@ pub(crate) async fn messages(
 
     // Parse into ChatCompletionRequest
     let request: crate::models::proxy::ChatCompletionRequest =
-        match serde_json::from_value(openai_body) {
+        // The refusal names where the body went wrong, never a value it sent.
+        match crate::services::json_body::from_value(&openai_body) {
             Ok(r) => r,
-            Err(e) => {
+            Err(message) => {
                 return anthropic_error(
                     StatusCode::BAD_REQUEST,
-                    &format!("Failed to parse request: {e}"),
+                    &format!("Failed to parse request: {message}"),
                 );
             }
         };
+
+    // The request's prompt-cache session, opened once for both branches as
+    // the chat surface opens it (`services::prompt_caching`): the router asks
+    // it to mark the non-streamed request and which model the conversation
+    // is pinned to, and an answer that warmed a cache reports it.
+    let prompt_cache = state
+        .prompt_cache_policy
+        .session(&state, &tenant_id, target_group.as_ref(), &model)
+        .await;
 
     if wants_stream {
         // ===== STREAMING PATH (Anthropic SSE format) =====
@@ -1152,16 +1172,15 @@ pub(crate) async fn messages(
         .await
         {
             Ok(guard) => guard,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into(),
         };
         // Task-local outbound chain
         // (read by llm_router's reqwest builder).
-        match crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
-            .scope(
-                outbound_chain_owned.clone(),
-                llm_router::forward_streaming_with_model_fallback(&state, &model, &request),
-            )
-            .await
+        match Box::pin(crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
+            outbound_chain_owned.clone(),
+            llm_router::forward_streaming_with_model_fallback(&state, &model, &request),
+        ))
+        .await
         {
             Ok(upstream_resp) => {
                 let byte_stream = upstream_resp.bytes_stream();
@@ -1190,6 +1209,10 @@ pub(crate) async fn messages(
                 let request_body_val = serde_json::to_value(&request).unwrap_or_default();
                 let needs_normalization = providers::needs_stream_normalization(&model_bg.provider);
                 let model_name_for_stream = model_bg.model_name.clone();
+                // A stream whose provider reports a warmed cache says so
+                // after it closed.
+                let prompt_cache_bg = std::sync::Arc::clone(&prompt_cache);
+                let request_for_cache = request.clone();
 
                 let input_cost = model.cost_per_input_token.unwrap_or(0.0);
                 let output_cost = model.cost_per_output_token.unwrap_or(0.0);
@@ -1231,7 +1254,13 @@ pub(crate) async fn messages(
 
                 proxy_metrics::stream_opened();
 
-                tokio::spawn(async move {
+                // Whether the policy attachments hold this stream whole
+                // until they judged it.
+                let held_bg = crate::services::stream_guard::hold::HeldResponse::of(
+                    &state,
+                    attachments.as_ref(),
+                );
+                crate::services::audit_admission::spawn_in_call(async move {
                     // Hold the RG concurrency slot for the whole stream.
                     let _stream_conc_guard = stream_conc_guard;
                     let mut sse_buf = crate::services::sse::SseByteBuffer::new();
@@ -1262,9 +1291,33 @@ pub(crate) async fn messages(
                         stream_guardrail_configs.into_vec(),
                         state_bg.http_client.clone(),
                     )
-                    .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string());
+                    .for_run(tenant_id_bg.clone(), call_chain_bg.root_task_id.to_string())
+                    .held(held_bg);
                     let mut guardrail_blocked = false;
 
+                    // Held whole until judged, where the attachments say so;
+                    // frames rebuilt from a transformed response are already
+                    // OpenAI-shaped.
+                    let passed = stream_guard
+                        .hold_or_pass(
+                            byte_stream,
+                            crate::services::stream_guard::hold::HoldShape::OpenAiChat,
+                            || {
+                                if needs_normalization {
+                                    crate::services::stream_guard::hold::Decode::Normalized(
+                                        providers::create_stream_normalizer(&model_bg.provider),
+                                    )
+                                } else {
+                                    crate::services::stream_guard::hold::Decode::Sse
+                                }
+                            },
+                            crate::services::refusal_envelope::StreamFamily::Anthropic,
+                            &tx,
+                        )
+                        .await;
+                    let needs_normalization = needs_normalization && !passed.rebuilt;
+                    guardrail_blocked |= passed.refused;
+                    let byte_stream = passed.stream;
                     futures::pin_mut!(byte_stream);
                     'stream: while let Some(chunk_result) = byte_stream.next().await {
                         match chunk_result {
@@ -1469,6 +1522,9 @@ pub(crate) async fn messages(
                             &model_bg.provider,
                             pc_usage.savings_usd,
                         );
+                        prompt_cache_bg
+                            .record_warm(&request_for_cache, &model_bg, pc_usage.write_tokens)
+                            .await;
                     }
 
                     proxy_logger::apply_call_chain(
@@ -1616,16 +1672,26 @@ pub(crate) async fn messages(
                     crate::constants::headers::X_AUTH_TYPE,
                     auth_ctx.auth_type.to_string().parse().unwrap(),
                 );
-                crate::services::a2a_delegation::stamp_run_root(
+                crate::services::run_identity::stamp(
+                    &state,
                     resp.headers_mut(),
-                    &call_chain.root_task_id,
-                );
+                    &run,
+                    acting_group_id.as_deref(),
+                )
+                .await;
 
                 resp
             }
             Err(e) => {
                 let duration = start.elapsed().as_millis() as f64;
                 let (status, body) = match &e {
+                    llm_router::LlmRouterError::UnsupportedParameter(p) => (
+                        StatusCode::BAD_REQUEST,
+                        json!({"type": "error", "error": {
+                            "type": "invalid_request_error",
+                            "message": p.message,
+                        }}),
+                    ),
                     llm_router::LlmRouterError::UpstreamHttpError { status, body } => (
                         StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
                         body.clone(),
@@ -1692,46 +1758,37 @@ pub(crate) async fn messages(
         }
     } else {
         // ===== NON-STREAMING PATH =====
-        // The native /v1/messages endpoint skips prompt-cache policy
-        // injection for now — clients hitting /v1/messages directly
-        // are responsible for their own cache_control markers (it's
-        // part of the native Anthropic API surface). Only the
-        // OpenAI-compatible /v1/chat/completions path uses Brutor's
-        // auto-inject behaviour.
-        // Propagate chain to fallbacks.
-        match crate::services::call_chain::OUTBOUND_CHAIN_HEADERS
-            .scope(
-                outbound_chain_owned,
-                // Scope the response-cache identity, exactly
-                // as the OpenAI surface does. Without it every /v1/messages
-                // completion was cached under one tenant-wide bucket, so two
-                // end users sending the same body to the same model were
-                // served each other's answers.
-                //
-                // Unless the request said `X-Brutor-Cache: off`: with
-                // no identity the router neither reads nor writes that cache.
-                {
-                    let forward = llm_router::forward_with_fallbacks(
-                        &state.http_client,
-                        &state.db,
-                        &model,
-                        &request,
-                        false,
-                        &state.router_state,
-                        // No prompt-cache session: this surface in front
-                        // of a model that is not Anthropic's has never
-                        // asked for prompt caching.
-                        None,
-                        Some(&state),
-                        target_group.as_ref(),
-                    );
-                    crate::services::response_cache::with_dispatch_cache(
-                        state.response_cache.dispatch_cache(&headers, &auth_ctx),
-                        forward,
-                    )
-                },
-            )
-            .await
+        // The router marks the outbound request through the session, as on
+        // the chat surface. Propagate chain to fallbacks.
+        match Box::pin(crate::services::call_chain::OUTBOUND_CHAIN_HEADERS.scope(
+            outbound_chain_owned,
+            // Scope the response-cache identity, exactly
+            // as the OpenAI surface does. Without it every /v1/messages
+            // completion was cached under one tenant-wide bucket, so two
+            // end users sending the same body to the same model were
+            // served each other's answers.
+            //
+            // Unless the request said `X-Brutor-Cache: off`: with
+            // no identity the router neither reads nor writes that cache.
+            {
+                let forward = llm_router::forward_with_fallbacks(
+                    &state.http_client,
+                    &state.db,
+                    &model,
+                    &request,
+                    false,
+                    &state.router_state,
+                    Some(prompt_cache.as_ref()),
+                    Some(&state),
+                    target_group.as_ref(),
+                );
+                crate::services::response_cache::with_dispatch_cache(
+                    state.response_cache.dispatch_cache(&headers, &auth_ctx),
+                    forward,
+                )
+            },
+        ))
+        .await
         {
             Ok((mut resp_body, status_code, used_model, used_fallback)) => {
                 let duration = start.elapsed().as_millis() as f64;
@@ -1865,6 +1922,13 @@ pub(crate) async fn messages(
                         &used_model.provider,
                         pc_usage_ns.savings_usd,
                     );
+                    // Only an answer pins: this branch also handles an
+                    // upstream error.
+                    if success {
+                        prompt_cache
+                            .record_warm(&request, &used_model, pc_usage_ns.write_tokens)
+                            .await;
+                    }
                 }
 
                 // Post-response governance (tool-call banned-arg patterns
@@ -1874,12 +1938,10 @@ pub(crate) async fn messages(
                 // directly. A block 403s; the helper owns its block audit row,
                 // so we skip the deferred success write below on a block.
                 let mut guardrail_block: Option<Response> = None;
-                if let Err(resp) = llm_preflight::apply_response_governance(
+                // The policy attachments judge the response first; every
+                // later step judges what they let through.
+                if let Err(resp) = llm_preflight::judge_model_response(
                     &state,
-                    &target_group,
-                    &model.id,
-                    &resp_body,
-                    anthropic_error,
                     &crate::services::llm_refusal::RefusalScope::new(
                         &auth_ctx,
                         &headers,
@@ -1888,10 +1950,34 @@ pub(crate) async fn messages(
                         &run_attr,
                     )
                     .started(start),
+                    attachments.as_ref(),
+                    llm_preflight::chat_view::ResponseFormat::OpenAiChat,
+                    &mut resp_body,
+                    anthropic_error,
                 )
                 .await
                 {
-                    guardrail_block = Some(resp);
+                    guardrail_block = Some(resp.into());
+                }
+                if guardrail_block.is_none()
+                    && let Err(resp) = llm_preflight::apply_response_governance(
+                        &state,
+                        &target_group,
+                        &model.id,
+                        &resp_body,
+                        anthropic_error,
+                        &crate::services::llm_refusal::RefusalScope::new(
+                            &auth_ctx,
+                            &headers,
+                            &correlation_id,
+                            "/v1/messages",
+                            &run_attr,
+                        )
+                        .started(start),
+                    )
+                    .await
+                {
+                    guardrail_block = Some(resp.into());
                 }
 
                 // Output guardrails on the (OpenAI-shaped) response BEFORE
@@ -1935,7 +2021,7 @@ pub(crate) async fn messages(
                             .await
                             {
                                 Err(resp) => {
-                                    guardrail_block = Some(resp);
+                                    guardrail_block = Some(resp.into());
                                     break 'guard;
                                 }
                                 Ok(llm_preflight::OutputCheckResult::Pass) => {}
@@ -1958,6 +2044,31 @@ pub(crate) async fn messages(
                         }
                     }
                 }
+                // The tool calls' arguments (still OpenAI-shaped here, so they
+                // become the `tool_use` inputs), judged as a streamed answer's are.
+                if guardrail_block.is_none() {
+                    match llm_preflight::apply_tool_argument_guardrails(
+                        &state,
+                        &tenant_id,
+                        &crate::services::llm_refusal::RefusalScope::new(
+                            &auth_ctx,
+                            &headers,
+                            &correlation_id,
+                            "/v1/messages",
+                            &run_attr,
+                        )
+                        .started(start),
+                        &mut resp_body,
+                        crate::constants::guardrail_surface::CHAT_OUTPUT,
+                        Some(llm_preflight::anthropic_guardrail_violation_response),
+                    )
+                    .await
+                    {
+                        Err(resp) => guardrail_block = Some(resp.into()),
+                        Ok(true) => proxy_logger::apply_pii_detected(&mut log),
+                        Ok(false) => {}
+                    }
+                }
                 // On a block, `apply_output_guardrails` /
                 // `apply_response_governance` already wrote the
                 // authoritative block audit row (with the compliance stamps),
@@ -1975,6 +2086,8 @@ pub(crate) async fn messages(
                         trace_continuity,
                         trace_root_kind,
                     );
+                    // The call's row carries its response's tool calls' decisions too.
+                    crate::services::run_controls::restamp_model_row(&mut log);
                     state
                         .background_writer
                         .write_proxy_log(state.db.clone(), log);
@@ -2094,10 +2207,13 @@ pub(crate) async fn messages(
                     crate::constants::headers::X_AUTH_TYPE,
                     auth_ctx.auth_type.to_string().parse().unwrap(),
                 );
-                crate::services::a2a_delegation::stamp_run_root(
+                crate::services::run_identity::stamp(
+                    &state,
                     resp.headers_mut(),
-                    &call_chain.root_task_id,
-                );
+                    &run,
+                    acting_group_id.as_deref(),
+                )
+                .await;
 
                 resp
             }
@@ -2172,14 +2288,14 @@ pub(crate) async fn messages(
 )]
 pub(crate) async fn count_tokens(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Json(anthropic_body): Json<Value>,
 ) -> Response {
     let tenant_id = match extract_tenant_id(tenant) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Authenticate, and judge the credential against the call's identity
@@ -2187,10 +2303,9 @@ pub(crate) async fn count_tokens(
     let mut auth_ctx = match auth::authenticate_request(
         &headers,
         &tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_addr.ip(),
+        &client_addr,
         true,
     )
     .await
@@ -2212,8 +2327,8 @@ pub(crate) async fn count_tokens(
         .and_then(|m| m.as_str())
         .map(String::from);
 
-    if let Some(ref name) = model_name {
-        if let Ok(model) = llm_router::resolve_model(
+    if let Some(ref name) = model_name
+        && let Ok(model) = llm_router::resolve_model(
             &state.db,
             &tenant_id,
             Some(name),
@@ -2224,67 +2339,65 @@ pub(crate) async fn count_tokens(
             Some(&state.provider_cache),
         )
         .await
+    {
+        // Check if the backend supports count_tokens natively
+        use crate::services::anthropic_adapter::backend;
+        if let Some(be) = backend::get_backend(&model.provider)
+            && let Some(count_url) = be.count_tokens_url(&model)
         {
-            // Check if the backend supports count_tokens natively
-            use crate::services::anthropic_adapter::backend;
-            if let Some(be) = backend::get_backend(&model.provider) {
-                if let Some(count_url) = be.count_tokens_url(&model) {
-                    // Proxy to the backend's count_tokens endpoint
-                    tracing::debug!(
-                        url = %count_url,
-                        provider = %model.provider,
-                        "Proxying count_tokens to native backend"
-                    );
+            // Proxy to the backend's count_tokens endpoint
+            tracing::debug!(
+                url = %count_url,
+                provider = %model.provider,
+                "Proxying count_tokens to native backend"
+            );
 
-                    let mut req_headers = be.auth_headers(&model);
+            let mut req_headers = be.auth_headers(&model);
 
-                    // Forward anthropic-version
-                    let version = headers
-                        .get("anthropic-version")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("2023-06-01");
-                    req_headers.push(("anthropic-version".into(), version.to_string()));
+            // Forward anthropic-version
+            let version = headers
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("2023-06-01");
+            req_headers.push(("anthropic-version".into(), version.to_string()));
 
-                    // Forward filtered beta headers
-                    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
-                    {
-                        if let Some(filtered) = be.filter_beta_headers(beta) {
-                            req_headers.push(("anthropic-beta".into(), filtered));
-                        }
-                    }
+            // Forward filtered beta headers
+            if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
+                && let Some(filtered) = be.filter_beta_headers(beta)
+            {
+                req_headers.push(("anthropic-beta".into(), filtered));
+            }
 
-                    let mut req = state
-                        .http_client
-                        .post(&count_url)
-                        .header("Content-Type", "application/json")
-                        .timeout(std::time::Duration::from_secs(30));
+            let mut req = state
+                .http_client
+                .post(&count_url)
+                .header("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(30));
 
-                    for (k, v) in &req_headers {
-                        req = req.header(k.as_str(), v.as_str());
-                    }
+            for (k, v) in &req_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
 
-                    match req.json(&anthropic_body).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            let body: Value = resp.json().await.unwrap_or(json!({}));
-                            return Json(body).into_response();
-                        }
-                        Ok(resp) => {
-                            tracing::warn!(
-                                status = resp.status().as_u16(),
-                                "Native count_tokens failed, falling back to estimation"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "Native count_tokens request failed, falling back to estimation"
-                            );
-                        }
-                    }
+            match req.json(&anthropic_body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: Value = resp.json().await.unwrap_or(json!({}));
+                    return Json(body).into_response();
                 }
-                // Backend doesn't support count_tokens — fall through to estimation
+                Ok(resp) => {
+                    tracing::warn!(
+                        status = resp.status().as_u16(),
+                        "Native count_tokens failed, falling back to estimation"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Native count_tokens request failed, falling back to estimation"
+                    );
+                }
             }
         }
+        // Backend doesn't support count_tokens — fall through to estimation
     }
 
     // Fallback: estimate token count from message content
@@ -2303,10 +2416,13 @@ pub(crate) async fn count_tokens(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn extract_tenant_id(tenant: Option<axum::Extension<TenantContext>>) -> Result<String, Response> {
+fn extract_tenant_id(
+    tenant: Option<axum::Extension<TenantContext>>,
+) -> Result<String, ErrResponse> {
     tenant
         .map(|t| t.tenant_id.clone())
         .ok_or_else(|| anthropic_error(StatusCode::BAD_REQUEST, "Missing tenant context"))
+        .map_err(Into::into)
 }
 
 /// Return errors in Anthropic API error format.

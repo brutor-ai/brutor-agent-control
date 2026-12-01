@@ -26,7 +26,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -101,12 +100,21 @@ _BY_NAME = [
     # Part of the closure once set.
     "ai_system_data_scopes",
     "ai_system_reach_rules",
+    # Run policies and fact extractors are part of the closure once set.
+    "run_policies",
+    "run_fact_extractors",
+    "mcp_server_tool_fact_trust",
     # GuardrailConfig carries an mcp_servers FK (per-server scoping).
     "mcp_servers",
     # The identity floor of every way into `active` reads the calls and the
     # credentials that made them.
     "proxy_logs",
     "api_keys",
+    # A gate exception lowers the floor it reads.
+    "ai_system_gate_exceptions",
+    # The high-risk floor reads the profile's framework blocks with the EU
+    # tier (Korea's classification lives there).
+    "ai_system_compliance_profiles",
 ]
 
 REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
@@ -126,6 +134,8 @@ REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
     AISystemReplaySuite.__table__,
     AISystemReplayCase.__table__,
     AISystemReplayRun.__table__,
+    # A run may name a change preview instead of a contract (its FK).
+    Base.metadata.tables["ai_system_change_previews"],
     resource_group_llm_models,
     resource_group_mcp_capabilities,
     resource_group_server_configs,
@@ -135,6 +145,12 @@ REQUIRED_TABLES = [Base.metadata.tables[n] for n in _BY_NAME] + [
 
 @pytest.fixture()
 def db():
+    yield from open_db()
+
+
+def open_db(extra_tables=()):
+    """A session on an in-memory database holding the tables these tests
+    need, plus `extra_tables` (names)."""
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -149,8 +165,9 @@ def db():
         cur.close()
 
     # a184_composite_ai_systems — composition, liveness and conformance read these.
-    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections']
+    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections', 'ai_system_runtime_hooks']
               if Base.metadata.tables[n] not in REQUIRED_TABLES]
+    _extra += [Base.metadata.tables[n] for n in extra_tables]
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES + _extra)
     session = sessionmaker(bind=engine, future=True)()
     session.add(
@@ -193,7 +210,7 @@ def _provider(db):
         db.add(
             LlmProvider(
                 id="prov-1", tenant_id="t1", key="openai", display_name="OpenAI",
-                enabled=True, is_system=False, import_enabled=False,
+                enabled=True, is_system=False,
             )
         )
         db.flush()
@@ -487,6 +504,8 @@ _POLICY = {
     "allowed_issuers": None,
     "max_token_lifetime_s": 900,
     "max_key_ttl_days": 30,
+    "network_findings_include_workload": False,
+    "key_refused_network_classes": [],
 }
 
 
@@ -576,6 +595,8 @@ _DEV_DEFAULT = {
     "allowed_issuers": None,
     "max_token_lifetime_s": 3600,
     "max_key_ttl_days": None,
+    "network_findings_include_workload": False,
+    "key_refused_network_classes": [],
 }
 _WITH_ISSUERS = {**_POLICY, "allowed_issuers": ["idp-a", "idp-b"]}
 
@@ -926,7 +947,7 @@ class TestConformance:
 class TestGateRequirements:
     def test_promotion_to_approved_needs_contract_owner_and_use(self, db):
         sys = make_system(db, lifecycle_stage="proposed")
-        assert gate.required_keys(sys, "approved") == [
+        assert gate.required_keys(sys, "approved", frameworks={}) == [
             gate.REQ_CONTRACT_MINTED,
             gate.REQ_OWNER_SET,
             gate.REQ_INTENDED_USE,
@@ -934,13 +955,13 @@ class TestGateRequirements:
 
     def test_high_risk_always_adds_human_approval(self, db):
         sys = make_system(db, lifecycle_stage="proposed", eu_ai_act_risk_tier="high")
-        assert gate.REQ_HUMAN_APPROVAL in gate.required_keys(sys, "approved")
+        assert gate.REQ_HUMAN_APPROVAL in gate.required_keys(sys, "approved", frameworks={})
 
     def test_a_tenant_policy_cannot_remove_the_high_risk_floor(self, db):
         # A configurable control that can be configured away is decoration.
         sys = make_system(db, lifecycle_stage="proposed", eu_ai_act_risk_tier="high")
         keys = gate.required_keys(
-            sys, "approved", tenant_policy={"proposed->approved": []}
+            sys, "approved", frameworks={}, tenant_policy={"proposed->approved": []}
         )
         # Both floors survive an emptying override: the named human, and
         # (a146_ai_system_evidence) the impact assessment at the approval step.
@@ -949,7 +970,7 @@ class TestGateRequirements:
     def test_a_tenant_policy_can_relax_the_rest(self, db):
         sys = make_system(db, lifecycle_stage="proposed")
         keys = gate.required_keys(
-            sys, "approved", tenant_policy={"proposed->approved": ["owner_set"]}
+            sys, "approved", frameworks={}, tenant_policy={"proposed->approved": ["owner_set"]}
         )
         assert keys == [gate.REQ_OWNER_SET]
 
@@ -957,12 +978,12 @@ class TestGateRequirements:
         # A gate that traps a system in `active` is a gate people route
         # around.
         sys = make_system(db, lifecycle_stage="active")
-        assert gate.required_keys(sys, "approved") == []
+        assert gate.required_keys(sys, "approved", frameworks={}) == []
 
     def test_skipping_a_stage_is_refused(self, db):
         # Otherwise the way to bypass every gate is to jump two stages.
         sys = make_system(db, lifecycle_stage="proposed")
-        assert gate.required_keys(sys, "retired") == [gate.REQ_VALID_TRANSITION]
+        assert gate.required_keys(sys, "retired", frameworks={}) == [gate.REQ_VALID_TRANSITION]
         assert not gate.is_known_transition("proposed", "retired")
 
     def test_a_no_op_transition_is_known(self, db):
@@ -1148,6 +1169,8 @@ class TestReplayGate:
     def _run(self, db, **kwargs):
         base = dict(
             id="rr-1", tenant_id="t1", suite_id="suite-1", ai_system_id="sys",
+            # The contract being promoted: the latest, minted by `_ready`.
+            contract_id=contracts.latest_contract(db, "t1", "sys").id,
             status=REPLAY_COMPLETED, pass_rate=1.0, critical_outcome_changed=0,
         )
         base.update(kwargs)
@@ -1223,6 +1246,67 @@ class TestReplayGate:
         self._run(db, id="rr-old", pass_rate=1.0, started_at=now - timedelta(days=2))
         self._run(db, id="rr-new", pass_rate=0.2, started_at=now)
         assert not gate.evaluate(db, sys, "active").allowed
+
+
+class TestReplayEvidenceGoesStaleWithTheConfiguration:
+    """A replay is evidence about the contract it evaluated, and a saved
+    change is live at the gateway at once. So replay passes, then the
+    configuration changes, then promotion is refused: by `replay_passed`
+    itself, whatever else a tenant policy keeps or drops.
+    """
+
+    def _passed_then_changed(self, db):
+        sys = TestReplayGate()._ready(db, pass_threshold=0.9)
+        TestReplayGate()._run(db, pass_rate=1.0)
+        assert gate.evaluate(db, sys, "active").allowed
+        # A saved change: the AI System loses its autonomy.
+        sys.autonomy_level = "suspended"
+        db.commit()
+        return sys
+
+    @staticmethod
+    def _replay_requirement(decision):
+        return next(r for r in decision.requirements if r.key == gate.REQ_REPLAY_PASSED)
+
+    def test_the_default_policy_refuses(self, db):
+        sys = self._passed_then_changed(db)
+        decision = gate.evaluate(db, sys, "active")
+        assert not decision.allowed
+        replay = self._replay_requirement(decision)
+        assert not replay.satisfied
+        assert "configuration has changed since contract v1" in replay.detail
+        # contract_minted says so too, of the latest contract.
+        minted = next(r for r in decision.requirements if r.key == gate.REQ_CONTRACT_MINTED)
+        assert not minted.satisfied
+
+    def test_a_policy_without_contract_minted_still_refuses(self, db):
+        sys = self._passed_then_changed(db)
+        policy = {"approved->active": [gate.REQ_APPROVER_RECORDED, gate.REQ_REPLAY_PASSED]}
+        decision = gate.evaluate(db, sys, "active", tenant_policy=policy)
+        assert gate.REQ_CONTRACT_MINTED not in [r.key for r in decision.requirements]
+        assert not decision.allowed
+        assert "configuration has changed" in self._replay_requirement(decision).detail
+
+    def test_minting_and_replaying_the_new_contract_clears_it(self, db):
+        sys = self._passed_then_changed(db)
+        contract, created = contracts.mint(db, sys)
+        assert created
+        contracts.approve(db, contract, approved_by="alice")
+        db.commit()
+        assert "never been run against contract v2" in self._replay_requirement(
+            gate.evaluate(db, sys, "active")).detail
+        TestReplayGate()._run(db, id="rr-2", pass_rate=1.0)
+        assert gate.evaluate(db, sys, "active").allowed
+
+    def test_a_promotion_into_production_is_refused_on_stale_evidence(self, db):
+        sys = TestReplayGate()._ready(db, pass_threshold=0.9)
+        TestReplayGate()._run(db, pass_rate=1.0)
+        sys.lifecycle_stage = "active"
+        sys.autonomy_level = "suspended"
+        db.commit()
+        latest = contracts.latest_contract(db, "t1", "sys")
+        with pytest.raises(contracts.ContractError, match="configuration has changed"):
+            contracts.promote(db, latest)
 
 
 class TestContractPinsGovernanceContent:

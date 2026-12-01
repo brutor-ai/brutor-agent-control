@@ -13,7 +13,7 @@
 //!
 //! The rules (`BRUTOR_TRUSTED_PROXIES`, the Control Plane's semantics) live in
 //! `src/services/trusted_proxies.rs`; the TCP peer is read only by the
-//! `ClientIp` extractor in `src/routes/request.rs`. So:
+//! `Caller` extractor in `src/routes/request.rs`. So:
 //!
 //! * no production source names a forwarded header (`X-Forwarded-*`,
 //!   `X-Real-IP`, `Forwarded`, `True-Client-IP`, `CF-Connecting-IP`)
@@ -45,6 +45,12 @@ const FORWARDED: &[&str] = &[
     "header::forwarded",
     "\"true-client-ip\"",
     "\"cf-connecting-ip\"",
+    // An AWS Application Load Balancer's mutual-TLS headers
+    // (`X-Amzn-Mtls-Clientcert`, `-Leaf` and the rest): no forwarded mode
+    // reads them (an ALB cannot authenticate its hop to the gateway), and no
+    // code but the forwarded rule may name them.
+    "\"x-amzn-mtls-clientcert",
+    "x_amzn_mtls",
 ];
 const FORWARDED_HOME: &str = "src/services/trusted_proxies.rs";
 
@@ -141,12 +147,12 @@ fn no_code_but_the_trusted_proxies_module_names_a_forwarded_header() {
 }
 
 #[test]
-fn no_code_but_the_client_ip_extractor_reads_the_peer_address() {
+fn no_code_but_the_caller_extractor_reads_the_peer_address() {
     let found = offenders(&sources(), PEER, Some(PEER_HOME), false);
     assert!(
         found.is_empty(),
-        "the peer address is read only by the ClientIp extractor in {PEER_HOME}; \
-         take `client: ClientIp` instead. Found:\n{}",
+        "the peer address is read only by the Caller extractor in {PEER_HOME}; \
+         take `caller: Caller` instead. Found:\n{}",
         found.join("\n")
     );
 }
@@ -176,6 +182,10 @@ fn the_guard_sees_every_shape_it_forbids() {
         "headers.get(X_FORWARDED_FOR)",
         "headers.get(axum::http::header::FORWARDED)",
         r#"HeaderName::from_static("x-forwarded-host")"#,
+        r#"headers.get("x-forwarded-client-cert")"#,
+        r#"headers.get("X-Amzn-Mtls-Clientcert")"#,
+        r#"headers.get("x-amzn-mtls-clientcert-leaf")"#,
+        "const X_AMZN_MTLS_CLIENTCERT: &str = LEAF;",
     ] {
         assert_eq!(
             offenders(
@@ -225,6 +235,13 @@ fn the_guard_sees_every_shape_it_forbids() {
             offenders(&file("src/routes/oauth.rs", line), HOST, None, true).len(),
             1,
             "{line}"
+        );
+        // The DPoP htu is the listener's public URL and the path as
+        // received: a Host reading in the proof check is caught too.
+        assert_eq!(
+            offenders(&file("src/services/dpop.rs", line), HOST, None, true).len(),
+            1,
+            "dpop.rs: {line}"
         );
     }
     // not readings: a function called `forwarded`, prose, a comment

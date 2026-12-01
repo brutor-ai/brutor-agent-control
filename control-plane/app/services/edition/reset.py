@@ -20,15 +20,25 @@ With it, in ONE transaction (all of it or none of it):
    and an undeclared hole reads as tampering in the kept tenant's evidence.
    Declarations made earlier are kept for the same reason;
 3. the Enterprise feature flags: switched off on the kept tenant;
-4. the edition marker;
-5. a record of all this in the kept tenant's admin audit log.
+4. the values of the shared vocabulary only an Enterprise feature writes
+   (`ENTERPRISE_VALUES`): a grant or an argument policy that holds one is
+   deleted (with its group links), and so is a run event the Enterprise
+   host reported (the gateway's and a delegate's events of the same run
+   stay); a guardrail configuration loses those surfaces from its lists and
+   its per-surface overrides, and stays;
+   the rows whose action is of a family only an Enterprise feature writes
+   (`ENTERPRISE_ACTION_PREFIXES`: a host tool's fact extractor) are deleted;
+5. the edition marker;
+6. a record of all this in the kept tenant's admin audit log.
 
 After it, `guard.enforce_edition` finds nothing, and the Community Edition
 starts. Running it again finds nothing to do and writes nothing.
 
 What it does not touch: the kept tenant's Community data, its audit log, its
-rows of the audit hash chain and its evidence log; and anything outside the
-database (vector collections, deployed containers and models, stored files).
+rows of the audit hash chain and its evidence log (rows that record traffic
+of an Enterprise feature included: they are sealed evidence); and anything
+outside the database (vector collections, deployed containers and models,
+stored files).
 
 What the edition rules do not decide, it refuses instead of guessing:
 
@@ -49,7 +59,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from app.composition.edition import ENTERPRISE_TENANT_FEATURE_FLAGS, enterprise_only_tables
+from app.composition.edition import (
+    ENTERPRISE_TENANT_FEATURE_FLAGS,
+    enterprise_action_prefixes,
+    enterprise_only_tables,
+    enterprise_values,
+)
 from app.services.edition import guard
 
 COMMAND = guard.RESET_COMMAND
@@ -77,6 +92,12 @@ class ResetPlan:
     remove_tenants: List[str] = field(default_factory=list)
     removed_tenant_rows: Dict[str, Dict[str, int]] = field(default_factory=dict)
     feature_flags: Dict[str, int] = field(default_factory=dict)
+    # value-check subject -> rows of the tenants that stay that hold one of
+    # its Enterprise-only values
+    values: Dict[str, int] = field(default_factory=dict)
+    # `<table>.<column>` -> rows of the tenants that stay whose action is of
+    # an Enterprise-only family
+    prefixes: Dict[str, int] = field(default_factory=dict)
     blockers: List[str] = field(default_factory=list)
 
     @property
@@ -86,6 +107,8 @@ class ResetPlan:
             or any(self.tables.values())
             or len(self.tenants) > 1
             or any(self.feature_flags.values())
+            or any(self.values.values())
+            or any(self.prefixes.values())
         )
 
 
@@ -178,9 +201,57 @@ def plan_reset(db: Session, keep_tenant: Optional[str] = None) -> ResetPlan:
         for flag in ENTERPRISE_TENANT_FEATURE_FLAGS
     }
 
+    plan.values = {
+        subject: len(_rows_holding(db, subject, values, staying)) for subject, _feature, values in enterprise_values()
+    }
+    plan.prefixes = {
+        subject: _count(db, *_prefixed(subject, prefixes, staying))
+        for subject, _feature, prefixes in enterprise_action_prefixes()
+    }
+
     if not plan.nothing_to_do:
         plan.blockers = blockers
     return plan
+
+
+def _holds(subject: str, row, values) -> bool:
+    """Whether a row of the subject's table holds one of `values`: in its
+    column, or (guardrail surfaces) as an element of a surface list or a key
+    of a per-surface map."""
+    _table, columns = guard.value_columns(subject)
+    wanted = set(values)
+    for column in columns:
+        held = row._mapping[column]
+        if subject == guard.GUARDRAIL_SURFACES_SUBJECT:
+            if isinstance(held, (list, dict)) and any(isinstance(v, str) and v in wanted for v in held):
+                return True
+        elif held in wanted:
+            return True
+    return False
+
+
+def _rows_holding(db: Session, subject: str, values, tenant_ids) -> List:
+    """The rows, of the given tenants, that hold one of the subject's
+    values: each row's primary key (whatever its columns: a run event's is
+    its tenant, run and place) and the columns read. Read in Python: the
+    same answer on every database the command runs on."""
+    name, columns = guard.value_columns(subject)
+    table = _tables()[name]
+    keys = list(table.primary_key.columns)
+    read = [table.c[c] for c in columns if c not in {key.name for key in keys}]
+    query = select(*keys, *read).where(table.c.tenant_id.in_(list(tenant_ids)))
+    return [row for row in db.execute(query).all() if _holds(subject, row, values)]
+
+
+def _prefixed(subject: str, prefixes, tenant_ids):
+    """The table of a prefix subject and the condition on its rows of the
+    given tenants whose action starts with one of `prefixes`."""
+    from sqlalchemy import or_
+
+    name, column = subject.split(".", 1)
+    table = _tables()[name]
+    starts = or_(*(table.c[column].startswith(p, autoescape=True) for p in prefixes))
+    return table, table.c.tenant_id.in_(list(tenant_ids)), starts
 
 
 def _is_on(value) -> bool:
@@ -230,6 +301,26 @@ def format_plan(plan: ResetPlan, done: bool = False) -> str:
             "  - Enterprise feature flags, switched off (not deleted): "
             + ", ".join(f"{flag} ({ENTERPRISE_TENANT_FEATURE_FLAGS[flag]})" for flag in on)
         )
+    held = {subject: n for subject, n in plan.values.items() if n}
+    if held:
+        lines.append("  - rows that hold a value only an Enterprise feature writes:")
+        features = {subject: feature for subject, feature, _values in enterprise_values()}
+        width = max(len(subject) for subject in held)
+        for subject, n in held.items():
+            what = (
+                "its Enterprise-only surfaces removed, the configuration kept"
+                if subject == guard.GUARDRAIL_SURFACES_SUBJECT
+                else "deleted"
+            )
+            lines.append(f"      {subject.ljust(width)} ({features[subject]}): {_n_rows(n)}, {what}")
+    prefixed = {subject: n for subject, n in plan.prefixes.items() if n}
+    if prefixed:
+        lines.append("  - rows whose action is of a family only an Enterprise feature writes, deleted:")
+        families = {subject: (feature, prefixes) for subject, feature, prefixes in enterprise_action_prefixes()}
+        width = max(len(subject) for subject in prefixed)
+        for subject, n in prefixed.items():
+            feature, prefixes = families[subject]
+            lines.append(f"      {subject.ljust(width)} ({feature}, {', '.join(prefixes)}): {_n_rows(n)}")
     if plan.keep_tenant is not None:
         lines.append(
             f"Kept: tenant {plan.keep_tenant} and its Community Edition data, its admin audit log, its rows "
@@ -300,6 +391,50 @@ def _switch_feature_flags_off(db: Session, plan: ResetPlan) -> None:
         db.execute(tenants.update().where(tenants.c.id == row.id).values(features=features))
 
 
+def _clear_enterprise_values(db: Session, plan: ResetPlan) -> None:
+    """Delete the rows that hold an Enterprise-only value in a column of
+    their own (grants, argument policies with their group links, run events
+    the host reported), keyed by tenant and value, and take those surfaces
+    out of every guardrail configuration (each list loses the elements, each
+    per-surface map the keys; the configuration stays). Only the tenants that
+    stay are left by now."""
+    tables = _tables()
+    tenant_ids = [row[0] for row in db.execute(select(tables["tenants"].c.id)).all()]
+    links = tables["resource_group_argument_policies"]
+    for subject, _feature, values in enterprise_values():
+        name, columns = guard.value_columns(subject)
+        table = tables[name]
+        if subject != guard.GUARDRAIL_SURFACES_SUBJECT:
+            (column,) = columns
+            holding = (table.c.tenant_id.in_(tenant_ids), table.c[column].in_(list(values)))
+            if name == "argument_policies":
+                db.execute(links.delete().where(links.c.argument_policy_id.in_(select(table.c.id).where(*holding))))
+            db.execute(table.delete().where(*holding))
+            continue
+        rows = _rows_holding(db, subject, values, tenant_ids)
+        wanted = set(values)
+        for row in rows:
+            stripped = {}
+            for column in columns:
+                held = row._mapping[column]
+                if isinstance(held, list):
+                    stripped[column] = [v for v in held if not (isinstance(v, str) and v in wanted)]
+                elif isinstance(held, dict):
+                    stripped[column] = {k: v for k, v in held.items() if k not in wanted}
+            db.execute(table.update().where(table.c.id == row.id).values(**stripped))
+
+
+def _clear_enterprise_prefixes(db: Session, plan: ResetPlan) -> None:
+    """Delete the rows whose action is of a family only an Enterprise feature
+    writes (a host tool's fact extractor: a Community gateway cannot read
+    it, and would refuse every policy of its AI System). Only the tenants
+    that stay are left by now."""
+    tenant_ids = [row[0] for row in db.execute(select(_tables()["tenants"].c.id)).all()]
+    for subject, _feature, prefixes in enterprise_action_prefixes():
+        table, *where = _prefixed(subject, prefixes, tenant_ids)
+        db.execute(table.delete().where(*where))
+
+
 def _delete_marker(db: Session) -> None:
     db.execute(_tables()["edition_marker"].delete())
 
@@ -327,6 +462,8 @@ def _record_in_audit_log(db: Session, plan: ResetPlan, operator: Optional[str]) 
                 "removed_tenants": list(plan.remove_tenants),
                 "removed_tenant_rows": plan.removed_tenant_rows,
                 "feature_flags_switched_off": sorted(flag for flag, n in plan.feature_flags.items() if n),
+                "enterprise_values": {subject: n for subject, n in plan.values.items() if n},
+                "enterprise_action_prefixes": {subject: n for subject, n in plan.prefixes.items() if n},
             },
             timestamp=datetime.now(timezone.utc),
         )
@@ -359,6 +496,8 @@ def reset_enterprise_data(
             _delete_enterprise_tables(db, plan)
             _remove_tenants(db, plan)
             _switch_feature_flags_off(db, plan)
+            _clear_enterprise_values(db, plan)
+            _clear_enterprise_prefixes(db, plan)
             _delete_marker(db)
             audit_id = _record_in_audit_log(db, plan, operator)
             db.commit()

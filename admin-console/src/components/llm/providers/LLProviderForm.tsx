@@ -595,7 +595,9 @@ const LLProviderForm: React.FC<Props> = ({ provider, onClose, onSaved }) => {
                                     every model of this provider that has{' '}
                                     <strong>Apply the provider&apos;s dropped-parameters list</strong> on
                                     (the default). A model&apos;s own list is removed as well, whatever
-                                    that switch says.
+                                    that switch says. An entry is a parameter, a field of a nested object
+                                    (<code>metadata.trace</code>) or a field of every element of an array
+                                    (<code>tools[*].input_examples</code>).
                                 </p>
                             </div>
                         </section>

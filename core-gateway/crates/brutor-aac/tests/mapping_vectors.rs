@@ -30,12 +30,13 @@ use std::process::{Command, Stdio};
 use brutor_aac::mapping::{MAPPING_ID, map_lineage};
 use brutor_aac::verify::{Severity, verify_store};
 use brutor_aac::{SPEC_VERSION, sign_producer_envelope, verify_producer_envelope};
+use brutor_cose::LocalKey;
+use brutor_cose::key::ready;
 use brutor_evidence::record::{
     ATTESTATION_GATE_OBSERVED, Attestation, Chain, Control, Disposition, Effect, Model,
     OBSERVATION_IN_PATH, RUNTIME, RecordBuilder, Reference, System, approver, decision,
     effect_status, kind, relation, verdict,
 };
-use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -464,7 +465,7 @@ fn fixtures() -> Vec<(&'static str, &'static str, Vec<Value>)> {
 }
 
 fn generate() -> Value {
-    let key = SigningKey::from_bytes(&TEST_SEED);
+    let key = LocalKey::ed25519(&TEST_SEED);
     let cases: Vec<Value> = fixtures()
         .into_iter()
         .map(|(name, description, lineage)| {
@@ -472,7 +473,9 @@ fn generate() -> Value {
             let expected: Vec<Value> = mapped
                 .iter()
                 .map(|m| {
-                    let env = sign_producer_envelope(&m.capsule_id, &key).unwrap();
+                    let env = ready(sign_producer_envelope(&m.capsule_id, &key))
+                        .unwrap()
+                        .unwrap();
                     json!({
                         "record_id": m.record_id,
                         "capsule_id": m.capsule_id,
@@ -490,7 +493,7 @@ fn generate() -> Value {
         "spec": SPEC_VERSION,
         "record_schema": brutor_evidence::SCHEMA,
         "test_key_seed_hex": hex::encode(TEST_SEED),
-        "test_public_key_hex": hex::encode(key.verifying_key().as_bytes()),
+        "test_public_key_hex": key.public_key().kid_hex(),
         "count": cases.len(),
         "cases": cases,
     })
@@ -673,7 +676,9 @@ fn python_verify(upstream: &Path, capsule: &Path) -> Result<String, String> {
 
 /// Interlock as producer `rust`: the upstream Python reference verifier
 /// must accept every Capsule we map and print the same Capsule ID; ours
-/// must accept what the Python producer seals.
+/// must accept what the Python producer seals. A plain run has no upstream
+/// checkout and skips it; the interop job of core-gateway.yml runs it
+/// against agent-action-capsule at the commit vectors/README.md names.
 #[test]
 #[ignore = "needs python3 and an agent-action-capsule checkout (AAC_UPSTREAM)"]
 fn interlock_python_reference_verifier() {

@@ -1,0 +1,4 @@
+# Written by the start script on this machine: the SPIRE Server's CA bundle.
+runtime/
+# A locally built SDK wheel (sample-agent/wheels/README.md).
+sample-agent/wheels/*.whl

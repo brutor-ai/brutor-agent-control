@@ -1,0 +1,5 @@
+# Every text file of the .NET identity helper is LF in a checkout on every OS (the Windows runners
+# check out with core.autocrlf=true). Their bytes are their content: the vendored workload.proto has
+# its upstream sha256 recorded, env_registry.json is compared byte for byte with the registry it is
+# generated from, and the packages carry the same README, NOTICE and LICENSE whatever OS packs them.
+* text=auto eol=lf

@@ -22,6 +22,8 @@ import { Pagination } from '../ui/Pagination';
 import { HelpTip } from '../ui/HelpTip';
 import RunDetailsDialog from './RunDetailsDialog';
 import { errorMessage } from '../../lib/narrow';
+import { readServedBasis } from '../../lib/runOutcomes';
+import { BasisConformanceBadge, BasisDetails, BasisSignatureBadge } from './RunOutcomeBadges';
 
 const OUTCOME_STYLE: Record<string, { label: string; cls: string }> = {
     answered: { label: 'Answered', cls: 'text-green-700 dark:text-green-400' },
@@ -97,7 +99,7 @@ export default function ServedCallsTable({ data, offset, pageSize, onPage, fetch
                 <table className="min-w-full divide-y divide-default text-sm">
                     <thead className={`${TABLE_THEAD} sticky top-0 z-10`}>
                         <tr>
-                            {['When', 'Called by', 'Outcome', 'Calls', 'Duration', 'Tokens', 'Cost', 'Models', 'Run'].map((h) => (
+                            {['When', 'Called by', 'Outcome', 'Basis', 'Calls', 'Duration', 'Tokens', 'Cost', 'Models', 'Run'].map((h) => (
                                 <th key={h} className={`${TABLE_TH_TYPE} px-3 py-2 text-left whitespace-nowrap`}>
                                     {h}
                                 </th>
@@ -110,6 +112,7 @@ export default function ServedCallsTable({ data, offset, pageSize, onPage, fetch
                             const deviated =
                                 c.outcome === 'answered' &&
                                 (c.outcome_conformance === 'undeclared' || c.outcome_conformance === 'unreported');
+                            const basis = readServedBasis(c);
                             return (
                                 <tr
                                     key={c.segment_id}
@@ -135,6 +138,29 @@ export default function ServedCallsTable({ data, offset, pageSize, onPage, fetch
                                             <span className="block text-[11px] text-amber-700 dark:text-amber-300">
                                                 outcome not in its contract
                                             </span>
+                                        )}
+                                    </td>
+                                    <td className="px-3 py-2 align-top">
+                                        {basis ? (
+                                            <>
+                                                <BasisConformanceBadge
+                                                    conformance={basis.conformance}
+                                                    testId={`served-basis-badge-${c.segment_id}`}
+                                                />
+                                                <BasisSignatureBadge
+                                                    signature={basis.sealed?.signature}
+                                                    testId={`served-basis-signature-${c.segment_id}`}
+                                                />
+                                                {basis.sealed && (
+                                                    <BasisDetails
+                                                        mode="sealed"
+                                                        sealed={basis.sealed}
+                                                        testId={`served-basis-${c.segment_id}`}
+                                                    />
+                                                )}
+                                            </>
+                                        ) : (
+                                            <span className="text-xs text-muted">—</span>
                                         )}
                                     </td>
                                     <td className="px-3 py-2 whitespace-nowrap tabular-nums text-secondary">

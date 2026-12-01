@@ -13,7 +13,7 @@
 //! the detector then reports perfect health for exactly the systems it
 //! exists to catch. Nothing would error. Nothing would look wrong.
 
-use chrono::{Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use sqlx::PgPool;
 
 use brutor_gateway_core::services::liveness::{detector, evaluate, load_candidates, mode, sweep};
@@ -81,7 +81,7 @@ async fn seed_run(
     .bind(id)
     .bind(tenant)
     .bind(system_id)
-    .bind(crate::common::db_now() - Duration::seconds(seconds_ago))
+    .bind(crate::common::db_now() - SignedDuration::from_secs(seconds_ago))
     .bind(terminal_state)
     .execute(pool)
     .await
@@ -171,38 +171,6 @@ async fn on_demand_and_disabled_systems_are_not_loaded(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
-async fn replays_do_not_count_as_liveness(pool: PgPool) {
-    let t = "t-lv-replay";
-    common::seed_tenant(&pool, t).await;
-    seed_system(&pool, t, "sys", "agent").await;
-    seed_expectation(&pool, t, "live-1", "sys", mode::CONTINUOUS, 3600, 300, 1).await;
-
-    sqlx::query(
-        "INSERT INTO ai_system_runs \
-         (id, tenant_id, root_task_id, ai_system_id, started_at, terminal_state, \
-          finalized_by, is_replay) \
-         VALUES ('rep-1', $1, 'rep-1', 'sys', NOW(), 'completed', 'idle', true)",
-    )
-    .bind(t)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let c = load_candidates(&pool)
-        .await
-        .into_iter()
-        .find(|c| c.tenant_id == t)
-        .expect("candidate");
-
-    assert!(
-        !c.has_ever_run,
-        "a replay is a simulation against recorded traffic — it is not the \
-         system doing anything, so it must not mask a dead system"
-    );
-    assert_eq!(c.runs_in_window, 0);
-}
-
-#[sqlx::test(migrations = "./tests/migrations")]
 async fn inactive_systems_are_not_loaded(pool: PgPool) {
     let t = "t-lv-inactive";
     common::seed_tenant(&pool, t).await;
@@ -275,7 +243,7 @@ async fn a_healthy_system_raises_nothing_but_is_still_stamped(pool: PgPool) {
 
     // Healthy and never-checked must be distinguishable, or an operator
     // cannot tell a working detector from a stopped one.
-    let (checked,): (Option<chrono::DateTime<Utc>>,) = sqlx::query_as(
+    let (checked,): (Option<UtcDateTime>,) = sqlx::query_as(
         "SELECT last_checked_at FROM ai_system_liveness_expectations WHERE id = 'live-1'",
     )
     .fetch_one(&pool)

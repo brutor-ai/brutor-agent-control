@@ -39,10 +39,12 @@ report. The one thing this endpoint must never do is let an outage read as
 "nothing wrong".
 """
 
-from typing import Optional, Union
+from typing import List, Optional, Union
 
-import httpx
+from app.services.first_party_http import first_party_client
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.constants.proxy import proxy_internal_url, gateway_service_api_key
@@ -63,6 +65,15 @@ from app.core.admin_user.dependencies import (
 #: this one does real work.
 VERIFY_TIMEOUT_SECONDS = 30.0
 LIST_TIMEOUT_SECONDS = 5.0
+
+
+class AuditChainListResponse(BrutorModel):
+    """One page of the chains present in `proxy_logs`, newest first."""
+
+    chains: List[str]
+    total: int = Field(description="Every chain present, not only this page's.")
+    limit: int
+    offset: int
 
 
 def _proxy_base() -> str:
@@ -87,16 +98,20 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/chains",
+        response_model=AuditChainListResponse,
         summary="List audit hash chains",
         description=(
             "Chains present in `proxy_logs`. A chain corresponds to one proxy "
             "process; a restart begins a new one, which is expected and not a "
-            "fault. Requires the `system:read` permission."
+            "fault. One page, newest first: `limit` (1 to 1000) chains from "
+            "`offset`, with the `total` of every chain. Requires the "
+            "`system:read` permission."
         ),
     )
     def list_chains(
         request: Request,
         limit: int = Query(100, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
         admin_and_tenant: tuple = Depends(
             require_tenant_resource_access(TenantResourceTypes.SYSTEM_OPS)
         ),
@@ -104,16 +119,18 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
         _perm: AdminPrincipal = Depends(
             require_permission(Permission.SYSTEM_READ)
         ),
-    ) -> dict:
+    ) -> AuditChainListResponse:
         _admin, tenant_id, _admin_type = admin_and_tenant
         url = f"{_proxy_base()}/v1/audit/chains"
         try:
-            with httpx.Client(timeout=LIST_TIMEOUT_SECONDS) as client:
+            with first_party_client("core-gateway", timeout=LIST_TIMEOUT_SECONDS) as client:
                 resp = client.get(
-                    url, headers=_proxy_headers(tenant_id), params={"limit": limit}
+                    url,
+                    headers=_proxy_headers(tenant_id),
+                    params={"limit": limit, "offset": offset},
                 )
                 resp.raise_for_status()
-                return resp.json()
+                return AuditChainListResponse(**resp.json())
         except Exception as exc:
             logger.warning(f"Audit chain listing failed: {exc}")
             raise HTTPException(
@@ -133,9 +150,13 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
             "signed checkpoints covering the range.\n\n"
             "Verdicts: `verified` (hashes link **and** a valid checkpoint "
             "covers them — the only verdict asserting integrity), `unattested` "
-            "(hashes link, nothing signed them), `gap` (rows were deleted), "
-            "`broken` (a hash does not match), `unchained` (rows predate the "
-            "chain — not a pass and not a failure).\n\n"
+            "(hashes link, nothing signed them), `pruned` (rows are missing and "
+            "every missing row was declared by retention or an erasure: "
+            "`pruned_rows`), `gap` (rows are missing and at least one was not "
+            "declared: `undeclared_gaps`), `broken` (a hash does not match), "
+            "`forged` (a checkpoint signed by a key this installation never "
+            "trusted), `unchained` (rows predate the chain — not a pass and not "
+            "a failure).\n\n"
             "`truncated: true` means the scan stopped at the limit, so the "
             "verdict describes the range examined and not the whole chain. "
             "Requires the `system:read` permission."
@@ -157,7 +178,7 @@ def create_audit_chain_router(logger: BrutorLogger) -> APIRouter:
         _admin, tenant_id, _admin_type = admin_and_tenant
         url = f"{_proxy_base()}/v1/audit/chains/{chain_id}/verify"
         try:
-            with httpx.Client(timeout=VERIFY_TIMEOUT_SECONDS) as client:
+            with first_party_client("core-gateway", timeout=VERIFY_TIMEOUT_SECONDS) as client:
                 resp = client.post(
                     url,
                     headers=_proxy_headers(tenant_id),

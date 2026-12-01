@@ -20,20 +20,26 @@ decides every call.
   sent as `null` is removed.
 * `public_entry`: an entry as a response gives it: no `api_key`, no secret
   of `config`, and for each secret of `config` whether one is stored.
-* `encrypt_config_secrets`: the secrets of a Bedrock entry's `config`
-  encrypted at rest, with the service, key and call that encrypt `api_key`
-  The gateway decrypts them on load
-  (`GuardrailsCache::decrypt_provider_secrets`: the entry whose `provider`
-  is exactly `bedrock`; decrypt, or leave what does not decrypt).
-* `decrypt_config_secrets`: the same values in clear, for the connection
-  test: decrypt, or leave what does not decrypt.
+* `secret_places`: every secret of a providers list with its place
+  (`/<index>/api_key`, `/<index>/config/<field>`), as the gateway opens
+  them (`GuardrailsCache::decrypt_provider_secrets`: each `api_key`, and
+  the `config` secrets of the entry whose `provider` is exactly `bedrock`).
+* `seal_for_row`: every secret sealed for its configuration's row and its
+  place; a stored secret whose entry moved is opened at its old place and
+  sealed for its new one; a sealed value the configuration does not store
+  is refused.
+* `decrypt_config_secrets`: the secrets of a Bedrock entry's `config` in
+  clear, for the connection test: a stored one that does not open refuses.
 * `has_secret`: whether an entry carries any secret, for the refusal of a
   save that could not encrypt one.
+* `map_secrets`: every secret of a providers list replaced, with its
+  place, for a copy into another row (opened for the row and place it came
+  from, sealed for the new ones).
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # The keys of a provider entry's `config` whose values are secret.
 CONFIG_SECRET_KEYS = ("aws_secret_access_key", "aws_session_token")
@@ -168,40 +174,114 @@ def has_secret(providers: Optional[List[Any]]) -> bool:
     return False
 
 
-def encrypt_config_secrets(
-    providers: Optional[List[Any]],
-    encrypt: Callable[[str, str], str],
-    is_encrypted: Callable[[str], bool],
-) -> None:
-    """Encrypt, in place, each secret of each Bedrock entry's `config`
-    (never stored in clear).
-
-    `encrypt(value, column)` returns the stored form; `is_encrypted(value)`
-    is true for a value that already is one, which is left alone (a
-    re-save, a value `keep_omitted` carried over). The access key id, the
-    region and the guardrail id and version stay in clear."""
-    for entry in providers or []:
-        config = _bedrock_config(entry)
-        if config is None:
+def secret_places(providers: Optional[List[Any]]) -> List[Tuple[Tuple[Any, ...], Dict[str, Any], str]]:
+    """Every secret the entries carry, as `(tokens, holder, key)`: its place
+    in the list (`(index, "api_key")`, `(index, "config", field)`; the JSON
+    Pointer of the secret in `guardrail_configs.providers`), the dict that
+    holds it and its key there. Each `api_key`; each secret of the `config`
+    of an entry whose provider is exactly `bedrock`. As the gateway opens
+    them (`GuardrailsCache::decrypt_provider_secrets`): the index counts
+    every entry of the list."""
+    out: List[Tuple[Tuple[Any, ...], Dict[str, Any], str]] = []
+    for index, entry in enumerate(providers or []):
+        if not isinstance(entry, dict):
             continue
-        for key in CONFIG_SECRET_KEYS:
+        value = entry.get("api_key")
+        if isinstance(value, str) and value:
+            out.append(((index, "api_key"), entry, "api_key"))
+        config = _bedrock_config(entry)
+        for key in CONFIG_SECRET_KEYS if config is not None else ():
             value = config.get(key)
-            if isinstance(value, str) and value and not is_encrypted(value):
-                config[key] = encrypt(value, f"guardrail_config.providers[].config.{key}")
+            if isinstance(value, str) and value:
+                out.append(((index, "config", key), config, key))
+    return out
 
 
-def decrypt_config_secrets(config: Optional[Dict[str, Any]], decrypt: Callable[[str], str]) -> Optional[Dict[str, Any]]:
-    """A copy of a Bedrock entry's `config` with its secrets in clear: a
-    value that decrypts is replaced, one that does not is left (a value
-    typed into the form, a row from before they were encrypted)."""
+def map_secrets(providers: Optional[List[Any]], fn: Callable[[str, Tuple[Any, ...]], str]) -> None:
+    """Replace, in place, every secret the entries carry with
+    `fn(value, tokens)` (`tokens`: its place, `secret_places`): how a
+    providers list copied into another row, or another place, is sealed
+    for it."""
+    for tokens, holder, key in secret_places(providers):
+        holder[key] = fn(holder[key], tokens)
+
+
+class SealedElsewhere(ValueError):
+    """A sealed value given for a place it was not stored at: it opens for
+    its own row and place only, so it cannot be stored here. Names the
+    place, never the value."""
+
+    def __init__(self, pointer: str):
+        self.pointer = pointer
+        super().__init__(f"the sealed value at {pointer} is not one this configuration stores")
+
+
+def seal_for_row(
+    new_providers: Optional[List[Any]],
+    old_providers: Optional[List[Any]],
+    row: Any,
+    service: Any,
+    is_sealed: Callable[[str], bool],
+) -> None:
+    """Seal, in place, every secret of `new_providers` for its place in
+    `row` (`guardrail_configs.providers` of one configuration).
+
+    * A secret in clear is sealed for its place.
+    * A sealed secret is one the configuration stores (kept for an entry
+      that did not send it, `keep_omitted`): left as it is at the place it
+      was stored at, and opened at its old place and sealed for its new one
+      where the entry moved (an entry removed or added before it).
+    * A sealed value the configuration does not store is refused
+      (`SealedElsewhere`): it would not open where it is stored.
+
+    A stored secret that does not open raises `StoredSecretUnreadable`."""
+    from app.services.keyring.context import json_pointer
+
+    stored: Dict[str, str] = {}
+    for tokens, holder, key in secret_places(old_providers):
+        stored.setdefault(holder[key], json_pointer(tokens))
+    for tokens, holder, key in secret_places(new_providers):
+        value, here = holder[key], json_pointer(tokens)
+        if not is_sealed(value):
+            holder[key] = service.seal_row(row.at(here), value)
+            continue
+        was = stored.get(value)
+        if was is None:
+            raise SealedElsewhere(here)
+        if was != here:
+            try:
+                holder[key] = service.reseal_row(row.at(was), row.at(here), value)
+            except Exception:  # noqa: BLE001 - every failure to open is the same refusal
+                raise StoredSecretUnreadable(key) from None
+
+
+class StoredSecretUnreadable(ValueError):
+    """A stored secret that does not decrypt: it is never used, and the
+    caller refuses. Names the field, never the value."""
+
+    def __init__(self, field: str):
+        self.field = field
+        super().__init__(f"the stored `{field}` cannot be decrypted with this installation's keyring")
+
+
+def decrypt_config_secrets(
+    config: Optional[Dict[str, Any]], decrypt: Callable[[str, str], str]
+) -> Optional[Dict[str, Any]]:
+    """A copy of a Bedrock entry's `config` with its secrets in clear. A
+    stored secret (ciphertext) is decrypted with `decrypt(value, key)`
+    (`key`: the field, which names its place), and one that does not
+    decrypt raises `StoredSecretUnreadable`: it is never handed on. A value
+    that is not ciphertext was typed into the form and is used as typed."""
+    from app.services.oauth.encryption_service import has_ciphertext_shape
+
     if not isinstance(config, dict):
         return config
     clear = dict(config)
     for key in CONFIG_SECRET_KEYS:
         value = clear.get(key)
-        if isinstance(value, str) and value:
+        if isinstance(value, str) and value and has_ciphertext_shape(value):
             try:
-                clear[key] = decrypt(value)
-            except Exception:  # noqa: BLE001 - not a ciphertext of this key: left as it is
-                pass
+                clear[key] = decrypt(value, key)
+            except Exception:  # noqa: BLE001 - every failure to open is the same refusal
+                raise StoredSecretUnreadable(key) from None
     return clear

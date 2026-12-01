@@ -414,11 +414,14 @@ fn the_scans_catch_the_shapes_they_forbid() {
 
 // --------------------------------------------------------------- time for a cold run
 
-/// A cold run of each job, in minutes, measured on the first public run
-/// (ubuntu-latest, no Cargo cache): where the job stood when its timeout
-/// cancelled it.
+/// A cold run of each job, in minutes, on GitHub's standard runner (2 vCPUs,
+/// 7 GB, no Cargo cache), the hardware every job runs on; the jobs are pinned
+/// to its ubuntu-24.04 image. The figures are lower bounds, read from the
+/// first run (then on the ubuntu-latest image): where each job stood when its
+/// timeout cancelled it.
 const COLD_RUN_MINUTES: &[(&str, u32)] = &[
     // the suite done after 33 minutes, the benchmarks still compiling at 45
+    // (they compile in a job of their own now)
     ("test", 60),
     // the gates and the suite done after 47 minutes, the benchmarks still compiling at 60
     ("community-alone", 75),

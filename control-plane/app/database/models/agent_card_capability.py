@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -51,7 +52,6 @@ _JSONB_TYPE = JSONB().with_variant(JSON(), "sqlite")
 # module constant rather than an enum because the column is a plain
 # VARCHAR — see agent_card.py's trust_tier for the same pattern.
 HANDLER_TYPE_SKILL = "skill"
-HANDLER_TYPE_NOOP = "noop"
 # Internal handler hard-coded into the v1.0 inbound dispatch path
 # (routes/a2a_v1.rs::dispatch_multi_turn_demo). Used only by the
 # seeded hello-world-a2a card to demonstrate input-required → task
@@ -59,9 +59,18 @@ HANDLER_TYPE_NOOP = "noop"
 # operator-managed cards.
 HANDLER_TYPE_MULTI_TURN_DEMO = "multi_turn_demo"
 
+#: The risk classes a capability may declare (the MCP tool annotation hints,
+#: as the gateway's grants and autonomy read them).
+RISK_CLASSES = ("destructive", "idempotent", "open_world", "read_only")
+#: The shape `risk_classes` holds: NULL (not declared) or a JSON list drawn
+#: only from `RISK_CLASSES` (`[]`: declared, no risk).
+RISK_CLASSES_CHECK = (
+    "risk_classes IS NULL OR (jsonb_typeof(risk_classes) = 'array' AND risk_classes <@ "
+    "'[\"destructive\", \"idempotent\", \"open_world\", \"read_only\"]'::jsonb)"
+)
+
 VALID_HANDLER_TYPES = frozenset({
     HANDLER_TYPE_SKILL,
-    HANDLER_TYPE_NOOP,
     HANDLER_TYPE_MULTI_TURN_DEMO,
 })
 
@@ -94,10 +103,10 @@ class AgentCardCapability(Base):
     # evaluator can `@>` / contains-match cleanly on Postgres.
     data_classification = Column(JSON, nullable=True)
 
-    # Handler binding. The inbound proxy resolves a
-    # capability invocation to a local handler. Null handler_type is
-    # treated as 'noop' at dispatch time so a card with no handler
-    # won't silently execute anything when an external agent calls it.
+    # Handler binding. The inbound proxy resolves a capability invocation
+    # to a local handler. A capability without one is not bound: the
+    # gateway refuses an inbound call to it (`capability_not_bound`) and
+    # never acknowledges a call it did not carry out.
     handler_type = Column(String(32), nullable=True)
     handler_ref = Column(String(255), nullable=True)
 
@@ -108,6 +117,15 @@ class AgentCardCapability(Base):
         comment="Extension URIs declared at this capability (v1.0)."
     )
 
+    # The risk classes the administrator declared for the skill
+    # (`agent_cards.skill_settings`). NULL: not declared, which the gateway
+    # reads as unknown; `[]`: declared, no risk.
+    risk_classes = Column(
+        # None is SQL NULL (not declared), never the JSON `null` the check refuses.
+        JSONB(none_as_null=True).with_variant(JSON(none_as_null=True), "sqlite"), nullable=True,
+        comment="Declared risk classes (destructive | idempotent | open_world | read_only); NULL: not declared",
+    )
+
     enabled = Column(Boolean, nullable=False, default=True,
                      server_default="true")
     created_at = Column(DateTime(timezone=True),
@@ -116,6 +134,8 @@ class AgentCardCapability(Base):
     agent_card = relationship("AgentCard", back_populates="capabilities")
 
     __table_args__ = (
+        CheckConstraint(RISK_CLASSES_CHECK, name="ck_agent_card_capabilities_risk_classes").ddl_if(
+            dialect="postgresql"),
         UniqueConstraint("agent_card_id", "capability_name",
                          name="uix_agent_card_caps_name"),
         Index("ix_agent_card_caps_card", "agent_card_id"),
@@ -148,5 +168,6 @@ class AgentCardCapability(Base):
             "data_classification": self.data_classification,
             "handler_type": self.handler_type,
             "handler_ref": self.handler_ref,
+            "risk_classes": self.risk_classes,
             "enabled": self.enabled,
         }

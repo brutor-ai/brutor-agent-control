@@ -62,14 +62,15 @@ class AuditChainCheckpoint(Base):
     signature = Column(
         String(128),
         nullable=False,
-        comment="Ed25519 signature over the canonical checkpoint bytes, hex.",
+        comment="Signature over the canonical checkpoint bytes (64 bytes: Ed25519, or ECDSA P-256 r||s), hex.",
     )
     public_key = Column(
-        String(64),
+        String(182),
         nullable=False,
         comment=(
-            "Verifying key, hex. Per checkpoint so a rotated-out key still "
-            "verifies what it signed."
+            "Audit public key, hex: Ed25519 (64 characters) or the DER "
+            "SubjectPublicKeyInfo of a P-256 key (182 characters). Per "
+            "checkpoint, so a retired key still verifies what it signed."
         ),
     )
     signed_at = Column(

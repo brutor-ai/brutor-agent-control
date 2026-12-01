@@ -67,6 +67,26 @@ const COUNTERSIGNATURE_LABEL: Record<string, string> = {
 const CARD = 'rounded-lg border border-default bg-surface p-3';
 const CARD_TITLE = 'text-xs font-semibold text-muted uppercase tracking-wide mb-1 flex items-center gap-1.5';
 
+/** The server's largest report page. */
+const REPORTS_PAGE_MAX = 500;
+
+/**
+ * Every report of the system, newest period first: the cards show the latest
+ * per framework, so a framework whose latest report is past the first page
+ * must still be read. Pages until the server's `total` is reached.
+ */
+async function everySystemReport(
+    client: Pick<ReturnType<typeof useGateway>['gatewayClient'], 'listSystemComplianceReports'>,
+    aiSystemId: string,
+): Promise<{ items: ComplianceReportSummary[]; total: number }> {
+    const items: ComplianceReportSummary[] = [];
+    for (let offset = 0; ; offset += REPORTS_PAGE_MAX) {
+        const page = await client.listSystemComplianceReports(aiSystemId, { limit: REPORTS_PAGE_MAX, offset });
+        items.push(...page.items);
+        if (page.items.length === 0 || offset + page.items.length >= page.total) return { items, total: page.total };
+    }
+}
+
 export default function AISystemComplianceTab({ aiSystemId, setActiveTab }: Props) {
     const { gatewayClient } = useGateway();
     const [docFramework, setDocFramework] = useState<string>(() => readStoredFramework() ?? DEFAULT_FRAMEWORK);
@@ -77,7 +97,7 @@ export default function AISystemComplianceTab({ aiSystemId, setActiveTab }: Prop
         const [p, f, r, n, x] = await Promise.allSettled([
             gatewayClient.getAISystemComplianceProfile(aiSystemId),
             gatewayClient.listComplianceFrameworks(),
-            gatewayClient.listSystemComplianceReports(aiSystemId, { limit: 100 }),
+            everySystemReport(gatewayClient, aiSystemId),
             gatewayClient.getEffectiveNoticeConfig(aiSystemId),
             gatewayClient.listSystemDocumentationExports(aiSystemId),
         ]);

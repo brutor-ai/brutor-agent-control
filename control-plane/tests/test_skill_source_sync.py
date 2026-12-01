@@ -20,10 +20,6 @@ can't silently break them.
 
 import pytest
 
-from app.services.skill_source_sync.frontmatter import (
-    FrontmatterError,
-    parse_skill_md,
-)
 from app.services.skill_source_sync.github_walker import (
     GithubError,
     GithubRateLimitedError,
@@ -35,164 +31,78 @@ from app.services.skill_source_sync.github_walker import (
     decode_blob_for_storage,
     find_skill_md_paths,
     parse_github_url,
-    resolve_token_from_env,
 )
+from app.services.skill_source_sync.credentials import resolve_for_sync
 
 
 # ============================================================================
-# Frontmatter parser
+# The sync reads a SKILL.md with the format's one parser, strictly
 # ============================================================================
 
 
-class TestParseSkillMd:
+class _Source:
+    repo_url = "https://github.com/acme/root-skill"
+
+
+def _discovered(path, skill_md, settings=None, files=()):
+    from app.api.v1.models.admin.skill_source import DiscoveredSkill
+
+    return DiscoveredSkill(skill_path=path, skill_md=skill_md, settings=settings, files=list(files))
+
+
+def _parse(path, skill_md, settings=None, files=()):
+    from app.api.v1.endpoints.admin.skill_sources import _parse_discovery
+
+    return _parse_discovery(_Source(), _discovered(path, skill_md, settings, files))
+
+
+def _rules(path, skill_md, settings=None, files=()):
+    from app.services.agent_skill_format.diagnostics import FormatRefused
+
+    with pytest.raises(FormatRefused) as e:
+        _parse(path, skill_md, settings, files)
+    return [d.rule for d in e.value.diagnostics]
+
+
+class TestTheSyncParsesStrictly:
     def test_happy_path(self):
-        content = (
-            "---\n"
-            "name: my-skill\n"
-            "description: Does the thing\n"
-            "version: 1.2.3\n"
-            "license: MIT\n"
-            "---\n"
-            "# My Skill\n\nBody text."
-        )
-        fm, body = parse_skill_md(content)
-        assert fm["name"] == "my-skill"
-        assert fm["description"] == "Does the thing"
-        assert fm["version"] == "1.2.3"
-        assert fm["license"] == "MIT"
-        assert body == "# My Skill\n\nBody text."
+        parsed = _parse("skills/pdf/SKILL.md", "---\nname: pdf\ndescription: PDFs.\nallowed-tools: Bash(git:*) Read\n"
+                                                 "compatibility: Requires git\n---\n# Body\n")
+        assert parsed.fields.allowed_tools == "Bash(git:*) Read"  # verbatim, never split on commas
+        assert parsed.fields.compatibility == "Requires git"
+        assert parsed.body == "# Body\n" and parsed.settings.version == "1.0.0" and not parsed.has_settings
 
-    def test_allowed_tools_kebab_case_normalised(self):
-        # The spec uses `allowed-tools`; we expose `allowed_tools`.
-        content = (
-            "---\n"
-            "name: foo\n"
-            "description: x\n"
-            "allowed-tools: brutor:list, brutor:read\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["allowed_tools"] == ["brutor:list", "brutor:read"]
+    def test_an_unquoted_colon_is_refused_not_recovered(self):
+        assert _rules("skills/a/SKILL.md", "---\nname: a\ndescription: Use when: drafting\n---\nb") == ["yaml.syntax"]
 
-    def test_allowed_tools_list_form(self):
-        content = (
-            "---\n"
-            "name: foo\n"
-            "description: x\n"
-            "allowed-tools:\n"
-            "  - brutor:list\n"
-            "  - brutor:read\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["allowed_tools"] == ["brutor:list", "brutor:read"]
+    def test_duplicate_keys_are_refused(self):
+        assert _rules("skills/a/SKILL.md", "---\nname: a\nname: a\ndescription: d\n---\nb") == ["yaml.duplicate_key"]
 
-    def test_compatibility_csv(self):
-        content = (
-            "---\n"
-            "name: foo\n"
-            "description: x\n"
-            "compatibility: claude-3-opus, claude-3-sonnet\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["compatibility"] == ["claude-3-opus", "claude-3-sonnet"]
+    def test_the_name_is_the_folders(self):
+        assert _rules("skills/folder/SKILL.md", "---\nname: other\ndescription: d\n---\n") == [
+            "name.directory_mismatch"]
 
-    def test_empty_string_collapses_to_none(self):
-        content = (
-            "---\n"
-            "name: foo\n"
-            "description: x\n"
-            "compatibility: ''\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["compatibility"] is None
+    def test_a_root_skill_md_is_named_by_the_repository(self):
+        assert _parse("SKILL.md", "---\nname: root-skill\ndescription: d\n---\n").fields.name == "root-skill"
 
-    def test_missing_frontmatter_raises(self):
-        with pytest.raises(FrontmatterError, match="missing the YAML frontmatter"):
-            parse_skill_md("# Just a markdown file\n\nNo frontmatter here.")
+    def test_the_settings_file_gives_the_version_and_settings(self):
+        parsed = _parse("skills/a/SKILL.md", "---\nname: a\ndescription: d\n---\n",
+                        'format: brutor.skill/1\nversion: "2.0.1"\ngateway:\n  approval_required: true\n')
+        assert parsed.settings.version == "2.0.1" and parsed.settings.gateway == {"approval_required": True}
 
-    def test_empty_file_raises(self):
-        with pytest.raises(FrontmatterError, match="empty"):
-            parse_skill_md("")
+    def test_a_bad_settings_file_is_refused(self):
+        assert _rules("skills/a/SKILL.md", "---\nname: a\ndescription: d\n---\n",
+                      "format: brutor.skill/1\nversion: 1\n") == ["sidecar.version"]
 
-    def test_malformed_yaml_recovers_what_it_can(self):
-        # Strict YAML rejects the bad indentation, but the lenient
-        # fallback still salvages the well-formed `name` line. Per the
-        # client-implementation guide we prefer a partially-loaded skill
-        # over dropping it entirely.
-        content = "---\nname: foo\n  bad: indent: here\n---\nbody"
-        fm, _ = parse_skill_md(content)
-        assert fm["name"] == "foo"
+    def test_more_files_than_the_limit_are_refused(self, monkeypatch):
+        from app.api.v1.models.admin.skill_source import DiscoveredSkillFile
+        from app.constants import agent_skill as limits
 
-    def test_frontmatter_must_be_mapping(self):
-        # A YAML scalar at the top level isn't a dict.
-        content = "---\njust-a-string\n---\nbody"
-        with pytest.raises(FrontmatterError, match="must be a mapping"):
-            parse_skill_md(content)
-
-    def test_unquoted_colon_in_description_recovers(self):
-        # The canonical cross-client slip the spec tells us to tolerate:
-        # an unquoted value that itself contains a colon. Strict YAML
-        # reads `Use when: drafting` as a nested map and rejects it; the
-        # lenient fallback keeps the whole string.
-        content = (
-            "---\n"
-            "name: docx\n"
-            "description: Use when: drafting Word documents\n"
-            "version: 1.0.0\n"
-            "---\n"
-            "# Body"
-        )
-        fm, body = parse_skill_md(content)
-        assert fm["name"] == "docx"
-        assert fm["description"] == "Use when: drafting Word documents"
-        assert fm["version"] == "1.0.0"
-        assert body == "# Body"
-
-    def test_lenient_fallback_recovers_nested_metadata(self):
-        # A nested metadata: block survives even when a sibling line
-        # forces the strict parser to bail.
-        content = (
-            "---\n"
-            "name: docx\n"
-            "description: Bad: value here\n"
-            "metadata:\n"
-            "  author: Anthropic\n"
-            "  category: office\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["description"] == "Bad: value here"
-        assert fm["metadata"] == {"author": "Anthropic", "category": "office"}
-
-    def test_lenient_fallback_recovers_list(self):
-        content = (
-            "---\n"
-            "name: foo\n"
-            "description: Use when: doing things\n"
-            "allowed-tools:\n"
-            "  - brutor:list\n"
-            "  - brutor:read\n"
-            "---\n"
-            "body"
-        )
-        fm, _ = parse_skill_md(content)
-        assert fm["allowed_tools"] == ["brutor:list", "brutor:read"]
-
-    def test_truly_unrecoverable_yaml_still_raises(self):
-        # If the fallback can't extract a single key either, surface the
-        # original malformed-YAML error rather than silently passing an
-        # empty frontmatter.
-        content = "---\n\t\t: : :\n  @#$%\n---\nbody"
-        with pytest.raises(FrontmatterError, match="malformed"):
-            parse_skill_md(content)
+        monkeypatch.setattr(limits, "SKILL_MAX_FILES", 3)
+        files = [DiscoveredSkillFile(path=f"skills/a/references/{i}.md", kind="reference", content="")
+                 for i in range(3)]
+        assert _rules("skills/a/SKILL.md", "---\nname: a\ndescription: d\n---\n", files=files) == [
+            "archive.too_many_files"]
 
 
 # ============================================================================
@@ -528,27 +438,38 @@ class TestRaiseForRateLimit:
 
 
 # ============================================================================
-# Environment token resolver
+# The platform token
 # ============================================================================
 
 
-class TestResolveTokenFromEnv:
-    def test_brutor_var_wins(self, monkeypatch):
+class TestPlatformToken:
+    """The platform token is `BRUTOR_GITHUB_TOKEN` and no other name, and
+    serves only an allow-listed repository."""
+
+    @staticmethod
+    def _listed_row():
+        from app.database.models.skill_source import SkillSource
+
+        return SkillSource(id="s", tenant_id="t", repo_url="https://github.com/anthropics/skills")
+
+    def test_brutor_var_serves_a_listed_repository(self, monkeypatch):
+        monkeypatch.setenv("BRUTOR_SKILL_SOURCE_PLATFORM_REPOS", "anthropics/skills")
         monkeypatch.setenv("BRUTOR_GITHUB_TOKEN", "brutor-tok")
         monkeypatch.setenv("GITHUB_TOKEN", "somebody-elses-tok")
-        assert resolve_token_from_env() == "brutor-tok"
+        assert resolve_for_sync(self._listed_row(), None).token == "brutor-tok"
 
     def test_no_other_name_is_read(self, monkeypatch):
         """`GITHUB_TOKEN` is whatever set it: a CI runner's, a developer's
         shell's. The control plane's token has one name."""
+        monkeypatch.setenv("BRUTOR_SKILL_SOURCE_PLATFORM_REPOS", "anthropics/skills")
         monkeypatch.delenv("BRUTOR_GITHUB_TOKEN", raising=False)
         monkeypatch.setenv("GITHUB_TOKEN", "somebody-elses-tok")
-        assert resolve_token_from_env() is None
+        assert resolve_for_sync(self._listed_row(), None).token is None
 
-    def test_returns_none_when_unset(self, monkeypatch):
-        monkeypatch.delenv("BRUTOR_GITHUB_TOKEN", raising=False)
-        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-        assert resolve_token_from_env() is None
+    def test_an_unlisted_repository_gets_no_token(self, monkeypatch):
+        monkeypatch.delenv("BRUTOR_SKILL_SOURCE_PLATFORM_REPOS", raising=False)
+        monkeypatch.setenv("BRUTOR_GITHUB_TOKEN", "brutor-tok")
+        assert resolve_for_sync(self._listed_row(), None).token is None
 
 
 # ============================================================================
@@ -626,103 +547,36 @@ class TestRelativeFilename:
             "weird/path/foo.py", "skills/x"
         ) == "foo.py"
 
-    def test_cap_at_255_chars(self):
+    def test_an_over_long_path_is_kept_whole_and_has_no_normal_form(self):
+        # Cutting a path at the column length would store a different file
+        # (or collide two); the ingest refuses the skill instead
+        # (tests/test_skill_source_versions.py).
         from app.api.v1.endpoints.admin.skill_sources import _relative_filename
+        from app.services import agent_skill_paths
         deep = "skills/x/scripts/" + "/".join(["a" * 30] * 20) + "/foo.py"
         result = _relative_filename(deep, "skills/x")
-        assert len(result) <= 255
+        assert result == deep[len("skills/x/"):]
+        with pytest.raises(agent_skill_paths.PathRefused):
+            agent_skill_paths.normalise(result)
 
 
 # ============================================================================
-# Export path reconstruction (round-trip fidelity)
+# Export path: the stored path is the path
 # ============================================================================
 
 
-class TestSafeRelativePath:
-    def test_preserves_nesting(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("scripts/office/foo.py") == "scripts/office/foo.py"
+def test_a_synced_file_exports_at_its_stored_path():
+    """What the sync stores (`_relative_filename`, in its normal form) is
+    the file's path in the export, unchanged: `<name>/<stored path>`
+    (`agent_skill_format/bundle.py`), for a nested file and a root one."""
+    from app.api.v1.endpoints.admin.skill_sources import _relative_filename
+    from app.services.agent_skill_format.bundle import skill_entries
 
-    def test_strips_traversal(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("../etc/passwd") == "etc/passwd"
-        assert safe_relative_path("a/../../b/c") == "a/b/c"
+    class _Skill:
+        name = "docx"
+        skill_md = '---\nname: "docx"\ndescription: "d"\n---\n'
 
-    def test_strips_leading_slash(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("/abs/path/x.py") == "abs/path/x.py"
-
-    def test_normalises_backslashes(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("scripts\\win\\x.py") == "scripts/win/x.py"
-
-    def test_munges_unsafe_segment_chars(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("scripts/we ird$.py") == "scripts/we_ird_.py"
-
-    def test_empty_collapses_to_placeholder(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import safe_relative_path
-        assert safe_relative_path("") == "file"
-        assert safe_relative_path("///") == "file"
-
-
-class TestExportPathFor:
-    def test_root_relative_filename_kept_verbatim(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import export_path_for
-        # Source-sync / ZIP-import convention: filename already carries
-        # its bucket dir, so the bucket arg is ignored.
-        assert export_path_for("my-skill", "scripts", "scripts/office/foo.py") == (
-            "my-skill/scripts/office/foo.py"
-        )
-        assert export_path_for("my-skill", "assets", "agents/grader.md") == (
-            "my-skill/agents/grader.md"
-        )
-
-    def test_bare_basename_gets_bucket_prefix(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import export_path_for
-        # Manual create/edit convention: bare filename → prefix the bucket.
-        assert export_path_for("my-skill", "scripts", "foo.py") == (
-            "my-skill/scripts/foo.py"
-        )
-        assert export_path_for("my-skill", "references", "api.md") == (
-            "my-skill/references/api.md"
-        )
-
-    def test_traversal_blocked_in_export(self):
-        from app.api.v1.endpoints.admin.agent_skills_export import export_path_for
-        out = export_path_for("my-skill", "scripts", "../../etc/passwd")
-        assert ".." not in out
-        assert out.startswith("my-skill/")
-
-    def test_round_trip_with_relative_filename(self):
-        # The end-to-end invariant: a path the source-sync ingestor
-        # stored via _relative_filename() reconstructs to the SAME
-        # in-skill layout on export (minus the <slug>/ prefix), as long
-        # as the file lives under a directory (the common case).
-        from app.api.v1.endpoints.admin.skill_sources import _relative_filename
-        from app.api.v1.endpoints.admin.agent_skills_export import export_path_for
-
-        for git_path, bucket in [
-            ("skills/docx/scripts/office/validators/pptx.py", "scripts"),
-            ("skills/docx/references/api.md", "references"),
-            ("skills/docx/agents/grader.md", "assets"),
-            ("skills/docx/templates/wide/widescreen.pptx", "assets"),
-        ]:
-            stored = _relative_filename(git_path, "skills/docx")
-            export_path = export_path_for("docx", bucket, stored)
-            # Export path is the original git path with the skill_dir
-            # prefix swapped for the slug.
-            assert export_path == "docx/" + git_path[len("skills/docx/"):]
-
-    def test_root_level_source_file_buckets_on_export(self):
-        # Known, documented limitation: a skill-root file (e.g. a bare
-        # LICENSE.txt) stores as a bare basename, which is
-        # indistinguishable from a manually-added file. On export it
-        # therefore lands under its classified bucket rather than at the
-        # skill root. The file is preserved — only its directory shifts.
-        from app.api.v1.endpoints.admin.skill_sources import _relative_filename
-        from app.api.v1.endpoints.admin.agent_skills_export import export_path_for
-
-        stored = _relative_filename("skills/docx/LICENSE.txt", "skills/docx")
-        assert stored == "LICENSE.txt"
-        assert export_path_for("docx", "assets", stored) == "docx/assets/LICENSE.txt"
+    stored = [_relative_filename("skills/docx/scripts/office/x/__init__.py", "skills/docx"),
+              _relative_filename("skills/docx/LICENSE.txt", "skills/docx")]
+    paths = [p for p, _ in skill_entries(_Skill(), [(s, "x", "utf-8") for s in stored], with_settings=False)]
+    assert paths == ["docx/LICENSE.txt", "docx/SKILL.md", "docx/scripts/office/x/__init__.py"]

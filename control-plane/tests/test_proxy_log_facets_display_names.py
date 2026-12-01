@@ -19,8 +19,6 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-facets-display")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key-facets-display")
 os.environ.setdefault("DATABASE_URL", "postgresql://x:x@127.0.0.1:1/x")
 

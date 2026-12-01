@@ -12,7 +12,7 @@
 //! - Moving `anthropic_version` into the request body
 //! - AWS EventStream binary protocol → Anthropic SSE conversion (streaming)
 
-use chrono::Utc;
+use brutor_time::UtcDateTime;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,17 @@ impl AwsCredentials {
             secret_access_key,
             session_token,
         }
+    }
+
+    /// `(access key id, secret access key, session token)`, for a client
+    /// of another AWS service that signs with the row's credential (the S3
+    /// staging of a batch job).
+    pub(crate) fn parts(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.access_key_id,
+            &self.secret_access_key,
+            self.session_token.as_deref(),
+        )
     }
 
     pub(crate) fn from_model(model: &LlmModel) -> Option<Self> {
@@ -108,7 +119,22 @@ pub(crate) fn sigv4_headers_canonical(
     service: &str,
     url: &str,
     body: &[u8],
-    now: chrono::DateTime<Utc>,
+    now: UtcDateTime,
+) -> Option<Vec<(String, String)>> {
+    sigv4_headers_for_method(creds, region, service, "POST", url, body, now)
+}
+
+/// [`sigv4_headers_canonical`] for a request of any `method` (the Bedrock
+/// control plane's `GET` of a batch job). The request carries
+/// `content-type: application/json` whatever its method: it is signed.
+pub(crate) fn sigv4_headers_for_method(
+    creds: &AwsCredentials,
+    region: &str,
+    service: &str,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    now: UtcDateTime,
 ) -> Option<Vec<(String, String)>> {
     let parsed = url::Url::parse(url).ok()?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
@@ -128,8 +154,7 @@ pub(crate) fn sigv4_headers_canonical(
         creds,
         region,
         service,
-        &host,
-        &canonical_uri,
+        (method, &host, &canonical_uri),
         body,
         now,
     ))
@@ -137,14 +162,14 @@ pub(crate) fn sigv4_headers_canonical(
 
 /// The SigV4 computation: `path` is the canonical URI, `host` the value of
 /// the `host` header.
+/// `(method, host, path)`: what the request is.
 fn sigv4_sign(
     creds: &AwsCredentials,
     region: &str,
     service: &str,
-    host: &str,
-    path: &str,
+    (method, host, path): (&str, &str, &str),
     body: &[u8],
-    now: chrono::DateTime<Utc>,
+    now: UtcDateTime,
 ) -> Vec<(String, String)> {
     let date_stamp = now.format("%Y%m%d").to_string();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -165,7 +190,7 @@ fn sigv4_sign(
 
     // Canonical request
     let canonical_request =
-        format!("POST\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
 
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
@@ -522,7 +547,7 @@ pub struct BedrockBackend;
 
 impl BedrockBackend {
     /// Map a friendly model name to a Bedrock model identifier.
-    fn bedrock_model_id(model_name: &str) -> String {
+    pub(crate) fn bedrock_model_id(model_name: &str) -> String {
         // The catalog seeds Bedrock rows under a prefix of its own
         // (`bedrock/global.anthropic.claude-sonnet-5-5`) that is part of no
         // Bedrock id (it was sent as
@@ -625,15 +650,13 @@ impl BedrockBackend {
     /// processed).
     pub(crate) fn region(model: &LlmModel) -> Option<String> {
         // Check provider_config first (new UI-based credentials)
-        if let Some(ref config_json) = model.provider_config {
-            if let Ok(creds) = serde_json::from_str::<
+        if let Some(ref config_json) = model.provider_config
+            && let Ok(creds) = serde_json::from_str::<
                 crate::services::cloud_auth::ProviderCredentials,
             >(config_json)
-            {
-                if let Some(region) = creds.aws_region {
-                    return Some(region);
-                }
-            }
+            && let Some(region) = creds.aws_region
+        {
+            return Some(region);
         }
         // Check metadata
         if let Some(region) = model
@@ -645,12 +668,12 @@ impl BedrockBackend {
             return Some(region.to_string());
         }
         // Try to extract from URL
-        if let Some(ref url) = model.api_url {
-            if let Some(start) = url.find("bedrock-runtime.") {
-                let after = &url[start + "bedrock-runtime.".len()..];
-                if let Some(end) = after.find('.') {
-                    return Some(after[..end].to_string());
-                }
+        if let Some(ref url) = model.api_url
+            && let Some(start) = url.find("bedrock-runtime.")
+        {
+            let after = &url[start + "bedrock-runtime.".len()..];
+            if let Some(end) = after.find('.') {
+                return Some(after[..end].to_string());
             }
         }
         None
@@ -663,35 +686,33 @@ impl BedrockBackend {
             None => return,
         };
 
-        if let Some(effort) = obj.remove("effort") {
-            if let Some(effort_str) = effort.as_str() {
-                let budget = match effort_str {
-                    "low" | "minimal" => 1024,
-                    "medium" => 10000,
-                    "high" => 15000,
-                    _ => 10000,
-                };
-                if !obj.contains_key("thinking") {
-                    obj.insert(
-                        "thinking".into(),
-                        json!({
-                            "type": "enabled",
-                            "budget_tokens": budget
-                        }),
-                    );
-                }
+        if let Some(effort) = obj.remove("effort")
+            && let Some(effort_str) = effort.as_str()
+        {
+            let budget = match effort_str {
+                "low" | "minimal" => 1024,
+                "medium" => 10000,
+                "high" => 15000,
+                _ => 10000,
+            };
+            if !obj.contains_key("thinking") {
+                obj.insert(
+                    "thinking".into(),
+                    json!({
+                        "type": "enabled",
+                        "budget_tokens": budget
+                    }),
+                );
             }
         }
 
         // Clamp thinking budget_tokens to minimum 1024
-        if let Some(thinking) = obj.get_mut("thinking") {
-            if let Some(budget) = thinking.get("budget_tokens").and_then(|b| b.as_i64()) {
-                if budget < 1024 {
-                    if let Some(t_obj) = thinking.as_object_mut() {
-                        t_obj.insert("budget_tokens".into(), Value::from(1024));
-                    }
-                }
-            }
+        if let Some(thinking) = obj.get_mut("thinking")
+            && let Some(budget) = thinking.get("budget_tokens").and_then(|b| b.as_i64())
+            && budget < 1024
+            && let Some(t_obj) = thinking.as_object_mut()
+        {
+            t_obj.insert("budget_tokens".into(), Value::from(1024));
         }
     }
 }
@@ -793,15 +814,21 @@ pub(crate) fn sign_request(
 ) -> Result<Vec<(String, String)>, String> {
     let creds = AwsCredentials::from_model(model).ok_or_else(|| missing_credential(model))?;
     let region = BedrockBackend::checked_region(model)?;
-    sigv4_headers_canonical(&creds, &region, SIGV4_SERVICE, url, body, Utc::now()).ok_or_else(
-        || {
-            format!(
-                "provider_endpoint_invalid: the endpoint of model '{}' is not a URL a Bedrock \
-                 request can be signed for. Nothing was sent.",
-                model.model_name
-            )
-        },
+    sigv4_headers_canonical(
+        &creds,
+        &region,
+        SIGV4_SERVICE,
+        url,
+        body,
+        UtcDateTime::now(),
     )
+    .ok_or_else(|| {
+        format!(
+            "provider_endpoint_invalid: the endpoint of model '{}' is not a URL a Bedrock \
+                 request can be signed for. Nothing was sent.",
+            model.model_name
+        )
+    })
 }
 
 /// [`sign_request`], with no headers for a row that cannot be signed.

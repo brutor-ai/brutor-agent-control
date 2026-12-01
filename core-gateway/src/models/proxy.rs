@@ -220,6 +220,19 @@ pub struct SkillExecuteRequest {
     /// Set by the surface that built the request; never deserialized.
     #[serde(skip)]
     pub input_view: SkillInputView,
+    /// The script the execution runs (`skills__run_script`), as the
+    /// skill's manifest names it. An approval of the execution is bound to
+    /// it and shows it, and an agent's grant and an argument policy can name
+    /// it (`<skill id>/<script>`, `<skill name>/<script>`). `None`: the
+    /// execution runs no named script. Set by the surface that built the
+    /// request; never deserialized.
+    #[serde(skip)]
+    pub script: Option<String>,
+    /// The skill activation handle the call presents (`activation`, as on
+    /// the skill verbs; `services::skill_activation`). With one, the
+    /// execution is bound to its activation's skill row.
+    #[serde(default)]
+    pub activation: Option<String>,
 }
 
 /// What `SkillExecuteRequest::input_params` is, for the argument policy on

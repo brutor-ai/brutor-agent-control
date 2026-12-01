@@ -10,9 +10,9 @@
  * password was answered with a temp token instead of a session. This step
  * spends it: the control plane generates a secret (QR code), a code from the
  * authenticator app is verified, and the answer to that carries the session
- * and the backup codes.
+ * and the recovery codes.
  *
- * The backup codes are returned once. They are shown here BEFORE the session
+ * The recovery codes are returned once. They are shown here BEFORE the session
  * is handed to the caller: installing a session unmounts the sign-in form,
  * and the codes would never be seen.
  */
@@ -20,26 +20,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Loader, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
-import { accountLockMessage } from '../lib/accountLock';
+import { signInRefusalMessage } from '../lib/accountLock';
 import { errorMessage } from '../lib/narrow';
 import { asyncHandler, runBackground } from '../lib/asyncSafe';
 import type { TwoFactorEnrollmentSession, TwoFactorEnrollmentSetup } from '../lib/gatewayApi/auth';
-import { BackupCodesPanel, TwoFactorQrStep } from './users/TwoFactorPieces';
+import { RecoveryCodesPanel, TwoFactorQrStep } from './users/TwoFactorPieces';
 
 interface TwoFactorEnrollmentStepProps {
-    /** The `temp_token` of the sign-in answer that asked for enrolment. */
-    tempToken: string;
     /** Whose policy it is, when the sign-in answer said. */
     tenantName?: string;
     /** Label of the way back to the password form. */
     backLabel: string;
-    /** The enrolment is complete and the backup codes were shown. */
+    /** The enrolment is complete and the recovery codes were shown. */
     onSignedIn: (session: TwoFactorEnrollmentSession) => void;
     onBack: () => void;
 }
 
 const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
-    tempToken,
     tenantName,
     backLabel,
     onSignedIn,
@@ -51,37 +48,38 @@ const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
     const [code, setCode] = useState('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
-    // One setup per temp token: every call replaces the pending secret, so a
-    // second one (React runs effects twice in development) would invalidate
-    // the QR code already on screen.
-    const startedFor = useRef<string | null>(null);
+    // One setup per enrolment step (the second step's token is the cookie
+    // the sign-in set): every call replaces the pending secret, so a second
+    // one (React runs effects twice in development) would invalidate the QR
+    // code already on screen.
+    const started = useRef(false);
 
     useEffect(() => {
-        if (startedFor.current === tempToken) return;
-        startedFor.current = tempToken;
+        if (started.current) return;
+        started.current = true;
         runBackground(
             gatewayClient
-                .startTwoFactorEnrollment(tempToken)
+                .startTwoFactorEnrollment()
                 .then(setSetup)
                 .catch((e: unknown) =>
-                    setError(accountLockMessage(e) ?? errorMessage(e, 'Could not start two-factor setup. Please sign in again.')),
+                    setError(signInRefusalMessage(e) ?? errorMessage(e, 'Could not start two-factor setup. Please sign in again.')),
                 ),
             'start 2FA enrolment',
         );
-    }, [gatewayClient, tempToken]);
+    }, [gatewayClient]);
 
     const verify = async () => {
         setError('');
         setLoading(true);
         try {
-            const resp = await gatewayClient.completeTwoFactorEnrollment(tempToken, code);
-            if (resp?.access_token) {
+            const resp = await gatewayClient.completeTwoFactorEnrollment(code);
+            if (typeof resp?.csrf_token === 'string') {
                 setSession(resp);
             } else {
                 setError('The sign-in did not complete. Please sign in again.');
             }
         } catch (e) {
-            setError(accountLockMessage(e) ?? errorMessage(e, 'Invalid code. Try again.'));
+            setError(signInRefusalMessage(e) ?? errorMessage(e, 'Invalid code. Try again.'));
         } finally {
             setLoading(false);
         }
@@ -114,8 +112,8 @@ const TwoFactorEnrollmentStep: React.FC<TwoFactorEnrollmentStepProps> = ({
                     <p className="text-sm text-secondary text-center">
                         Two-factor authentication is on. From now on you sign in with your password and a code.
                     </p>
-                    <BackupCodesPanel
-                        codes={session.backup_codes ?? []}
+                    <RecoveryCodesPanel
+                        codes={session.recovery_codes ?? []}
                         onDone={() => onSignedIn(session)}
                         doneLabel="Continue to the console"
                     />

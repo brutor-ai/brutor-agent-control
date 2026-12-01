@@ -161,6 +161,14 @@ def _unbound_resource_group(ctx: ProvisioningContext) -> None:
     result.unbound_group_id = provisioner._create_unbound_resource_group(db, tenant.id)
 
 
+def _brutor_token_signing_key(ctx: ProvisioningContext) -> None:
+    """The key that signs the tenant's Brutor tokens, in the provisioning
+    transaction with the tenant itself."""
+    from app.services.brutor_token_keys import provision_token_signing_key
+
+    provision_token_signing_key(ctx)
+
+
 def _a2a_signing_key(ctx: ProvisioningContext) -> None:
     """The tenant's agent card signing key."""
     db = ctx.db
@@ -168,24 +176,14 @@ def _a2a_signing_key(ctx: ProvisioningContext) -> None:
     result = ctx.result
     logger = ctx.logger
 
-    # ================================================================
-    # 3b. Generate A2A signing keypair
-    # Every tenant gets an Ed25519 keypair on provisioning so admins
-    # can sign agent cards immediately — no post-install step, no
-    # chicken-and-egg if an admin wants to sign a card in the first
-    # session. Failure is non-fatal: the tenant is still usable, and
-    # the admin can retry sign/public-key operations later which
-    # will lazily create the key via get_or_create_tenant_key().
-    # ================================================================
+    # Every tenant gets an Agent Card signing key on provisioning, in the
+    # provisioning transaction, so an administrator can sign a card in the
+    # first session. A failure is non-fatal: the tenant is usable, and the
+    # key is made at the next sign or key read (`card_keys.ensure_key`).
     def _seed_a2a_keypair():
-        from app.services.a2a.card_signing import get_or_create_tenant_key
-        from app.services.config_manager import ConfigManager
-        from app.services.oauth.encryption_service import EncryptionService
-        encryption_service = EncryptionService(
-            config_manager=ConfigManager(logger=logger, validate=False),
-            logger=logger,
-        )
-        get_or_create_tenant_key(db, tenant.id, encryption_service)
+        from app.services.a2a import card_keys
+
+        card_keys.ensure_key(db, tenant.id)
 
     run_seed_with_retry(
         db, "A2A tenant signing key",
@@ -329,7 +327,6 @@ def _shared_mcp_servers(ctx: ProvisioningContext) -> None:
         lambda: seed_shared_mcp_servers(
             db=db,
             tenant_id=tenant.id,
-            default_group_id=result.default_group_id,
             logger=logger,
         ),
         logger, result.warnings,
@@ -575,6 +572,7 @@ TENANT_PROVISIONING: Sequence[ProvisioningStep] = (
     ProvisioningStep("default_resource_group", _default_resource_group),
     ProvisioningStep("unbound_resource_group", _unbound_resource_group),
     ProvisioningStep("a2a_signing_key", _a2a_signing_key),
+    ProvisioningStep("brutor_token_signing_key", _brutor_token_signing_key),
     ProvisioningStep("system_mcp_servers", _system_mcp_servers),
     ProvisioningStep("agent_skills", _agent_skills),
     ProvisioningStep("mcp_servers", _mcp_servers),

@@ -18,7 +18,6 @@ import os
 import pathlib
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.constants.proxy import DEFAULT_PROXY_INTERNAL_URL, proxy_internal_url

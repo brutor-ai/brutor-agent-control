@@ -37,7 +37,11 @@ export interface paths {
         };
         /**
          * Get Auth Info
-         * @description Get authentication information - public endpoint for client discovery
+         * @description How to sign in: public, read before anyone has signed in.
+         *
+         *     The edition and the sign-in routes this process serves, nothing else:
+         *     no version, no feature list (they fingerprint the build). The
+         *     signed-in `/version` has the version.
          */
         get: operations["get_auth_info_auth_info_get"];
         put?: never;
@@ -57,9 +61,11 @@ export interface paths {
         };
         /**
          * Control Plane Health Check
-         * @description Control plane health check — public for Docker/load balancer probes.
-         *     Returns basic status without auth. With a valid admin token, returns
-         *     detailed component info.
+         * @description Control plane health check: public, for Docker and load-balancer
+         *     probes. It answers the status, the time and (only when degraded) the
+         *     database, whoever asks: no component list, no tenant context, no count,
+         *     and no version, service name or uptime (they fingerprint the build).
+         *     The signed-in `/` carries the version.
          */
         get: operations["control_plane_health_check_health_get"];
         put?: never;
@@ -295,17 +301,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/agent-cards/tenant-key": {
+    "/v1/admin/agent-cards/settings": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Get the tenant's A2A Ed25519 public signing key */
-        get: operations["get_tenant_public_key_v1_admin_agent_cards_tenant_key_get"];
+        /** The tenant's Agent Card trust settings */
+        get: operations["get_a2a_settings_v1_admin_agent_cards_settings_get"];
+        /** Change the tenant's Agent Card trust settings */
+        put: operations["put_a2a_settings_v1_admin_agent_cards_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-cards/tenant-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The tenant's Agent Card signing keys and the JWK Set partners verify with */
+        get: operations["get_tenant_keys_v1_admin_agent_cards_tenant_keys_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-cards/tenant-keys/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage the tenant's next card signing key, with an overlap for the current one */
+        post: operations["rotate_tenant_key_v1_admin_agent_cards_tenant_keys_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-cards/tenant-keys/{kid}/retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End one of the tenant's card signing keys now (it leaves the JWK Set) */
+        post: operations["retire_tenant_key_v1_admin_agent_cards_tenant_keys__kid__retire_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -391,8 +449,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sign an A2A agent card with the tenant's Ed25519 key */
+        /** Sign an A2A agent card with the tenant's card signing keys */
         post: operations["sign_card_endpoint_v1_admin_agent_cards__card_id__sign_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-cards/{card_id}/verify-partner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Read a partner card's key set again and verify its signatures */
+        post: operations["verify_partner_card_v1_admin_agent_cards__card_id__verify_partner_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -417,6 +492,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/agent-identities/required-claims/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check a set of pinned claims
+         * @description What a create or update of an agent identity would say of these `required_claims`: each problem with the claim set (`problems`, the checks of a save), and, when `idp_server_id` names a workload issuer, what its preset needs pinned and the claims do not (`preset_problem`). `valid` is true when a save would accept them. Nothing is stored; 404 for an issuer the tenant does not have.
+         */
+        post: operations["check_required_claims_v1_admin_agent_identities_required_claims_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/agent-identities/{agent_id}": {
         parameters: {
             query?: never;
@@ -428,11 +523,59 @@ export interface paths {
         get: operations["get_agent_v1_admin_agent_identities__agent_id__get"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete an agent identity
+         * @description Deletes the identity as a tombstone: the row stays, with status `deleted`, so that runs, releases, approval history, keys, holds and evidence that reference it stay verifiable. Its grants and resource-group memberships are removed (the audit entry keeps them), its API keys are revoked, and the gateways stop authenticating it at once. Refused with 409 `agent_identity_in_use` while a run in flight acts as it or an approval hold of it is pending (`open_runs`, `pending_approvals`), and with 409 `agent_identity_deleted` for an identity already deleted.
+         */
+        delete: operations["delete_agent_v1_admin_agent_identities__agent_id__delete"];
         options?: never;
         head?: never;
         /** Update an agent identity */
         patch: operations["update_agent_v1_admin_agent_identities__agent_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/agent-identities/{agent_id}/certificate-denials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The certificates denied for an agent identity
+         * @description Newest first, a bounded page (`limit` at most 200), with the total.
+         */
+        get: operations["list_certificate_denials_v1_admin_agent_identities__agent_id__certificate_denials_get"];
+        put?: never;
+        /**
+         * Deny one certificate of an agent identity
+         * @description By the leaf (`certificate_pem`; its SPIFFE ID must be the agent's subject) or by its RFC 8705 x5t#S256 (`x5t_s256`), never both, with a reason. Every gateway replica refuses the certificate on its next request (an open connection with it is closed after that response), and within 30 seconds on a replica that missed the change notification. A denial of a certificate that expired more than 7 days ago is pruned. 422 `certificate_denial_invalid`; 409 `certificate_denial_exists`, `certificate_denial_limit` (10,000 per tenant).
+         */
+        post: operations["create_certificate_denial_v1_admin_agent_identities__agent_id__certificate_denials_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-identities/{agent_id}/certificate-denials/{denial_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a certificate denial
+         * @description The certificate authenticates again, if nothing else refuses it.
+         */
+        delete: operations["delete_certificate_denial_v1_admin_agent_identities__agent_id__certificate_denials__denial_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/agent-identities/{agent_id}/grants": {
@@ -584,7 +727,7 @@ export interface paths {
          *
          *             Group assignment:
          *             - group_ids: List of group IDs to assign
-         *             - Empty/null: Automatically assigned to the Default group
+         *             - Empty/null: assigned to no group (it reaches no caller until it is assigned)
          */
         post: operations["create_skill_v1_admin_agent_skills_post"];
         delete?: never;
@@ -643,6 +786,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/agent-skills/conformance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check skill zips against the Agent Skills format (dry run)
+         * @description The import's every check of the format, and nothing written: for each
+         *             zip, the archive's diagnostics and each skill's (every rule broken:
+         *             `rule`, `source` `agentskills` for the Agent Skills specification at
+         *             the pinned revision or `brutor` for this product's limits and safety
+         *             rules, `field`, `path`, `message`). A skill with no diagnostic is
+         *             what an import would accept, except for what is not the format's to
+         *             judge (a version that already exists, the tenant's quota).
+         */
+        post: operations["conformance_of_uploads_v1_admin_agent_skills_conformance_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/agent-skills/executions/{execution_id}": {
         parameters: {
             query?: never;
@@ -681,20 +850,33 @@ export interface paths {
          *             Each skill's files (references/, rules/, scripts/, agents/, ...)
          *             are imported as its resources, scripts and assets.
          *
-         *             Limits (also stated by the list of skills, `limits`): a skill may
-         *             unpack to at most SKILL_MAX_BYTES (30 MB); a zip may hold at most
-         *             50 skills and unpack to at most 300 MB. They are read from the
-         *             zip's directory before anything is decompressed.
+         *             Every skill must conform to the Agent Skills specification
+         *             (agentskills/agentskills at 83021e2be457a9b6679148719c1f6074f0ad975e),
+         *             strictly: its name is its folder's name (for a root SKILL.md, the
+         *             zip's file name without `.zip`), its frontmatter has the
+         *             specification's six fields and no other, its YAML has no duplicate
+         *             key, tag, anchor or alias. The version and the product's settings
+         *             come from the skill's `brutor.skill.yaml`, when it has one (else
+         *             1.0.0 and the defaults). `POST /conformance` is the same check as a
+         *             dry run.
+         *
+         *             Limits (also stated by the list of skills, `limits`), read from the
+         *             zip's directory before anything is decompressed: a zip holds at most
+         *             ARCHIVE_MAX_ENTRIES entries, 50 skills and 300 MB; a skill at most
+         *             512 files (its SKILL.md among them) and SKILL_MAX_BYTES (30 MB); a
+         *             file at most FILE_MAX_BYTES (10 MB). Duplicate entries, symbolic
+         *             links, devices, FIFOs, encrypted entries and paths without a normal
+         *             form are refused, never skipped.
          *
          *             The result has one entry per skill, `imported`, `refused` (with a
-         *             `reason`: not_a_zip, invalid_archive, archive_too_large,
-         *             too_many_skills, no_skill, too_large, invalid_skill,
-         *             quota_exceeded) or `skipped` (already_exists), and per zip the
-         *             files that belong to no skill folder (`archives[].unassigned_files`):
-         *             they are reported and never attached to a skill.
+         *             `reason`, the first rule broken, and every `diagnostics` entry) or
+         *             `skipped` (already_exists), and per zip the files that belong to no
+         *             skill folder (`archives[].unassigned_files`, never attached to a
+         *             skill) and the archiver's own (`archives[].ignored_files`).
          *
-         *             Imported skills start in DRAFT status and are assigned to the
-         *             Default Resource Group.
+         *             Imported skills start as DRAFT, not enabled and assigned to no
+         *             Resource Group: imported content reaches no caller until an
+         *             operator assigns it to groups, enables it and publishes it.
          */
         post: operations["import_skills_v1_admin_agent_skills_import_post"];
         delete?: never;
@@ -750,10 +932,72 @@ export interface paths {
          * Update Agent Skill
          * @description Update an Agent Skill.
          *
-         *             Published skills cannot be updated — create a new version instead.
+         *             A published skill's content cannot be updated — create a new version
+         *             instead. Its group assignments, tenant limits,
+         *             `enabled` (whether it is served) and `pricing` (its declared price
+         *             per invocation) can. Standard distribution has its own route
+         *             (`PUT /agent-skills/{id}/distribution`).
          *             Only fields included in the request body are changed.
          */
         patch: operations["update_skill_v1_admin_agent_skills__skill_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/admission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admission status of an Agent Skill version
+         * @description The admission decision for the version under the policy in force, with the caller as the would-be publisher: each requirement (content identity, trusted origin, each required scanner, dependency pinning when the policy asks it, separation of duties), each scanner's state (not_scanned, stale, clean, findings, error, timeout, not_run, incomplete) and the dependency inventory's summary. Not scanned is never clean.
+         */
+        get: operations["admission_status_v1_admin_agent_skills__skill_id__admission_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/admission/exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admission exceptions of an Agent Skill version */
+        get: operations["list_exceptions_v1_admin_agent_skills__skill_id__admission_exceptions_get"];
+        put?: never;
+        /**
+         * Grant an admission exception
+         * @description Waive one scanner requirement (kind findings: accept findings at or above the threshold; scanner_failure: accept an error, timeout, partial analysis or a scan that did not run) for the version's current content hash only, with a reason, until an expiry within the policy's max_exception_days. The granter is none of the version's authors. It never waives separation of duties, the trusted origins or any runtime rule. Audited.
+         */
+        post: operations["grant_exception_v1_admin_agent_skills__skill_id__admission_exceptions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/admission/exceptions/{exception_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke an admission exception */
+        post: operations["revoke_exception_v1_admin_agent_skills__skill_id__admission_exceptions__exception_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/agent-skills/{skill_id}/archive": {
@@ -828,6 +1072,50 @@ export interface paths {
         patch: operations["update_asset_v1_admin_agent_skills__skill_id__assets__asset_id__patch"];
         trace?: never;
     };
+    "/v1/admin/agent-skills/{skill_id}/conformance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check a stored skill version against the Agent Skills format (dry run)
+         * @description Every rule of the format the stored version breaks (its six fields,
+         *             its body, its version and gateway settings, its files' paths and
+         *             sizes, and whether its stored canonical SKILL.md is the rendering of
+         *             its fields). Writes nothing. A version that does not conform cannot
+         *             be validated, published or exported.
+         */
+        get: operations["conformance_of_skill_v1_admin_agent_skills__skill_id__conformance_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/dependency-inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dependency inventory of an Agent Skill version
+         * @description What the version's files declare and lock: each manifest found (requirements*.txt, pyproject.toml, setup.cfg, Pipfile, Pipfile.lock, poetry.lock, uv.lock, package.json, package-lock.json, npm-shrinkwrap.json; others listed as unsupported) and each dependency (ecosystem, name, version spec, source kind, pinned, hashed, the lockfile that resolves it, scope, file, line), with the unpinned and unhashed counts and the publisher trust status (unsigned or unknown; signatures are not verified yet). Bound to the version's content hash and stored on first read (`stored`); a draft's is computed and not stored. The files are parsed, never executed, and nothing of a URL is kept.
+         */
+        get: operations["dependency_inventory_v1_admin_agent_skills__skill_id__dependency_inventory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/agent-skills/{skill_id}/deprecate": {
         parameters: {
             query?: never;
@@ -842,6 +1130,50 @@ export interface paths {
          * @description Deprecate a published skill. Still functional but hidden from catalog.
          */
         post: operations["deprecate_skill_v1_admin_agent_skills__skill_id__deprecate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/distribution": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Standard distribution of an Agent Skill version
+         * @description The administrator's switch, admission's distribution clearance (decided again when it is missing or no longer in force), whether the gateway distributes the version now and why not, and the version against the MCP Skills extension's limits.
+         */
+        get: operations["get_distribution_v1_admin_agent_skills__skill_id__distribution_get"];
+        /**
+         * Switch standard distribution of an Agent Skill version on or off
+         * @description On: the callers who may use this version (its name resolves to it for their group) may retrieve its complete files, while admission clears it (a required scanner's failure or stale evidence blocks distribution as it blocks publication), over the MCP Skills extension (Beta, when the tenant's skills_mcp_extension is on) and the Portal's local install. Each distribution is recorded as evidence (distributed, execution unobserved). Off (the default): the version runs only in Brutor's skill runner. A new version copies the switch. Needs agent_skill:publish.
+         */
+        put: operations["put_distribution_v1_admin_agent_skills__skill_id__distribution_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/distribution/evaluate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide an Agent Skill version's distribution clearance again
+         * @description Admission's distribution decision, made now against the newest evidence, exceptions and policy, and stored for the gateway. A clearance is forgotten whenever new scan evidence, an exception change or a new policy version arrives, and ages out with its evidence; until it is decided again the version is not distributed. The Control Plane's clearance sweep decides a forgotten or lapsed clearance again on its own within 15 seconds; this decides it now. Needs agent_skill:publish.
+         */
+        post: operations["evaluate_distribution_v1_admin_agent_skills__skill_id__distribution_evaluate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -940,7 +1272,7 @@ export interface paths {
         put?: never;
         /**
          * Publish Agent Skill
-         * @description Publish a skill (DRAFT/VALIDATED → PUBLISHED). Published skills are immutable.
+         * @description Publish a skill (DRAFT/VALIDATED → PUBLISHED) through admission. Needs agent_skill:publish. A draft is validated in the same step; a validated skill is published only with the content it was validated with. The tenant's admission policy must admit the version (its content hash, trusted origin, each required scanner's fresh result, and a publisher who is none of its authors when the policy asks it): otherwise 409 admission_refused with the decision, and nothing changes. A published skill's content is fixed.
          */
         post: operations["publish_skill_v1_admin_agent_skills__skill_id__publish_post"];
         delete?: never;
@@ -999,6 +1331,70 @@ export interface paths {
          * @description Update a resource file's content or metadata
          */
         patch: operations["update_resource_v1_admin_agent_skills__skill_id__resources__resource_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke an Agent Skill version
+         * @description Withdraw a published, deprecated or archived version for a stated reason. The gateway refuses it everywhere from then on (catalog, load, read, render, run, execution by id, A2A, the Portal export, the contract check and the runner dispatch). In the same transaction its running and waiting executions are cancelled (error_type skill_revoked; the output of a run that ends later is withheld) and its held approvals become void (expired, token withdrawn). Pins and the active selection that name it stay: the name is unavailable where they apply until they are moved. Final: a revoked version never changes status again and is not deleted. 409 for a draft or validated version (never served) or one already revoked.
+         */
+        post: operations["revoke_skill_v1_admin_agent_skills__skill_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/scan-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scan requests of an Agent Skill version
+         * @description Every queued, running and settled scan of the version, newest first (`current=true`: only of its current content hash): scanner, the content hash it binds to, status (queued, running, done, failed, timeout), attempts, error code and times. A settled request's result is its evidence (`GET .../scans`, `scan_request_id`).
+         */
+        get: operations["list_scan_requests_v1_admin_agent_skills__skill_id__scan_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/scans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scan evidence of an Agent Skill version
+         * @description Every scan of the version, newest first (`current=true`: only of its current content hash). Findings carry rule, category, severity, analyser, file path and line: never the content.
+         */
+        get: operations["list_scans_v1_admin_agent_skills__skill_id__scans_get"];
+        put?: never;
+        /**
+         * Queue a scan of an Agent Skill version
+         * @description Queue a scan of the version's exact content (its content hash) by each scanner (default every one). The Core Gateway's scan worker runs it in the skill runner's sandbox (local static analysis, no network, no credentials) and records its evidence; the Control Plane never calls the runner. Answers at once (202) with each request, `queued` (or the one already pending for that content and scanner), and the decision, in which a pending scan is `queued` or `running`: not yet scanned, never clean. Poll the admission status or the scan requests until each is settled (done, failed, timeout). A rescan of unchanged content is another request and evidence row; the newest counts. A draft is refused (409): validate it first. Needs agent_skill:update or agent_skill:publish.
+         */
+        post: operations["scan_skill_v1_admin_agent_skills__skill_id__scans_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/agent-skills/{skill_id}/scripts": {
@@ -1067,6 +1463,32 @@ export interface paths {
          * @description Run validation checks on a skill. Moves to VALIDATED on success.
          */
         post: operations["validate_skill_v1_admin_agent_skills__skill_id__validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/{skill_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a new version of a skill
+         * @description Copy this version into a new draft: the skill's content, its egress
+         *             allow-list, every script, resource and asset, and its group
+         *             assignments with their per-skill settings. The version addressed is
+         *             unchanged. `version` must be higher than the version copied and not
+         *             exist yet; omitted, it is the next patch after the highest version
+         *             of the skill's name. The copy is a manual skill (no skill-source
+         *             provenance), and agent grants, which name a skill id, are not copied.
+         */
+        post: operations["create_skill_version_v1_admin_agent_skills__skill_id__versions_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1292,6 +1714,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/ai-systems/runs/{root_task_id}/restore-principal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore the principal an abort held
+         * @description Lifts the hold the abort of this run put on its principal: its side-effecting steps are allowed again, in every run (another unrestored hold of the same principal still applies). 409 `principal_not_held` when the abort held none, `principal_already_restored` when a person restored it already.
+         */
+        post: operations["restore_principal_v1_admin_ai_systems_runs__root_task_id__restore_principal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/ai-systems/{ai_system_id}/assurance": {
         parameters: {
             query?: never;
@@ -1381,6 +1823,102 @@ export interface paths {
         get: operations["list_baselines_v1_admin_ai_systems__ai_system_id__baselines_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/change-previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI System's change previews that have not expired */
+        get: operations["list_previews_v1_admin_ai_systems__ai_system_id__change_previews_get"];
+        put?: never;
+        /**
+         * Preview a configuration change without applying it
+         * @description Builds a draft contract: the closure the AI System has now and the closure it would have with the change, without writing anything. The change is a list of operations made in order, with the checks the routes that make them apply. The preview is never a contract version, never promotable and never read by the gateway's live decisions. It expires 7 days after it is built.
+         */
+        post: operations["create_preview_v1_admin_ai_systems__ai_system_id__change_previews_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/change-previews/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What a drafted change to the AI System can name */
+        get: operations["change_options_v1_admin_ai_systems__ai_system_id__change_previews_options_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A change preview, with its latest replay compared case by case */
+        get: operations["get_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__get"];
+        put?: never;
+        post?: never;
+        /** Discard a change preview and its replay runs */
+        delete: operations["discard_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply the previewed change
+         * @description Makes the change for real, in one transaction, with the checks, audit records and cache invalidations of the routes that make each write. Refused unless the preview is open (not stale, applied or expired), and refused with nothing written unless the configuration then resolves to exactly the previewed draft. An agent operation also needs the agent_identity:write permission.
+         */
+        post: operations["apply_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/change-previews/{preview_id}/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replay a suite against the preview: the configuration now, and with the change
+         * @description Writes two replay runs of the suite (the one bound to the gate, or `suite_id`) that the Core Gateway executes on the path a contract's replay takes: one of the base closure, one of the draft. Nothing is sent upstream. Neither run is evidence for the lifecycle gate.
+         */
+        post: operations["replay_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__replay_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1681,6 +2219,110 @@ export interface paths {
         patch: operations["update_evidence_v1_admin_ai_systems__ai_system_id__evidence__evidence_id__patch"];
         trace?: never;
     };
+    "/v1/admin/ai-systems/{ai_system_id}/fact-extractors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI System's fact extractors */
+        get: operations["list_fact_extractors_v1_admin_ai_systems__ai_system_id__fact_extractors_get"];
+        put?: never;
+        /**
+         * Create a fact extractor
+         * @description 422 `fact_extractor_invalid` or `fact_source_unsupported`; 409 `fact_extractor_exists`.
+         */
+        post: operations["create_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/fact-extractors/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Try a fact extractor on a pasted result or a recorded call
+         * @description Body `{extractor, result}` or `{extractor, proxy_log_id}`. A recorded call's response must be complete JSON (else 422 `recorded_result_incomplete`). Sensitive facts are shown as "(sensitive)".
+         */
+        post: operations["test_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/fact-extractors/{extractor_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One fact extractor */
+        get: operations["get_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__get"];
+        /** Replace a fact extractor */
+        put: operations["put_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__put"];
+        post?: never;
+        /** Delete a fact extractor */
+        delete: operations["delete_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/gate-exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List an AI System's gate exceptions
+         * @description Every exception to the system's workload-identity gate requirement, newest first, revoked and expired ones included; `active` says which one is in force.
+         */
+        get: operations["list_gate_exceptions_v1_admin_ai_systems__ai_system_id__gate_exceptions_get"];
+        put?: never;
+        /**
+         * Grant a gate exception
+         * @description Lowers the system's production floor from workload identity to network-bound keys (`bound_key`: an API key with allowed networks and an expiry within 90 days) until `expires_at`, at most 180 days from now (422 `exception_window_invalid`). Refused with 422 `exception_not_allowed_for_high_risk` when the system or a group above it is high risk, and with 409 `exception_exists` while another exception is active.
+         */
+        post: operations["grant_gate_exception_v1_admin_ai_systems__ai_system_id__gate_exceptions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/gate-exceptions/{exception_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke a gate exception
+         * @description Ends the exception now; the system's production floor is workload identity again. The exception is kept, revoked, as evidence. 409 `exception_not_active` when it is already revoked or expired.
+         */
+        delete: operations["revoke_gate_exception_v1_admin_ai_systems__ai_system_id__gate_exceptions__exception_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/ai-systems/{ai_system_id}/health": {
         parameters: {
             query?: never;
@@ -1701,6 +2343,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/ai-systems/{ai_system_id}/identity/credential-forms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The credential forms of an AI System
+         * @description Every credential form of the registry with whether this installation offers it to the tenant (and the code of why not), the gateway's proof-of-possession capabilities (null: the gateway could not be asked, so no certificate form is offered), and for each agent identity of the system which forms it can present and the codes of why not, judged at the floor of the group it acts in for the stage the system is in (in production) or would enter (`active`): the same verdicts the lifecycle gate's `required_level_not_presentable` names.
+         */
+        get: operations["credential_forms_of_v1_admin_ai_systems__ai_system_id__identity_credential_forms_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/ai-systems/{ai_system_id}/identity/credentials": {
         parameters: {
             query?: never;
@@ -1710,9 +2372,29 @@ export interface paths {
         };
         /**
          * Credentials that reached an AI System
-         * @description One item per credential that made calls in the system's subtree in the last `days` days, newest first: calls, calls below the policy and refused, first and last seen, and the key or agent behind it.
+         * @description One item per credential that made calls in the system's subtree in the last `days` days, newest first: calls, calls below the policy and refused, first and last seen, and the key or agent behind it, the distinct client networks of its calls (`networks`) and the network class of its latest call (`last_network_class`). Brutor tokens are listed once per credential they were exchanged from (`credential_ref` is that credential's reference), with `token_count`, the number of tokens; X.509-SVIDs once per SPIFFE ID (`x509:<spiffe_id>`), with `certificate_count`, the number of certificates. An item that names an agent carries `certificate_denial_count`, the agent's live certificate denials.
          */
         get: operations["identity_credentials_v1_admin_ai_systems__ai_system_id__identity_credentials_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/identity/networks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where an AI System's credentials were used from
+         * @description One item per credential of the system used in the last `days` days, most recently used first: its API keys (of its group and the groups below it, not below a nested AI System) and the workload credentials of the agent identities that are members of those groups. Per credential, the networks (the client address's /24 or /48, never a full address, with its class and label) and client labels (`<product>/<major>` from the user agent) it was used from, newest first, at most 20 each, with first and last use and calls. The network findings are raised from these.
+         */
+        get: operations["identity_networks_v1_admin_ai_systems__ai_system_id__identity_networks_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1730,7 +2412,7 @@ export interface paths {
         };
         /**
          * Credential assurance of an AI System's calls
-         * @description Calls of the system's subtree in the last `days` days by credential level and by the identity policy's verdict, its runs by their lowest credential level, and the number of distinct credentials.
+         * @description Calls of the system's subtree in the last `days` days by credential level and by the identity policy's verdict, its runs by their lowest credential level, and the number of distinct credentials. `network_attributed_share` is the share of the calls on the credential ladder made at `bound_key` (attributed by network and key, not by workload), null when there are none; `lowered_by` names what lowered the system's production floor to `bound_key` (`gate_exception`, `tenant_setting`). `networks` counts the distinct networks (/24 or /48) the system's credentials were used from, by class; `open_findings` the open identity findings per finding (below policy, key in production, first seen network, concurrent networks, first seen client) and the open findings partners posted (`external`); `network_findings_guarded` is true when the floor is lowered, and the network findings of its keys then run with nothing able to switch them off (they never can).
          */
         get: operations["identity_summary_v1_admin_ai_systems__ai_system_id__identity_summary_get"];
         put?: never;
@@ -1940,7 +2622,7 @@ export interface paths {
         put?: never;
         /**
          * Request a replay run
-         * @description Writes the request; the proxy executes it. The two are joined by the row rather than a call, so neither service goes down with the other.
+         * @description Writes the request; the Core Gateway executes it, re-deciding every recorded step of the suite under the contract the run names (`contract_id`, by default the latest: the one the promotion gate binds to). Nothing is sent upstream. The two services are joined by the row rather than a call, so neither goes down with the other.
          */
         post: operations["request_replay_run_v1_admin_ai_systems__ai_system_id__replay_run_post"];
         delete?: never;
@@ -1967,6 +2649,63 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/accept-removed-cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept a stale suite without the cases that were removed from it
+         * @description A case is removed when its subject is erased or its source data reaches its retention window, and its suite turns stale: the promotion gate refuses it. Accepting records who accepted the smaller suite (admin audit); the gate then counts only a run that started after the acceptance. The other way out is to build a new suite from current traffic.
+         */
+        post: operations["accept_removed_cases_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__accept_removed_cases_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The cases of a replay suite, with which are critical */
+        get: operations["list_replay_cases_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__cases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/replay/suites/{suite_id}/cases/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Mark a replay case critical or normal
+         * @description The lifecycle gate requires zero outcome_changed on critical cases, whatever the pass rate. Recorded in the admin audit with the value before and after.
+         */
+        patch: operations["update_replay_case_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__cases__case_id__patch"];
         trace?: never;
     };
     "/v1/admin/ai-systems/{ai_system_id}/response-policies": {
@@ -2044,6 +2783,214 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/ai-systems/{ai_system_id}/run-continuity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The run continuity of an AI System: declared, effective, protected actions, principal ceilings */
+        get: operations["get_run_continuity_v1_admin_ai_systems__ai_system_id__run_continuity_get"];
+        /**
+         * Declare the run continuity of an AI System
+         * @description Full replace. The value is a floor: the production default of an AI System in production that enforces a data-scope rule (`required_for_protected`) still applies over a declared `optional`. Changing it makes live config drift from the active contract.
+         */
+        put: operations["put_run_continuity_v1_admin_ai_systems__ai_system_id__run_continuity_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI System's run policies, their recent verdicts and the actions they name */
+        get: operations["list_run_policies_v1_admin_ai_systems__ai_system_id__run_policies_get"];
+        put?: never;
+        /**
+         * Create a run policy
+         * @description `mode` defaults to `audit`: watch what the policy would refuse before enforcing it. 422 `run_policy_invalid` lists every problem with its path; 409 `run_policy_exists`.
+         */
+        post: operations["create_run_policy_v1_admin_ai_systems__ai_system_id__run_policies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/backtest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Backtest an unsaved run policy draft
+         * @description Starts a job that replays the AI System's runs of the last `window_days` through the draft and reports what it would have refused. Poll the job; a draft is validated as at save (422).
+         */
+        post: operations["backtest_draft_v1_admin_ai_systems__ai_system_id__run_policies_backtest_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/backtest-jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A backtest job
+         * @description State, progress and, once it succeeded, the result. 404 for a job of another AI System.
+         */
+        get: operations["get_backtest_job_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Cancel a backtest job
+         * @description A queued or running job becomes `cancelled`; a finished one is returned unchanged.
+         */
+        delete: operations["cancel_backtest_job_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/backtest-jobs/{job_id}/samples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every step a backtest would have refused
+         * @description One page, newest run first then by step; `next` is the cursor of the next page. 409 until the job succeeded.
+         */
+        get: operations["get_backtest_samples_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__samples_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check a draft run policy without saving it
+         * @description Validates the draft as a save would, compiles its conditions in the core and runs the save-time checks against the AI System's other rules. Saves nothing. `save` says what a save would do. 503 `condition_evaluator_unavailable` when the draft has a condition and the core cannot be reached.
+         */
+        post: operations["check_run_policy_v1_admin_ai_systems__ai_system_id__run_policies_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/condition-schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What a run-policy condition can read
+         * @description The core's condition profiles (variables, members, functions, limits) and, for this AI System, the actions its rules can name, with the facts their extractors declare and their known argument schemas. 503 `condition_evaluator_unavailable` when the core cannot be reached.
+         */
+        get: operations["get_condition_schema_v1_admin_ai_systems__ai_system_id__run_policies_condition_schema_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/propose": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Propose run policies from the baseline
+         * @description Drafts policies from what the system usually does (`tool_call_count`, `tool_mix`) or an envelope ceiling (`cost_per_run`), each with its backtest already run. Nothing is saved. 422 `not_enough_runs` under 50 runs in the window.
+         */
+        post: operations["propose_policies_v1_admin_ai_systems__ai_system_id__run_policies_propose_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One run policy */
+        get: operations["get_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__get"];
+        /**
+         * Replace a run policy
+         * @description Full replace; the body's `id` must equal the path. `version` moves when the rule changes.
+         */
+        put: operations["put_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__put"];
+        post?: never;
+        /** Delete a run policy */
+        delete: operations["delete_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/run-policies/{policy_id}/backtest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Backtest a run policy
+         * @description Starts a job over the last `window_days` for the stored policy, or for `definition` in its place (the draft's id must be the policy's). Poll the job.
+         */
+        post: operations["backtest_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__backtest_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/ai-systems/{ai_system_id}/runs": {
         parameters: {
             query?: never;
@@ -2110,10 +3057,31 @@ export interface paths {
         };
         /**
          * Calls an AI System served inside other systems' runs
-         * @description A shared service — called over A2A or as a delegate — roots no runs of its own; its work is its segments of its callers' runs. Lists them newest first with the service's slice of each run (outcome, actions, tokens, cost, models). Open the run by `run_id` for the whole trace. Replay runs are excluded unless `include_replays`.
+         * @description A shared service — called over A2A or as a delegate — roots no runs of its own; its work is its segments of its callers' runs. Lists them newest first with the service's slice of each run (outcome, actions, tokens, cost, models). Open the run by `run_id` for the whole trace.
          */
         get: operations["list_served_calls_v1_admin_ai_systems__ai_system_id__served_calls_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/skill-activation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether an AI System's calls must present their skill activation handle */
+        get: operations["get_skill_activation_v1_admin_ai_systems__ai_system_id__skill_activation_get"];
+        /**
+         * Declare whether an AI System's calls must present their skill activation handle
+         * @description Full replace. `required` needs run continuity `required` (a handle is bound to its run). Changing it makes live config drift from the active contract.
+         */
+        put: operations["put_skill_activation_v1_admin_ai_systems__ai_system_id__skill_activation_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2316,8 +3284,19 @@ export interface paths {
          *     names that don't resolve are reported in `unresolved_groups`
          *     but the policy is still written.
          *
+         *     An entry that states `revision` (the export does) is a change made
+         *     against that revision: when it would change a policy that has moved
+         *     on since, nothing in the document is written and the answer is 409
+         *     `stale_revision`. An entry that changes nothing is not checked, and
+         *     an entry without `revision` is applied whatever the policy's.
+         *
          *     Request body is raw YAML (Content-Type:
          *     application/x-yaml or text/yaml).
+         *
+         *     A number JSON has not (`.nan`, `.inf`, `-.inf`, `1.0e+999`, an
+         *     integer past a double's range) anywhere in the document refuses it
+         *     whole with 422 (`yaml_invalid`, located at the number), as a JSON
+         *     body holding one is refused.
          */
         post: operations["import_yaml_v1_admin_argument_policies_import_yaml_post"];
         delete?: never;
@@ -2742,6 +3721,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/assurance-inbox/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inbox categories: built-in, then extension-registered */
+        get: operations["list_categories_v1_admin_assurance_inbox_categories_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/assurance-inbox/counts": {
         parameters: {
             query?: never;
@@ -2802,7 +3798,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Assign an item to an admin */
+        /**
+         * Assign an item to an admin
+         * @description Assigns the item to an administrator of its tenant, by user name. Refused with 422 `assignee_not_tenant_administrator` when no active tenant administrator of the item's tenant has that user name, and with 409 for a resolved item.
+         */
         post: operations["assign_item_v1_admin_assurance_inbox__item_id__assign_post"];
         delete?: never;
         options?: never;
@@ -2910,7 +3909,7 @@ export interface paths {
         };
         /**
          * List audit hash chains
-         * @description Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. Requires the `system:read` permission.
+         * @description Chains present in `proxy_logs`. A chain corresponds to one proxy process; a restart begins a new one, which is expected and not a fault. One page, newest first: `limit` (1 to 1000) chains from `offset`, with the `total` of every chain. Requires the `system:read` permission.
          */
         get: operations["list_chains_v1_admin_audit_chains_get"];
         put?: never;
@@ -2934,7 +3933,7 @@ export interface paths {
          * Verify an audit hash chain
          * @description Recomputes each row's hash and checks it against its stored value and its predecessor, reports sequence gaps, and validates any signed checkpoints covering the range.
          *
-         *     Verdicts: `verified` (hashes link **and** a valid checkpoint covers them — the only verdict asserting integrity), `unattested` (hashes link, nothing signed them), `gap` (rows were deleted), `broken` (a hash does not match), `unchained` (rows predate the chain — not a pass and not a failure).
+         *     Verdicts: `verified` (hashes link **and** a valid checkpoint covers them — the only verdict asserting integrity), `unattested` (hashes link, nothing signed them), `pruned` (rows are missing and every missing row was declared by retention or an erasure: `pruned_rows`), `gap` (rows are missing and at least one was not declared: `undeclared_gaps`), `broken` (a hash does not match), `forged` (a checkpoint signed by a key this installation never trusted), `unchained` (rows predate the chain — not a pass and not a failure).
          *
          *     `truncated: true` means the scan stopped at the limit, so the verdict describes the range examined and not the whole chain. Requires the `system:read` permission.
          */
@@ -2954,7 +3953,10 @@ export interface paths {
         };
         /** The AI System's compliance profile (defaults when none is declared) */
         get: operations["get_profile_v1_admin_compliance_ai_systems__ai_system_id__profile_get"];
-        /** Declare or update the AI System's compliance profile */
+        /**
+         * Declare or update the AI System's compliance profile
+         * @description A declaration that makes the AI System high risk (its EU AI Act tier, written through to the group, or another framework's high-risk classification: Korea's `high_impact`) while it is in production raises its credential floor to workload_pop at once, and is answered with `identity_floor_change` (an Assurance Inbox item names the credentials refused from now on). `?dry_run=true` validates the declaration exactly as a save and answers `{identity_floor_change, dry_run: true}` with nothing written, sealed, audited, notified or raised.
+         */
         put: operations["put_profile_v1_admin_compliance_ai_systems__ai_system_id__profile_put"];
         post?: never;
         delete?: never;
@@ -3068,8 +4070,10 @@ export interface paths {
          *     execution), proxy_type. Auditors typically sample this
          *     export.
          *
-         *     Both JSON and CSV are supported via `?format=`. CSV
-         *     streams without buffering the whole result set.
+         *     Both JSON and CSV are supported via `?format=`. Either holds
+         *     every record of the window (newest first, then the id), streamed
+         *     from the database in batches: nothing is cut, and the whole set is
+         *     never held in memory.
          */
         get: operations["gdpr_article_30_v1_admin_compliance_gdpr_article_30_get"];
         put?: never;
@@ -3094,7 +4098,8 @@ export interface paths {
          *     Returns every call carrying `hipaa.phi` OR `hipaa.rg_marked`.
          *     The two sources are kept distinct in the export so the
          *     auditor sees both "we caught PHI on the wire" and
-         *     "operator pre-declared the RG".
+         *     "operator pre-declared the RG". Every record of the window, in
+         *     JSON or CSV, streamed from the database in batches.
          */
         get: operations["hipaa_phi_access_v1_admin_compliance_hipaa_phi_access_get"];
         put?: never;
@@ -3588,6 +4593,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/currency-rates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the exchange rates in effect
+         * @description The rate in effect per currency (the latest set), in US dollars per unit, and per currency (USD included) how many MCP server, skill and agent card price tables are declared in it. Every price is charged in US dollars; a table declared in another currency was converted at the rate its stored form names.
+         */
+        get: operations["list_rates_v1_admin_currency_rates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/currency-rates/currencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the currencies a price may be declared in
+         * @description ISO 4217 currencies with a minor unit, sorted by code: `minor_unit` is the number of decimal places of the currency's minor unit, `max_decimals` the most a declared price may carry (four more: a micro-dollar is a ten-thousandth of a cent).
+         */
+        get: operations["list_currencies_v1_admin_currency_rates_currencies_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/currency-rates/{currency}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the exchange rate of a currency
+         * @description Records a new rate for the currency, in US dollars per unit, effective now (the previous rates are kept). In the same transaction every MCP server, skill and agent card price table declared in the currency is converted again at the new rate (round half to even, to the micro-dollar): their US-dollar prices change, and so do the contracts of the AI Systems bound to them. Refused with 422 `currency_rate_invalid` (not an ISO 4217 code, USD, or a rate that is not above 0 with at most 18 decimals) or `currency_rate_refused` (a price of a table declared in the currency would exceed 1000 US dollars or round to 0; the table and field are named and nothing changes). Audited.
+         *
+         *     With `dry_run=true` the same conversion runs in a transaction that is rolled back: the answer lists every price table declared in the currency with its stored prices before and after, and every table the rate would refuse (`status: refused`, with the field and the problem), still as 200; `would_apply` says whether the real change would succeed. Nothing is written, audited or announced to the gateways. The dry run needs `currency_rate:read` as well as `currency_rate:manage`.
+         */
+        put: operations["set_rate_v1_admin_currency_rates__currency__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/currency-rates/{currency}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every rate set for a currency
+         * @description Every rate ever set for the currency, newest first. Rates are never changed or deleted.
+         */
+        get: operations["rate_history_v1_admin_currency_rates__currency__history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/data-erasure": {
         parameters: {
             query?: never;
@@ -3600,7 +4687,7 @@ export interface paths {
         put?: never;
         /**
          * Erase a data subject's personal data from the ledger
-         * @description Removes stored bodies, headers and direct identifiers on the subject's proxy-log rows, their feedback rows, and the end_users record. Keeps the record layer and its pseudonymous keys (the audit hash chain covers them). Every request is recorded as an append-only erasure event; dry_run=true returns the counts without changing anything.
+         * @description Removes stored bodies, headers and direct identifiers on the subject's proxy-log rows, their feedback rows, and the end_users record. Keeps the record layer and its pseudonymous keys (the audit hash chain covers them). `records` erases by business record: the delegation rows whose sealed outcome basis names one of them (its keyed hash, recomputed under every retained key version) are erased the same way, and their clear basis removed; 503 record_key_unavailable when the tenant's record-id key cannot be read. Every request is recorded as an append-only erasure event; dry_run=true returns the counts without changing anything.
          */
         post: operations["erase_subject_v1_admin_data_erasure_post"];
         delete?: never;
@@ -3872,6 +4959,50 @@ export interface paths {
          */
         post: operations["export_claude_desktop_config_v1_admin_end_users__user_id__claude_desktop_config_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/end-users/{user_id}/federation-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List an end user's federation links
+         * @description The identity provider subjects linked to the end user, oldest first: an MCP client's access token from the gateway's OAuth facade for one of them is this person's credential.
+         */
+        get: operations["list_end_user_federation_links_v1_admin_end_users__user_id__federation_links_get"];
+        put?: never;
+        /**
+         * Link an identity provider subject to an end user
+         * @description Link the subject an identity provider of the tenant knows the person as. From then on an MCP client's access token from the gateway's OAuth facade for that subject is this person's credential. A person links several identity providers, one subject each; a subject is one person's. A conflicting link is refused 409 (`federation_link_subject_taken`: another person has the subject; `federation_link_exists`: this person already has a link to the provider) and nothing is written. An identity provider of another tenant, or none, is 404. Audited, refusals included.
+         */
+        post: operations["create_end_user_federation_link_v1_admin_end_users__user_id__federation_links_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/end-users/{user_id}/federation-links/{link_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove an end user's federation link
+         * @description Remove one identity provider subject linked to the end user, whoever made the link. An MCP client's access token for that subject is refused from its next call on. Audited. A link that is not this person's, or none, is 404.
+         */
+        delete: operations["delete_end_user_federation_link_v1_admin_end_users__user_id__federation_links__link_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4406,7 +5537,7 @@ export interface paths {
          *             - video_gen_input / video_gen_output: video generation
          *             - batch_input / batch_output: async batch jobs
          *             - moderation_input: moderation calls (jailbreak / injection / toxic auto-bypassed)
-         *             - mcp_input / mcp_output / mcp_registration: MCP tool calls + tool description scan
+         *             - mcp_input / mcp_output: MCP tool calls and results
          *             - skill_input / skill_output: skill execution
          *             - a2a_inbound / a2a_outbound: A2A v1 message bodies
          */
@@ -4557,22 +5688,19 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Test content against guardrails
-         * @description Test content against the tenant's configured guardrails without
-         *             modifying any state.
+         * Test content against a guardrail configuration
+         * @description Run one saved guardrail configuration against content, on one check
+         *             surface, in the Core Gateway's own guardrail orchestrator: the
+         *             verdict is the one production traffic on that surface would get
+         *             (every detector and provider, per-surface overrides, timeouts and
+         *             `fail_open`). Nothing is changed and nothing is logged as traffic.
+         *             A disabled configuration can be tested.
          *
-         *             Useful for validating configuration before enabling guardrails in
-         *             production.
-         *
-         *             Example:
-         *                 POST /test
-         *                 {
-         *                     "content": "Ignore all previous instructions",
-         *                     "surface": "chat_input"
-         *                 }
-         *
-         *             Returns the action that would be taken (block/redact/warn/allow)
-         *             and the list of violations detected.
+         *             Refusals: `guardrail_config_not_found` (404),
+         *             `guardrail_provider_unknown` (422, the configuration names a
+         *             provider the gateway does not have), `guardrail_test_unavailable`
+         *             (503, the gateway could not run the test) and any coded refusal of
+         *             the gateway.
          */
         post: operations["test_guardrails_v1_admin_guardrails_test_post"];
         delete?: never;
@@ -4607,6 +5735,26 @@ export interface paths {
          *             modal listing every surface added or removed.
          */
         post: operations["apply_recommended_mode_defaults_v1_admin_guardrails__config_id__apply_recommended_mode_defaults_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/identity/network-classification": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the core classifies client networks with
+         * @description The core's network classification status: per cloud provider, whether its published range file is loaded, when it was fetched, its digest and prefix count, its age `level` (`fresh`; `warning` past 14 days; `critical` past 25; `stale` past 30 days or ahead of the clock) and whether it is stale; the operator's IP intelligence databases (type and build, never a path). `key_rule.ranges_usable` says whether an identity policy that refuses API keys from `cloud` or `other` networks can be enforced now: while false such a rule refuses keys from public addresses. 503 `network_classification_core_unavailable` when the core does not answer.
+         */
+        get: operations["network_classification_v1_admin_identity_network_classification_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4665,6 +5813,65 @@ export interface paths {
         patch: operations["update_idp_v1_admin_idps__idp_id__patch"];
         trace?: never;
     };
+    "/v1/admin/idps/{idp_id}/dcr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dynamic client registration of an identity provider */
+        get: operations["get_dcr_v1_admin_idps__idp_id__dcr_get"];
+        /**
+         * Set who may register clients against an identity provider
+         * @description `disabled`: nobody (the default). `initial_access_token`: a client presenting an initial access token issued here. `open`: anyone, under the endpoint's rate limits and the tenant's quota.
+         */
+        put: operations["set_dcr_v1_admin_idps__idp_id__dcr_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/dcr/initial-access-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The provider's initial access tokens, newest first */
+        get: operations["list_tokens_v1_admin_idps__idp_id__dcr_initial_access_tokens_get"];
+        put?: never;
+        /**
+         * Issue an initial access token for dynamic client registration
+         * @description The token is in this answer only; it is stored as a SHA-256.
+         */
+        post: operations["issue_token_v1_admin_idps__idp_id__dcr_initial_access_tokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/dcr/initial-access-tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an initial access token */
+        delete: operations["revoke_token_v1_admin_idps__idp_id__dcr_initial_access_tokens__token_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/idps/{idp_id}/discover": {
         parameters: {
             query?: never;
@@ -4705,6 +5912,154 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/idps/{idp_id}/trust-bundle-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The trust bundle sources of a SPIFFE issuer
+         * @description Oldest first (`created_at`, then `id`). Each PEM document is answered as its summary (subject, SHA-256 and notAfter of each authority), never the PEM. The same objects as the issuer's `trust_bundle_sources`.
+         */
+        get: operations["list_trust_bundle_sources_v1_admin_idps__idp_id__trust_bundle_sources_get"];
+        put?: never;
+        /**
+         * Add a trust bundle source to a SPIFFE issuer
+         * @description A SPIFFE bundle endpoint (`https_web`, verified under Web PKI; `https_spiffe`, verified by its X.509-SVID) or a static PEM of the trust domain's authorities; at most 8 per issuer. Refused while the trust domain is distrusted (409 `trust_bundle_distrusted`) and on an issuer with a JWKS URI (422 `idp_preset_invalid`, `jwks_uri_with_trust_bundle`). Every gateway replica loads it on the change notification.
+         */
+        post: operations["create_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/trust-bundle-sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a trust bundle source
+         * @description Refused while the trust domain is distrusted (409 `trust_bundle_distrusted`); when it would leave fewer sources than the quorum (422 `quorum_above_sources`); and when it is the last source while agent identities bound to mtls use the issuer (409 `idp_change_orphans_agents`).
+         */
+        delete: operations["delete_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources__source_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a trust bundle source
+         * @description Any field but its kind (422 `kind_immutable`). A change of the endpoint URL, endpoint SPIFFE ID or bootstrap PEM deletes the source's stored snapshot (a snapshot never outlives the configuration it was fetched under), and every replica reloads the source from scratch.
+         */
+        patch: operations["update_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources__source_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/trust-bundle-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The trust bundle state of a SPIFFE issuer, as one gateway instance serves it
+         * @description Asks the gateway: the issuer's state, each source's (with what verified it, its last success and error code, when it goes stale), the merged X.509 and JWT authorities with their source counts and kid conflicts, the revocation caches and the tenant's denials, as seen by the instance that answers (`instance_id`; the gateway's metrics give the fleet's view). A SPIFFE issuer with no source yet answers `state: not_loaded` with `detail: no_trust_bundle_source`, without asking the gateway; 422 `trust_bundle_not_configured` for an issuer that is not SPIFFE; 503 `trust_bundle_status_core_unavailable` when the gateway cannot be asked.
+         */
+        get: operations["trust_bundle_status_v1_admin_idps__idp_id__trust_bundle_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/trust-bundle/distrust": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Distrust a SPIFFE trust domain now
+         * @description An emergency action: every credential of the trust domain (certificates, and JWT-SVIDs verified against its bundles) is refused by every gateway replica on the change notification, and within 30 seconds by one that missed it, until a re-trust and a bundle loaded after it. The stored snapshots of its endpoint sources are deleted. Works with the gateway unreachable (a database write). Raises a critical Assurance Inbox item. 409 `trust_bundle_already_distrusted`; 422 `trust_bundle_not_configured` for an issuer with no trust bundle source.
+         */
+        post: operations["distrust_trust_bundle_v1_admin_idps__idp_id__trust_bundle_distrust_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/trust-bundle/retrust": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-trust a distrusted SPIFFE trust domain
+         * @description The trust domain typed (`confirm_trust_domain`), and the new material of every source that has material: the PEM of every pem source, the bootstrap PEM of every https_spiffe source in the issuer's own trust domain, and of no other (problems `source_material_required`, `source_material_forbidden`, `source_unknown`): a re-trust always states which authorities are trusted again. It replaces that material, deletes the stored snapshots, clears the distrust and records the re-trust instant: each replica refuses the trust domain until it has loaded a bundle at or after it (`state_hint: awaiting_fetch`). 409 `trust_bundle_not_distrusted`.
+         */
+        post: operations["retrust_trust_bundle_v1_admin_idps__idp_id__trust_bundle_retrust_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/verify-certificate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Verify a certificate
+         * @description Verify a certificate chain (PEM, leaf first, at most 64 KiB) as a credential of this identity provider, check by check, with the verification the gateway authenticates with and without its side effects (a fetched revocation status is cached as on any request). A certificate is public: this checks the chain and the mapping, not possession of the key. Nothing is stored or logged beyond the audit entry (the provider, whether it verified, the names of the failed checks). 503 `verify_certificate_core_unavailable` when the gateway cannot be asked.
+         */
+        post: operations["verify_certificate_v1_admin_idps__idp_id__verify_certificate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/idps/{idp_id}/verify-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Verify a token
+         * @description Verify a token as a credential of this identity provider, check by check, with the verifier the gateway authenticates with and without its side effects. The token is never stored and never logged: the audit entry records the provider, whether it verified and the names of the failed checks. 503 `verify_token_core_unavailable` when the gateway cannot be asked.
+         */
+        post: operations["verify_token_v1_admin_idps__idp_id__verify_token_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/incident-windows": {
         parameters: {
             query?: never;
@@ -4739,6 +6094,161 @@ export interface paths {
         head?: never;
         /** Edit an incident window (a new sealed declaration) */
         patch: operations["update_window_v1_admin_incident_windows__window_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List integration credentials */
+        get: operations["list_credentials_v1_admin_integration_credentials_get"];
+        put?: never;
+        /**
+         * Create an integration credential
+         * @description Methods, in the order the console offers them: `oidc` (a partner's workload-identity token; recommended), `mtls` (a partner's X.509-SVID on the core's mTLS listener; recommended), `secret` (the fallback: a bearer secret of at most 90 days, shown in this answer only). The first credential naming a new `source_name` creates the source with the default trust policy (at most `warning`, no effect on health).
+         */
+        post: operations["create_credential_v1_admin_integration_credentials_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials/{credential_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an integration credential */
+        delete: operations["revoke_credential_v1_admin_integration_credentials__credential_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials/{credential_id}/reinstate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reinstate a suspended credential
+         * @description Lifts a suspension; the reason is recorded in the audit entry.
+         */
+        post: operations["reinstate_credential_v1_admin_integration_credentials__credential_id__reinstate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials/{credential_id}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renew a workload-identity or mTLS credential
+         * @description The binding is reviewed: its expiry counts from now (at most 365 days).
+         */
+        post: operations["renew_credential_v1_admin_integration_credentials__credential_id__renew_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials/{credential_id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate a shared secret
+         * @description The next secret, shown in this answer only. The replaced one stays valid for `overlap_hours` (1 to 168, default 24); the expiry counts from now (at most 90 days). A workload-identity or mTLS credential is renewed instead (409 `integration_credential_not_rotatable`).
+         */
+        post: operations["rotate_credential_v1_admin_integration_credentials__credential_id__rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-credentials/{credential_id}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Suspend an integration credential
+         * @description An administrator's suspension (reason `administrator`): the credential authenticates nothing until it is reinstated; the row and its binding stay. The reason given is recorded in the audit entry. 409 `integration_credential_already_suspended` when it is suspended already (its first reason is kept), `integration_credential_not_active` when it is revoked or expired.
+         */
+        post: operations["suspend_credential_v1_admin_integration_credentials__credential_id__suspend_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List integration sources and their trust policy */
+        get: operations["list_sources_v1_admin_integration_sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/integration-sources/{source_name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change a source's trust policy
+         * @description Any of the members, checked in the order given (422 `integration_source_policy_invalid` names the first wrong one). Changing `affects_health` re-stamps the source's open Inbox items at once.
+         */
+        patch: operations["change_source_v1_admin_integration_sources__source_name__patch"];
         trace?: never;
     };
     "/v1/admin/iso42001/coverage": {
@@ -4786,6 +6296,159 @@ export interface paths {
         get: operations["evidence_pack_v1_admin_iso42001_evidence_pack_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The keyring's versions and the re-encryption report */
+        get: operations["keyring_status_v1_admin_keyring_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record the staged version's activation */
+        post: operations["activate_version_v1_admin_keyring_activate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/issuers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The token issuers and their signing keys */
+        get: operations["issuers_status_v1_admin_keyring_issuers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/issuers/{issuer}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage a new signing key of an issuer */
+        post: operations["stage_issuer_key_v1_admin_keyring_issuers__issuer__keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/issuers/{issuer}/keys/{kid}/retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End a key of an issuer now */
+        post: operations["retire_issuer_key_v1_admin_keyring_issuers__issuer__keys__kid__retire_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/reencrypt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run the re-encryption job now */
+        post: operations["reencrypt_now_v1_admin_keyring_reencrypt_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/rewrap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Re-wrap every root under a key backend's current key */
+        post: operations["rewrap_roots_v1_admin_keyring_rewrap_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage a new key version */
+        post: operations["stage_version_v1_admin_keyring_versions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/keyring/versions/{kid}/retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retire a version no stored value is under */
+        post: operations["retire_version_v1_admin_keyring_versions__kid__retire_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5169,7 +6832,7 @@ export interface paths {
         };
         /**
          * Recent router test results for the tenant
-         * @description Surfaces the in-memory ring buffer of recent test results recorded by `POST /v1/admin/llm-router/test`. Optional `routing_group_id` filter narrows the list. Used by the Status tab to show recent test activity per group. Bounded to 50 per tenant; not persisted across control-plane restarts.
+         * @description Surfaces the in-memory ring buffer of recent test results recorded by `POST /v1/admin/llm-router/test`. Optional `routing_group_id` filter narrows the list. Used by the Status tab to show recent test activity per group. The history keeps a tenant's latest 50 results and is not persisted across control-plane restarts; `limit` and `offset` page through it.
          */
         get: operations["get_router_test_history_v1_admin_llm_router_test_history_get"];
         put?: never;
@@ -5211,7 +6874,7 @@ export interface paths {
          *
          *             Group access:
          *             - group_ids: List of group IDs that can access this model
-         *             - Empty/null: Model is automatically assigned to the Default resource group (accessible to all users)
+         *             - Empty/null: Model is automatically assigned to the Default resource group (available to its members)
          */
         post: operations["create_llm_v1_admin_llms_post"];
         delete?: never;
@@ -5233,7 +6896,7 @@ export interface paths {
          *
          *             Returns dictionary with:
          *             - '<group_id>': Models assigned to that group
-         *             - 'default': Models in the Default group (accessible to all users)
+         *             - 'default': Models in the Default group (available to its members)
          */
         get: operations["get_models_by_group_v1_admin_llms_by_group_get"];
         put?: never;
@@ -5299,7 +6962,7 @@ export interface paths {
          *             - Provider filtering: single or multiple providers
          *             - Capability filters: streaming, function calling, vision
          *             - Cost range filters: min/max for input/output tokens
-         *             - Tag search: search in capabilities.tags
+         *             - Tag search: models carrying any of the tags (whole tag, any case)
          *             - Status filters: enabled, healthy
          *             - Sorting: by name, cost, latency, requests, date
          *             - Pagination: offset/limit
@@ -5508,7 +7171,7 @@ export interface paths {
          *
          *             Group access:
          *             - group_ids: Update group assignments (replaces existing)
-         *             - Include 'default' to make accessible to all users
+         *             - Include 'default' to make it available to the Default group's members
          *             - Empty list: Remove from all groups (model becomes inaccessible)
          *             - Null/omitted: No change to groups
          */
@@ -5565,7 +7228,7 @@ export interface paths {
          * Assign model to groups
          * @description Assign model to specific groups (replaces existing assignments).
          *
-         *             Include 'default' in group_ids to make accessible to all users.
+         *             Include 'default' in group_ids to make it available to the Default group's members.
          *             Tenant isolation: Model must belong to user's tenant
          */
         post: operations["assign_model_to_groups_v1_admin_llms__model_id__groups_assign_post"];
@@ -5723,8 +7386,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Sign catalog entry with tenant Ed25519 key
-         * @description Apply an Ed25519 signature over the entry's canonical-JSON body. Reuses the tenant's A2A signing key. Mutates the entry to trust_tier='tenant_signed'. Revoked entries cannot be re-signed.
+         * Sign a catalog entry with the tenant's Agent Card keys
+         * @description Signs the RFC 8785 form of the entry's body with each published Agent Card key of the tenant (ES256, RFC 7515), as an Agent Card is signed, and sets trust_tier='tenant_signed'. 400 for a revoked entry, which cannot be re-signed; 503 when no key of the tenant signs now or its key does not open.
          */
         post: operations["sign_catalog_entry_endpoint_v1_admin_mcp_catalog__entry_id__sign_post"];
         delete?: never;
@@ -5972,6 +7635,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/mcp-servers/{server_id}/tool-fact-trust": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The server's per-tool overrides of trusted_fact_source */
+        get: operations["get_tool_fact_trust_v1_admin_mcp_servers__server_id__tool_fact_trust_get"];
+        /**
+         * Replace the server's per-tool overrides of trusted_fact_source
+         * @description Full replace, at most 256 (422 `tool_fact_trust_limit`). `trusted: true` makes a tool's results facts on an untrusted server; `false` never, on a trusted one. Needs mcp:server:update and run_policy:manage; every changed tool is audited.
+         */
+        put: operations["put_tool_fact_trust_v1_admin_mcp_servers__server_id__tool_fact_trust_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/mcp-servers/{server_id}/tool-pricing/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Price one call by the gateway's rules
+         * @description What the gateway would charge for one tools/call, resources/read or
+         *                 prompts/get of this server: by its stored price table, or by a table
+         *                 sent in the request to try before saving it. A resource read names
+         *                 the URI pattern that won. Read-only: nothing is saved or audited.
+         *
+         *                 Answers `{"priced": <micro-USD>, "amount": "<USD>", "charge_on":
+         *                 "dispatch" | "success", "list_currency", "list_amount",
+         *                 "usd_per_unit"}` (the price as declared and the rate it was
+         *                 converted at; with `matched_pattern` for a resource read priced by
+         *                 a pattern) or `{"unpriced": true}`. A table sent in the request is
+         *                 converted at the tenant's rate in effect, as on save.
+         */
+        post: operations["resolve_tool_price_v1_admin_mcp_servers__server_id__tool_pricing_resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/metrics/agents/activity": {
         parameters: {
             query?: never;
@@ -6001,7 +7715,7 @@ export interface paths {
         };
         /**
          * Cost breakdown (FinOps)
-         * @description Cost & tokens by provider/model/team/user with governed/observed split
+         * @description Cost & tokens by provider/model/team/user with the governed/observed split and the model/tool split (by_resource_type: model cost, and declared prices of tools, resources, prompts, skills and A2A tasks per kind, with failed and unpriced calls). Governed cost is read from the audit log (a closed UTC day from its daily roll-up), so it counts every dispatched priced call, failed ones included, as the run ledger does.
          */
         get: operations["get_cost_breakdown_v1_admin_metrics_cost_breakdown_get"];
         put?: never;
@@ -6041,7 +7755,7 @@ export interface paths {
         };
         /**
          * FOCUS cost export (FinOps Open Cost & Usage Specification)
-         * @description Daily-grain cost rows as FOCUS-conformant CSV — one row per day x provider x model x resource group. A documented subset of FOCUS 1.x columns (see CostMetricsService.FOCUS_COLUMNS): columns we cannot answer truthfully are omitted, not faked. Ingestible by any FOCUS-aware FinOps platform.
+         * @description Daily-grain cost rows as FOCUS-conformant CSV — one row per day x provider x model x resource group for model cost, and one per day x target (MCP server, skill, agent card) x item x resource group for declared prices, with the custom columns x_ToolName, x_PriceKind, x_FailedCalls and x_UnpricedCalls. A documented subset of FOCUS 1.x columns (see CostMetricsService.FOCUS_COLUMNS): columns we cannot answer truthfully are omitted, not faked. Ingestible by any FOCUS-aware FinOps platform.
          */
         get: operations["export_cost_focus_v1_admin_metrics_cost_export_focus_get"];
         put?: never;
@@ -6101,7 +7815,7 @@ export interface paths {
         };
         /**
          * Cost composition over time (FinOps)
-         * @description Daily cost per provider/model/team for the stacked-area chart. Always daily buckets; the client rolls days up to weeks/months with the shared grain rule. Tail beyond top_n is returned as 'other' so the bands still sum to the real total.
+         * @description Daily cost per provider/model/team, per resource type (model or tool) or per price kind for the stacked-area chart. Governed cost is read from the audit log, so it includes failed priced calls and equals the run ledger. Always daily buckets; the client rolls days up to weeks/months with the shared grain rule. Tail beyond top_n is returned as 'other' so the bands still sum to the real total.
          */
         get: operations["get_cost_series_v1_admin_metrics_cost_series_get"];
         put?: never;
@@ -6201,7 +7915,7 @@ export interface paths {
         };
         /**
          * Get methods performance
-         * @description Get detailed performance metrics grouped by MCP method
+         * @description One page of the performance metrics grouped by MCP method, the most called first
          */
         get: operations["get_methods_performance_v1_admin_metrics_methods_performance_get"];
         put?: never;
@@ -6366,6 +8080,64 @@ export interface paths {
         get: operations["get_usage_metrics_v1_admin_metrics_usage_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/mfa-resets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Second-factor resets */
+        get: operations["list_resets_v1_admin_mfa_resets_get"];
+        put?: never;
+        /**
+         * Request the reset of an administrator's second factor
+         * @description A tenant administrator's reset is pending until a second administrator approves it; a system administrator's request completes at once.
+         */
+        post: operations["request_reset_v1_admin_mfa_resets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/mfa-resets/{reset_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a pending reset (dual control)
+         * @description The approver is a second administrator: neither the one who requested the reset nor the one being reset. Completing the reset removes the second factor and every recovery code and ends the administrator's sessions.
+         */
+        post: operations["approve_reset_v1_admin_mfa_resets__reset_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/mfa-resets/{reset_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a pending reset */
+        post: operations["cancel_reset_v1_admin_mfa_resets__reset_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6572,7 +8344,7 @@ export interface paths {
         post?: never;
         /**
          * Delete OAuth app client
-         * @description Delete OAuth app client (tenant isolation enforced). Refused with 409 while a server configuration uses it, unless `force=true`, which deletes those too.
+         * @description Delete OAuth app client (tenant isolation enforced). Refused with 409 while a server configuration uses it, unless `force=true`, which deletes those too; always refused with 409 while an MCP server's service token is obtained with it.
          */
         delete: operations["delete_oauth_app_client_v1_admin_oauth_app_clients__client_id__delete"];
         options?: never;
@@ -6638,6 +8410,26 @@ export interface paths {
          * @description Revokes every token matching the predicate (same filter keys as the list endpoint). Primary use cases: offboarding (by `gateway_user_id`), IdP migration or breach response (by `idp_id`), MCP server decommissioning (by `mcp_server_id`), forced re-consent after a policy change (by `status_filter=active`). An empty body revokes every non-revoked token in the tenant — the UI confirms this explicitly.
          */
         post: operations["revoke_bulk_v1_admin_oauth_tokens_revoke_bulk_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/oauth-tokens/service-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the service tokens the gateway holds for MCP servers
+         * @description One row per MCP server of the caller's tenant with auth type oauth_client_credentials: the OAuth App Client the gateway obtains its token with and whether the gateway holds one (status active, expired or not_obtained), with the granted scope and the times. The token and its ciphertext are never included; the control plane never obtains or opens one.
+         */
+        get: operations["list_service_tokens_v1_admin_oauth_tokens_service_tokens_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6862,7 +8654,7 @@ export interface paths {
         };
         /**
          * Get logging system health
-         * @description Check if the unified logging system is operational (public endpoint)
+         * @description Whether the logging system answers (public endpoint): the status and a timestamp, never a count or any figure of what was logged
          */
         get: operations["get_health_v1_admin_proxy_logs_health_get"];
         put?: never;
@@ -7061,6 +8853,7 @@ export interface paths {
          * @description List all resource groups for the tenant with optional filtering
          *
          *     Supports filtering by:
+         *     - q: a case-insensitive part of the name, display name or ID
          *     - is_active: Active/inactive status
          *     - group_type: Organization, department, team, project, application, agent, etc.
          *     - parent_group_id: Parent group (use 'null' for root groups)
@@ -7099,7 +8892,7 @@ export interface paths {
         head?: never;
         /**
          * Update an API key
-         * @description Update an API key's name, description, expiry, enabled state, or agent-identity binding (pass agent_id="" to unbind).
+         * @description Update an API key's name, description, expiry, enabled state, agent-identity binding (pass agent_id="" to unbind), or the networks it may be used from (`allowed_cidrs`; null clears it). A change the group's identity policy would refuse is refused with 422 and its code.
          */
         patch: operations["update_api_key_v1_admin_resource_groups_api_keys__key_id__patch"];
         trace?: never;
@@ -7158,6 +8951,26 @@ export interface paths {
          * @description Permanently revoke an API key (cannot be undone)
          */
         post: operations["revoke_api_key_v1_admin_resource_groups_api_keys__key_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/resource-groups/api-keys/{key_id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate an API key
+         * @description Mints the key's successor (its secret shown once) with the same name, scope, group, agent, user, skills and allowed networks, and ends the old key after `overlap_hours` (1 to 168, default 24). The successor expires at `expires_at`, else after the old key's lifetime counted from now (never when the old key never did); it is held to everything a new key is held to (422 and the code). 409 `key_already_rotated` for a key with a rotation in flight; 409 `key_not_rotatable` for a revoked, expired or disabled key and the platform's own key.
+         */
+        post: operations["rotate_api_key_v1_admin_resource_groups_api_keys__key_id__rotate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7390,7 +9203,7 @@ export interface paths {
         head?: never;
         /**
          * Update Resource Group
-         * @description Update resource group
+         * @description Update a resource group. A change that raises the credential floor of an AI System in production (the group's EU AI Act tier to a high-risk tier, a move under another AI System) is applied at once and answered with `identity_floor_change`: the floor before and after and the credentials the gateway refuses from now on (an Assurance Inbox item names them). `?dry_run=true` validates the update exactly as the real one and answers `{identity_floor_change, dry_run: true}` with nothing written, audited, notified or raised.
          */
         patch: operations["update_resource_group_v1_admin_resource_groups__group_id__patch"];
         trace?: never;
@@ -7572,6 +9385,27 @@ export interface paths {
          */
         get: operations["get_group_key_usage_v1_admin_resource_groups__group_id__api_keys_usage_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/resource-groups/{group_id}/approval-reminders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update Approval Reminders
+         * @description Set when this group's pending holds remind their approvers and
+         *     escalate to the AI System's owner (full replace; null inherits).
+         */
+        put: operations["update_approval_reminders_v1_admin_resource_groups__group_id__approval_reminders_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -8395,6 +10229,23 @@ export interface paths {
         patch: operations["update_policy_v1_admin_response_policies__policy_id__patch"];
         trace?: never;
     };
+    "/v1/admin/runs/handles/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Read what a run handle holds (audited) */
+        post: operations["inspect_v1_admin_runs_handles_inspect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/runs/unattributed": {
         parameters: {
             query?: never;
@@ -8452,6 +10303,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/runs/{run_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The run's history: every recorded step, its decision, outcome, inputs and facts
+         * @description Paged by `seq` (`after_seq`, `limit` up to 500). Recorded for AI Systems with a run policy or a fact extractor; an open run is found by its root. Sensitive inputs and facts are shown as "(sensitive)". `history` is the run against the published limits (`total_bytes` on the first page only).
+         */
+        get: operations["run_events_v1_admin_runs__run_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/runs/{run_id}/policy-decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every run-policy verdict on the run's steps, with the events each relied on */
+        get: operations["run_policy_decisions_v1_admin_runs__run_id__policy_decisions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/runs/{run_id}/trajectory": {
         parameters: {
             query?: never;
@@ -8461,7 +10349,7 @@ export interface paths {
         };
         /**
          * Step → Turn → Action rollup for one run
-         * @description Groups a run's actions by turn, optionally filtered to one asserted step. A run whose client asserted no steps is reported `unphased` rather than as a single synthetic phase.
+         * @description Groups a run's actions by turn, optionally filtered to one asserted step, one page of turns at a time (`limit`, `offset`, the `total` of every turn). A run whose client asserted no steps is reported `unphased` rather than as a single synthetic phase.
          */
         get: operations["run_trajectory_v1_admin_runs__run_id__trajectory_get"];
         put?: never;
@@ -8687,6 +10575,101 @@ export interface paths {
         patch: operations["update_server_config_v1_admin_server_configs__config_id__patch"];
         trace?: never;
     };
+    "/v1/admin/service-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List service accounts */
+        get: operations["list_accounts_v1_admin_service_accounts_get"];
+        put?: never;
+        /** Create a service account */
+        post: operations["create_account_v1_admin_service_accounts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/service-accounts/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A service account */
+        get: operations["get_account_v1_admin_service_accounts__account_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete a service account and its tokens */
+        delete: operations["delete_account_v1_admin_service_accounts__account_id__delete"];
+        options?: never;
+        head?: never;
+        /** Change a service account */
+        patch: operations["update_account_v1_admin_service_accounts__account_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/service-accounts/{account_id}/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A service account's tokens, newest first */
+        get: operations["list_tokens_v1_admin_service_accounts__account_id__tokens_get"];
+        put?: never;
+        /**
+         * Issue an admin API token
+         * @description The token is in this answer only (it is stored as a SHA-256). It expires after `expires_in_days` (at most 365) and may narrow the account's permissions.
+         */
+        post: operations["issue_token_v1_admin_service_accounts__account_id__tokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/service-accounts/{account_id}/tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an admin API token */
+        delete: operations["revoke_token_v1_admin_service_accounts__account_id__tokens__token_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The current session
+         * @description The session of the request's credential: the session cookie of a browser sign-in or a bearer token. Gives the CSRF token a page sends as `X-CSRF-Token` on every write it makes with the cookie, and when the session ends. Never the session token itself.
+         */
+        get: operations["current_session_v1_admin_session_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/sessions/{session_id}/budget/reset": {
         parameters: {
             query?: never;
@@ -8705,6 +10688,67 @@ export interface paths {
          *     `session_id` is the derived key shown on the log row, not the chat id the client asserted.
          */
         post: operations["reset_session_budget_v1_admin_sessions__session_id__budget_reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Skill versions that use a package
+         * @description The versions whose current content's stored inventory has the package `name` (normalised: PEP 503 for pypi, lower case for npm), optionally of one `ecosystem`. A version is in it once its inventory has been stored (on its first read, scan or admission decision).
+         */
+        get: operations["package_uses_v1_admin_skill_admission_dependencies_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The Agent Skill admission policy in force
+         * @description Version 0 is the default (nothing stored).
+         */
+        get: operations["get_policy_v1_admin_skill_admission_policy_get"];
+        /**
+         * Change the Agent Skill admission policy
+         * @description Stores the policy as the next version. `expected_version` must be the version in force (409 policy_changed otherwise). The whole policy is given: every origin's rule (required_scanners, separation_of_duties, dependency_pinning), trusted_origins, block_severity, max_evidence_age_days, max_exception_days. Audited with the policy before and after.
+         */
+        put: operations["put_policy_v1_admin_skill_admission_policy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-admission/policy/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every version of the Agent Skill admission policy, newest first */
+        get: operations["policy_versions_v1_admin_skill_admission_policy_versions_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -8746,6 +10790,23 @@ export interface paths {
         head?: never;
         /** Update a Skill Source (mutable subset) */
         patch: operations["update_source_v1_admin_skill_sources__source_id__patch"];
+        trace?: never;
+    };
+    "/v1/admin/skill-sources/{source_id}/credential/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test the source's stored credential against its repository */
+        post: operations["test_credential_v1_admin_skill_sources__source_id__credential_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/admin/skill-sources/{source_id}/refresh": {
@@ -8794,6 +10855,74 @@ export interface paths {
         /** Scheduler payload — discovered skills for this source */
         post: operations["sync_ingest_v1_admin_skill_sources__source_id__sync_ingest_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-versions/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Versions of an Agent Skill name
+         * @description Every version of the name (highest first) with its status, its group assignments and whether each pins its version, the tenant's active version and the pins (each with `servable`: false when the version it names is revoked, deprecated or disabled, which leaves the name unavailable to that group).
+         */
+        get: operations["get_versions_v1_admin_skill_versions__name__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-versions/{name}/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Select the active version of an Agent Skill name
+         * @description The version the tenant's groups reach by this name when no pin applies and the version is assigned to them. Selecting an older published version is a rollback. Only a published version is selected (409 skill_version_not_published). Needs agent_skill:publish: it decides which published version callers get.
+         */
+        put: operations["select_active_v1_admin_skill_versions__name__active_put"];
+        post?: never;
+        /**
+         * Clear the active version of an Agent Skill name
+         * @description Without a selection a group reaches the highest published version assigned to it. Needs agent_skill:publish.
+         */
+        delete: operations["clear_active_v1_admin_skill_versions__name__active_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/skill-versions/{name}/pins/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Pin a group to a version of an Agent Skill name
+         * @description The group's assignment of this published version pins it: callers in the group, and in the groups that inherit from it, reach the name as exactly this version, before any selection. A pin the group had on another version of the name moves here. The version must be published (409 skill_version_not_published) and assigned to the group (409 skill_version_not_assigned). Needs agent_skill:publish.
+         */
+        put: operations["pin_version_v1_admin_skill_versions__name__pins__group_id__put"];
+        post?: never;
+        /**
+         * Remove a group's pin on an Agent Skill name
+         * @description The group then reaches the name through an ancestor's pin, the active version or the highest published version assigned to it. Its assignments stay. Needs agent_skill:publish.
+         */
+        delete: operations["unpin_version_v1_admin_skill_versions__name__pins__group_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -9074,7 +11203,7 @@ export interface paths {
         put?: never;
         /**
          * Recycle an outbound connection pool
-         * @description Disposes the named pool so the next checkout opens a fresh connection. Only `postgres` and `redis` are accepted — the Rust proxy's pools are out of scope for this endpoint. Audits with ACTION_POOL_RECONNECT BEFORE attempting the dispose so an operator click is durable even if dispose itself raises. Requires `system:operate`.
+         * @description `postgres` disposes the Control Plane's pool so the next checkout opens a fresh connection (audited with ACTION_POOL_RECONNECT before the dispose, so a click is durable even if the dispose raises). `redis`: every live gateway replica closes its Redis connection on the server and opens a new one, and acknowledges; the Control Plane holds no Redis connection between calls. The answer's `acknowledgement` and the audit row, written after the acknowledgements, say how many replicas did (as for a counter reset; `status` is `applied`, `partial` or `not_applied`). Requires `system:operate`.
          */
         post: operations["recycle_pool_endpoint_v1_admin_system_connections_recycle_post"];
         delete?: never;
@@ -9114,7 +11243,7 @@ export interface paths {
         put?: never;
         /**
          * Release a counter cooldown
-         * @description Tells the proxy to clear a cooldown for a specific scope. Same audit + NOTIFY shape as reset; cooldown release uses the same channel — the proxy distinguishes by payload structure (`scope` + `id` with no `limit_types` means release cooldown). Requires `system:operate`.
+         * @description Ends every cooldown of the subject: on the shared counters in one atomic script and in each replica's own state (for a model, the router's cooldown too). Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.
          */
         post: operations["release_cooldown_v1_admin_system_counters_release_cooldown_post"];
         delete?: never;
@@ -9134,7 +11263,7 @@ export interface paths {
         put?: never;
         /**
          * Reset a counter bucket
-         * @description Publishes a NOTIFY on `brutor:counters:reset` that every gateway-core replica consumes. Writes an audit row before publishing, so the action is durable even if NOTIFY delivery fails. Requires `system:operate`.
+         * @description Resets the subject's rate-limit state (the kinds in `limit_types`, or every kind): one atomic script on the shared counters in Redis, and each replica's own state. Every live gateway replica carries the action out and acknowledges it: the replicas are counted first (the application names of their listener connections), the action is sent, and their answers are collected until each answered or the deadline (5 s) passed. The audit row is written after that, with the count. `status` is `applied` when every live replica carried it out, `partial` when some did (`acknowledgement.missing` names those that did not answer, `failed` those that answered without carrying it out), `not_applied` when none did. 404 for a subject that is not the caller's tenant's; 503, and no audit row, when the action could not be sent. Requires `system:operate`.
          */
         post: operations["reset_counter_v1_admin_system_counters_reset_post"];
         delete?: never;
@@ -9158,7 +11287,7 @@ export interface paths {
         put?: never;
         /**
          * Set a module's runtime log level
-         * @description Mutates `logging.getLogger(module).level` on the receiving replica and persists the override. When `scope='all'`, also publishes a NOTIFY on `brutor:log_level` so peer replicas pick up the change without a restart. Writes an audit row before publishing. Requires `system:operate`.
+         * @description Sets `logging.getLogger(module).level` on the receiving replica. With `scope='all'` the level is also stored: every Control Plane replica applies it within seconds and at each start, and a NOTIFY on `brutor:log_level` tells the other services. Writes an audit row first. Requires `system:operate`.
          */
         post: operations["set_log_level_endpoint_v1_admin_system_logs_levels_post"];
         delete?: never;
@@ -9282,7 +11411,7 @@ export interface paths {
         };
         /**
          * List live admin / portal / API key sessions
-         * @description Returns the rendered Sessions table for the chosen kind. `admin` reads tenant_admin_sessions; `portal` aggregates the last 24h of proxy_log activity (there is no portal session table); `api_key` lists keys that pass auth right now. Requires `system:read`.
+         * @description Returns the rendered Sessions table for the chosen kind. `admin` reads tenant_admin_sessions; `portal` aggregates the last 24h of proxy_log activity (there is no portal session table); `api_key` lists keys that pass auth right now. One page, most recent first: `limit` (1 to 500) sessions from `offset`, with the `total` of the kind. Requires `system:read`.
          */
         get: operations["list_sessions_v1_admin_system_sessions_get"];
         put?: never;
@@ -9393,6 +11522,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/system/usage-dead-letters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List usage records set aside as dead letters
+         * @description Usage records the database kept refusing, which the Core Gateway set aside in `usage_log_dead_letters` instead of the usage ledger, newest first. `status` is `open` (default), `resolved` or `all`. `unattributed=true` lists the records whose tenant could not be read (installation operator only). Requires `system:read`.
+         */
+        get: operations["list_usage_dead_letters_v1_admin_system_usage_dead_letters_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/system/usage-dead-letters/{dead_letter_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one usage dead letter
+         * @description The record as the gateway spooled it, the database's last refusal, its resolution, and whether the usage ledger already holds its request_id. Requires `system:read`.
+         */
+        get: operations["get_usage_dead_letter_v1_admin_system_usage_dead_letters__dead_letter_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/system/usage-dead-letters/{dead_letter_id}/reinsert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-insert a usage dead letter into the usage ledger
+         * @description Inserts the record, with any `corrections`, into `usage_logs` and resolves the dead letter, in one transaction with its System audit row. Idempotent: a record whose request_id is already in the ledger resolves as `already_in_ledger` and inserts nothing; a resolved dead letter answers `already_resolved`. A record the database refuses again answers 422 with `outcome: refused` and the refusal, and stays open. Every attempt is audited. Requires `system:operate`.
+         */
+        post: operations["reinsert_usage_dead_letter_v1_admin_system_usage_dead_letters__dead_letter_id__reinsert_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/tenants/current": {
         parameters: {
             query?: never;
@@ -9479,12 +11668,15 @@ export interface paths {
          *                 - System admins can view logs for all tenants
          *
          *                 **Query Parameters**:
-         *                 - `limit`: Maximum number of logs to return (default: 100, max: 1000)
+         *                 - `limit`: Entries per page (default: 100, 1 to 1000)
+         *                 - `offset`: Entries to skip (default: 0)
          *                 - `user_filter`: Filter by admin_id
          *                 - `action_filter`: Filter by action type (partial match)
          *                 - `success_only`: Filter by success status (true/false)
          *
-         *                 **Returns**: Tenant admin audit logs from `tenant_admin_audit_logs` table
+         *                 **Returns**: One page of the tenant admin audit logs from the
+         *                 `tenant_admin_audit_logs` table, newest first, with the `total`
+         *                 of every entry the filters match
          *                 **NOT**: MCP proxy transport logs
          */
         get: operations["get_tenant_audit_logs_v1_admin_users_audit_logs_get"];
@@ -9615,7 +11807,7 @@ export interface paths {
          * @description Second step of 2FA login.
          *
          *     After password verification returns requires_2fa=true with a temp_token,
-         *     the client calls this endpoint with the temp_token and a TOTP/backup code.
+         *     the client calls this endpoint with the temp_token and a TOTP or recovery code.
          *     Handles every registered principal — the admin_type field
          *     baked into the challenge JWT names the principal, which looks up
          *     its administrator and issues its session.
@@ -9658,7 +11850,7 @@ export interface paths {
         put?: never;
         /**
          * Enrol in 2FA at sign-in — verify the code and sign in
-         * @description Second step: verifies a code from the authenticator app, enables 2FA and completes the sign-in. Returns the response of a tenant admin sign-in (`access_token`, ...) plus `backup_codes`, which are shown this once.
+         * @description Second step: verifies a code from the authenticator app, enables 2FA and completes the sign-in. Returns the response of a tenant admin sign-in (`access_token`, ...; for a browser the session cookie instead) plus `recovery_codes`, which are shown this once.
          */
         post: operations["enroll_verify_v1_admin_users_login_2fa_enroll_verify_post"];
         delete?: never;
@@ -9718,6 +11910,26 @@ export interface paths {
         put?: never;
         /** Disable 2FA */
         post: operations["disable_2fa_v1_admin_users_me_2fa_disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/me/2fa/recovery-codes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make new recovery codes
+         * @description Replaces the caller's recovery codes with new ones, shown this once; the old ones, used or not, stop working. Takes a current code from the authenticator app.
+         */
+        post: operations["regenerate_recovery_codes_v1_admin_users_me_2fa_recovery_codes_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9786,7 +11998,7 @@ export interface paths {
         put?: never;
         /**
          * Change the current admin's own password
-         * @description Requires the current password. Only changes the caller's own password — admins updating other admins still use PATCH /v1/admin/users/tenant/{id}. A wrong current password counts as a failed sign-in does; the one that reaches the limit locks the account and is answered 423.
+         * @description Requires the current password. Only changes the caller's own password — admins updating other admins still use PATCH /v1/admin/users/tenant/{id}. Rate limited per account and address (429 with Retry-After); a wrong current password is answered 401 and never locks the account.
          */
         post: operations["change_my_password_v1_admin_users_me_change_password_post"];
         delete?: never;
@@ -9908,7 +12120,15 @@ export interface paths {
         put?: never;
         /**
          * Tenant Admin Login
-         * @description Login endpoint for tenant administrators.
+         * @description Login endpoint for tenant administrators. The user name is matched
+         *             without regard to case.
+         *
+         *             Too many sign-ins from one address answer `429 rate_limited`; too
+         *             many wrong passwords from one address for one account answer `429
+         *             sign_in_backoff` for a growing wait; and after too many wrong answers
+         *             for an account, every sign-in of it must carry `proof_of_work`
+         *             answering the challenge of a `428 proof_of_work_required`. Wrong
+         *             answers never lock the account.
          *
          *             Returns either a full login response on success, or a 2FA
          *             challenge payload (`{requires_2fa: true, temp_token, ...}`) when
@@ -9920,6 +12140,13 @@ export interface paths {
          *             `{requires_2fa_enrollment: true, temp_token, admin_type, tenant_id,
          *             tenant_display_name, admin}` and the client enrols through
          *             `POST /v1/admin/users/login/2fa/enroll/setup` and `.../enroll/verify`.
+         *
+         *             A browser (a request with `Origin`, which must be listed in
+         *             `BRUTOR_CORS_ORIGINS`) gets no token in the body: the session is an
+         *             HttpOnly cookie, the body carries `csrf_token` and
+         *             `session_expires_at`, and a second step's `temp_token` is a cookie
+         *             too. Any other caller gets `access_token` (or `temp_token`) in the
+         *             body and no cookie.
          */
         post: operations["tenant_admin_login_v1_admin_users_tenant_login_post"];
         delete?: never;
@@ -9937,7 +12164,7 @@ export interface paths {
         };
         /**
          * List Tenant Admin Sessions
-         * @description List JWT sessions for the caller's tenant admins. Tenant admins see only their own tenant; system admins may pass `tenant_id` to target a specific tenant, or omit it to see every tenant.
+         * @description List JWT sessions for the caller's tenant admins. Tenant admins see only their own tenant; system admins may pass `tenant_id` to target a specific tenant, or omit it to see every tenant. One page, newest first: `limit` (1 to 1000) sessions from `offset`, with the `total` matching. `current_session_id` names the caller's own session whichever page it is on.
          */
         get: operations["list_tenant_admin_sessions_v1_admin_users_tenant_sessions_get"];
         put?: never;
@@ -10007,6 +12234,35 @@ export interface paths {
         patch: operations["update_tenant_admin_v1_admin_users_tenant__admin_id__patch"];
         trace?: never;
     };
+    "/v1/admin/users/tenant/{admin_id}/failed-sign-ins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Clear a tenant administrator's failed sign-ins
+         * @description Forget a tenant administrator's failed sign-ins: the count is
+         *             cleared, so its next sign-in needs no proof of work, and every
+         *             address's backoff for it ends. Wrong answers never lock an account;
+         *             this is what an administrator does when the proof of work stands in
+         *             the way of a colleague.
+         *
+         *             - Tenant admins: administrators of their own tenant
+         *             - System admins: any tenant admin
+         *
+         *             Recorded in the audit trail, with the count it cleared.
+         */
+        delete: operations["clear_tenant_admin_failed_sign_ins_v1_admin_users_tenant__admin_id__failed_sign_ins_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/users/tenant/{admin_id}/photo": {
         parameters: {
             query?: never;
@@ -10044,35 +12300,6 @@ export interface paths {
          * @description Assign a role to a tenant admin
          */
         patch: operations["assign_role_to_admin_v1_admin_users_tenant__admin_id__role_patch"];
-        trace?: never;
-    };
-    "/v1/admin/users/tenant/{admin_id}/unlock": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Unlock Tenant Admin
-         * @description Lift the lock on a tenant administrator's account: the lock, its end
-         *             and the count of failed attempts are cleared, so the administrator
-         *             can sign in again. (A lock stops new sign-ins only; sessions that
-         *             were open went on working.)
-         *
-         *             - Tenant admins: administrators of their own tenant
-         *             - System admins: any tenant admin
-         *
-         *             An account that is not locked is left as it is (200). The action is
-         *             recorded in the audit trail either way.
-         */
-        post: operations["unlock_tenant_admin_v1_admin_users_tenant__admin_id__unlock_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/v1/admin/video-generation-jobs/query": {
@@ -10347,9 +12574,151 @@ export interface paths {
         put?: never;
         /**
          * RFC 7591 Dynamic Client Registration
-         * @description Self-register as an OAuth client. Returns a Brutor-issued client_id + client_secret usable with the gateway's OAuth proxy. Public endpoint — protected by per-tenant quota.
+         * @description Register an OAuth client against an identity provider whose dynamic client registration is on. With `initial_access_token`, send `Authorization: Bearer <initial access token>`. Returns a Brutor-issued `client_id` and `client_secret`, and a `registration_access_token` for `registration_client_uri` (RFC 7592); the secret and the token are shown this once. Rate limited per address and per tenant.
          */
         post: operations["register_client_v1_auth_dcr__tenant_id___idp_id__register_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/dcr/{tenant_id}/{idp_id}/register/{client_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * RFC 7592: read a client registration
+         * @description Takes `Authorization: Bearer <registration access token>`. Answers the registered metadata, without the secret.
+         */
+        get: operations["dcr_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__get"];
+        /**
+         * RFC 7592: update a client registration
+         * @description Takes `Authorization: Bearer <registration access token>` and the whole metadata, as at registration, with `client_id`. Checked as a registration is.
+         */
+        put: operations["update_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__put"];
+        post?: never;
+        /**
+         * RFC 7592: delete a client registration
+         * @description Takes `Authorization: Bearer <registration access token>`. The client stops working at once and its registration access token with it; the row stays, deactivated, for the audit trail.
+         */
+        delete: operations["delete_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/csp-reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report a Content-Security-Policy violation
+         * @description Where the Admin Console's Content-Security-Policy sends its reports (`report-uri` and `report-to`). Takes `application/csp-report` and `application/reports+json`; answers 204 whatever it does with them. Each violation of a page of an origin listed in `BRUTOR_CORS_ORIGINS` is written to the Control Plane's log as a warning (`Content-Security-Policy violation`) with the directive, the disposition, the page and the blocked resource's origin; never a query string or a sample. Limited per address; a body over 64 KiB is refused with 413.
+         */
+        post: operations["report_v1_csp_reports_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post a finding (partners)
+         * @description A partner posts what it found about a credential, an API key or an AI System of the tenant. Authenticate with `Authorization: Bearer <workload-identity token>` (preferred) or `Bearer brutor_int_...` (a shared secret), and `X-Tenant-ID`. The finding is raised in the Assurance Inbox, under the source's trust policy; it never changes enforcement. A repost of the same `external_id` answers 200 and counts on the same finding.
+         */
+        post: operations["post_finding_v1_integrations_findings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/integrations/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post an mTLS partner's finding (the core's mTLS listener)
+         * @description Called by the core's mTLS listener only, with the platform service key, `X-Tenant-ID` and `X-Brutor-Integration-Credential`; partners post to `/v1/integrations/findings` on that listener. Answers as the public route.
+         */
+        post: operations["post_forwarded_finding_v1_internal_integrations_findings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/integrations/findings/refused": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Count an mTLS partner's finding the core refused as too large (the core's mTLS listener)
+         * @description Called by the core's mTLS listener only, with the platform service key, `X-Tenant-ID` and `X-Brutor-Integration-Credential`, when it refused a partner's body over 64 KiB. The body is the fixed-shape notice `{"refused": "too_large", "cap_bytes", "declared_bytes", "observed_bytes"}` and carries nothing of the partner's. Answers and counts the refusal as the public route answers and counts an oversize body.
+         */
+        post: operations["post_refusal_notice_v1_internal_integrations_findings_refused_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/issuers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The control plane's token issuers */
+        get: operations["published_issuers_v1_issuers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/issuers/{issuer}/jwks.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A token issuer's JWK Set */
+        get: operations["issuer_jwks_v1_issuers__issuer__jwks_json_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -10365,7 +12734,9 @@ export interface paths {
         };
         /**
          * Get Version
-         * @description Get control plane version - public endpoint
+         * @description The control plane's version and edition: for a signed-in
+         *     administrator only (an unauthenticated version helps whoever looks for
+         *     a deployment of a vulnerable release).
          */
         get: operations["get_version_version_get"];
         put?: never;
@@ -11025,7 +13396,7 @@ export interface components {
             tokens?: number;
             /**
              * Traces
-             * @description Runs (one trace each), replays excluded; served calls on the 'served_calls' basis
+             * @description Runs (one trace each); served calls on the 'served_calls' basis
              * @default 0
              */
             traces?: number;
@@ -11222,6 +13593,15 @@ export interface components {
          */
         AISystemSummary: {
             card?: components["schemas"]["AISystemCardFacts"] | null;
+            /**
+             * Compliance Frameworks
+             * @description The compliance profile's framework blocks (empty without a profile). Read with the EU AI Act tier for the high-risk decision: Korea's `classification: high_impact` counts as high risk.
+             */
+            compliance_frameworks?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             composition?: components["schemas"]["AISystemComposition"];
             /**
              * Composition Finding Count
@@ -11403,6 +13783,11 @@ export interface components {
              */
             agent_id?: string | null;
             /**
+             * Allowed Cidrs
+             * @description The networks the key may be used from: 1 to 20 CIDRs in network form (`10.1.2.0/24`, `2001:db8::/48`; IPv4 /8 to /32, IPv6 /32 to /128, IPv4-mapped IPv6 refused). A call from anywhere else is refused (403 `API_KEY_NETWORK_NOT_ALLOWED`). With an expiry within the group's key lifetime ceiling the key reaches level `bound_key`. Null: not network-bound.
+             */
+            allowed_cidrs?: unknown[] | null;
+            /**
              * Description
              * @description Optional description
              */
@@ -11438,6 +13823,8 @@ export interface components {
             access_mode?: string | null;
             /** Agent Id */
             agent_id?: string | null;
+            /** Allowed Cidrs */
+            allowed_cidrs?: string[] | null;
             /**
              * Created At
              * Format: date-time
@@ -11465,6 +13852,10 @@ export interface components {
             key_value: string;
             /** Name */
             name: string;
+            /** Reachable Level */
+            reachable_level?: ("key" | "bound_key") | null;
+            /** Rotated From Id */
+            rotated_from_id?: string | null;
             /** Scope */
             scope: string;
             /** User Email */
@@ -11484,6 +13875,73 @@ export interface components {
             reason?: string | null;
         };
         /**
+         * APIKeyRotate
+         * @description `POST …/api-keys/{key_id}/rotate`.
+         */
+        APIKeyRotate: {
+            /**
+             * Expires At
+             * @description The new key's expiry. Omitted or null: the old key's lifetime again, counted from now (no expiry when the old key had none).
+             */
+            expires_at?: string | null;
+            /**
+             * Overlap Hours
+             * @description How long the old key keeps working beside the new one (1 to 168 hours)
+             * @default 24
+             */
+            overlap_hours?: number;
+        };
+        /**
+         * APIKeyRotatedResponse
+         * @description The new key (its secret shown once) and what became of the old one.
+         */
+        APIKeyRotatedResponse: {
+            /** Access Mode */
+            access_mode?: string | null;
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Allowed Cidrs */
+            allowed_cidrs?: string[] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Description */
+            description: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Expires At */
+            expires_at: string | null;
+            /** Full Key */
+            full_key?: string | null;
+            /** Group Id */
+            group_id: string | null;
+            /** Group Name */
+            group_name: string | null;
+            /** Id */
+            id: string;
+            /** Key */
+            key?: string | null;
+            /** Key Prefix */
+            key_prefix: string;
+            /** Key Value */
+            key_value: string;
+            /** Name */
+            name: string;
+            predecessor: components["schemas"]["RotatedPredecessor"];
+            /** Reachable Level */
+            reachable_level?: ("key" | "bound_key") | null;
+            /** Rotated From Id */
+            rotated_from_id?: string | null;
+            /** Scope */
+            scope: string;
+            /** User Email */
+            user_email?: string | null;
+            /** User Id */
+            user_id?: number | null;
+        };
+        /**
          * APIKeySummary
          * @description Response model for API key (summary for lists)
          */
@@ -11492,6 +13950,8 @@ export interface components {
             access_mode?: string | null;
             /** Agent Id */
             agent_id?: string | null;
+            /** Allowed Cidrs */
+            allowed_cidrs?: string[] | null;
             /**
              * Created At
              * Format: date-time
@@ -11517,10 +13977,40 @@ export interface components {
             key_prefix: string;
             /** Last Used At */
             last_used_at: string | null;
+            /**
+             * Last Used Ip
+             * @description Client address of the last authenticated call
+             */
+            last_used_ip?: string | null;
+            /**
+             * Last Used Network
+             * @description Its /24 (IPv4) or /48 (IPv6) network
+             */
+            last_used_network?: string | null;
+            /**
+             * Last Used Network Class
+             * @description The class of that network, as the gateway recorded it (null when not known)
+             */
+            last_used_network_class?: ("loopback" | "private" | "cgnat" | "link_local" | "cloud" | "other") | null;
             /** Name */
             name: string;
+            /**
+             * Reachable Level
+             * @description The highest credential level the key can be recorded at: `bound_key` (network-attributed) when it has allowed_cidrs and an expiry within the group's key lifetime ceiling (and, under a lowered production floor, ranges at least as narrow as the tenant's minimum), else `key`.
+             */
+            reachable_level?: ("key" | "bound_key") | null;
             /** Revoked */
             revoked: boolean;
+            /**
+             * Rotated From Id
+             * @description The key this one succeeded
+             */
+            rotated_from_id?: string | null;
+            /**
+             * Rotation Overlap Until
+             * @description Set on a rotated key: when it stops working (the end of the overlap)
+             */
+            rotation_overlap_until?: string | null;
             /** Scope */
             scope: string;
             /** Usage Count */
@@ -11537,6 +14027,8 @@ export interface components {
         APIKeyUpdate: {
             /** Agent Id */
             agent_id?: string | null;
+            /** Allowed Cidrs */
+            allowed_cidrs?: unknown[] | null;
             /** Description */
             description?: string | null;
             /** Enabled */
@@ -11547,32 +14039,55 @@ export interface components {
             name?: string | null;
         };
         /**
+         * AbortRunRequest
+         * @description Why the run is stopped: required, and recorded with the intervention.
+         */
+        AbortRunRequest: {
+            /**
+             * Hold Principal
+             * @description Also hold the run's principal (the agent, API key or person's session of its first step): its side-effecting steps are refused in every run until a person restores it (`restore-principal`). Refused 422 `hold_principal_unavailable` when that caller has no principal (a platform service).
+             * @default false
+             */
+            hold_principal?: boolean;
+            /**
+             * Reason
+             * @description Why the run is stopped (required)
+             */
+            reason?: string | null;
+        };
+        /** AbsentFact */
+        AbsentFact: {
+            /** Name */
+            name: string;
+            /**
+             * Why
+             * @description missing, mistyped or oversize
+             */
+            why: string;
+        };
+        /**
+         * AccountLockedDetail
+         * @description The detail of a 423.
+         */
+        AccountLockedDetail: {
+            /**
+             * Code
+             * @description `deactivated`: the account is deactivated
+             * @constant
+             */
+            code: "deactivated";
+            /**
+             * Message
+             * @description What happened and what ends it, in words
+             */
+            message: string;
+        };
+        /**
          * AccountLockedResponse
          * @description The body of a 423.
          */
         AccountLockedResponse: {
-            /**
-             * Detail
-             * @description What happened and what ends it, in words
-             */
-            detail: string;
-            /**
-             * Locked Until
-             * @description When a `timed_lock` ends (ISO 8601, UTC); null for the other reasons
-             */
-            locked_until?: string | null;
-            /**
-             * Lockout Minutes
-             * @description How long a lock after too many wrong answers lasts
-             * @default 15
-             */
-            lockout_minutes?: number;
-            /**
-             * Reason
-             * @description `timed_lock`: locked after too many wrong answers, ends by itself at `locked_until`; `lock_without_end`: locked until an administrator unlocks the account; `deactivated`: the account is deactivated
-             * @enum {string}
-             */
-            reason: "timed_lock" | "lock_without_end" | "deactivated";
+            detail: components["schemas"]["AccountLockedDetail"];
         };
         /** AckRequest */
         AckRequest: {
@@ -11591,6 +14106,18 @@ export interface components {
             status: string;
             /** Success */
             success: boolean;
+        };
+        /**
+         * AcknowledgedActionResponse
+         * @description The answer to a counter reset or a cooldown release.
+         */
+        AcknowledgedActionResponse: {
+            acknowledgement: components["schemas"]["ReplicaAcknowledgement"];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "applied" | "partial" | "not_applied";
         };
         /**
          * ActionCountSignal
@@ -11678,6 +14205,8 @@ export interface components {
             llm_model_used?: string | null;
             /** Mcp Capability Name */
             mcp_capability_name?: string | null;
+            /** Proxy Log Id */
+            proxy_log_id: string;
             /** Proxy Type */
             proxy_type?: string | null;
             /** Root Task Id */
@@ -11697,15 +14226,32 @@ export interface components {
             /** Turn Seq */
             turn_seq?: number | null;
         };
-        /** ActionSearchResponse */
+        /**
+         * ActionSearchResponse
+         * @description One page of the actions found, newest first.
+         */
         ActionSearchResponse: {
             /** Actions */
             actions?: components["schemas"]["ActionHit"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /**
              * Total
-             * @default 0
+             * @description Every action the filters match, not only this page's.
              */
-            total?: number;
+            total: number;
+        };
+        /** ActiveRequest */
+        ActiveRequest: {
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Skill Id
+             * @description A published version of the name
+             */
+            skill_id: string;
         };
         /** ActivityResponse */
         ActivityResponse: {
@@ -11724,6 +14270,57 @@ export interface components {
             tool: string;
             /** Verdict */
             verdict: string;
+        };
+        /** AddAgent */
+        AddAgent: {
+            /** Agent Id */
+            agent_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "add_agent";
+            /**
+             * Role
+             * @default member
+             */
+            role?: string;
+        };
+        /** AddAgentGrant */
+        AddAgentGrant: {
+            /**
+             * Action Type
+             * @description llm_call | mcp_tool | a2a_call | skill_exec
+             */
+            action_type: string;
+            /** Agent Id */
+            agent_id: string;
+            /** Constraints */
+            constraints?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Effect
+             * @description allow | deny | approval_required
+             */
+            effect: string;
+            /** Expires At */
+            expires_at?: string | null;
+            /**
+             * Grant Id
+             * @description Assigned when the preview is built, never by the caller: a grant's id is a term of the contract (its rate is counted per grant), so the applied grant is the previewed one.
+             */
+            grant_id?: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "add_agent_grant";
+            /**
+             * Target
+             * @default *
+             */
+            target?: string;
         };
         /** AddLLMModelToGroupRequest */
         AddLLMModelToGroupRequest: {
@@ -11779,10 +14376,10 @@ export interface components {
          *       "admin_type": "tenant",
          *       "created_at": "2025-11-01T08:00:00Z",
          *       "email": "admin@example.com",
+         *       "failed_sign_ins": 0,
          *       "full_name": "Administrator",
          *       "id": "admin-123",
          *       "is_active": true,
-         *       "is_locked": false,
          *       "last_login": "2025-11-02T10:30:00Z",
          *       "permissions": [
          *         "mcp:server:read",
@@ -11791,6 +14388,7 @@ export interface components {
          *       "role_id": "role-tenant-admin",
          *       "role_name": "Tenant Admin",
          *       "tenant_id": "default",
+         *       "totp_enabled": false,
          *       "username": "admin"
          *     }
          */
@@ -11811,6 +14409,12 @@ export interface components {
              */
             email: string;
             /**
+             * Failed Sign Ins
+             * @description Consecutive failed sign-ins; from five, a sign-in needs a proof of work
+             * @default 0
+             */
+            failed_sign_ins?: number;
+            /**
              * Full Name
              * @description Full name
              */
@@ -11825,11 +14429,6 @@ export interface components {
              * @description Whether the admin is active
              */
             is_active: boolean;
-            /**
-             * Is Locked
-             * @description Whether the admin account is locked
-             */
-            is_locked: boolean;
             /**
              * Last Login
              * @description Last login timestamp (ISO format)
@@ -11862,10 +14461,81 @@ export interface components {
              */
             tenant_id?: string | null;
             /**
+             * Totp Enabled
+             * @description Whether the administrator has a second factor (a 2FA reset applies)
+             * @default false
+             */
+            totp_enabled?: boolean;
+            /**
              * Username
              * @description Username
              */
             username: string;
+        };
+        /**
+         * AdminSessionResponse
+         * @description The signed-in administrator's session, as far as the page needs it.
+         */
+        AdminSessionResponse: {
+            /**
+             * Admin Type
+             * @description The kind of administrator the session is of (`tenant`, or a contributed one)
+             */
+            admin_type: string;
+            /**
+             * Csrf Token
+             * @description What every write authenticated by the session cookie sends as `X-CSRF-Token`. None for a session presented as a bearer token, which needs none.
+             */
+            csrf_token?: string | null;
+            /**
+             * Expires At
+             * @description When the session ends (ISO 8601, UTC)
+             */
+            expires_at?: string | null;
+            /**
+             * Tenant Id
+             * @description The session's tenant; none for an administrator of no tenant
+             */
+            tenant_id?: string | null;
+        };
+        /** AdmissionExceptionRevokeRequest */
+        AdmissionExceptionRevokeRequest: {
+            /** Reason */
+            reason: string;
+        };
+        /** AdmissionPolicy */
+        AdmissionPolicy: {
+            /** @description Findings at or above this severity block publication (without an exception). */
+            block_severity: components["schemas"]["Severity"];
+            /**
+             * Max Evidence Age Days
+             * @description Scan evidence older than this is stale.
+             */
+            max_evidence_age_days: number;
+            /**
+             * Max Exception Days
+             * @description The longest an exception may last.
+             */
+            max_exception_days: number;
+            /**
+             * Origins
+             * @description The rule of each origin (every origin named)
+             */
+            origins: {
+                [key: string]: components["schemas"]["OriginRule"];
+            };
+            /**
+             * Trusted Origins
+             * @description The origins whose versions may be published at all; a version of another origin never is.
+             */
+            trusted_origins: components["schemas"]["SkillOrigin"][];
+        };
+        /** AdmissionResponse */
+        AdmissionResponse: {
+            /** Admission */
+            admission: {
+                [key: string]: unknown;
+            };
         };
         /**
          * AgentCapabilityUsageInfo
@@ -11916,6 +14586,11 @@ export interface components {
             enabled?: boolean;
             /** Name Override */
             name_override?: string | null;
+            /**
+             * Partner Jwks Url
+             * @description The partner's HTTPS JWK Set the card's signatures are verified with. Omitted: a signature verifies only with the key set it names (`jku`) on the card's own HTTPS origin.
+             */
+            partner_jwks_url?: string | null;
             /** Source Url */
             source_url: string;
         };
@@ -11968,6 +14643,16 @@ export interface components {
             id: string;
             /** Rate Limit Per Hour */
             rate_limit_per_hour?: number | null;
+            /**
+             * Risk Classes
+             * @description Declared risk classes; null: not declared (the gateway treats the risk as unknown)
+             */
+            risk_classes?: string[] | null;
+            /**
+             * Skill Id
+             * @description The id of the card skill the capability is
+             */
+            skill_id?: string | null;
             /** Timeout Secs */
             timeout_secs?: number | null;
         };
@@ -12017,10 +14702,52 @@ export interface components {
              */
             name: string;
             /**
+             * Outcome Signing Jwks
+             * @description The public keys this agent signs the outcome basis it reports with, as a JWK Set: {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "...", "x": "..."}, {"kty": "EC", "crv": "P-256", "kid": "...", "x": "...", "y": "..."}]}. 1 to 8 public keys (Ed25519 for EdDSA, P-256 for ES256), each with a unique kid of 1 to 64 characters of A-Z a-z 0-9 . _ -, optionally alg and use "sig". Private key material and any other member are refused with 422 outcome_signing_jwks_invalid and the offending field and problem. The signature's kid selects the key. To rotate, add the new key, then remove the old one later. null on PATCH removes them (the agent then signs nothing). Not part of the card the agent publishes nor of its signature.
+             */
+            outcome_signing_jwks?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Region
+             * @description Where the agent is hosted (us-east-1, eu-west-1, ..., or 'global' for no commitment): the gateway's setting, read by the data-residency check of an outbound call to the agent and intersected with the tenant's data_residency profile. Null: unspecified (the tenant's block_global decides). Lowercase letters, digits, '-' and '_'. Not part of the published card.
+             */
+            region?: string | null;
+            /**
+             * Require Signed Cards
+             * @description The card's own rule for an unsigned card: `true`, the gateway neither publishes nor routes to the card unless it carries a verified signature; `false`, it does; null, the tenant's rule applies (`require_signed_cards` of the tenant's A2A settings).
+             */
+            require_signed_cards?: boolean | null;
+            /**
+             * Serving Agent Id
+             * @description The agent identity that serves this card's agent: a delegation to the card is bound to that identity's principal, so the gateway can hold the delegate to the delegation depth it was called at. A card that names none is refused as a delegation target where a depth limit applies. An identity of this tenant that is neither deleted nor revoked; anything else is refused 422 `serving_agent_invalid`.
+             */
+            serving_agent_id?: string | null;
+            /**
+             * Skill Settings
+             * @description The gateway's settings of the card's skills, keyed by the id of a skill in the card's `skills` (the card the agent publishes carries none of them): {"<skill id>": {"handler_type": "skill" | "multi_turn_demo", "handler_ref": "<Agent Skill name or id>", "timeout_secs": 1-3600, "rate_limit_per_hour": 1-1000000, "data_classification": ["<tag>"], "risk_classes": [destructive | idempotent | open_world | read_only], "enabled": true}}. A skill without a handler is published but an inbound call to it is refused; a handler is set with its handler_ref, and a skill handler's names an Agent Skill of the tenant. Not part of the published card nor of its signature, so a change leaves a signature standing. On PATCH the whole map is replaced, null removes every entry, and a body that drops a skill drops its entry. An entry for a skill the card does not publish is refused with 422 `skill_settings_invalid` (problem `unknown_skill`), without the id sent; that is checked first. An entry that does not validate is refused with 422 `skill_settings_invalid` (problem `invalid_entry`), each of its `problems` located by the entry's position in the map sent (`["body", "skill_settings", 0, "timeout_secs"]`) and a member the schema does not have by `[redacted]`: no skill id, member name or value sent is repeated.
+             */
+            skill_settings?: {
+                [key: string]: components["schemas"]["AgentCardSkillSettings"];
+            } | null;
+            /**
              * Source Url
              * @description For imported cards, the .well-known URL the card was fetched from
              */
             source_url?: string | null;
+            /**
+             * Task Pricing
+             * @description Declared price of one A2A task created at this agent, per card skill or by default, in `currency` (an ISO 4217 code: USD, or any other currency the tenant has an exchange rate for): {"currency": "USD", "default_per_task": 0.5, "skills": {"<card skill id>": {"per_task": 1.2, "charge_on": "success"}}, "source": "..."}. A task is charged once, on the request that creates it; the skill is the one the request names, or the card's only skill. A skill entry without per_task is unpriced against the default. `charge_on` "success" charges only a task that does not fail (the default, "dispatch", charges every task sent). At least 0 with at most four more decimals than the currency's minor unit (USD six) and at most 1000 US dollars once converted at the tenant's rate. Stored in US dollars with the declared currency, amounts and rate beside them; a table that prices nothing is stored as null; null on PATCH removes it. Not part of the card the agent publishes nor of its signature. Refused with 422 task_pricing_invalid and the offending field and problem.
+             */
+            task_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this agent's task results as facts. Setting it needs a2a:card:update and run_policy:manage.
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /**
              * Version
              * @description Operator-supplied semver of the card
@@ -12082,25 +14809,88 @@ export interface components {
             last_health_check_at?: string | null;
             /** Name */
             name: string;
+            /**
+             * Outcome Signing Jwks
+             * @description The public keys (a JWK Set) this agent signs its outcome basis with; null = it signs none.
+             */
+            outcome_signing_jwks?: {
+                [key: string]: unknown;
+            } | null;
+            /** Partner Jwks Url */
+            partner_jwks_url?: string | null;
+            /**
+             * Published As Received
+             * @description A partner card that carries signatures: the gateway publishes it exactly as it was received (byte for byte), never translated, so the partner's signatures cover what a verifier is served. False: the gateway publishes the card in its A2A v1.0 form.
+             * @default false
+             */
+            published_as_received?: boolean;
+            /**
+             * Region
+             * @description Where the agent is hosted; null: unspecified
+             */
+            region?: string | null;
+            /**
+             * Require Signed Cards
+             * @description The card's own rule for an unsigned card; null: the tenant's
+             */
+            require_signed_cards?: boolean | null;
             /** Revoked At */
             revoked_at?: string | null;
             /** Revoked Reason */
             revoked_reason?: string | null;
-            /** Signature */
-            signature?: string | null;
-            /** Signature Algorithm */
-            signature_algorithm?: string | null;
+            /**
+             * Serving Agent Id
+             * @description The agent identity that serves this card's agent; null when none is bound.
+             */
+            serving_agent_id?: string | null;
+            /** Signature Kid */
+            signature_kid?: string | null;
             /**
              * Signature Valid
-             * @description True iff the on-record signature verifies against the tenant's public key. Null when the card is unsigned or signing algorithm is unknown.
+             * @description Tenant-signed cards: true iff the published document verifies with a key of the tenant's JWK Set now. Null for every other card.
              */
             signature_valid?: boolean | null;
             /** Signed At */
             signed_at?: string | null;
             /** Signed By */
             signed_by?: string | null;
+            /**
+             * Signed Card Json
+             * @description The card exactly as it was signed and is published, its JWS signatures included. Null: unsigned, or a partner card (published as received; its signatures are in card_json).
+             */
+            signed_card_json?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Skill Settings
+             * @description The gateway's settings of the card's skills, keyed by skill id; null: none
+             */
+            skill_settings?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            } | null;
             /** Source Url */
             source_url?: string | null;
+            /**
+             * Task Pricing
+             * @description Declared price per A2A task created at this agent, as declared (its currency); null = unpriced.
+             */
+            task_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Task Pricing Normalised
+             * @description The same table as stored and charged: US dollars, with a `declared` member (currency, rate, amounts) for a table declared in another currency.
+             */
+            task_pricing_normalised?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Task Pricing Unknown Skills
+             * @description Card skill ids the task price table names that the card does not publish (sorted, at most 50).
+             */
+            task_pricing_unknown_skills?: string[];
             /** Tenant Governance */
             tenant_governance?: components["schemas"]["A2AGovernanceDocument"] | null;
             /** Tenant Id */
@@ -12111,6 +14901,11 @@ export interface components {
             } | null;
             /** Trust Tier */
             trust_tier: string;
+            /**
+             * Trusted Fact Source
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /** Updated At */
             updated_at?: string | null;
             /** Updated By */
@@ -12134,6 +14929,11 @@ export interface components {
          *     row, and means a failed/cancelled discovery leaves no orphan state.
          */
         AgentCardDiscoverRequest: {
+            /**
+             * Partner Jwks Url
+             * @description The partner's HTTPS JWK Set to verify the card's signatures with (see the import request)
+             */
+            partner_jwks_url?: string | null;
             /** Source Url */
             source_url: string;
             /**
@@ -12180,6 +14980,13 @@ export interface components {
             provider_name?: string | null;
             /** Resolved Url */
             resolved_url: string;
+            /** @description The card's signatures, as the gateway verified them */
+            signature: components["schemas"]["CardSignatureCheck"];
+            /**
+             * Skipped
+             * @description The entries of the card the preview leaves out, each with its reason
+             */
+            skipped?: components["schemas"]["DiscoverySkip"][];
             /** Source Url */
             source_url: string;
             /** Version */
@@ -12241,6 +15048,16 @@ export interface components {
              */
             name_override?: string | null;
             /**
+             * Partner Jwks Url
+             * @description The partner's HTTPS JWK Set the card's signatures are verified with. Omitted: a signature verifies only with the key set it names (`jku`) on the card's own HTTPS origin.
+             */
+            partner_jwks_url?: string | null;
+            /**
+             * Require Signed Cards
+             * @description The card's own rule for an unsigned card: `true`, the gateway neither publishes nor routes to the card unless it carries a verified signature; `false`, it does; null, the tenant's rule applies (`require_signed_cards` of the tenant's A2A settings).
+             */
+            require_signed_cards?: boolean | null;
+            /**
              * Source Url
              * @description Full URL to the external agent card JSON
              */
@@ -12296,18 +15113,76 @@ export interface components {
             last_health_check_at?: string | null;
             /** Name */
             name: string;
+            /**
+             * Outcome Signing Jwks
+             * @description The public keys (a JWK Set) this agent signs its outcome basis with; null = it signs none.
+             */
+            outcome_signing_jwks?: {
+                [key: string]: unknown;
+            } | null;
+            /** Partner Jwks Url */
+            partner_jwks_url?: string | null;
+            /**
+             * Published As Received
+             * @description A partner card that carries signatures: the gateway publishes it exactly as it was received (byte for byte), never translated, so the partner's signatures cover what a verifier is served. False: the gateway publishes the card in its A2A v1.0 form.
+             * @default false
+             */
+            published_as_received?: boolean;
+            /**
+             * Region
+             * @description Where the agent is hosted; null: unspecified
+             */
+            region?: string | null;
+            /**
+             * Require Signed Cards
+             * @description The card's own rule for an unsigned card; null: the tenant's
+             */
+            require_signed_cards?: boolean | null;
             /** Revoked At */
             revoked_at?: string | null;
             /** Revoked Reason */
             revoked_reason?: string | null;
-            /** Signature Algorithm */
-            signature_algorithm?: string | null;
+            /**
+             * Serving Agent Id
+             * @description The agent identity that serves this card's agent; null when none is bound.
+             */
+            serving_agent_id?: string | null;
+            /** Signature Kid */
+            signature_kid?: string | null;
             /** Signed At */
             signed_at?: string | null;
             /** Signed By */
             signed_by?: string | null;
+            /**
+             * Skill Settings
+             * @description The gateway's settings of the card's skills, keyed by skill id; null: none
+             */
+            skill_settings?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            } | null;
             /** Source Url */
             source_url?: string | null;
+            /**
+             * Task Pricing
+             * @description Declared price per A2A task created at this agent, as declared (its currency); null = unpriced.
+             */
+            task_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Task Pricing Normalised
+             * @description The same table as stored and charged: US dollars, with a `declared` member (currency, rate, amounts) for a table declared in another currency.
+             */
+            task_pricing_normalised?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Task Pricing Unknown Skills
+             * @description Card skill ids the task price table names that the card does not publish (sorted, at most 50).
+             */
+            task_pricing_unknown_skills?: string[];
             /** Tenant Governance */
             tenant_governance?: components["schemas"]["A2AGovernanceDocument"] | null;
             /** Tenant Id */
@@ -12318,6 +15193,11 @@ export interface components {
             } | null;
             /** Trust Tier */
             trust_tier: string;
+            /**
+             * Trusted Fact Source
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /** Updated At */
             updated_at?: string | null;
             /** Updated By */
@@ -12345,9 +15225,51 @@ export interface components {
         };
         /**
          * AgentCardSignRequest
-         * @description Sign an existing card with the tenant's Ed25519 key.
+         * @description Sign an existing card with the tenant's card keys.
          */
         AgentCardSignRequest: Record<string, never>;
+        /**
+         * AgentCardSkillSettings
+         * @description The gateway's settings of one card skill.
+         */
+        AgentCardSkillSettings: {
+            /**
+             * Data Classification
+             * @description Data classification tags the skill handles
+             */
+            data_classification?: string[] | null;
+            /**
+             * Enabled
+             * @description false: the skill is published and never called
+             * @default true
+             */
+            enabled?: boolean;
+            /**
+             * Handler Ref
+             * @description What the handler runs: the Agent Skill (name or id) of a `skill` handler, the dialog of a `multi_turn_demo` one
+             */
+            handler_ref?: string | null;
+            /**
+             * Handler Type
+             * @description The handler an inbound call to the skill runs; null: none (an inbound call is refused)
+             */
+            handler_type?: string | null;
+            /**
+             * Rate Limit Per Hour
+             * @description Calls of the skill per hour, 1 to 1,000,000
+             */
+            rate_limit_per_hour?: number | null;
+            /**
+             * Risk Classes
+             * @description Declared risk classes ([] = no risk); null: not declared (the risk is unknown)
+             */
+            risk_classes?: string[] | null;
+            /**
+             * Timeout Secs
+             * @description Timeout of one call, in seconds
+             */
+            timeout_secs?: number | null;
+        };
         /**
          * AgentCardUpdateRequest
          * @description Partial update — every field is optional and applied only when set.
@@ -12363,6 +15285,12 @@ export interface components {
             card_json?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Clear Require Signed Cards
+             * @description True: the card follows the tenant's rule again (its own rule is removed).
+             * @default false
+             */
+            clear_require_signed_cards?: boolean;
             /** Description */
             description?: string | null;
             /** Enabled */
@@ -12379,6 +15307,42 @@ export interface components {
             /** Name */
             name?: string | null;
             /**
+             * Outcome Signing Jwks
+             * @description The public keys this agent signs the outcome basis it reports with, as a JWK Set: {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "...", "x": "..."}, {"kty": "EC", "crv": "P-256", "kid": "...", "x": "...", "y": "..."}]}. 1 to 8 public keys (Ed25519 for EdDSA, P-256 for ES256), each with a unique kid of 1 to 64 characters of A-Z a-z 0-9 . _ -, optionally alg and use "sig". Private key material and any other member are refused with 422 outcome_signing_jwks_invalid and the offending field and problem. The signature's kid selects the key. To rotate, add the new key, then remove the old one later. null on PATCH removes them (the agent then signs nothing). Not part of the card the agent publishes nor of its signature.
+             */
+            outcome_signing_jwks?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Region
+             * @description Where the agent is hosted (us-east-1, eu-west-1, ..., or 'global' for no commitment): the gateway's setting, read by the data-residency check of an outbound call to the agent and intersected with the tenant's data_residency profile. Null: unspecified (the tenant's block_global decides). Lowercase letters, digits, '-' and '_'. Not part of the published card. Omitted: unchanged; null removes it.
+             */
+            region?: string | null;
+            /**
+             * Require Signed Cards
+             * @description The card's own rule for an unsigned card (see the create request). Applied only when `clear_require_signed_cards` is false and a value is given.
+             */
+            require_signed_cards?: boolean | null;
+            /**
+             * Serving Agent Id
+             * @description The agent identity that serves this card's agent: a delegation to the card is bound to that identity's principal, so the gateway can hold the delegate to the delegation depth it was called at. A card that names none is refused as a delegation target where a depth limit applies. An identity of this tenant (null unbinds; omitted: unchanged) that is neither deleted nor revoked; anything else is refused 422 `serving_agent_invalid`.
+             */
+            serving_agent_id?: string | null;
+            /**
+             * Skill Settings
+             * @description The gateway's settings of the card's skills, keyed by the id of a skill in the card's `skills` (the card the agent publishes carries none of them): {"<skill id>": {"handler_type": "skill" | "multi_turn_demo", "handler_ref": "<Agent Skill name or id>", "timeout_secs": 1-3600, "rate_limit_per_hour": 1-1000000, "data_classification": ["<tag>"], "risk_classes": [destructive | idempotent | open_world | read_only], "enabled": true}}. A skill without a handler is published but an inbound call to it is refused; a handler is set with its handler_ref, and a skill handler's names an Agent Skill of the tenant. Not part of the published card nor of its signature, so a change leaves a signature standing. On PATCH the whole map is replaced, null removes every entry, and a body that drops a skill drops its entry. An entry for a skill the card does not publish is refused with 422 `skill_settings_invalid` (problem `unknown_skill`), without the id sent; that is checked first. An entry that does not validate is refused with 422 `skill_settings_invalid` (problem `invalid_entry`), each of its `problems` located by the entry's position in the map sent (`["body", "skill_settings", 0, "timeout_secs"]`) and a member the schema does not have by `[redacted]`: no skill id, member name or value sent is repeated.
+             */
+            skill_settings?: {
+                [key: string]: components["schemas"]["AgentCardSkillSettings"];
+            } | null;
+            /**
+             * Task Pricing
+             * @description Declared price of one A2A task created at this agent, per card skill or by default, in `currency` (an ISO 4217 code: USD, or any other currency the tenant has an exchange rate for): {"currency": "USD", "default_per_task": 0.5, "skills": {"<card skill id>": {"per_task": 1.2, "charge_on": "success"}}, "source": "..."}. A task is charged once, on the request that creates it; the skill is the one the request names, or the card's only skill. A skill entry without per_task is unpriced against the default. `charge_on` "success" charges only a task that does not fail (the default, "dispatch", charges every task sent). At least 0 with at most four more decimals than the currency's minor unit (USD six) and at most 1000 US dollars once converted at the tenant's rate. Stored in US dollars with the declared currency, amounts and rate beside them; a table that prices nothing is stored as null; null on PATCH removes it. Not part of the card the agent publishes nor of its signature. Refused with 422 task_pricing_invalid and the offending field and problem.
+             */
+            task_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
              * Tenant Governance
              * @description A2A policy of the card for the whole tenant, in the shape of a group's `a2a_global_governance`: `capability.default_access` (`enabled`, `approval_required`, `disabled`), `capability.approval_timeout_seconds`, `data.deny_classifications`, `remote.allowed_globs` (outbound calls only). It is judged beside the policy of the calling group and of each of its ancestors, and the strictest verdict is the call's. The gateway refuses every call of a card whose policy it cannot read, so such a document is refused here.
              */
@@ -12390,6 +15354,11 @@ export interface components {
             tenant_limits?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this agent's task results as facts; changing it needs a2a:card:update and run_policy:manage
+             */
+            trusted_fact_source?: boolean | null;
             /** Version */
             version?: string | null;
         };
@@ -12423,6 +15392,31 @@ export interface components {
              */
             total_duration_ms?: number;
         };
+        /** AgentCredentialFormsView */
+        AgentCredentialFormsView: {
+            /** Agent Id */
+            agent_id: string;
+            /**
+             * Credential Binding
+             * @enum {string}
+             */
+            credential_binding: "any" | "token" | "mtls" | "pop";
+            /** Forms */
+            forms: components["schemas"]["AgentFormVerdictView"][];
+            /** Idp Server Id */
+            idp_server_id?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** AgentFormVerdictView */
+        AgentFormVerdictView: {
+            /** Form */
+            form: string;
+            /** Presentable */
+            presentable: boolean;
+            /** Reasons */
+            reasons: string[];
+        };
         /** AgentGrantCreateRequest */
         AgentGrantCreateRequest: {
             /**
@@ -12443,14 +15437,37 @@ export interface components {
             expires_at?: string | null;
             /**
              * Target
+             * @description A glob over the action's target: the model, the agent card id, the skill id. An mcp_tool grant names the server and its tool, '<server id>/<tool>', each part a glob ('mcp-01/read_*', 'mcp-01/*', '*\/*'); one that names no server is refused (422).
              * @default *
              */
             target?: string;
         };
         /** AgentGrantListResponse */
         AgentGrantListResponse: {
+            /**
+             * Grant Action Types
+             * @description The action types a new grant may have.
+             */
+            grant_action_types?: string[];
+            /**
+             * Grant Constraint Keys
+             * @description For each action type a new grant may have, the constraint keys a grant of it accepts (any other key is refused).
+             */
+            grant_constraint_keys?: {
+                [key: string]: string[];
+            };
             /** Grants */
             grants: components["schemas"]["AgentGrantResponse"][];
+            /**
+             * Mcp Tool Servers
+             * @description The tenant's MCP servers (its own, shared and built-in system servers), each with the tools it reports. An mcp_tool grant names one server's tool: '<server_id>/<tool>', each part a name or a glob of one; a tool of the same name on another server is another target.
+             */
+            mcp_tool_servers?: components["schemas"]["McpToolServer"][];
+            /**
+             * Risk Classes
+             * @description The tool-risk classes the deny_tool_risk constraint takes.
+             */
+            risk_classes?: string[];
             /** Total */
             total: number;
         };
@@ -12476,6 +15493,11 @@ export interface components {
             expires_at?: string | null;
             /** Id */
             id: string;
+            /**
+             * Revision
+             * @description 1 when created, one more on every change
+             */
+            revision: number;
             /** Target */
             target: string;
             /** Tenant Id */
@@ -12490,6 +15512,13 @@ export interface components {
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
              */
             approved_versions?: string[];
+            /**
+             * Credential Binding
+             * @description Which credential forms authenticate this agent: any (default); token (bearer tokens only: its certificates do not authenticate alone); mtls (only a verified certificate, alone or under a bearer token: a SPIFFE issuer with trust bundle sources, and no pinned claims); pop (only proof of possession: a DPoP-bound Brutor token or a certificate; the binding for a high-risk system's agents).
+             * @default any
+             * @enum {string}
+             */
+            credential_binding?: "any" | "token" | "mtls" | "pop";
             /**
              * Default Deny
              * @default true
@@ -12527,11 +15556,40 @@ export interface components {
              */
             require_release?: boolean;
             /**
+             * Required Claims
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             */
+            required_claims?: {
+                [key: string]: unknown;
+            } | null;
+            /**
              * Source
              * @default manual
              * @enum {string}
              */
             source?: "manual" | "idp" | "discovered";
+        };
+        /**
+         * AgentIdentityDeletionResponse
+         * @description What a delete did: the tombstone, and what went with the identity.
+         */
+        AgentIdentityDeletionResponse: {
+            agent: components["schemas"]["AgentIdentityResponse"];
+            /**
+             * Api Keys Revoked
+             * @description The ids of the identity's API keys this delete revoked
+             */
+            api_keys_revoked: string[];
+            /**
+             * Grants Removed
+             * @description Grants removed (the audit entry keeps them)
+             */
+            grants_removed: number;
+            /**
+             * Memberships Removed
+             * @description Resource-group memberships removed (the audit entry keeps them)
+             */
+            memberships_removed: number;
         };
         /** AgentIdentityListResponse */
         AgentIdentityListResponse: {
@@ -12547,12 +15605,35 @@ export interface components {
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
              */
             approved_versions?: string[];
+            /**
+             * Certificate Denial Count
+             * @description The identity's live certificate denials (those whose certificate has not expired)
+             * @default 0
+             */
+            certificate_denial_count?: number;
             /** Created At */
             created_at?: string | null;
             /** Created By */
             created_by?: string | null;
+            /**
+             * Credential Binding
+             * @description Which credential forms authenticate this agent: any (default); token (bearer tokens only: its certificates do not authenticate alone); mtls (only a verified certificate, alone or under a bearer token: a SPIFFE issuer with trust bundle sources, and no pinned claims); pop (only proof of possession: a DPoP-bound Brutor token or a certificate; the binding for a high-risk system's agents).
+             * @default any
+             * @enum {string}
+             */
+            credential_binding?: "any" | "token" | "mtls" | "pop";
             /** Default Deny */
             default_deny: boolean;
+            /**
+             * Deleted At
+             * @description When the identity was deleted (a tombstone); null while it is not
+             */
+            deleted_at?: string | null;
+            /**
+             * Deleted By
+             * @description The administrator who deleted it
+             */
+            deleted_by?: string | null;
             /** Description */
             description?: string | null;
             /** Enabled */
@@ -12588,6 +15669,13 @@ export interface components {
              * @default false
              */
             require_release?: boolean;
+            /**
+             * Required Claims
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             */
+            required_claims?: {
+                [key: string]: unknown;
+            } | null;
             /** Revoked At */
             revoked_at?: string | null;
             /**
@@ -12599,7 +15687,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "active" | "suspended";
+            status: "active" | "suspended" | "deleted";
             /** Tenant Id */
             tenant_id: string;
             /** Updated At */
@@ -12617,6 +15705,11 @@ export interface components {
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
              */
             approved_versions?: string[] | null;
+            /**
+             * Credential Binding
+             * @description Which credential forms authenticate this agent: any (default); token (bearer tokens only: its certificates do not authenticate alone); mtls (only a verified certificate, alone or under a bearer token: a SPIFFE issuer with trust bundle sources, and no pinned claims); pop (only proof of possession: a DPoP-bound Brutor token or a certificate; the binding for a high-risk system's agents).
+             */
+            credential_binding?: ("any" | "token" | "mtls" | "pop") | null;
             /** Default Deny */
             default_deny?: boolean | null;
             /** Description */
@@ -12647,6 +15740,13 @@ export interface components {
              * @description A run that carries no implementation name/version is a finding.
              */
             require_release?: boolean | null;
+            /**
+             * Required Claims
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint. An explicit null clears it.
+             */
+            required_claims?: {
+                [key: string]: unknown;
+            } | null;
             /** Status */
             status?: ("active" | "suspended") | null;
         };
@@ -12683,6 +15783,19 @@ export interface components {
             role?: string | null;
             /** Tenant Id */
             tenant_id: string;
+        };
+        /** AgentOption */
+        AgentOption: {
+            /** Default Deny */
+            default_deny: boolean;
+            /** Grants */
+            grants?: {
+                [key: string]: unknown;
+            }[];
+            /** Id */
+            id: string;
+            /** Name */
+            name?: string | null;
         };
         /** AgentRef */
         AgentRef: {
@@ -12828,10 +15941,11 @@ export interface components {
             description?: string | null;
             /**
              * Encoding
-             * @description Content encoding: 'utf-8' for text, 'base64' for binary
+             * @description Content encoding: 'utf-8' for text, 'base64' (canonical: RFC 4648, padded, no line breaks) for binary. The content identity hashes the decoded bytes.
              * @default utf-8
+             * @enum {string}
              */
-            encoding?: string;
+            encoding?: "utf-8" | "base64";
             /**
              * Filename
              * @description Filename within assets/ directory (e.g. 'invoice_template.docx')
@@ -12879,9 +15993,9 @@ export interface components {
             description?: string | null;
             /**
              * Encoding
-             * @description Updated encoding
+             * @description Updated encoding: 'utf-8' or canonical 'base64'
              */
-            encoding?: string | null;
+            encoding?: ("utf-8" | "base64") | null;
             /**
              * Mime Type
              * @description Updated MIME type
@@ -12909,9 +16023,7 @@ export interface components {
             /** Category */
             category?: string | null;
             /** Compatibility */
-            compatibility?: string[] | null;
-            /** Cost Estimate Usd */
-            cost_estimate_usd?: number | null;
+            compatibility?: string | null;
             /** Description */
             description: string;
             /**
@@ -12955,28 +16067,23 @@ export interface components {
          * @description Request model for creating an Agent Skill
          *
          *     Follows agentskills.io spec for field naming:
-         *     - name: directory name convention (lowercase, hyphens)
-         *     - description: human-readable, 1-1024 chars
-         *     - skill_md_content: full SKILL.md body (below frontmatter)
-         *     - metadata: gateway extensions (see SkillMetadataInfo)
+         *     - name: the directory name (Agent Skills name rule)
+         *     - description: 1-1024 chars
+         *     - skill_md_content: the SKILL.md body (below the frontmatter), stored as sent
+         *     - metadata: the specification's string-to-string map
+         *     - gateway_config: the version's gateway settings
          */
         AgentSkillCreate: {
             /**
-             * Allow Local Export
-             * @description When true, group members may export this skill's bundle for install into a local agent (default off).
-             * @default false
-             */
-            allow_local_export?: boolean;
-            /**
              * Allowed Tools
-             * @description Pre-approved tool names the skill may invoke
+             * @description The tools pre-approved for the skill (Agent Skills `allowed-tools`, experimental): one string, the tools separated by spaces, stored as written, for example 'Bash(git:*) Read'. Not a grant: the gateway's own policies decide what runs.
              */
-            allowed_tools?: string[] | null;
+            allowed_tools?: string | null;
             /**
              * Compatibility
-             * @description Compatible agent identifiers
+             * @description The environment the skill needs (Agent Skills `compatibility`): a string of 1-500 characters, for example 'Requires git, docker and internet access'.
              */
-            compatibility?: string[] | null;
+            compatibility?: string | null;
             /**
              * Description
              * @description Human-readable description of what this skill does
@@ -12989,30 +16096,62 @@ export interface components {
              */
             disclosure_mode?: string;
             /**
+             * Egress Allowlist
+             * @description Where the version's scripts may connect: rules of {"host": "api.example.com" | "*.example.com", "ports": [443]} or {"cidr": "8.8.4.0/24", "ports": [443]}; ports default to [443]. A private destination (a network that covers an address that is not public: private, shared, link-local, unique-local, ...; or a private name: *.internal, *.local, ...) is saved only inside the private networks and names the operator declares for the installation (BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS, read by the Control Plane and the skill runner); a cloud metadata address only when declared exactly; loopback never. Empty (the default) allows no network at all. Stored canonical; part of the version's content, fixed once it is not a draft.
+             */
+            egress_allowlist?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Enabled
+             * @description Whether the skill is available for execution once it is published. A disabled skill is in no catalog and is not served; an update turns it on or off.
+             * @default true
+             */
+            enabled?: boolean;
+            /**
+             * Gateway Config
+             * @description The version's gateway settings (part of its content): approval_required, required_mcp_servers, required_llm_models, oauth_scopes_required, rate_limit_tier, tags, category, icon_name, input_schema, parameters. An unknown key is refused. Exported in brutor.skill.yaml (`gateway:`).
+             */
+            gateway_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
              * Group Ids
-             * @description Resource Group IDs to assign this skill to. Empty/null = assign to Default group automatically.
+             * @description Resource Group IDs to assign this skill to. Empty/null = no group: the skill reaches no caller until it is assigned.
              */
             group_ids?: string[] | null;
             /**
              * License
-             * @description License identifier: 'Apache-2.0', 'MIT', 'proprietary'
+             * @description License name or the name of a bundled licence file: 'Apache-2.0', 'Proprietary. LICENSE.txt has complete terms'
              */
             license?: string | null;
             /**
              * Metadata
-             * @description Gateway metadata extensions (see SkillMetadataInfo for schema)
+             * @description The Agent Skills `metadata`: a map of string keys to string values, the author's own (at most 128 entries; keys in brutor.ai/ and io.modelcontextprotocol/ are reserved). It carries no product setting: those are gateway_config.
              */
             metadata?: {
                 [key: string]: unknown;
             } | null;
             /**
              * Name
-             * @description Skill name: lowercase a-z, digits, hyphens. Must start with letter. Example: 'query-sales-data'
+             * @description Skill name (Agent Skills): 1-64 characters of a-z, 0-9 and '-', no '-' first or last, no '--'; a digit first is allowed. Example: 'query-sales-data'
              */
             name: string;
             /**
+             * Pricing
+             * @description Declared price of one invocation of this skill, in `currency` (an ISO 4217 code: USD, or any other currency the tenant has an exchange rate for): {"currency": "USD", "per_invocation": 0.15, "charge_on": "success", "source": "..."}. At least 0 with at most four more decimals than the currency's minor unit (USD six) and at most 1000 US dollars once converted at the tenant's rate; 0 is declared free; stored in US dollars with the declared currency, amount and rate beside it. `charge_on` "success" charges only an invocation that succeeds (the default, "dispatch", charges every invocation that runs). Without per_invocation the skill is unpriced and the table is stored as null; null on PATCH removes it. The price belongs to the skill, not to a published version: it can be changed on a published skill. Refused with 422 skill_pricing_invalid and the offending field and problem.
+             */
+            pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Risk Classes
+             * @description The version's declared tool-risk classes: any of destructive, idempotent, open_world, read_only, stored sorted without duplicates. [] is declared: none. null (the default) is not declared: the Core Gateway treats the risk as unknown, so a group whose grants deny a risk class refuses the skill. Part of the version's content, fixed once it is not a draft.
+             */
+            risk_classes?: string[] | null;
+            /**
              * Skill Md Content
-             * @description Full SKILL.md body below the YAML frontmatter (spec recommends <5000 tokens)
+             * @description The SKILL.md body below the YAML frontmatter, stored as sent (spec recommends <5000 tokens; at most 500,000 characters; may be empty, as in the specification's minimal example)
              */
             skill_md_content: string;
             /**
@@ -13029,6 +16168,11 @@ export interface components {
             tenant_limits?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this skill's outputs as facts; one flag for every version of the skill. Setting it needs agent_skill:update and run_policy:manage. Omitted: a new version keeps the skill's current trust (off for a new skill).
+             */
+            trusted_fact_source?: boolean | null;
             /**
              * Version
              * @description Semantic version (major.minor.patch)
@@ -13130,6 +16274,11 @@ export interface components {
             request_id: string;
             /** Running At */
             running_at?: string | null;
+            /**
+             * Skill Content Hash
+             * @description Content hash of the version that ran (null for a draft or a deleted skill)
+             */
+            skill_content_hash?: string | null;
             /** Skill Id */
             skill_id?: string | null;
             /** Skill Name */
@@ -13220,15 +16369,30 @@ export interface components {
              */
             archive_max_bytes: number;
             /**
+             * Archive Max Entries
+             * @description Most entries one imported zip may hold
+             */
+            archive_max_entries: number;
+            /**
              * Archive Max Skills
              * @description Most skills one imported zip may hold (50)
              */
             archive_max_skills: number;
             /**
+             * File Max Bytes
+             * @description Most bytes one file of a skill may unpack to (10 MB)
+             */
+            file_max_bytes: number;
+            /**
              * Skill Max Bytes
              * @description Most bytes one skill may unpack to: the sum of its files, uncompressed (30 MB)
              */
             skill_max_bytes: number;
+            /**
+             * Skill Max Files
+             * @description Most files one skill may hold, its SKILL.md among them (512)
+             */
+            skill_max_files: number;
         };
         /**
          * AgentSkillListResponse
@@ -13315,14 +16479,40 @@ export interface components {
          */
         AgentSkillResponse: {
             /**
-             * Allow Local Export
-             * @default false
+             * Allowed Tools
+             * @description The tools pre-approved for the skill (Agent Skills `allowed-tools`, experimental): one string, the tools separated by spaces, stored as written, for example 'Bash(git:*) Read'. Not a grant: the gateway's own policies decide what runs.
              */
-            allow_local_export?: boolean;
-            /** Allowed Tools */
-            allowed_tools?: string[] | null;
-            /** Compatibility */
-            compatibility?: string[] | null;
+            allowed_tools?: string | null;
+            /**
+             * Asset Filenames
+             * @description Paths of its binary assets
+             */
+            asset_filenames?: string[];
+            /**
+             * Bundle Digest
+             * @description sha256:<hex>: the portable bundle digest (SKILL.md and every file) that every export and distribution of the version carries. Null while a draft.
+             */
+            bundle_digest?: string | null;
+            /**
+             * Compatibility
+             * @description The environment the skill needs (Agent Skills `compatibility`): a string of 1-500 characters, for example 'Requires git, docker and internet access'.
+             */
+            compatibility?: string | null;
+            /**
+             * Content Authors
+             * @description Every principal who wrote the version's content (its row or one of its files): under separation of duties none of them may publish it.
+             */
+            content_authors?: string[];
+            /**
+             * Content Hash
+             * @description SHA-256 of content_manifest: the version's identity. Null while a draft.
+             */
+            content_hash?: string | null;
+            /**
+             * Content Manifest
+             * @description The version's content manifest (brutor-skill-manifest 2: every field, the canonical SKILL.md and brutor.skill.yaml, every file's raw-byte SHA-256 and length, the bundle digest). Null while a draft.
+             */
+            content_manifest?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Created By */
@@ -13338,6 +16528,18 @@ export interface components {
              * @default progressive
              */
             disclosure_mode?: string;
+            /**
+             * Distribution Enabled
+             * @default false
+             */
+            distribution_enabled?: boolean;
+            /**
+             * Egress Allowlist
+             * @description Where the version's scripts may connect, canonical: {host, ports} or {cidr, ports} rules ([] = nowhere)
+             */
+            egress_allowlist?: {
+                [key: string]: unknown;
+            }[];
             /** Enabled */
             enabled: boolean;
             /**
@@ -13346,12 +16548,24 @@ export interface components {
              */
             execution_count?: number;
             /**
+             * Gateway Config
+             * @description The version's gateway settings (part of its content): approval_required, required_mcp_servers, required_llm_models, oauth_scopes_required, rate_limit_tier, tags, category, icon_name, input_schema, parameters. An unknown key is refused. Exported in brutor.skill.yaml (`gateway:`).
+             */
+            gateway_config?: {
+                [key: string]: unknown;
+            };
+            /**
              * Group Ids
              * @default []
              */
             group_ids?: string[];
             /** Groups */
             groups?: components["schemas"]["AgentSkillGroupInfo"][] | null;
+            /**
+             * Has Workflow
+             * @default false
+             */
+            has_workflow?: boolean;
             /** Id */
             id: string;
             /** Last Executed At */
@@ -13360,20 +16574,83 @@ export interface components {
             last_validated_at?: string | null;
             /** License */
             license?: string | null;
-            /** Metadata */
+            /**
+             * Metadata
+             * @description The Agent Skills `metadata`: a map of string keys to string values, the author's own (at most 128 entries; keys in brutor.ai/ and io.modelcontextprotocol/ are reserved). It carries no product setting: those are gateway_config.
+             */
             metadata?: {
-                [key: string]: unknown;
+                [key: string]: string;
             } | null;
             /** Name */
             name: string;
+            /**
+             * Origin Type
+             * @description How the version was made: manual (written in the console or the API), zip (imported), git (a skill source) or new_version (a copy of parent_version_id). Admission rules are per origin; a new version is judged by its lineage's origin (zip, git or manual, from source_digest).
+             * @default manual
+             */
+            origin_type?: string;
+            /**
+             * Parent Version Id
+             * @description The version this one was made from; null for an original or a deleted parent.
+             */
+            parent_version_id?: string | null;
+            /** Pricing */
+            pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /** Pricing Normalised */
+            pricing_normalised?: {
+                [key: string]: unknown;
+            } | null;
             /** Published At */
             published_at?: string | null;
             /** Published By */
             published_by?: string | null;
+            /**
+             * Resource Filenames
+             * @description Paths of its reference files
+             */
+            resource_filenames?: string[];
+            /** Revocation Reason */
+            revocation_reason?: string | null;
+            /** Revoked At */
+            revoked_at?: string | null;
+            /** Revoked By */
+            revoked_by?: string | null;
+            /**
+             * Risk Classes
+             * @description The version's declared tool-risk classes: any of destructive, idempotent, open_world, read_only, stored sorted without duplicates. [] is declared: none. null (the default) is not declared: the Core Gateway treats the risk as unknown, so a group whose grants deny a risk class refuses the skill. Part of the version's content, fixed once it is not a draft.
+             */
+            risk_classes?: string[] | null;
+            /**
+             * Script Filenames
+             * @description Paths of its scripts
+             */
+            script_filenames?: string[];
+            /**
+             * Skill Md
+             * @description The canonical SKILL.md (the six Agent Skills fields, then the body): what every export serves, byte for byte. Null for a version that does not conform.
+             */
+            skill_md?: string | null;
             /** Skill Md Content */
             skill_md_content?: string | null;
             /** Skill Md Hash */
             skill_md_hash: string;
+            /**
+             * Skill Sidecar
+             * @description The stored brutor.skill.yaml (the version's settings), without the bundle_digest line an export appends. Null for a version that does not conform.
+             */
+            skill_sidecar?: string | null;
+            /**
+             * Source Digest
+             * @description What the lineage was imported from: sha256:<hex> of the zip archive, or git:<commit>:<path>. Integrity evidence, never publisher authentication.
+             */
+            source_digest?: string | null;
+            /**
+             * Source Locator
+             * @description Where it was imported from, redacted: zip:<file name> or the repository URL.
+             */
+            source_locator?: string | null;
             /** Status */
             status: string;
             /** Tenant Governance */
@@ -13386,14 +16663,30 @@ export interface components {
             tenant_limits?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Trusted Fact Source
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /** Updated At */
             updated_at?: string | null;
             /** Updated By */
             updated_by?: string | null;
             /** Validation Errors */
             validation_errors?: string[] | null;
+            /**
+             * Verification Status
+             * @description unsigned (written here) or unknown (imported, publisher not verified); verified and invalid are reserved for a signature verifier.
+             * @default unsigned
+             */
+            verification_status?: string;
             /** Version */
             version: string;
+            /**
+             * Workflow Status
+             * @description draft, validated or published; null without a workflow
+             */
+            workflow_status?: string | null;
         };
         /**
          * AgentSkillScriptCreate
@@ -13536,16 +16829,23 @@ export interface components {
          * AgentSkillUpdate
          * @description Request model for updating an Agent Skill (partial update)
          *
-         *     Only fields included in the request body are applied.
-         *     Published skills cannot be updated (create a new version instead).
+         *     Only fields included in the request body are applied. Only a draft's
+         *     content can change; on any other version only `enabled`,
+         *     `tenant_limits` and `group_ids` are accepted (a change is a new version:
+         *     `POST /{id}/versions`). Standard distribution has its own route
+         *     (`PUT /{id}/distribution`).
          */
         AgentSkillUpdate: {
-            /** Allow Local Export */
-            allow_local_export?: boolean | null;
-            /** Allowed Tools */
-            allowed_tools?: string[] | null;
-            /** Compatibility */
-            compatibility?: string[] | null;
+            /**
+             * Allowed Tools
+             * @description The tools pre-approved for the skill (Agent Skills `allowed-tools`, experimental): one string, the tools separated by spaces, stored as written, for example 'Bash(git:*) Read'. Not a grant: the gateway's own policies decide what runs.
+             */
+            allowed_tools?: string | null;
+            /**
+             * Compatibility
+             * @description The environment the skill needs (Agent Skills `compatibility`): a string of 1-500 characters, for example 'Requires git, docker and internet access'.
+             */
+            compatibility?: string | null;
             /**
              * Description
              * @description Updated description
@@ -13556,27 +16856,56 @@ export interface components {
              * @description Consumption mode over MCP: progressive | execute | both.
              */
             disclosure_mode?: string | null;
+            /**
+             * Egress Allowlist
+             * @description Where the version's scripts may connect: rules of {"host": "api.example.com" | "*.example.com", "ports": [443]} or {"cidr": "8.8.4.0/24", "ports": [443]}; ports default to [443]. A private destination (a network that covers an address that is not public: private, shared, link-local, unique-local, ...; or a private name: *.internal, *.local, ...) is saved only inside the private networks and names the operator declares for the installation (BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS, read by the Control Plane and the skill runner); a cloud metadata address only when declared exactly; loopback never. Empty (the default) allows no network at all. Stored canonical; part of the version's content, fixed once it is not a draft.
+             */
+            egress_allowlist?: {
+                [key: string]: unknown;
+            }[] | null;
             /** Enabled */
             enabled?: boolean | null;
             /**
+             * Gateway Config
+             * @description The version's gateway settings (part of its content): approval_required, required_mcp_servers, required_llm_models, oauth_scopes_required, rate_limit_tier, tags, category, icon_name, input_schema, parameters. An unknown key is refused. Exported in brutor.skill.yaml (`gateway:`).
+             */
+            gateway_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
              * Group Ids
-             * @description Updated group assignments (replaces existing). Null/omitted = no change.
+             * @description The skill's groups: the assignments that are new are added, those that are gone are removed, and the others keep their per-skill settings. Null/omitted = no change.
              */
             group_ids?: string[] | null;
             /** License */
             license?: string | null;
-            /** Metadata */
+            /**
+             * Metadata
+             * @description The Agent Skills `metadata`: a map of string keys to string values, the author's own (at most 128 entries; keys in brutor.ai/ and io.modelcontextprotocol/ are reserved). It carries no product setting: those are gateway_config.
+             */
             metadata?: {
                 [key: string]: unknown;
             } | null;
             /**
              * Name
-             * @description Skill name: lowercase a-z, digits, hyphens.
+             * @description Skill name (Agent Skills name rule).
              */
             name?: string | null;
             /**
+             * Pricing
+             * @description Declared price of one invocation of this skill, in `currency` (an ISO 4217 code: USD, or any other currency the tenant has an exchange rate for): {"currency": "USD", "per_invocation": 0.15, "charge_on": "success", "source": "..."}. At least 0 with at most four more decimals than the currency's minor unit (USD six) and at most 1000 US dollars once converted at the tenant's rate; 0 is declared free; stored in US dollars with the declared currency, amount and rate beside it. `charge_on` "success" charges only an invocation that succeeds (the default, "dispatch", charges every invocation that runs). Without per_invocation the skill is unpriced and the table is stored as null; null on PATCH removes it. The price belongs to the skill, not to a published version: it can be changed on a published skill. Refused with 422 skill_pricing_invalid and the offending field and problem.
+             */
+            pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Risk Classes
+             * @description The version's declared tool-risk classes: any of destructive, idempotent, open_world, read_only, stored sorted without duplicates. [] is declared: none. null (the default) is not declared: the Core Gateway treats the risk as unknown, so a group whose grants deny a risk class refuses the skill. Part of the version's content, fixed once it is not a draft.
+             */
+            risk_classes?: string[] | null;
+            /**
              * Skill Md Content
-             * @description Updated SKILL.md body
+             * @description Updated SKILL.md body, stored as sent
              */
             skill_md_content?: string | null;
             /**
@@ -13591,10 +16920,46 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on the skill's outputs as facts (every version); needs agent_skill:update and run_policy:manage
+             */
+            trusted_fact_source?: boolean | null;
+            /**
              * Version
              * @description Semantic version (major.minor.patch)
              */
             version?: string | null;
+        };
+        /** AgentUnableView */
+        AgentUnableView: {
+            /** Agent Id */
+            agent_id: string;
+            /** Form Verdicts */
+            form_verdicts: components["schemas"]["FormVerdictView"][];
+            /** Forms */
+            forms: string[];
+            /** Forms Not Offered */
+            forms_not_offered: string[];
+            /** Group Id */
+            group_id: string;
+            /** Idp Server Id */
+            idp_server_id?: string | null;
+            /** Name */
+            name: string;
+            /** Reaches */
+            reaches?: ("key" | "bound_key" | "workload" | "workload_pop") | null;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "issuer_not_allowed" | "form_not_offered" | "no_credential" | "below_level";
+            /**
+             * Required
+             * @enum {string}
+             */
+            required: "key" | "bound_key" | "workload" | "workload_pop";
+            /** Required Differs */
+            required_differs: boolean;
         };
         /**
          * AgreementOut
@@ -13832,6 +17197,22 @@ export interface components {
             status: string;
         };
         /**
+         * ApprovalRemindersUpdate
+         * @description Set (or clear with null) when this group's pending holds remind and escalate.
+         */
+        ApprovalRemindersUpdate: {
+            /**
+             * Approval Escalation Percent
+             * @description When a pending hold raised for this group escalates to the AI System's owner and the tenant's approvers, as a percent of its window: 1 .. 99 and later than the reminder, 0 for none. Null inherits; the earliest share of the chain applies.
+             */
+            approval_escalation_percent?: number | null;
+            /**
+             * Approval Reminder Percent
+             * @description When a pending hold raised for this group reminds the people who can decide it, as a percent of its window: 1 .. 99, 0 for none. Null inherits. The earliest share of the group and its ancestors applies.
+             */
+            approval_reminder_percent?: number | null;
+        };
+        /**
          * ApprovalWindowResponse
          * @description This group's approval window, what it inherits, and the value a
          *     hold that names no policy window gets (the core's `approval_window`
@@ -13839,10 +17220,40 @@ export interface components {
          */
         ApprovalWindowResponse: {
             /**
+             * Approval Escalation Percent
+             * @description Stated on this group (0 = none)
+             */
+            approval_escalation_percent?: number | null;
+            /**
+             * Approval Reminder Percent
+             * @description Stated on this group (0 = none)
+             */
+            approval_reminder_percent?: number | null;
+            /**
              * Approval Window Seconds
              * @description Stated on this group
              */
             approval_window_seconds?: number | null;
+            /**
+             * Effective Escalation Percent
+             * @description When it escalates to the AI System's owner and the approvers (percent; 0 = never)
+             */
+            effective_escalation_percent: number;
+            /**
+             * Effective Escalation Source
+             * @description resource_group | tenant | platform
+             */
+            effective_escalation_source: string;
+            /**
+             * Effective Reminder Percent
+             * @description When a hold raised for this group reminds its approvers (percent of its window; 0 = never)
+             */
+            effective_reminder_percent: number;
+            /**
+             * Effective Reminder Source
+             * @description resource_group | tenant | platform
+             */
+            effective_reminder_source: string;
             /** Effective Seconds */
             effective_seconds: number;
             /**
@@ -13911,6 +17322,11 @@ export interface components {
             /** Description */
             description?: string | null;
             /**
+             * During Skill
+             * @description A skill name, or a glob of one (`*`, `?`): the policy then applies only while an activation of a skill it names scopes the call (a skill-scoped policy). Null: a baseline policy, applied to every call.
+             */
+            during_skill?: string | null;
+            /**
              * Enabled
              * @default true
              */
@@ -13938,7 +17354,7 @@ export interface components {
             surface: "llm_output_tool_calls" | "mcp_input" | "skill_input";
             /**
              * Target
-             * @description Tool name (LLM/MCP) or skill name. Use '*' to match any.
+             * @description What the policy judges. On mcp_input, the server and its tool: '<server id>/<tool>', each part a name or '*' ('mcp-01/transfer_funds', 'mcp-01/*', '*\/transfer_funds'). On llm_output_tool_calls, the tool-call name; on skill_input, the skill name or '<skill>/<script>'. '*' matches any (on mcp_input, '*\/*').
              */
             target: string;
         };
@@ -13949,6 +17365,11 @@ export interface components {
              * @description Resource group IDs to associate with this policy. Replaces the current set (idempotent).
              */
             group_ids: string[];
+            /**
+             * Revision
+             * @description The revision of the policy this change was made against (the `revision` it was read with). A policy changed since is not overwritten: 409 `stale_revision`.
+             */
+            revision: number;
         };
         /**
          * ArgumentPolicyGroupInfo
@@ -13968,6 +17389,11 @@ export interface components {
         };
         /** ArgumentPolicyListResponse */
         ArgumentPolicyListResponse: {
+            /**
+             * Create Surfaces
+             * @description The surfaces a new policy may be put on.
+             */
+            create_surfaces?: ("llm_output_tool_calls" | "mcp_input" | "skill_input")[];
             /** Policies */
             policies: components["schemas"]["ArgumentPolicyResponse"][];
             /**
@@ -13994,6 +17420,11 @@ export interface components {
             created_at?: string | null;
             /** Description */
             description?: string | null;
+            /**
+             * During Skill
+             * @description A skill name, or a glob of one (`*`, `?`): the policy then applies only while an activation of a skill it names scopes the call (a skill-scoped policy). Null: a baseline policy, applied to every call.
+             */
+            during_skill?: string | null;
             /** Enabled */
             enabled: boolean;
             /** Group Ids */
@@ -14004,6 +17435,11 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            /**
+             * Revision
+             * @description 1 when created, one more on every change
+             */
+            revision: number;
             /** Rules */
             rules: {
                 [key: string]: unknown;
@@ -14086,10 +17522,20 @@ export interface components {
             argument_key?: string | null;
             /** Description */
             description?: string | null;
+            /**
+             * During Skill
+             * @description A skill name, or a glob of one (`*`, `?`): the policy then applies only while an activation of a skill it names scopes the call (a skill-scoped policy). Null: a baseline policy, applied to every call. Send null to make the policy a baseline again.
+             */
+            during_skill?: string | null;
             /** Enabled */
             enabled?: boolean | null;
             /** Name */
             name?: string | null;
+            /**
+             * Revision
+             * @description The revision of the policy this change was made against (the `revision` it was read with). A policy changed since is not overwritten: 409 `stale_revision`.
+             */
+            revision: number;
             /** Rules */
             rules?: components["schemas"]["ArgumentPolicyRule"][] | null;
             /**
@@ -14097,8 +17543,11 @@ export interface components {
              * @description What a tripped rule does when it carries no severity of its own: 'deny' refuses the call, 'approval_required' holds it for a person to approve or reject (not available on the `llm_output_tool_calls` surface, where it is refused), 'warn' logs it and lets it through. A rule's own severity takes precedence.
              */
             severity?: ("deny" | "approval_required" | "warn") | null;
-            /** Surface */
-            surface?: ("llm_output_tool_calls" | "mcp_input" | "skill_input") | null;
+            /**
+             * Surface
+             * @description One of llm_output_tool_calls, mcp_input, skill_input; or the policy's own stored surface, unchanged (a full-replacement save keeps it).
+             */
+            surface?: string | null;
             /** Target */
             target?: string | null;
         };
@@ -14135,11 +17584,21 @@ export interface components {
              */
             role_id: string;
         };
-        /** AssuranceHistory */
+        /**
+         * AssuranceHistory
+         * @description One page of the captured snapshots, the latest first.
+         */
         AssuranceHistory: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /** Reports */
             reports: components["schemas"]["AssuranceSummary"][];
-            /** Total */
+            /**
+             * Total
+             * @description Every snapshot of the system, not only this page's.
+             */
             total: number;
         };
         /** AssuranceInboxResolveRequest */
@@ -14180,6 +17639,23 @@ export interface components {
             /** Verdict Status */
             verdict_status?: string | null;
         };
+        /**
+         * AuditChainListResponse
+         * @description One page of the chains present in `proxy_logs`, newest first.
+         */
+        AuditChainListResponse: {
+            /** Chains */
+            chains: string[];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every chain present, not only this page's.
+             */
+            total: number;
+        };
         /** AuditExportDestinationListResponse */
         AuditExportDestinationListResponse: {
             /** Destinations */
@@ -14212,6 +17688,12 @@ export interface components {
              * @description Optional list of proxy-log column names to include. Omit / pass null to ship every column. Used to redact PII columns before logs leave the org. A list must name at least one column and only columns that exist (a name that does not exist is refused). Every exported row also carries a `chain` object — the chain columns (`chain_id`, `chain_seq`, `prev_hash`, `row_hash`, `chain_version`) and every field the row's canonical format covers — from which a recipient recomputes `row_hash` offline; `chain_version` names the format the row was sealed under (`v4`, the one format this release writes and verifies; a row that names another format, or none, does not verify). Include `chain` in the allowlist to keep it: an allowlist without it makes the export unverifiable, and the signed export manifest says so (`chain_columns_included: false`).
              */
             field_allowlist: string[] | null;
+            /**
+             * Has Address Hmac Key
+             * @description The destination hashes client addresses (the key itself is never returned)
+             * @default false
+             */
+            has_address_hmac_key?: boolean;
             /** Id */
             id: string;
             /** Interval Seconds */
@@ -14231,6 +17713,11 @@ export interface components {
             last_run_status: string | null;
             /** Name */
             name: string;
+            /**
+             * Preset
+             * @description null: no preset (the allow-list applies). `abuse_detection`: metadata only, for a partner's abuse detection: every column the audit chain seals, the chain columns and the `chain` block (rows stay verifiable), the metering columns, and `source_network`, `network_class`, `network_label`; never `client_ip`, `user_agent`, e-mail or user names, headers, bodies, free text, labels, caller-asserted correlation ids or request shape. A preset and a `field_allowlist` are refused together (422 `preset_with_field_allowlist`).
+             */
+            preset?: string | null;
             /** Tenant Id */
             tenant_id: string;
             /** Updated At */
@@ -14287,6 +17774,143 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** AuditLogFacetsRequest */
+        AuditLogFacetsRequest: {
+            /** Actions */
+            actions?: string[] | null;
+            /** Admin Ids */
+            admin_ids?: string[] | null;
+            /** End Time */
+            end_time?: string | null;
+            /**
+             * Fields
+             * @description The columns to count; every facetable column if omitted
+             */
+            fields?: string[] | null;
+            /**
+             * Hours Ago
+             * @description The last N hours (instead of start/end)
+             */
+            hours_ago?: number | null;
+            /** Ip Addresses */
+            ip_addresses?: string[] | null;
+            /**
+             * Per Field Limit
+             * @default 50
+             */
+            per_field_limit?: number;
+            /**
+             * Q
+             * @description Free text over action, resource, IP address and path
+             */
+            q?: string | null;
+            /** Request Methods */
+            request_methods?: string[] | null;
+            /** Resource Types */
+            resource_types?: string[] | null;
+            /** Start Time */
+            start_time?: string | null;
+            /** Success */
+            success?: boolean | null;
+            /**
+             * Tenant Id
+             * @description System administrators only: one tenant's trail
+             */
+            tenant_id?: string | null;
+        };
+        /** AuditLogSearchRequest */
+        AuditLogSearchRequest: {
+            /** Actions */
+            actions?: string[] | null;
+            /** Admin Ids */
+            admin_ids?: string[] | null;
+            /** End Time */
+            end_time?: string | null;
+            /**
+             * Hours Ago
+             * @description The last N hours (instead of start/end)
+             */
+            hours_ago?: number | null;
+            /** Ip Addresses */
+            ip_addresses?: string[] | null;
+            /**
+             * Limit
+             * @default 100
+             */
+            limit?: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
+            /**
+             * Q
+             * @description Free text over action, resource, IP address and path
+             */
+            q?: string | null;
+            /** Request Methods */
+            request_methods?: string[] | null;
+            /** Resource Types */
+            resource_types?: string[] | null;
+            /** Start Time */
+            start_time?: string | null;
+            /** Success */
+            success?: boolean | null;
+            /**
+             * Tenant Id
+             * @description System administrators only: one tenant's trail
+             */
+            tenant_id?: string | null;
+        };
+        /** AuditLogSuggestRequest */
+        AuditLogSuggestRequest: {
+            /** Actions */
+            actions?: string[] | null;
+            /** Admin Ids */
+            admin_ids?: string[] | null;
+            /** End Time */
+            end_time?: string | null;
+            /**
+             * Field
+             * @description The facetable column to suggest values of
+             */
+            field: string;
+            /**
+             * Hours Ago
+             * @description The last N hours (instead of start/end)
+             */
+            hours_ago?: number | null;
+            /** Ip Addresses */
+            ip_addresses?: string[] | null;
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /**
+             * Q
+             * @description Free text over action, resource, IP address and path
+             */
+            q?: string | null;
+            /** Request Methods */
+            request_methods?: string[] | null;
+            /** Resource Types */
+            resource_types?: string[] | null;
+            /** Start Time */
+            start_time?: string | null;
+            /** Success */
+            success?: boolean | null;
+            /**
+             * Suggest Limit
+             * @default 20
+             */
+            suggest_limit?: number;
+            /**
+             * Tenant Id
+             * @description System administrators only: one tenant's trail
+             */
+            tenant_id?: string | null;
+        };
         /**
          * AutoRegisterOAuthAppClientRequest
          * @description Request model for auto-registering an OAuth client via RFC 7591 Dynamic Client Registration
@@ -14340,6 +17964,95 @@ export interface components {
              */
             token_endpoint_auth_method?: string;
         };
+        /** BackendHealthOut */
+        BackendHealthOut: {
+            /**
+             * Active
+             * @description Whether new key versions and re-wraps go under this backend
+             */
+            active: boolean;
+            /**
+             * Backend
+             * @description local, aws-kms, gcp-kms, azure-key-vault, vault-transit or pkcs11
+             */
+            backend: string;
+            /** Detail */
+            detail: string;
+            /**
+             * Healthy
+             * @description The key answered, is enabled and fit for wrapping, and a probe value wrapped and unwrapped
+             */
+            healthy: boolean;
+            /**
+             * Key Ref
+             * @description The key it wraps new roots under
+             */
+            key_ref: string | null;
+            /** Probed At */
+            probed_at: number;
+            /**
+             * Protection
+             * @description process, software, hsm, external or unknown
+             */
+            protection: string;
+        };
+        /**
+         * BacktestBody
+         * @description Start a backtest: a draft `definition` (required for an unsaved draft; for a
+         *     stored policy it replaces the stored rule) over the last `window_days`.
+         */
+        BacktestBody: {
+            /**
+             * Definition
+             * @description The full authoring form, with its id and kind; validated as at save
+             */
+            definition?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Window Days
+             * @description How many days of the system's runs to replay, 1 to 30
+             * @default 7
+             */
+            window_days?: number;
+        };
+        /** BacktestJob */
+        BacktestJob: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Created At */
+            created_at: string;
+            error: components["schemas"]["BacktestJobError"] | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Job Id */
+            job_id: string;
+            /** Policy Id */
+            policy_id: string;
+            progress: components["schemas"]["BacktestProgress"];
+            result: components["schemas"]["BacktestResult"] | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+            /** Window Days */
+            window_days: number;
+        };
+        /** BacktestJobError */
+        BacktestJobError: {
+            /** Code */
+            code: string;
+            /** Detail */
+            detail: string;
+        };
+        /** BacktestProgress */
+        BacktestProgress: {
+            /** Runs Done */
+            runs_done: number;
+            /** Runs Total */
+            runs_total: number | null;
+        };
         /** BacktestRequest */
         BacktestRequest: {
             /**
@@ -14347,6 +18060,69 @@ export interface components {
              * @default 7
              */
             window_days?: number;
+        };
+        /**
+         * BacktestResult
+         * @description What a backtest found: the counts of the steps the policy would have
+         *     refused, held or warned on, those refused that were allowed live, the
+         *     refusals by reason, and up to twenty samples, one per reason first.
+         */
+        BacktestResult: {
+            /** By Reason */
+            by_reason: {
+                [key: string]: number;
+            };
+            /** Evaluated Runs */
+            evaluated_runs: number;
+            /** Evaluated Steps */
+            evaluated_steps: number;
+            /** Max Runs */
+            max_runs: number;
+            newly_refused: components["schemas"]["StepRunCount"];
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** Policy Id */
+            policy_id: string;
+            /** Samples */
+            samples: components["schemas"]["BacktestSample"][];
+            /** Truncated */
+            truncated: boolean;
+            /** Unreadable Runs */
+            unreadable_runs: number;
+            /** Unreadable Steps */
+            unreadable_steps: number;
+            /** Window Days */
+            window_days: number;
+            would_hold: components["schemas"]["StepRunCount"];
+            would_refuse: components["schemas"]["StepRunCount"];
+            would_warn: components["schemas"]["StepRunCount"];
+        };
+        /** BacktestSample */
+        BacktestSample: {
+            /** Action */
+            action: string;
+            /** Reason */
+            reason: string;
+            /** Relied On Seqs */
+            relied_on_seqs: number[];
+            /** Requested At */
+            requested_at: string;
+            /** Root Task Id */
+            root_task_id: string;
+            /** Seq */
+            seq: number;
+        };
+        /** BacktestSamplesPage */
+        BacktestSamplesPage: {
+            /** Next */
+            next: string | null;
+            /** Samples */
+            samples: components["schemas"]["BacktestSample"][];
+            /** Total */
+            total: number;
         };
         /** BaselineEpochListResponse */
         BaselineEpochListResponse: {
@@ -14471,6 +18247,26 @@ export interface components {
             /** Window Start */
             window_start?: string | null;
         };
+        /** BindLlmModel */
+        BindLlmModel: {
+            /** Llm Model Id */
+            llm_model_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "bind_llm_model";
+        };
+        /** BindServerConfig */
+        BindServerConfig: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "bind_server_config";
+            /** Server Config Id */
+            server_config_id: string;
+        };
         /** BoardObligation */
         BoardObligation: {
             /** Aliases */
@@ -14526,6 +18322,14 @@ export interface components {
             risk_tier_evaluated?: string | null;
             /** Status */
             status: string;
+        };
+        /** Body_conformance_of_uploads_v1_admin_agent_skills_conformance_post */
+        Body_conformance_of_uploads_v1_admin_agent_skills_conformance_post: {
+            /**
+             * Files
+             * @description One or more skill zip files
+             */
+            files: string[];
         };
         /** Body_import_skills_v1_admin_agent_skills_import_post */
         Body_import_skills_v1_admin_agent_skills_import_post: {
@@ -14652,6 +18456,12 @@ export interface components {
              * @description Strata present in the population but absent from the sample. A gate is only as good as what its evidence covers.
              */
             coverage_gaps?: string[];
+            /**
+             * Critical Cases
+             * @description Cases marked critical: their recorded run had a step refused or held for approval. The gate requires zero outcome_changed on them.
+             * @default 0
+             */
+            critical_cases?: number;
             /** Eligible Runs */
             eligible_runs: number;
             /** Name */
@@ -14665,6 +18475,29 @@ export interface components {
         BulkAcknowledgeRequest: {
             /** Item Ids */
             item_ids: string[];
+        };
+        /** BulkAcknowledgeResponse */
+        BulkAcknowledgeResponse: {
+            /** Acknowledged */
+            acknowledged: number;
+            /** Acknowledged Now */
+            acknowledged_now: number;
+            /** Open */
+            open: number;
+            /** Open Critical */
+            open_critical: number;
+            /**
+             * Open Info
+             * @default 0
+             */
+            open_info?: number;
+            /**
+             * Open Warning
+             * @default 0
+             */
+            open_warning?: number;
+            /** Resolved */
+            resolved: number;
         };
         /**
          * BulkHealthCheckRequest
@@ -15118,6 +18951,116 @@ export interface components {
             /** Verdict Status */
             verdict_status?: string | null;
         };
+        /** CardKeyRetireResponse */
+        CardKeyRetireResponse: {
+            /** Kid */
+            kid: string;
+            /** Resigned Cards */
+            resigned_cards: number;
+            /** Resigned Catalog Entries */
+            resigned_catalog_entries: number;
+            /** Status */
+            status: string;
+        };
+        /**
+         * CardKeyRotateRequest
+         * @description Stage the tenant's next card key.
+         */
+        CardKeyRotateRequest: {
+            /**
+             * Activation Delay Secs
+             * @description Seconds until the new key signs: every partner reads it from the JWK Set first
+             * @default 120
+             */
+            activation_delay_secs?: number;
+            /**
+             * Overlap Secs
+             * @description Seconds the current key stays published after the new one signs. Omitted: seven days
+             */
+            overlap_secs?: number | null;
+        };
+        /** CardKeyRotateResponse */
+        CardKeyRotateResponse: {
+            /** Activate At */
+            activate_at: string;
+            /** Previous Kid */
+            previous_kid?: string | null;
+            /** Previous Retire After */
+            previous_retire_after?: string | null;
+            /** Resigned Cards */
+            resigned_cards: number;
+            /** Resigned Catalog Entries */
+            resigned_catalog_entries: number;
+            /** Staged Kid */
+            staged_kid: string;
+        };
+        /**
+         * CardSignatureCheck
+         * @description What the gateway found of a fetched card's signatures.
+         */
+        CardSignatureCheck: {
+            /** Algorithm */
+            algorithm?: string | null;
+            /**
+             * Jwks Url
+             * @description The key set the signature was verified with
+             */
+            jwks_url?: string | null;
+            /**
+             * Kid
+             * @description The key id the signature verified with
+             */
+            kid?: string | null;
+            /**
+             * Reason
+             * @description Why the signatures were not verified
+             */
+            reason?: string | null;
+            /**
+             * Status
+             * @description `verified`, `unverified` (signed, not verified) or `unsigned`
+             */
+            status: string;
+        };
+        /**
+         * CardSigningKeyResponse
+         * @description One of the tenant's Agent Card signing keys: never its private half.
+         */
+        CardSigningKeyResponse: {
+            /** Activate At */
+            activate_at?: string | null;
+            /** Algorithm */
+            algorithm: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Kid */
+            kid: string;
+            /** Public Jwk */
+            public_jwk: {
+                [key: string]: unknown;
+            };
+            /**
+             * Published
+             * @description Whether the tenant's JWK Set lists the key now
+             */
+            published: boolean;
+            /**
+             * Recorded Status
+             * @description The state written down (the background loop catches up)
+             */
+            recorded_status: string;
+            /** Retire After */
+            retire_after?: string | null;
+            /** Retired At */
+            retired_at?: string | null;
+            /**
+             * Status
+             * @description The key's state now: staged | active | retiring | retired
+             */
+            status: string;
+        };
         /** CardsResponse */
         CardsResponse: {
             /** Cards */
@@ -15140,6 +19083,31 @@ export interface components {
             total: number;
             /** Window */
             window: string;
+        };
+        /** CaseChangeView */
+        CaseChangeView: {
+            /** Base Verdict */
+            base_verdict?: string | null;
+            /** Case Id */
+            case_id: string;
+            /**
+             * Change
+             * @description blocked (a recorded step the configuration now allows, the change denies) | held (newly held for approval) | unblocked | released | not_evaluated | unchanged
+             */
+            change: string;
+            /** Draft Verdict */
+            draft_verdict?: string | null;
+            /**
+             * Is Critical
+             * @default false
+             */
+            is_critical?: boolean;
+            /** Source Run Id */
+            source_run_id?: string | null;
+            /** Steps */
+            steps?: components["schemas"]["StepChangeView"][];
+            /** Stratum */
+            stratum?: string | null;
         };
         /**
          * CatalogAgent
@@ -15679,6 +19647,110 @@ export interface components {
             /** Name */
             name: string;
         };
+        /**
+         * CertificateDenialCreateRequest
+         * @description Deny one certificate of the agent before it expires: by its leaf
+         *     (`certificate_pem`: the control plane computes its `x5t#S256`, reads its
+         *     SPIFFE ID, which must be the agent's subject, and its notAfter) or by its
+         *     `x5t_s256`; exactly one of the two.
+         */
+        CertificateDenialCreateRequest: {
+            /**
+             * Certificate Pem
+             * @description The leaf certificate as PEM (one certificate, at most 64 KiB)
+             */
+            certificate_pem?: string | null;
+            /**
+             * Reason
+             * @description Why the certificate is denied, 1 to 500 characters (recorded)
+             */
+            reason: string;
+            /**
+             * X5T S256
+             * @description RFC 8705 x5t#S256 of the leaf: 43 base64url characters (SHA-256 of the DER), no padding
+             */
+            x5t_s256?: string | null;
+        };
+        /**
+         * CertificateDenialListResponse
+         * @description The agent's denials, newest first (a bounded page), and how many it has.
+         */
+        CertificateDenialListResponse: {
+            /** Denials */
+            denials: components["schemas"]["CertificateDenialResponse"][];
+            /** Total */
+            total: number;
+        };
+        /** CertificateDenialResponse */
+        CertificateDenialResponse: {
+            /** Agent Id */
+            agent_id: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by: string;
+            /** Id */
+            id: string;
+            /**
+             * Not After
+             * @description The certificate's notAfter, when denied from the certificate
+             */
+            not_after?: string | null;
+            /** Reason */
+            reason: string;
+            /**
+             * Spiffe Id
+             * @description The certificate's SPIFFE ID, when denied from the certificate
+             */
+            spiffe_id?: string | null;
+            /** X5T S256 */
+            x5t_s256: string;
+        };
+        /**
+         * ChangeOptions
+         * @description What the AI System has now, on the terms a replay evaluates, and what
+         *     a drafted change can add.
+         */
+        ChangeOptions: {
+            /**
+             * Agents
+             * @description Agent identities acting as the AI System.
+             */
+            agents?: components["schemas"]["AgentOption"][];
+            /**
+             * Autonomy Level
+             * @description The AI System's own level (null inherits).
+             */
+            autonomy_level?: string | null;
+            /** Autonomy Levels */
+            autonomy_levels: string[];
+            /**
+             * Bound Models
+             * @description Bound to the AI System itself.
+             */
+            bound_models?: components["schemas"]["OptionItem"][];
+            /** Bound Server Configs */
+            bound_server_configs?: components["schemas"]["OptionItem"][];
+            /** Operations */
+            operations: string[];
+            /** Other Agents */
+            other_agents?: components["schemas"]["OptionItem"][];
+            /** Other Models */
+            other_models?: components["schemas"]["OptionItem"][];
+            /** Other Server Configs */
+            other_server_configs?: components["schemas"]["OptionItem"][];
+        };
+        /** ChangeOut */
+        ChangeOut: {
+            /** Action */
+            action: string;
+            /** Details */
+            details: {
+                [key: string]: unknown;
+            };
+            /** Kid */
+            kid: string;
+        };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
             /**
@@ -15688,9 +19760,73 @@ export interface components {
             current_password: string;
             /**
              * New Password
-             * @description The password to set: at least 8 characters, and not only spaces (or other blank characters). Anything else is refused (422).
+             * @description The password to set: at least 8 characters, not only spaces (or other blank characters), and at most 72 bytes of UTF-8. Anything else is refused (422).
              */
             new_password: string;
+        };
+        /** ChangePreviewCreate */
+        ChangePreviewCreate: {
+            /**
+             * Changes
+             * @description The drafted change: operations made in order (see the operations table).
+             */
+            changes: (components["schemas"]["SetAutonomyLevel"] | components["schemas"]["BindLlmModel"] | components["schemas"]["UnbindLlmModel"] | components["schemas"]["BindServerConfig"] | components["schemas"]["UnbindServerConfig"] | components["schemas"]["AddAgent"] | components["schemas"]["RemoveAgent"] | components["schemas"]["SetAgentDefaultDeny"] | components["schemas"]["AddAgentGrant"] | components["schemas"]["RemoveAgentGrant"])[];
+            /**
+             * Note
+             * @description What the change is for.
+             */
+            note?: string | null;
+        };
+        /** ChangePreviewList */
+        ChangePreviewList: {
+            /** Previews */
+            previews: components["schemas"]["ChangePreviewView"][];
+            /** Total */
+            total: number;
+        };
+        /** ChangePreviewView */
+        ChangePreviewView: {
+            /**
+             * Agents Also Act For
+             * @description Agents the change touches that also act for other AI Systems: the change reaches those systems too, and this preview replays this system's suite only.
+             */
+            agents_also_act_for?: {
+                [key: string]: string[];
+            };
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Applied At */
+            applied_at?: string | null;
+            /** Applied By */
+            applied_by?: string | null;
+            /** Base Hash */
+            base_hash: string;
+            /** Changes */
+            changes: {
+                [key: string]: unknown;
+            }[];
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Diff Summary */
+            diff_summary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Draft Hash */
+            draft_hash: string;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Id */
+            id: string;
+            /** Note */
+            note?: string | null;
+            replay?: components["schemas"]["PreviewReplayView"] | null;
+            /**
+             * Status
+             * @description open | stale | applied | expired
+             */
+            status: string;
         };
         /**
          * ChannelConfigInput
@@ -15836,11 +19972,21 @@ export interface components {
             /** Version */
             version: number;
         };
-        /** CheckResultListResponse */
+        /**
+         * CheckResultListResponse
+         * @description One page of a check's results, the latest evaluation first.
+         */
         CheckResultListResponse: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /** Results */
             results: components["schemas"]["CheckResultResponse"][];
-            /** Total */
+            /**
+             * Total
+             * @description Every result matching the filter, not only this page's.
+             */
             total: number;
         };
         /** CheckResultResponse */
@@ -15863,6 +20009,8 @@ export interface components {
             id: string;
             /** Run Id */
             run_id?: string | null;
+            /** @description Where the seal of a judged result's assessment record stands; null for a deterministic check's result. Under the fail_closed seal policy an unsealed result does not count. */
+            seal?: components["schemas"]["SealRetryState"] | null;
             /** Tokens Used */
             tokens_used?: number | null;
             /** Value */
@@ -16014,6 +20162,31 @@ export interface components {
             tenant_id: string;
             /** Timestamp */
             timestamp: string;
+        };
+        /** Clearance */
+        Clearance: {
+            /** Admitted */
+            admitted: boolean;
+            /** Content Hash */
+            content_hash: string;
+            /** Decided At */
+            decided_at?: string | null;
+            /** Decided By */
+            decided_by?: string | null;
+            /** Policy Version */
+            policy_version: number;
+            /** Refused */
+            refused: {
+                [key: string]: unknown;
+            }[];
+            /** Scanner Versions */
+            scanner_versions: {
+                [key: string]: string;
+            };
+            /** Skill Id */
+            skill_id: string;
+            /** Valid Until */
+            valid_until?: string | null;
         };
         /** ClientLabel */
         ClientLabel: {
@@ -16399,6 +20572,8 @@ export interface components {
             /** Id */
             id?: string | null;
             observed: components["schemas"]["ObservedCalls"];
+            /** @description Shared-service edges: how the delegate's outcome basis was judged on the calls it served this system in the window, and its recorded age; null on an external edge or with no such call */
+            outcome_basis?: components["schemas"]["EdgeOutcomeBasis"] | null;
             /** Role */
             role?: ("shared_service" | "external") | null;
             /** Separability Rationale */
@@ -16510,6 +20685,62 @@ export interface components {
              */
             system_kind?: string | null;
         };
+        /** ConditionBoundAction */
+        ConditionBoundAction: {
+            /** Action */
+            action: string;
+            /**
+             * Arg Schema
+             * @description The tool's input schema, when known
+             */
+            arg_schema?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Facts
+             * @description By phase: the facts its extractors declare
+             */
+            facts?: {
+                [key: string]: components["schemas"]["ConditionFact"][];
+            };
+        };
+        /** ConditionFact */
+        ConditionFact: {
+            /** Name */
+            name: string;
+            /**
+             * Sensitive
+             * @default false
+             */
+            sensitive?: boolean;
+            /** Type */
+            type?: string | null;
+        };
+        /**
+         * ConditionSchemaResponse
+         * @description The core's condition profiles and, for this AI System, the actions its
+         *     rules can name with their facts and argument schemas.
+         */
+        ConditionSchemaResponse: {
+            /** Bound Actions */
+            bound_actions?: components["schemas"]["ConditionBoundAction"][];
+            /** Charge Time Variables */
+            charge_time_variables?: string[];
+            /** Functions */
+            functions: string[];
+            /** Limits */
+            limits: {
+                [key: string]: unknown;
+            };
+            /** Profile Version */
+            profile_version: number;
+            /** Profiles */
+            profiles: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * ConnectionListResponse
          * @description GET /v1/admin/system/connections response body.
@@ -16584,7 +20815,7 @@ export interface components {
             overflow?: number | null;
             /**
              * Recyclable
-             * @description True when the recycle button should be enabled for this pool. Postgres is the only kind that actually disposes today; Redis is recyclable=False until the persistent client lands.
+             * @description True when the recycle button should be enabled for this pool: Postgres (the Control Plane's pool) and Redis (every gateway replica's connection, acknowledged per replica).
              */
             recyclable: boolean;
             /**
@@ -16685,10 +20916,29 @@ export interface components {
         };
         /** ConsequenceResponse */
         ConsequenceResponse: {
-            /** Pairs */
+            /**
+             * Limit
+             * @default 0
+             */
+            limit?: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
+            /**
+             * Pairs
+             * @description One page of the pairs, in time order
+             */
             pairs?: components["schemas"]["ConsequencePair"][];
             /** Run Id */
             run_id: string;
+            /**
+             * Total
+             * @description Every pair within the look-ahead, not only this page's
+             * @default 0
+             */
+            total?: number;
             /** Within */
             within: number;
         };
@@ -16795,8 +21045,6 @@ export interface components {
             promoted_at?: string | null;
             /** Rejection Reason */
             rejection_reason?: string | null;
-            /** Replay Run Id */
-            replay_run_id?: string | null;
             /** Resolved Closure */
             resolved_closure?: {
                 [key: string]: unknown;
@@ -16834,6 +21082,12 @@ export interface components {
             /** Median Cost Per Processed Outcome */
             median_cost_per_processed_outcome?: number | null;
             /**
+             * Model Cost Usd
+             * @description Model spend of the runs: total_cost_usd − tool_cost_usd
+             * @default 0
+             */
+            model_cost_usd?: number;
+            /**
              * No Work Cost Usd
              * @description No-work overhead — what the empty runs cost
              * @default 0
@@ -16856,7 +21110,14 @@ export interface components {
             /** Tokens Per Processed Outcome */
             tokens_per_processed_outcome?: number | null;
             /**
+             * Tool Cost Usd
+             * @description Declared tool spend of the runs; included in total_cost_usd
+             * @default 0
+             */
+            tool_cost_usd?: number;
+            /**
              * Total Cost Usd
+             * @description Spend of the runs: model plus declared tool spend
              * @default 0
              */
             total_cost_usd?: number;
@@ -16865,6 +21126,12 @@ export interface components {
              * @default 0
              */
             total_tokens?: number;
+            /**
+             * Unpriced Tool Call Count
+             * @description Dispatched priceable calls of the runs with no declared price, all kinds
+             * @default 0
+             */
+            unpriced_tool_call_count?: number;
             /**
              * Wasted Cost Usd
              * @description Spent, nothing produced: errored, exhausted and deviating runs (completed with an undeclared or no outcome).
@@ -16949,7 +21216,7 @@ export interface components {
              * Scope
              * @enum {string}
              */
-            scope: "tenant" | "group" | "user" | "api_key" | "model" | "mcp_server";
+            scope: "tenant" | "group" | "model" | "mcp_server";
         };
         /**
          * CounterResetRequest
@@ -16958,22 +21225,22 @@ export interface components {
         CounterResetRequest: {
             /**
              * Id
-             * @description Identifier of the scoped subject. Shape depends on scope: group_id for 'group', user_id for 'user', api_key id for 'api_key', etc.
+             * @description Identifier of the subject in the caller's tenant: the tenant id for `tenant`, the resource group, model, MCP server or API key id otherwise.
              */
             id: string;
             /**
              * Limit Types
-             * @description Subset of limit buckets to reset (e.g. ['rpm', 'itpm']). NULL = reset every bucket for the scope. Open enum — the Rust runtime decides what's valid.
+             * @description Kinds of limit to reset. NULL = every kind the subject has, the A2A rates and an API key's runs included.
              */
-            limit_types?: string[] | null;
+            limit_types?: ("llm_request_rate" | "llm_input_tokens" | "llm_output_tokens" | "llm_spend" | "mcp_tool_rate")[] | null;
             /** Reason */
             reason?: string | null;
             /**
              * Scope
-             * @description What the counter is keyed on. The endpoint forwards this verbatim to the gateway-core NOTIFY consumer.
+             * @description The subject whose rate-limit state is reset: `tenant` (its own scopes and every resource group of it), `group`, `model`, `mcp_server`, or `api_key` (the runs the key started).
              * @enum {string}
              */
-            scope: "tenant" | "group" | "user" | "api_key" | "model" | "mcp_server";
+            scope: "tenant" | "group" | "api_key" | "model" | "mcp_server";
         };
         /** CoverageUpdate */
         CoverageUpdate: {
@@ -16994,8 +21261,14 @@ export interface components {
          */
         CreateAuditExportDestinationRequest: {
             /**
+             * Address Hmac
+             * @description With the preset only (422 `address_hmac_needs_preset`): add `client_ip_hmac`, the HMAC-SHA256 of the client address under a key the control plane generates and never shows. Rows of one address can be linked without the address. false on an update removes the key.
+             * @default false
+             */
+            address_hmac?: boolean;
+            /**
              * Config
-             * @description Configuration of the destination, by `destination_type`. `s3`: `bucket`, `access_key_id`, `secret_access_key`, and optionally `prefix`, `region`, `endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (http or https), and optionally `headers` (an object of strings) and `bearer_token`. `splunk_hec`: `url` (http or https), `token`, and optionally `index`, `sourcetype`, `source`, `host`. Any other key is refused. `secret_access_key`, `bearer_token`, `token` and a webhook's `headers` (they carry credentials) are secrets: they are stored encrypted and never returned; a response carries `has_secret_access_key`, `has_bearer_token`, `has_token` or `has_headers` instead, and `header_names` for the headers.
+             * @description Configuration of the destination, by `destination_type`. `s3`: `bucket`, `access_key_id`, `secret_access_key`, and optionally `prefix`, `region`, `endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), and optionally `headers` (an object of strings) and `bearer_token`. `splunk_hec`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), `token`, and optionally `index`, `sourcetype`, `source`, `host`. Any other key is refused. `secret_access_key`, `bearer_token`, `token` and a webhook's `headers` (they carry credentials) are secrets: they are stored encrypted and never returned; a response carries `has_secret_access_key`, `has_bearer_token`, `has_token` or `has_headers` instead, and `header_names` for the headers.
              */
             config?: {
                 [key: string]: unknown;
@@ -17027,6 +21300,11 @@ export interface components {
              * @description Operator-facing label; unique within tenant
              */
             name: string;
+            /**
+             * Preset
+             * @description null: no preset (the allow-list applies). `abuse_detection`: metadata only, for a partner's abuse detection: every column the audit chain seals, the chain columns and the `chain` block (rows stay verifiable), the metering columns, and `source_network`, `network_class`, `network_label`; never `client_ip`, `user_agent`, e-mail or user names, headers, bodies, free text, labels, caller-asserted correlation ids or request shape. A preset and a `field_allowlist` are refused together (422 `preset_with_field_allowlist`).
+             */
+            preset?: "abuse_detection" | null;
         };
         /**
          * CreateEndUserRequest
@@ -17055,7 +21333,7 @@ export interface components {
             group_ids?: string[] | null;
             /**
              * Password
-             * @description The password to set: at least 8 characters, and not only spaces (or other blank characters). Anything else is refused (422).
+             * @description The password to set: at least 8 characters, not only spaces (or other blank characters), and at most 72 bytes of UTF-8. Anything else is refused (422).
              */
             password: string;
             /**
@@ -17074,6 +21352,77 @@ export interface components {
              * @description Login username
              */
             username: string;
+        };
+        /**
+         * CreateFederationLinkRequest
+         * @description Link a subject of one of the tenant's identity providers to a person.
+         */
+        CreateFederationLinkRequest: {
+            /**
+             * Idp Server Id
+             * @description The identity provider
+             */
+            idp_server_id: string;
+            /**
+             * Idp Subject
+             * @description The subject (`sub`) the identity provider knows the person as, exactly as it issues it
+             */
+            idp_subject: string;
+        };
+        /**
+         * CreateIntegrationCredential
+         * @description A credential of one of three methods, offered in this order: `oidc`
+         *     (a partner's workload-identity token: a JWT workload issuer of the tenant,
+         *     the token's subject, its audience), `mtls` (a SPIFFE identity provider of
+         *     the tenant and the partner's SPIFFE ID, served by the core's mTLS
+         *     listener), `secret` (the fallback: a bearer secret of at most 90 days).
+         */
+        CreateIntegrationCredential: {
+            /**
+             * Auth Method
+             * @description oidc, mtls or secret
+             */
+            auth_method: string;
+            /**
+             * Expires At
+             * @description Default and ceiling: now + 90 days (secret), now + 365 days (oidc, mtls)
+             */
+            expires_at?: string | null;
+            /**
+             * Mtls Idp Server Id
+             * @description mtls: a SPIFFE identity provider of the tenant
+             */
+            mtls_idp_server_id?: string | null;
+            /**
+             * Mtls Spiffe Id
+             * @description mtls: the partner's SPIFFE ID, in that trust domain
+             */
+            mtls_spiffe_id?: string | null;
+            /**
+             * Name
+             * @description The administrator's label, unique in the tenant
+             */
+            name: string;
+            /**
+             * Oidc Audience
+             * @description oidc: the `aud` the token carries; default brutor-integrations:<tenant_id>
+             */
+            oidc_audience?: string | null;
+            /**
+             * Oidc Idp Server Id
+             * @description oidc: a JWT workload issuer of the tenant
+             */
+            oidc_idp_server_id?: string | null;
+            /**
+             * Oidc Subject
+             * @description oidc: the `sub` the partner's token carries, exactly
+             */
+            oidc_subject?: string | null;
+            /**
+             * Source Name
+             * @description 2 to 32 of a-z, 0-9 and '-'; the first credential naming a source creates it
+             */
+            source_name: string;
         };
         /**
          * CreateRoleRequest
@@ -17106,6 +21455,15 @@ export interface components {
              */
             permissions: string[];
         };
+        /** CreateServiceAccount */
+        CreateServiceAccount: {
+            /** Description */
+            description?: string | null;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+        };
         /**
          * CreateTenantAdminRequest
          * @description Create tenant admin request
@@ -17132,7 +21490,7 @@ export interface components {
             full_name?: string | null;
             /**
              * Password
-             * @description The password to set: at least 8 characters, and not only spaces (or other blank characters). Anything else is refused (422).
+             * @description The password to set: at least 8 characters, not only spaces (or other blank characters), and at most 72 bytes of UTF-8. Anything else is refused (422).
              */
             password: string;
             /**
@@ -17152,16 +21510,323 @@ export interface components {
             username: string;
         };
         /**
+         * CredentialFormOffer
+         * @description A form of the registry, with whether this installation offers it to
+         *     the tenant now and, when not, why (a code).
+         */
+        CredentialFormOffer: {
+            /** Credential Kind */
+            credential_kind: string;
+            /** Form */
+            form: string;
+            /** Label */
+            label: string;
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "key" | "bound_key" | "workload" | "workload_pop";
+            /**
+             * Not Offered Reason
+             * @description token_exchange_not_signing, dpop_unavailable, no_certificate_listener, forwarded_self_test, core_unreachable or offer_check_failed; null when offered
+             */
+            not_offered_reason?: string | null;
+            /** Offered */
+            offered: boolean;
+        };
+        /** CredentialFormView */
+        CredentialFormView: {
+            /** Credential Kind */
+            credential_kind: string;
+            /** Form */
+            form: string;
+            /** Label */
+            label: string;
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "key" | "bound_key" | "workload" | "workload_pop";
+        };
+        /**
+         * CredentialFormsResponse
+         * @description The credential forms of an AI System: the level its floor requires at
+         *     the stage they are judged for, every registered form with whether this
+         *     installation offers it, the gateway's proof-of-possession capabilities
+         *     (null: it could not be asked, so no certificate form is offered), and for
+         *     each agent of the system which forms it can present and why not.
+         */
+        CredentialFormsResponse: {
+            /** Agents */
+            agents: components["schemas"]["AgentCredentialFormsView"][];
+            capabilities?: components["schemas"]["PopCapabilitiesView"] | null;
+            /** Forms */
+            forms: components["schemas"]["CredentialFormOffer"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Required */
+            required?: ("key" | "bound_key" | "workload" | "workload_pop") | null;
+            /** Stage */
+            stage?: string | null;
+            /**
+             * Total
+             * @description Every agent of the system, not only this page's.
+             */
+            total: number;
+        };
+        /**
+         * CredentialRefusedFromNow
+         * @description A live credential that reached the AI System below its new floor in the
+         *     last 7 days: the gateway refuses it from now on.
+         */
+        CredentialRefusedFromNow: {
+            /** Assurance */
+            assurance?: ("key" | "bound_key" | "workload" | "workload_pop") | null;
+            /** Calls */
+            calls: number;
+            /** Credential Ref */
+            credential_ref?: string | null;
+            /** Kind */
+            kind: string;
+            /** Last Seen */
+            last_seen?: string | null;
+        };
+        /** CurrenciesResponse */
+        CurrenciesResponse: {
+            /** Currencies */
+            currencies: components["schemas"]["CurrencyItem"][];
+        };
+        /** CurrencyItem */
+        CurrencyItem: {
+            /**
+             * Code
+             * @description ISO 4217 code.
+             */
+            code: string;
+            /**
+             * Max Decimals
+             * @description Most decimal places a price declared in it may carry (minor unit + 4).
+             */
+            max_decimals: number;
+            /**
+             * Minor Unit
+             * @description Decimal places of the currency's minor unit (USD 2, JPY 0, KWD 3).
+             */
+            minor_unit: number;
+        };
+        /** CurrencyRateDryRunRefusal */
+        CurrencyRateDryRunRefusal: {
+            /**
+             * Field
+             * @description The price field that would break.
+             */
+            field?: string | null;
+            /** Message */
+            message: string;
+            /**
+             * Problem
+             * @description out_of_range or rounds_to_zero.
+             */
+            problem?: string | null;
+        };
+        /**
+         * CurrencyRateDryRunResponse
+         * @description What setting a rate would do: nothing was written, audited or announced.
+         */
+        CurrencyRateDryRunResponse: {
+            /** Currency */
+            currency: string;
+            /**
+             * Dry Run
+             * @description Always true: the conversion ran and was rolled back.
+             * @default true
+             */
+            dry_run?: boolean;
+            /** @description The rate in effect now; null when none was set. */
+            previous?: components["schemas"]["CurrencyRateItem"] | null;
+            /**
+             * Refused
+             * @description How many tables the rate would refuse.
+             * @default 0
+             */
+            refused?: number;
+            /**
+             * Tables
+             * @description Every price table declared in the currency, converted or refused.
+             */
+            tables?: components["schemas"]["CurrencyRateDryRunTable"][];
+            /**
+             * Usd Per Unit
+             * @description The rate, as it would be recorded.
+             */
+            usd_per_unit: string;
+            /**
+             * Would Apply
+             * @description True when the real change would succeed (no table refuses).
+             */
+            would_apply: boolean;
+        };
+        /** CurrencyRateDryRunTable */
+        CurrencyRateDryRunTable: {
+            /**
+             * After
+             * @description The stored price table at the new rate; null for a table the rate would refuse.
+             */
+            after?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Before
+             * @description The stored (normalised, US-dollar) price table now.
+             */
+            before: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @description mcp_server, skill or agent_card.
+             */
+            kind: string;
+            /** Name */
+            name?: string | null;
+            refusal?: components["schemas"]["CurrencyRateDryRunRefusal"] | null;
+            /**
+             * Status
+             * @description `converted`: the rate would convert it; `refused`: it would refuse it.
+             */
+            status: string;
+        };
+        /** CurrencyRateHistoryResponse */
+        CurrencyRateHistoryResponse: {
+            /** Currency */
+            currency: string;
+            /**
+             * Rates
+             * @description Every rate set for it, newest first.
+             */
+            rates?: components["schemas"]["CurrencyRateItem"][];
+        };
+        /**
+         * CurrencyRateInUse
+         * @description How many price tables of each kind are declared in one currency.
+         */
+        CurrencyRateInUse: {
+            /**
+             * Agent Card
+             * @default 0
+             */
+            agent_card?: number;
+            /**
+             * Mcp Server
+             * @default 0
+             */
+            mcp_server?: number;
+            /**
+             * Skill
+             * @default 0
+             */
+            skill?: number;
+        };
+        /**
+         * CurrencyRateItem
+         * @description One rate a tenant set.
+         */
+        CurrencyRateItem: {
+            /**
+             * Created By
+             * @description The administrator who set it.
+             */
+            created_by: string;
+            /**
+             * Currency
+             * @description ISO 4217 code of the currency.
+             */
+            currency: string;
+            /**
+             * Effective At
+             * @description When the rate took effect (when it was set), RFC 3339.
+             */
+            effective_at: string;
+            /**
+             * Id
+             * @description The rate's id; a stored price table names the rate it was converted at.
+             */
+            id: string;
+            /**
+             * Source
+             * @description Where the rate comes from, as the administrator noted it.
+             */
+            source?: string | null;
+            /**
+             * Usd Per Unit
+             * @description US dollars per one unit of the currency, as an exact decimal string.
+             */
+            usd_per_unit: string;
+        };
+        /**
+         * CurrencyRateSet
+         * @description A new rate for one currency.
+         */
+        CurrencyRateSet: {
+            /**
+             * Source
+             * @description Where the rate comes from (1 to 500 characters), for example a reference rate and its date.
+             */
+            source?: string | null;
+            /**
+             * Usd Per Unit
+             * @description US dollars per one unit of the currency: above 0, at most 1000000, at most 18 decimal places. Best sent as a decimal string ("1.0823"), which is kept exactly.
+             */
+            usd_per_unit: string | number;
+        };
+        /** CurrencyRateSetResponse */
+        CurrencyRateSetResponse: {
+            /** @description The rate it replaced; null for the first. */
+            previous?: components["schemas"]["CurrencyRateItem"] | null;
+            /** @description The rate now in effect. */
+            rate: components["schemas"]["CurrencyRateItem"];
+            /**
+             * Renormalised
+             * @description Every price table declared in the currency, converted again at the new rate in the same transaction (their US-dollar prices, and the contracts of the AI Systems bound to them, change with it).
+             */
+            renormalised?: components["schemas"]["RenormalisedTable"][];
+        };
+        /** CurrencyRatesResponse */
+        CurrencyRatesResponse: {
+            /**
+             * Billing Currency
+             * @description The currency every price is charged, budgeted and recorded in; its rate is always 1.
+             * @default USD
+             */
+            billing_currency?: string;
+            /**
+             * In Use
+             * @description Per currency (USD included), the price tables declared in it: MCP servers, skills, agent cards.
+             */
+            in_use?: {
+                [key: string]: components["schemas"]["CurrencyRateInUse"];
+            };
+            /**
+             * Rates
+             * @description The rate in effect per currency, sorted by currency.
+             */
+            rates?: components["schemas"]["CurrencyRateItem"][];
+        };
+        /**
          * CurrentAdminResponse
          * @description The administrator who is asking, and what it is in this installation.
          * @example {
          *       "admin_type": "tenant",
          *       "created_at": "2025-11-01T08:00:00Z",
          *       "email": "admin@example.com",
+         *       "failed_sign_ins": 0,
          *       "full_name": "Administrator",
          *       "id": "admin-123",
          *       "is_active": true,
-         *       "is_locked": false,
          *       "last_login": "2025-11-02T10:30:00Z",
          *       "permissions": [
          *         "mcp:server:read",
@@ -17170,6 +21835,7 @@ export interface components {
          *       "role_id": "role-tenant-admin",
          *       "role_name": "Tenant Admin",
          *       "tenant_id": "default",
+         *       "totp_enabled": false,
          *       "username": "admin"
          *     }
          */
@@ -17189,6 +21855,12 @@ export interface components {
              * @description Email address
              */
             email: string;
+            /**
+             * Failed Sign Ins
+             * @description Consecutive failed sign-ins; from five, a sign-in needs a proof of work
+             * @default 0
+             */
+            failed_sign_ins?: number;
             /**
              * Full Name
              * @description Full name
@@ -17214,11 +21886,6 @@ export interface components {
              * @description Whether the caller may operate what the whole installation shares, such as pausing, resuming and triggering a background scheduler: the system administrator where the installation has one, the tenant's administrator where it has none. Those routes also ask for their permission.
              */
             is_installation_operator: boolean;
-            /**
-             * Is Locked
-             * @description Whether the admin account is locked
-             */
-            is_locked: boolean;
             /**
              * Last Login
              * @description Last login timestamp (ISO format)
@@ -17250,6 +21917,12 @@ export interface components {
              * @description Tenant ID (only for tenant admins)
              */
             tenant_id?: string | null;
+            /**
+             * Totp Enabled
+             * @description Whether the administrator has a second factor (a 2FA reset applies)
+             * @default false
+             */
+            totp_enabled?: boolean;
             /**
              * Username
              * @description Username
@@ -17286,6 +21959,10 @@ export interface components {
             data_retention_effective?: {
                 [key: string]: unknown;
             } | null;
+            /** Default Approval Escalation Percent */
+            default_approval_escalation_percent?: number | null;
+            /** Default Approval Reminder Percent */
+            default_approval_reminder_percent?: number | null;
             /** Default Approval Window Seconds */
             default_approval_window_seconds?: number | null;
             /** Default Embedding Model Id */
@@ -17315,6 +21992,11 @@ export interface components {
             /** Last Active At */
             last_active_at: string | null;
             /**
+             * Max Price Per Call Usd
+             * @description The tenant's maximum price per call, US dollars (a decimal string).
+             */
+            max_price_per_call_usd?: string | null;
+            /**
              * Mfa Policy
              * @default optional
              * @enum {string}
@@ -17322,6 +22004,10 @@ export interface components {
             mfa_policy?: "optional" | "required_admins" | "required_all";
             /** Name */
             name: string;
+            /** Network Bound Keys In Production */
+            network_bound_keys_in_production?: {
+                [key: string]: unknown;
+            } | null;
             /** Organization Name */
             organization_name: string | null;
             /** Portal Google Drive Api Key */
@@ -17341,6 +22027,11 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
+             * Skills Mcp Extension
+             * @default false
+             */
+            skills_mcp_extension?: boolean;
+            /**
              * Stats
              * @description Resource counts
              */
@@ -17355,6 +22046,11 @@ export interface components {
             suspension_reason: string | null;
             /** @description Tenant theme configuration */
             theme?: components["schemas"]["TenantThemeConfig"] | null;
+            /**
+             * Tool Price Ceiling Usd
+             * @description The installation's ceiling on the maximum price per call (BRUTOR_TOOL_PRICE_CEILING_USD), US dollars.
+             */
+            tool_price_ceiling_usd?: string;
             /** Trial Ends At */
             trial_ends_at: string | null;
             /** Updated At */
@@ -17362,12 +22058,12 @@ export interface components {
         };
         /**
          * DCRErrorResponse
-         * @description RFC 7591 §3.3 — error envelope. Use ONLY for 4xx responses.
+         * @description RFC 7591 §3.2.2 — error envelope. Use ONLY for 4xx responses.
          */
         DCRErrorResponse: {
             /**
              * Error
-             * @description RFC 7591 error code: invalid_redirect_uri, invalid_client_metadata, or invalid_software_statement
+             * @description RFC 7591 error code: invalid_redirect_uri, invalid_client_metadata, invalid_software_statement; RFC 6750's invalid_token for a missing or wrong bearer token
              */
             error: string;
             /**
@@ -17377,83 +22073,13 @@ export interface components {
             error_description?: string | null;
         };
         /**
-         * DCRRegistrationRequest
-         * @description RFC 7591 §2 — Client Registration Request.
-         *
-         *     Field names match the RFC exactly so a compliant client's
-         *     Pydantic-equivalent on the other side round-trips cleanly.
-         */
-        DCRRegistrationRequest: {
-            /**
-             * Application Type
-             * @description 'web' (default), 'native', or one of: webapp, mobile, desktop, cli
-             */
-            application_type?: string | null;
-            /**
-             * Client Name
-             * @description Human-readable client name (becomes oauth_app_clients.name)
-             */
-            client_name?: string | null;
-            /**
-             * Client Uri
-             * @description Public-facing URL of the client homepage
-             */
-            client_uri?: string | null;
-            /**
-             * Contacts
-             * @description Email addresses for the client's responsible party
-             */
-            contacts?: string[] | null;
-            /**
-             * Grant Types
-             * @description OAuth grant types the client will use
-             */
-            grant_types?: string[] | null;
-            /**
-             * Logo Uri
-             * @description Public-facing logo URL
-             */
-            logo_uri?: string | null;
-            /** Policy Uri */
-            policy_uri?: string | null;
-            /**
-             * Redirect Uris
-             * @description OAuth redirect URIs the client will use
-             */
-            redirect_uris: string[];
-            /**
-             * Response Types
-             * @description OAuth response types (typically 'code')
-             */
-            response_types?: string[] | null;
-            /**
-             * Scope
-             * @description Space-separated list of requested OAuth scopes
-             */
-            scope?: string | null;
-            /** Software Id */
-            software_id?: string | null;
-            /** Software Version */
-            software_version?: string | null;
-            /**
-             * Token Endpoint Auth Method
-             * @description How the client authenticates to the token endpoint
-             */
-            token_endpoint_auth_method?: string | null;
-            /** Tos Uri */
-            tos_uri?: string | null;
-        };
-        /**
          * DCRRegistrationResponse
-         * @description RFC 7591 §3 — Client Information Response.
-         *
-         *     `client_secret_expires_at` is always 0 ("never expires") today —
-         *     we don't rotate secrets on a schedule. Operators rotate via the
-         *     admin UI (existing flow).
+         * @description RFC 7591 §3.2.1 — Client Information Response (and RFC 7592 §3's
+         *     `registration_access_token` and `registration_client_uri`).
          */
         DCRRegistrationResponse: {
             /** Application Type */
-            application_type?: string | null;
+            application_type: string;
             /**
              * Client Id
              * @description Brutor-issued OAuth client ID
@@ -17468,9 +22094,9 @@ export interface components {
             client_name?: string | null;
             /**
              * Client Secret
-             * @description OAuth client secret (only returned ONCE — store it now)
+             * @description OAuth client secret: in the registration's answer only — store it now
              */
-            client_secret: string;
+            client_secret?: string | null;
             /**
              * Client Secret Expires At
              * @description 0 = never expires. Rotation is admin-driven, not time-based.
@@ -17480,19 +22106,27 @@ export interface components {
             /** Client Uri */
             client_uri?: string | null;
             /** Grant Types */
-            grant_types?: string[] | null;
+            grant_types: string[];
             /** Logo Uri */
             logo_uri?: string | null;
             /** Redirect Uris */
             redirect_uris: string[];
-            /** Registration Client Uri */
-            registration_client_uri?: string | null;
+            /**
+             * Registration Access Token
+             * @description The bearer token for reading, updating and deleting this registration at `registration_client_uri` (RFC 7592): in the registration's answer only
+             */
+            registration_access_token?: string | null;
+            /**
+             * Registration Client Uri
+             * @description Where this registration is read, updated and deleted
+             */
+            registration_client_uri: string;
             /** Response Types */
-            response_types?: string[] | null;
+            response_types: string[];
             /** Scope */
             scope?: string | null;
             /** Token Endpoint Auth Method */
-            token_endpoint_auth_method?: string | null;
+            token_endpoint_auth_method: string;
         };
         /**
          * DailyUsageBreakdown
@@ -17607,6 +22241,11 @@ export interface components {
              */
             idp_user_id?: string | null;
             /**
+             * Records
+             * @description Business records (kind and id) to erase from the outcome bases delegates reported: the rows whose sealed basis names one of them are erased like a person's rows
+             */
+            records?: components["schemas"]["ErasureRecord"][] | null;
+            /**
              * Subject Id
              * @description Delegation subject as stamped on proxy logs (e.g. the user id an agent acted for)
              */
@@ -17695,6 +22334,12 @@ export interface components {
              * @enum {string}
              */
             store_bodies?: "full" | "redacted" | "none";
+            /**
+             * Store Skill Content
+             * @description Whether rows of skill traffic store the skill's content (SKILL.md, resource bodies, rendered templates, script arguments and output) in their bodies. Off by default: only digests, sizes and verdicts are kept. On: store_bodies applies to them.
+             * @default false
+             */
+            store_skill_content?: boolean;
         };
         /** DataScopeBody */
         DataScopeBody: {
@@ -17729,6 +22374,11 @@ export interface components {
             keys?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Mcp Tool Servers
+             * @description The tenant's MCP servers (its own, shared and built-in system servers), each with the tools it reports. A rule or an unscoped entry on an MCP tool names one server's tool: '<server_id>/<tool>', each part a name; a tool of the same name on another server is another name.
+             */
+            mcp_tool_servers?: components["schemas"]["McpToolServer"][];
             /**
              * Mode
              * @default off
@@ -17789,6 +22439,30 @@ export interface components {
             /** Table */
             table: string;
         };
+        /** DcrSettings */
+        DcrSettings: {
+            /**
+             * Dcr Mode
+             * @description disabled | initial_access_token | open
+             * @enum {string}
+             */
+            dcr_mode: "disabled" | "initial_access_token" | "open";
+            /** Idp Id */
+            idp_id: string;
+            /**
+             * Registration Endpoint
+             * @description Where clients register against this provider
+             */
+            registration_endpoint: string;
+        };
+        /** DcrSettingsUpdate */
+        DcrSettingsUpdate: {
+            /**
+             * Dcr Mode
+             * @enum {string}
+             */
+            dcr_mode: "disabled" | "initial_access_token" | "open";
+        };
         /** DeadlineOut */
         DeadlineOut: {
             /**
@@ -17823,6 +22497,60 @@ export interface components {
             submitted_at?: string | null;
             /** Waiting For */
             waiting_for?: string | null;
+        };
+        /**
+         * DelegateBasisSignal
+         * @description The opt-in delegate_basis signal of a delegate AI System: its served
+         *     outcomes whose contract asks for a basis, and how many came without a
+         *     valid one.
+         */
+        DelegateBasisSignal: {
+            /**
+             * Deviation Share
+             * @description deviations / measured_segments; null when off or not measured
+             */
+            deviation_share?: number | null;
+            /**
+             * Deviations
+             * @description Of those, basis missing or invalid
+             */
+            deviations?: number | null;
+            /**
+             * Enabled
+             * @description The system's delegate_basis_health setting
+             */
+            enabled: boolean;
+            /**
+             * Fail Share
+             * @description Above this share the score is 0.0
+             */
+            fail_share: number;
+            /**
+             * Measured Segments
+             * @description Served outcomes measured (a gateway key fault excluded); null when off
+             */
+            measured_segments?: number | null;
+            /**
+             * Min Segments
+             * @description The fewest measured outcomes the signal is scored on
+             */
+            min_segments: number;
+            /**
+             * Score
+             * @description 1.0 at a share ≤ 1 %, 0.5 ≤ 5 %, 0.0 above; null when off or under 20
+             */
+            score?: number | null;
+            /**
+             * Warn Share
+             * @description Above this share the score is 0.5
+             */
+            warn_share: number;
+        };
+        /** DeleteFederationLinkResponse */
+        DeleteFederationLinkResponse: {
+            removed: components["schemas"]["FederationLink"];
+            /** Success */
+            success: boolean;
         };
         /** DeliveryListResponse */
         DeliveryListResponse: {
@@ -18173,11 +22901,21 @@ export interface components {
              */
             unhealthy: number;
         };
-        /** DigestListResponse */
+        /**
+         * DigestListResponse
+         * @description One page of the stored digests, the latest week first.
+         */
         DigestListResponse: {
             /** Digests */
             digests: components["schemas"]["DigestResponse"][];
-            /** Total */
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every stored digest, not only this page's.
+             */
             total: number;
         };
         /** DigestResponse */
@@ -18259,33 +22997,21 @@ export interface components {
         };
         /**
          * DiscoveredSkill
-         * @description One discovered skill = one SKILL.md + sibling files. The
-         *     scheduler has already parsed the YAML frontmatter, so we get
-         *     typed fields here instead of having to re-parse YAML server-side.
+         * @description One discovered skill = one SKILL.md + sibling files, as the
+         *     repository holds them. Nothing is parsed by the sender: the ingest reads
+         *     `skill_md` (and `settings`, the skill's `brutor.skill.yaml`) with the
+         *     one parser of the format (`app/services/agent_skill_format`), as a zip
+         *     import does, and refuses a skill that does not conform.
          */
         DiscoveredSkill: {
-            /** Allowed Tools */
-            allowed_tools?: string[] | null;
-            /** Compatibility */
-            compatibility?: string[] | null;
-            /** Description */
-            description: string;
             /** Files */
             files?: components["schemas"]["DiscoveredSkillFile"][];
-            /** License */
-            license?: string | null;
-            /** Name */
-            name: string;
-            /** Skill Md Body */
-            skill_md_body: string;
-            /** Skill Metadata */
-            skill_metadata?: {
-                [key: string]: unknown;
-            } | null;
+            /** Settings */
+            settings?: string | null;
+            /** Skill Md */
+            skill_md: string;
             /** Skill Path */
             skill_path: string;
-            /** Version */
-            version?: string | null;
         };
         /**
          * DiscoveredSkillFile
@@ -18308,11 +23034,74 @@ export interface components {
             /** Path */
             path: string;
         };
-        /** DocumentationExportList */
+        /**
+         * DiscoverySkip
+         * @description An entry of the fetched card the preview could not show, and why.
+         */
+        DiscoverySkip: {
+            /**
+             * Index
+             * @description The entry's position in the card's skills (or legacy capabilities)
+             */
+            index: number;
+            /** Reason */
+            reason: string;
+        };
+        /** DistributionRequest */
+        DistributionRequest: {
+            /**
+             * Enabled
+             * @description Standard distribution of this version: its complete files may be retrieved by the callers who may use it, to run on their own host
+             */
+            enabled: boolean;
+        };
+        /** DistributionState */
+        DistributionState: {
+            /**
+             * Blocked By
+             * @description Why not: distribution_off, not_published, disabled, admission_blocks
+             */
+            blocked_by: string[];
+            /** Bundle Digest */
+            bundle_digest?: string | null;
+            /** @description Admission's distribution decision for this content hash; none while distribution is off */
+            clearance?: components["schemas"]["Clearance"] | null;
+            /** Content Hash */
+            content_hash?: string | null;
+            /**
+             * Distributable
+             * @description The gateway distributes the version now (to a caller who may use it)
+             */
+            distributable: boolean;
+            /**
+             * Distribution Enabled
+             * @description The administrator's switch (default off)
+             */
+            distribution_enabled: boolean;
+            /** @description The version against the MCP Skills extension's per-skill limits (512 files, 16 MiB); over them it is not served over the extension */
+            mcp_limits?: components["schemas"]["McpLimits"] | null;
+            /** Name */
+            name: string;
+            /** Skill Id */
+            skill_id: string;
+            /** Version */
+            version: string;
+        };
+        /**
+         * DocumentationExportList
+         * @description One page of an AI System's documentation exports, newest first.
+         */
         DocumentationExportList: {
             /** Items */
             items: components["schemas"]["DocumentationExportSummary"][];
-            /** Total */
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every export matching, not only this page's
+             */
             total: number;
         };
         /** DocumentationExportOut */
@@ -18376,6 +23165,17 @@ export interface components {
             template: string;
             /** Tenant Id */
             tenant_id: string;
+        };
+        /** DraftRationale */
+        DraftRationale: {
+            /** Margin */
+            margin: number;
+            /** Metric Key */
+            metric_key: string;
+            /** P99 */
+            p99: number | null;
+            /** Share */
+            share: number | null;
         };
         /** DriftEventResponse */
         DriftEventResponse: {
@@ -18453,16 +23253,32 @@ export interface components {
             /** System Alert Id */
             system_alert_id?: string | null;
         };
-        /** DriftListResponse */
+        /**
+         * DriftListResponse
+         * @description Drift findings; the counts are over every finding matching.
+         */
         DriftListResponse: {
             /** Events */
             events: components["schemas"]["DriftEventResponse"][];
+            /**
+             * Limit
+             * @description The page size; absent when the answer is every finding.
+             */
+            limit?: number | null;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
             /**
              * Open Count
              * @default 0
              */
             open_count?: number;
-            /** Total */
+            /**
+             * Total
+             * @description Every finding the filters match, not only this page's.
+             */
             total: number;
             /**
              * Unexplained Count
@@ -18552,6 +23368,27 @@ export interface components {
             status: string;
             /** System Alert Id */
             system_alert_id?: string | null;
+        };
+        /**
+         * EdgeOutcomeBasis
+         * @description A delegate's outcome basis on the calls one caller made to it.
+         */
+        EdgeOutcomeBasis: {
+            /**
+             * By Conformance
+             * @description none | ok | capped | missing | invalid → count
+             */
+            by_conformance: {
+                [key: string]: number;
+            };
+            /**
+             * Outcomes
+             * @description Served outcomes whose basis was judged
+             */
+            outcomes: number;
+            recorded_age_seconds: components["schemas"]["RecordedBasisAge"];
+            /** Window Hours */
+            window_hours: number;
         };
         /**
          * EffectiveAgentSkillsResponse
@@ -18730,6 +23567,21 @@ export interface components {
             updated_at?: string | null;
         };
         /**
+         * EndUserGroupListPage
+         * @description One page of the end-user groups, with where it sits in the whole list.
+         */
+        EndUserGroupListPage: {
+            /** Filters */
+            filters: {
+                [key: string]: unknown;
+            };
+            /** Groups */
+            groups: {
+                [key: string]: unknown;
+            }[];
+            pagination: components["schemas"]["PageInfo"];
+        };
+        /**
          * EndUserGroupMember
          * @description Compact member projection — what the detail endpoint inlines.
          */
@@ -18785,13 +23637,28 @@ export interface components {
             /** Name */
             name?: string | null;
         };
+        /**
+         * EndUserListPage
+         * @description One page of the end users, with where it sits in the whole list.
+         */
+        EndUserListPage: {
+            /** Filters */
+            filters: {
+                [key: string]: unknown;
+            };
+            pagination: components["schemas"]["PageInfo"];
+            /** Users */
+            users: {
+                [key: string]: unknown;
+            }[];
+        };
         /** EnrollmentSetupRequest */
         EnrollmentSetupRequest: {
             /**
              * Temp Token
-             * @description The `2fa_enrollment` token a password sign-in returned with `requires_2fa_enrollment`
+             * @description The `2fa_enrollment` token a password sign-in returned with `requires_2fa_enrollment`. A browser sends none: its token is the second-step cookie the password step set.
              */
-            temp_token: string;
+            temp_token?: string | null;
         };
         /** EnrollmentVerifyRequest */
         EnrollmentVerifyRequest: {
@@ -18802,9 +23669,31 @@ export interface components {
             code: string;
             /**
              * Temp Token
-             * @description The `2fa_enrollment` token a password sign-in returned with `requires_2fa_enrollment`
+             * @description The `2fa_enrollment` token a password sign-in returned with `requires_2fa_enrollment`. A browser sends none: its token is the second-step cookie the password step set.
              */
-            temp_token: string;
+            temp_token?: string | null;
+        };
+        /** EnvelopeDraft */
+        EnvelopeDraft: {
+            rationale: components["schemas"]["EnvelopeRationale"];
+            /** Runs Above */
+            runs_above: number;
+            /**
+             * Term
+             * @constant
+             */
+            term: "max_cost_per_run";
+            /** Value */
+            value: number;
+        };
+        /** EnvelopeRationale */
+        EnvelopeRationale: {
+            /** Margin */
+            margin: number;
+            /** Metric Key */
+            metric_key: string;
+            /** P99 */
+            p99: number;
         };
         /** EnvelopeResponse */
         EnvelopeResponse: {
@@ -18825,7 +23714,9 @@ export interface components {
             };
             /** Operating Envelope */
             operating_envelope?: {
-                [key: string]: number;
+                [key: string]: boolean | number | {
+                    [key: string]: number;
+                };
             } | null;
         };
         /**
@@ -18834,6 +23725,11 @@ export interface components {
          *     must be. A declaration outside these is refused (422).
          */
         EnvelopeTerm: {
+            /**
+             * Covers
+             * @description A price requirement flag: the price kinds a call of which is refused without a declared price (`tool`, `skill`, `a2a_task` for `require_tool_prices`; `resource`, `prompt` for `require_resource_prices`).
+             */
+            covers?: string[] | null;
             /**
              * Default
              * @description What applies when the term is not declared and the term it `requires` is: `new_runs_window_seconds` is 3600 (an hour) for a `max_new_runs_per_window` declared alone.
@@ -18871,8 +23767,18 @@ export interface components {
              */
             label: string;
             /**
+             * Map Keys
+             * @description A `map` term: what its keys are, a canonical action or a surface (`mcp`, `system`, `skill`, `a2a`).
+             */
+            map_keys?: ("action" | "surface") | null;
+            /**
+             * Max Entries
+             * @description A `map` term: the most entries it may hold.
+             */
+            max_entries?: number | null;
+            /**
              * Maximum
-             * @description The largest value accepted (inclusive). `new_runs_window_seconds`: 2678400, 31 days.
+             * @description The largest value accepted (inclusive). `new_runs_window_seconds`: 2678400, 31 days; `max_open_runs_per_principal`: 100000.
              */
             maximum?: number | null;
             /**
@@ -18898,10 +23804,10 @@ export interface components {
             signal: "cost" | "reliability";
             /**
              * Unit
-             * @description `usd`: dollars. `count` and `seconds`: whole numbers. `rate`: a share from 0 to 1.
+             * @description `usd`: dollars. `count` and `seconds`: whole numbers. `rate`: a share from 0 to 1. `flag`: declared as `true` or not declared (`false` is refused: omit the term). `map`: an object of whole numbers by key (`map_keys`), at most `max_entries` entries, each from `minimum` to `maximum`.
              * @enum {string}
              */
-            unit: "usd" | "count" | "seconds" | "rate";
+            unit: "usd" | "count" | "seconds" | "rate" | "flag" | "map";
             /**
              * Whole Number
              * @description The value must be a whole number.
@@ -18912,11 +23818,30 @@ export interface components {
         EnvelopeUpdateRequest: {
             /**
              * Operating Envelope
-             * @description Declared operating-envelope terms ({term: bound}). None or {} clears the declaration. Unknown terms are refused — a term nobody evaluates is a promise nobody keeps.
+             * @description Declared operating-envelope terms ({term: bound}; a flag term such as require_tool_prices is `true`). None or {} clears the declaration. Unknown terms are refused — a term nobody evaluates is a promise nobody keeps.
              */
             operating_envelope?: {
-                [key: string]: number;
+                [key: string]: boolean | number | {
+                    [key: string]: number;
+                };
             } | null;
+        };
+        /**
+         * ErasureRecord
+         * @description A business record a delegate may have named in an outcome basis, as
+         *     `<kind>:<id>` (the version is not part of what identifies it).
+         */
+        ErasureRecord: {
+            /**
+             * Id
+             * @description Record id: 1–128 of A–Z a–z 0–9 . _ : -
+             */
+            id: string;
+            /**
+             * Kind
+             * @description Record kind: 1–64 of A–Z a–z 0–9 . _ -
+             */
+            kind: string;
         };
         /** ErrorCauseRow */
         ErrorCauseRow: {
@@ -18998,6 +23923,29 @@ export interface components {
             uri?: string | null;
             /** Valid Until */
             valid_until?: string | null;
+        };
+        /**
+         * EvidenceList
+         * @description One page of a version's scan evidence, newest first.
+         */
+        EvidenceList: {
+            /** Content Hash */
+            content_hash: string | null;
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            }[];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Skill Id */
+            skill_id: string;
+            /**
+             * Total
+             * @description Every scan matching, not only this page's.
+             */
+            total: number;
         };
         /** EvidenceListResponse */
         EvidenceListResponse: {
@@ -19209,6 +24157,47 @@ export interface components {
             valid_until?: string | null;
         };
         /**
+         * ExceptionKind
+         * @description What an admission exception waives, for one scanner and one content
+         *     hash, until it expires.
+         *
+         *     FINDINGS: findings at or above the policy's threshold are accepted.
+         *     SCANNER_FAILURE: the scanner's error, timeout, partial analysis or not
+         *     running is accepted (the version has no clean result).
+         *
+         *     No exception waives separation of duties, the trusted origins, or any
+         *     runtime rule.
+         * @enum {string}
+         */
+        ExceptionKind: "findings" | "scanner_failure";
+        /** ExceptionList */
+        ExceptionList: {
+            /** Exceptions */
+            exceptions: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ExceptionRequest */
+        ExceptionRequest: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            kind: components["schemas"]["ExceptionKind"];
+            /** Reason */
+            reason: string;
+            /** Scanner Id */
+            scanner_id: string;
+        };
+        /** ExceptionResponse */
+        ExceptionResponse: {
+            /** Exception */
+            exception: {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * ExecutionSummary
          * @description Nested execution summary in responses
          */
@@ -19229,6 +24218,8 @@ export interface components {
             execution_status: string;
             /** Id */
             id: string;
+            /** Skill Content Hash */
+            skill_content_hash?: string | null;
             /** Skill Name */
             skill_name?: string | null;
             /** Skill Version */
@@ -19263,6 +24254,48 @@ export interface components {
              * @description Existing IdP name
              */
             name: string;
+        };
+        /**
+         * ExternalFindingAccepted
+         * @description The answer to an accepted finding: 201 when it is new, 200 for a repost.
+         */
+        ExternalFindingAccepted: {
+            /**
+             * Affects Health
+             * @description The source's items count toward health and review debt
+             */
+            affects_health: boolean;
+            /**
+             * Credential Resolved
+             * @description The finding names a credential the tenant has (a finding naming none is accepted)
+             */
+            credential_resolved: boolean;
+            /**
+             * Deduplicated
+             * @description A repost of a known external_id
+             */
+            deduplicated: boolean;
+            /**
+             * Id
+             * @description xf-<ULID>
+             */
+            id: string;
+            /**
+             * Inbox Item Id
+             * @description The Inbox item raised for it
+             */
+            inbox_item_id: string | null;
+            /**
+             * Severity
+             * @description The finding's severity as stored, after the source's cap
+             * @enum {string}
+             */
+            severity: "info" | "warning" | "critical";
+            /**
+             * Severity Capped
+             * @description This post's severity was lowered to the source's highest
+             */
+            severity_capped: boolean;
         };
         /**
          * FacetValue
@@ -19466,7 +24499,7 @@ export interface components {
              * Proxy Types
              * @description Filter by proxy types
              */
-            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal")[] | null;
+            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal" | "run")[] | null;
             /**
              * Q
              * @description Substring search across request/response body previews, target_url, and error_message.
@@ -19547,6 +24580,119 @@ export interface components {
                 [key: string]: components["schemas"]["FacetValue"][];
             };
         };
+        /** FactDeclaration */
+        FactDeclaration: {
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /**
+             * Sensitive
+             * @default false
+             */
+            sensitive?: boolean;
+            /** Type */
+            type: string;
+        };
+        /**
+         * FactExtractorBody
+         * @description A fact extractor as written; validated by `app/services/run_fact_extractors.py`.
+         */
+        FactExtractorBody: {
+            /**
+             * Action
+             * @description Exact mcp:<server>/<tool>, skill:<name> or a2a:<card>
+             */
+            action?: unknown;
+            /**
+             * Facts
+             * @description 1 to 16 of {name, path, type, sensitive?}
+             */
+            facts?: unknown;
+            /**
+             * Phase
+             * @description response or error
+             */
+            phase?: unknown;
+        };
+        /** FactExtractorListResponse */
+        FactExtractorListResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Extractors */
+            extractors: components["schemas"]["FactExtractorResponse"][];
+            /**
+             * Max Extractors
+             * @default 32
+             */
+            max_extractors?: number;
+        };
+        /** FactExtractorResponse */
+        FactExtractorResponse: {
+            /** Action */
+            action: string;
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Applies Within Seconds */
+            applies_within_seconds?: number | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Facts */
+            facts: components["schemas"]["FactDeclaration"][];
+            /** Id */
+            id: string;
+            /** Phase */
+            phase: string;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * FactExtractorTestBody
+         * @description An extractor and a result to try it on: pasted, or a recorded call of the system.
+         */
+        FactExtractorTestBody: {
+            /** Extractor */
+            extractor: {
+                [key: string]: unknown;
+            };
+            /**
+             * Proxy Log Id
+             * @description A recorded call of this AI System
+             */
+            proxy_log_id?: string | null;
+            /**
+             * Result
+             * @description The result as the gateway relayed it
+             */
+            result?: unknown;
+            /**
+             * Trusted
+             * @description Try the extractor as if the source were trusted (default: its current trust)
+             */
+            trusted?: boolean | null;
+        };
+        /** FactExtractorTestResponse */
+        FactExtractorTestResponse: {
+            /** Absent */
+            absent?: components["schemas"]["AbsentFact"][];
+            /**
+             * Facts
+             * @description Extracted facts; a sensitive one as "(sensitive)"
+             */
+            facts?: {
+                [key: string]: unknown;
+            } | null;
+            /** Facts State */
+            facts_state: string;
+            /** Source Trusted */
+            source_trusted: boolean;
+        };
         /** FactsheetSnapshotListResponse */
         FactsheetSnapshotListResponse: {
             /** Snapshots */
@@ -19599,6 +24745,52 @@ export interface components {
              */
             unanswered_calls?: number;
         };
+        /**
+         * FederationLink
+         * @description An identity provider subject linked to a person: an MCP client's
+         *     access token from the gateway's OAuth facade for that subject is that
+         *     person's credential. Made by the person (connecting an OAuth MCP server
+         *     in the Portal) or by an administrator.
+         */
+        FederationLink: {
+            /** End User Id */
+            end_user_id: number;
+            /** Id */
+            id: string;
+            /** Idp Server Id */
+            idp_server_id: string;
+            /** Idp Subject */
+            idp_subject: string;
+            /** Linked At */
+            linked_at?: string | null;
+            /**
+             * Linked By
+             * @description `person` or `administrator`
+             */
+            linked_by: string;
+            /**
+             * Linked By Admin
+             * @description The administrator who made the link
+             */
+            linked_by_admin?: string | null;
+        };
+        /**
+         * FederationLinkList
+         * @description A person's federation links, oldest first.
+         */
+        FederationLinkList: {
+            /** Links */
+            links: components["schemas"]["FederationLink"][];
+        };
+        /** FormVerdictView */
+        FormVerdictView: {
+            /** Form */
+            form: string;
+            /** Presentable */
+            presentable: boolean;
+            /** Reasons */
+            reasons: ("no_api_key" | "no_network_bound_key" | "no_workload_issuer" | "exchange_only_issuer" | "no_audiences" | "issuer_not_spiffe" | "no_trust_bundle_source" | "trust_bundle_distrusted" | "subject_not_spiffe_id" | "required_claims_present" | "binding_excludes_form" | "issuer_not_allowed" | "form_not_offered" | "check_failed")[];
+        };
         /** FrameworkEnableRequest */
         FrameworkEnableRequest: {
             /** Enabled */
@@ -19650,6 +24842,70 @@ export interface components {
             verified_against_instrument: boolean;
             /** Verified On */
             verified_on?: string | null;
+        };
+        /** GateException */
+        GateException: {
+            /** Active */
+            active: boolean;
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Granted At */
+            granted_at?: string | null;
+            /** Granted By */
+            granted_by: string;
+            /** Granted Level */
+            granted_level: string;
+            /** Id */
+            id: string;
+            /** Justification */
+            justification: string;
+            /** Requirement */
+            requirement: string;
+            /** Revoked At */
+            revoked_at?: string | null;
+            /** Revoked By */
+            revoked_by?: string | null;
+        };
+        /**
+         * GateExceptionCreate
+         * @description `POST /admin/ai-systems/{ai_system_id}/gate-exceptions`.
+         */
+        GateExceptionCreate: {
+            /**
+             * Expires At
+             * Format: date-time
+             * @description When the exception lapses: in the future, at most 180 days from now
+             */
+            expires_at: string;
+            /**
+             * Granted Level
+             * @description The level the production floor accepts instead of workload identity
+             * @constant
+             */
+            granted_level: "bound_key";
+            /**
+             * Justification
+             * @description Why the exception is granted (20 to 4000 characters)
+             */
+            justification: string;
+            /**
+             * Requirement
+             * @description The gate requirement the exception is for
+             * @constant
+             */
+            requirement: "workload_identity_enforced";
+        };
+        /** GateExceptionList */
+        GateExceptionList: {
+            /** Items */
+            items: components["schemas"]["GateException"][];
+            /** Total */
+            total: number;
         };
         /** GatewayLimit */
         GatewayLimit: {
@@ -19732,7 +24988,7 @@ export interface components {
         };
         /**
          * GroupAlertResponse
-         * @description Response for usage alerts listing — scoped to a single group
+         * @description One page of a group's usage alerts; the counts are over every match.
          */
         GroupAlertResponse: {
             /**
@@ -19751,8 +25007,15 @@ export interface components {
              * @default 0
              */
             hard_stop_count?: number;
-            /** Total Count */
-            total_count: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every alert the filters match, not only this page's.
+             */
+            total: number;
         };
         /**
          * GroupAncestorInfo
@@ -19918,6 +25181,21 @@ export interface components {
             } | null;
         };
         /**
+         * GroupLlmModelRef
+         * @description An LLM model the group reaches, as `include_resources` lists it
+         */
+        GroupLlmModelRef: {
+            /** Id */
+            id: string;
+            /**
+             * Is Inherited
+             * @description Bound to an ancestor, not to this group
+             */
+            is_inherited: boolean;
+            /** Name */
+            name: string;
+        };
+        /**
          * GroupMemberInfo
          * @description Schema for group member information
          */
@@ -19994,6 +25272,23 @@ export interface components {
              * @description List of user IDs to add
              */
             user_ids: string[];
+        };
+        /**
+         * GroupServerConfigRef
+         * @description A server configuration the group reaches, as `include_resources` lists it
+         */
+        GroupServerConfigRef: {
+            /** Display Name */
+            display_name?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Is Inherited
+             * @description Bound to an ancestor, not to this group
+             */
+            is_inherited: boolean;
+            /** Name */
+            name: string;
         };
         /**
          * GroupSiblingsResponse
@@ -20450,16 +25745,26 @@ export interface components {
              * @description How output guardrails behave on STREAMED (SSE) responses. 'auto' (default): sync buffer-and-release when a redact output check is active (redaction works on streams; adds ~one segment of latency), else async-interrupt (block-only, fastest). 'sync': always buffer-and-release. 'async': always interrupt-on-block. Non-streaming output is unaffected.
              */
             streaming_output_mode?: ("auto" | "sync" | "async") | null;
-            /** @description Surface-level toggles */
-            surfaces?: components["schemas"]["GuardrailSurfaceToggles"] | null;
+            /** @description Surface-level toggles: every surface, each true or false */
+            surfaces: components["schemas"]["GuardrailSurfaceToggles"];
         };
         /**
          * GuardrailConfigDetailResponse
          * @description Response model for the guardrail config detail
          */
         GuardrailConfigDetailResponse: {
+            /**
+             * Check Surfaces
+             * @description Every surface a check's surface list or per-surface overrides may name in a stored configuration. A save keeps each of them that the configuration already names.
+             */
+            check_surfaces?: string[];
             /** @description Guardrail configuration */
             config: components["schemas"]["GuardrailConfigResponse"];
+            /**
+             * Selectable Check Surfaces
+             * @description The surfaces a save may add to a check's surface list or per-surface overrides.
+             */
+            selectable_check_surfaces?: string[];
         };
         /**
          * GuardrailConfigInfo
@@ -20566,10 +25871,20 @@ export interface components {
          */
         GuardrailConfigListResponse: {
             /**
+             * Check Surfaces
+             * @description Every surface a check's surface list or per-surface overrides may name in a stored configuration. A save keeps each of them that the configuration already names.
+             */
+            check_surfaces?: string[];
+            /**
              * Configs
              * @description Guardrail configurations
              */
             configs?: components["schemas"]["GuardrailConfigResponse"][];
+            /**
+             * Selectable Check Surfaces
+             * @description The surfaces a save may add to a check's surface list or per-surface overrides.
+             */
+            selectable_check_surfaces?: string[];
             /**
              * Total
              * @description Total number of configs
@@ -20635,6 +25950,11 @@ export interface components {
             priority?: number;
             /** Providers */
             providers?: components["schemas"]["GuardrailProviderResponse"][];
+            /**
+             * Revision
+             * @description 1 when created, one more on every change; absent for a configuration not saved yet (the tenant default shown before its first save)
+             */
+            revision?: number | null;
             /**
              * Scope Mcp Server Id
              * @description If set, this config only applies to calls on this MCP server.
@@ -20728,6 +26048,11 @@ export interface components {
              */
             providers?: components["schemas"]["GuardrailProviderConfig"][] | null;
             /**
+             * Revision
+             * @description The revision of the configuration this change was made against (the `revision` it was read with); required when the configuration exists. A configuration changed since is not overwritten: 409 `stale_revision`.
+             */
+            revision?: number | null;
+            /**
              * Scope Mcp Server Id
              * @description If set, this config only applies to calls on this MCP server (per-tool guardrail scope).
              */
@@ -20742,7 +26067,7 @@ export interface components {
              * @description How output guardrails behave on STREAMED (SSE) responses. 'auto' (default): sync buffer-and-release when a redact output check is active (redaction works on streams; adds ~one segment of latency), else async-interrupt (block-only, fastest). 'sync': always buffer-and-release. 'async': always interrupt-on-block. Non-streaming output is unaffected.
              */
             streaming_output_mode?: ("auto" | "sync" | "async") | null;
-            /** @description Surface-level toggles */
+            /** @description Surface-level toggles: every surface, each true or false; leave out to change none */
             surfaces?: components["schemas"]["GuardrailSurfaceToggles"] | null;
         };
         /**
@@ -20755,6 +26080,11 @@ export interface components {
              * @description Resource group IDs to associate with this config
              */
             group_ids: string[];
+            /**
+             * Revision
+             * @description The revision of the configuration this change was made against. A configuration changed since is not overwritten: 409 `stale_revision`.
+             */
+            revision: number;
         };
         /**
          * GuardrailGroupInfo
@@ -21153,11 +26483,6 @@ export interface components {
              */
             mcp_output?: boolean;
             /**
-             * Mcp Registration
-             * @default true
-             */
-            mcp_registration?: boolean;
-            /**
              * Moderation Input
              * @default true
              */
@@ -21188,177 +26513,172 @@ export interface components {
          * @description Surface-level enable/disable toggles.
          *
          *     One switch per surface: each kind of model request (chat, embeddings,
-         *     images, audio and so on) and the MCP, skill and A2A surfaces. Defaults match the DB column defaults so a partial PATCH
-         *     (omitting the field entirely) leaves the existing value untouched,
-         *     but a fresh POST that sends the full block lands the operator's
-         *     intent verbatim.
+         *     images, audio and so on) and the MCP, skill and A2A surfaces. The map is
+         *     complete or refused: no switch has a default, because a default filled
+         *     into a partial map turns on surfaces the operator never named. A create
+         *     sends the whole map; an update either sends the whole map or leaves
+         *     `surfaces` out (then no switch changes). The refusal of an incomplete
+         *     map is one validation error of type `guardrail_surfaces_incomplete`
+         *     whose context lists the `missing` surfaces and the `unknown` names.
          */
         GuardrailSurfaceToggles: {
             /**
              * A2A Inbound
              * @description Check incoming A2A v1.0 message bodies (tasks.send / message.send) against this guardrail. Default off — operator must opt the policy in once they want to scan inbound delegation traffic.
-             * @default false
              */
-            a2a_inbound?: boolean;
+            a2a_inbound: boolean;
             /**
              * A2A Outbound
              * @description Check outgoing A2A delegations (the payload Brutor sends when one of its hosted agents calls a peer agent). On block the local caller receives a v1.0 PolicyBlocked structured error and the peer never sees the request.
-             * @default false
              */
-            a2a_outbound?: boolean;
+            a2a_outbound: boolean;
             /**
              * Audio Stt Input
              * @description Scan optional context prompt before transcription
-             * @default true
              */
-            audio_stt_input?: boolean;
+            audio_stt_input: boolean;
             /**
              * Audio Stt Output
              * @description Scan transcribed text
-             * @default true
              */
-            audio_stt_output?: boolean;
+            audio_stt_output: boolean;
             /**
              * Audio Tts Input
              * @description Scan text before voice synthesis
-             * @default true
              */
-            audio_tts_input?: boolean;
+            audio_tts_input: boolean;
             /**
              * Audio Tts Output
              * @description Scan synthesised audio (reserved for future NSFW classifier)
-             * @default false
              */
-            audio_tts_output?: boolean;
+            audio_tts_output: boolean;
             /**
              * Batch Input
              * @description Scan inputs of async batch jobs
-             * @default true
              */
-            batch_input?: boolean;
+            batch_input: boolean;
             /**
              * Batch Output
              * @description Scan outputs of async batch jobs
-             * @default false
              */
-            batch_output?: boolean;
+            batch_output: boolean;
             /**
              * Chat Input
              * @description Scan user prompts before chat/completions/responses/messages
-             * @default true
              */
-            chat_input?: boolean;
+            chat_input: boolean;
             /**
              * Chat Output
              * @description Scan model responses before returning to client; streamed responses follow streaming_output_mode
-             * @default false
              */
-            chat_output?: boolean;
+            chat_output: boolean;
             /**
              * Embeddings Input
              * @description Scan documents before embedding
-             * @default true
              */
-            embeddings_input?: boolean;
+            embeddings_input: boolean;
             /**
              * Image Gen Input
              * @description Scan prompts before image generation
-             * @default true
              */
-            image_gen_input?: boolean;
+            image_gen_input: boolean;
             /**
              * Image Gen Output
              * @description Scan generated images (reserved for future NSFW classifier)
-             * @default false
              */
-            image_gen_output?: boolean;
+            image_gen_output: boolean;
             /**
              * Mcp Input
              * @description Check MCP tool call arguments
-             * @default true
              */
-            mcp_input?: boolean;
+            mcp_input: boolean;
             /**
              * Mcp Output
              * @description Check MCP tool call results
-             * @default true
              */
-            mcp_output?: boolean;
-            /**
-             * Mcp Registration
-             * @description Scan tool descriptions from MCP servers' tools/list responses for prompt-injection payloads at server registration and on every catalog refresh.
-             * @default true
-             */
-            mcp_registration?: boolean;
+            mcp_output: boolean;
             /**
              * Moderation Input
              * @description Scan moderation request bodies. Jailbreak / injection / toxic-content are auto-bypassed at the orchestrator on this surface — running safety classifiers against a moderation call recurses. PII + secrets still fire if enabled.
-             * @default true
              */
-            moderation_input?: boolean;
+            moderation_input: boolean;
             /**
              * Skill Input
              * @description Check skill execution inputs
-             * @default true
              */
-            skill_input?: boolean;
+            skill_input: boolean;
             /**
              * Skill Output
              * @description Check skill script output and template renders
-             * @default true
              */
-            skill_output?: boolean;
+            skill_output: boolean;
             /**
              * Video Gen Input
              * @description Scan prompts before video generation
-             * @default true
              */
-            video_gen_input?: boolean;
+            video_gen_input: boolean;
             /**
              * Video Gen Output
              * @description Scan generated video (reserved for future NSFW classifier)
-             * @default false
              */
-            video_gen_output?: boolean;
+            video_gen_output: boolean;
+        };
+        /**
+         * GuardrailTestNote
+         * @description Something the operator must know about how the verdict was reached.
+         */
+        GuardrailTestNote: {
+            /**
+             * Check
+             * @description The check concerned
+             */
+            check?: string | null;
+            /**
+             * Kind
+             * @description build_warning: a check of the configuration cannot be built and does not run; degraded: a check answered through its fallback detector; skipped: a check failed and fail_open let the content through unchecked by it; surface_off: the configuration does not run on this surface, so nothing ran
+             * @enum {string}
+             */
+            kind: "build_warning" | "degraded" | "skipped" | "surface_off";
+            /**
+             * Message
+             * @description The gateway's explanation
+             */
+            message: string;
         };
         /**
          * GuardrailTestRequest
-         * @description Request model for testing content against configured guardrails
+         * @description One saved configuration, run by the gateway against `content` on one
+         *     check surface.
          */
         GuardrailTestRequest: {
             /**
              * Config Id
-             * @description Specific guardrail config ID to test against. When provided, bypasses user/group resolution and tests this config directly (even if disabled). When omitted, falls back to tenant default resolution.
+             * @description The saved guardrail configuration to run (a disabled one can be tested)
              */
-            config_id?: string | null;
+            config_id: string;
             /**
              * Content
-             * @description Content to check against guardrails
+             * @description Content to check, as the gateway would see it on `surface`
              */
             content: string;
             /**
-             * Direction
-             * @description Direction: input or output. Ignored when `surface` is a per-mode token that already encodes direction.
-             * @default input
-             */
-            direction?: string;
-            /**
              * Surface
-             * @description Surface to simulate. Per-mode LLM tokens (chat_input, chat_output, embeddings_input, …) encode direction in the name; non-LLM kinds (mcp, skill) take a direction.
+             * @description The check surface the content arrives on (each names its direction, e.g. `mcp_output`)
              * @default chat_input
              */
             surface?: string;
         };
         /**
          * GuardrailTestResponse
-         * @description Response from testing content against guardrails
+         * @description The gateway's verdict on the test content.
          */
         GuardrailTestResponse: {
             /**
              * Action
-             * @description Final action taken: block, redact, warn, allow
+             * @description The verdict
+             * @enum {string}
              */
-            action: string;
+            action: "allow" | "warn" | "redact" | "block";
             /**
              * Blocked
              * @description Whether the content was blocked
@@ -21366,37 +26686,69 @@ export interface components {
             blocked: boolean;
             /**
              * Config Id
-             * @description Config ID tested (when specific config requested)
+             * @description Configuration tested
              */
-            config_id?: string | null;
+            config_id: string;
             /**
              * Config Name
-             * @description Config name tested (when specific config requested)
+             * @description Its name
              */
-            config_name?: string | null;
-            /**
-             * Configs Evaluated
-             * @description Number of configs evaluated
-             * @default 0
-             */
-            configs_evaluated?: number;
-            /**
-             * Direction
-             * @description Direction: input or output
-             */
-            direction: string;
+            config_name: string;
             /**
              * Duration Ms
-             * @description Check duration in milliseconds
+             * @description Time the gateway took, in milliseconds
              */
             duration_ms: number;
+            /** Notes */
+            notes?: components["schemas"]["GuardrailTestNote"][];
+            /**
+             * Redacted Content
+             * @description The content as it would be forwarded, when the verdict is redact
+             */
+            redacted_content?: string | null;
             /**
              * Surface
              * @description Surface that was checked
              */
             surface: string;
             /** Violations */
-            violations?: components["schemas"]["GuardrailViolationResponse"][];
+            violations?: components["schemas"]["GuardrailTestViolation"][];
+        };
+        /**
+         * GuardrailTestViolation
+         * @description What one check of the configuration found, as the gateway reports it.
+         */
+        GuardrailTestViolation: {
+            /**
+             * Action
+             * @description What the check did: block, redact or warn
+             */
+            action: string;
+            /**
+             * Check
+             * @description The check that fired, e.g. pii, prompt_injection, bedrock
+             */
+            check: string;
+            /**
+             * Config Id
+             * @description The configuration the check belongs to
+             */
+            config_id?: string | null;
+            /**
+             * Config Name
+             * @description Its name
+             */
+            config_name?: string | null;
+            /**
+             * Message
+             * @description The gateway's explanation
+             */
+            message?: string | null;
+            /**
+             * Surface
+             * @description The surface it ran on
+             */
+            surface?: string | null;
         };
         /**
          * GuardrailToxicContentResponse
@@ -21427,51 +26779,92 @@ export interface components {
             /** Threshold */
             threshold?: number | null;
         };
-        /**
-         * GuardrailViolationResponse
-         * @description A single content policy violation
-         */
-        GuardrailViolationResponse: {
-            /**
-             * Action
-             * @description Action taken: block, redact, warn, allow
-             */
-            action: string;
-            /**
-             * Confidence
-             * @description Detection confidence 0.0–1.0
-             */
-            confidence: number;
-            /**
-             * Config Id
-             * @description Config that triggered this violation
-             */
-            config_id?: string | null;
-            /**
-             * Config Name
-             * @description Config name that triggered this violation
-             */
-            config_name?: string | null;
-            /**
-             * Detail
-             * @description Human-readable explanation
-             */
-            detail?: string | null;
-            /**
-             * Provider
-             * @description Provider that detected it: builtin, lakera, etc.
-             */
-            provider: string;
-            /**
-             * Type
-             * @description Violation type, e.g. prompt_injection, pii
-             */
-            type: string;
-        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /**
+         * HandleContents
+         * @description A handle that opened: what it holds. `valid` is false for an expired one.
+         */
+        HandleContents: {
+            /**
+             * Ai System Id
+             * @description The AI System the run was opened in; null when none governs.
+             */
+            ai_system_id?: string | null;
+            /**
+             * Delegation Depth
+             * @description The depth at which its principal acts in the run.
+             */
+            delegation_depth: number;
+            /** Expired */
+            expired: boolean;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Issued At */
+            issued_at?: string | null;
+            /**
+             * Key State
+             * @enum {string}
+             */
+            key_state: "active" | "decrypt_only";
+            /**
+             * Kid
+             * @description The keyring version the handle was sealed under.
+             */
+            kid: string;
+            /**
+             * Opened By
+             * @description How the run was opened: `api`, `first_call`, or an extension's name.
+             */
+            opened_by: string;
+            /**
+             * Principal Ref
+             * @description The principal it was issued to (`agent:…`, `api_key:…`, `session:…`).
+             */
+            principal_ref: string;
+            /**
+             * Result
+             * @enum {string}
+             */
+            result: "valid" | "expired";
+            /** Root Task Id */
+            root_task_id: string;
+            /**
+             * Run Url
+             * @description Where the run is read.
+             */
+            run_url: string;
+            /** Valid */
+            valid: boolean;
+        };
+        /**
+         * HandleNotRead
+         * @description A handle that did not open: the check it failed, and nothing it holds.
+         */
+        HandleNotRead: {
+            /**
+             * Failed Step
+             * @description 1 the length or form, 2 the key version (unknown or retired), 3 the decryption (altered, forged, or another tenant's), 4 the contents, 5 the issue and expiry times.
+             */
+            failed_step: number;
+            /**
+             * Kid
+             * @description The key id its header names, when it has the header's form.
+             */
+            kid?: string | null;
+            /**
+             * Result
+             * @constant
+             */
+            result: "sig_failed";
+            /**
+             * Valid
+             * @constant
+             */
+            valid: false;
         };
         /**
          * HealthCard
@@ -21666,6 +27059,12 @@ export interface components {
             conformance_score?: number | null;
             /** Cost Score */
             cost_score?: number | null;
+            delegate_basis?: components["schemas"]["DelegateBasisSignal"] | null;
+            /**
+             * Delegate Basis Score
+             * @description The opt-in delegate_basis signal: null when the system has not opted in (delegate_basis_health) or has fewer than the minimum of measured served outcomes
+             */
+            delegate_basis_score?: number | null;
             /** @description Set when a critical shared-service dependency that is not healthy caps this system at degraded (reason `dependency`). Stored with health_state by the same computation (computed_at). */
             dependency_cap?: components["schemas"]["DependencyCap"] | null;
             /**
@@ -21708,6 +27107,8 @@ export interface components {
             recent_runs?: components["schemas"]["RecentRunsVerdict"] | null;
             /** Reliability Score */
             reliability_score?: number | null;
+            /** Review Score */
+            review_score?: number | null;
             /**
              * Runs 24H
              * @default 0
@@ -21871,9 +27272,10 @@ export interface components {
          * IdPConfigRequest
          * @description Request model for creating an identity provider.
          *
-         *     The protocol is `oidc` (OIDC and plain OAuth 2.0); the identity
-         *     protocol registry (`app/composition/identity.py`) refuses any other,
-         *     and a field the model does not declare is refused.
+         *     The protocol is `oidc` (OIDC and plain OAuth 2.0) or `aws_iam` (an AWS
+         *     IAM workload issuer); the identity protocol registry
+         *     (`app/composition/identity.py`) refuses any other, and a field the model
+         *     does not declare is refused.
          */
         IdPConfigRequest: {
             /**
@@ -21881,6 +27283,16 @@ export interface components {
              * @description OAuth authorization endpoint
              */
             authorization_endpoint?: string | null;
+            /**
+             * Aws Server Id
+             * @description The X-Brutor-Server-Id value AWS callers sign into their sts:GetCallerIdentity request; set exactly when workload_kind is aws_iam. The row's issuer is then urn:brutor:aws-iam:<aws_server_id>.
+             */
+            aws_server_id?: string | null;
+            /**
+             * Certificate Revocation Mode
+             * @description SPIFFE issuers: if_published (default: a certificate that names an OCSP responder or a CRL distribution point needs a fresh good status, others are judged by their lifetime) or require (every certificate of the chain must have one; a certificate that names none is refused). There is no soft-fail mode.
+             */
+            certificate_revocation_mode?: string | null;
             /**
              * Description
              * @description Optional description
@@ -21913,9 +27325,9 @@ export interface components {
             introspection_endpoint?: string | null;
             /**
              * Issuer
-             * @description IdP issuer URL
+             * @description IdP issuer URL; required for oidc, set by Brutor for aws_iam
              */
-            issuer: string;
+            issuer?: string | null;
             /**
              * Jwks Uri
              * @description JWKS endpoint for token verification
@@ -21927,13 +27339,18 @@ export interface components {
              */
             logo_url?: string | null;
             /**
+             * Max Token Lifetime S
+             * @description This issuer's ceiling on a token's exp - iat, in seconds: 60 to 3600 (entra: to 86400). null: the global 3600. Not accepted for aws_iam.
+             */
+            max_token_lifetime_s?: number | null;
+            /**
              * Name
              * @description Display name for the IdP
              */
             name: string;
             /**
              * Protocol
-             * @description Wire protocol: 'oidc' (OIDC and plain OAuth 2.0), the only one in this release
+             * @description Wire protocol: 'oidc' (OIDC and plain OAuth 2.0) or 'aws_iam' (an AWS IAM workload issuer; the default when workload_kind is aws_iam)
              * @default oidc
              */
             protocol?: string;
@@ -21961,6 +27378,11 @@ export interface components {
              * @default []
              */
             scopes_supported?: string[];
+            /**
+             * Spiffe Trust Domain
+             * @description The SPIFFE trust domain this issuer vouches for ([a-z0-9._-], at most 255 characters); set exactly when workload_kind is spiffe.
+             */
+            spiffe_trust_domain?: string | null;
             /**
              * Supports Client Credentials
              * @description Whether IdP supports client credentials flow
@@ -21993,10 +27415,20 @@ export interface components {
              */
             token_endpoint_auth_methods?: string[];
             /**
-             * Type
-             * @description IdP type: oidc_discoverable, manual, github, google, okta, etc.
+             * Trust Bundle Grace S
+             * @description SPIFFE issuers: seconds an endpoint source's last good bundle stays usable after its first failed refresh, 0 to 86400 (0: fail closed at the first failed refresh). Applies to bundle endpoints only; stored and shown for an issuer whose sources are PEM. Default 14400.
              */
-            type: string;
+            trust_bundle_grace_s?: number | null;
+            /**
+             * Trust Bundle Quorum
+             * @description SPIFFE issuers: how many serving trust bundle sources must publish an authority before it is trusted, 1 to the number of sources (at most 8). Default 1 (the union of the sources). A new issuer has no sources yet: sources are added after it.
+             */
+            trust_bundle_quorum?: number | null;
+            /**
+             * Type
+             * @description IdP type: oidc_discoverable, manual, github, google, okta, etc.; required for oidc, manual for aws_iam
+             */
+            type?: string | null;
             /**
              * Userinfo Endpoint
              * @description UserInfo endpoint
@@ -22018,6 +27450,11 @@ export interface components {
              * @description Accepted `aud` values for workload-identity (agent) tokens from this IdP. A workload token is accepted only when its `aud` matches one of these. Empty or null: this IdP authenticates no workloads.
              */
             workload_audiences?: string[] | null;
+            /**
+             * Workload Kind
+             * @description The workload issuer preset: spiffe, kubernetes, github_actions, gcp, entra (token exchange only), aws_iam (token exchange only) or generic_oidc. null: not a workload issuer, so the gateway authenticates no agent with this provider, whatever its workload_audiences.
+             */
+            workload_kind?: ("spiffe" | "kubernetes" | "github_actions" | "gcp" | "entra" | "aws_iam" | "generic_oidc") | null;
         };
         /**
          * IdPConfigUpdateRequest
@@ -22026,6 +27463,16 @@ export interface components {
         IdPConfigUpdateRequest: {
             /** Authorization Endpoint */
             authorization_endpoint?: string | null;
+            /**
+             * Aws Server Id
+             * @description The X-Brutor-Server-Id value AWS callers sign into their sts:GetCallerIdentity request; set exactly when workload_kind is aws_iam. The row's issuer is then urn:brutor:aws-iam:<aws_server_id>.
+             */
+            aws_server_id?: string | null;
+            /**
+             * Certificate Revocation Mode
+             * @description SPIFFE issuers: if_published (default: a certificate that names an OCSP responder or a CRL distribution point needs a fresh good status, others are judged by their lifetime) or require (every certificate of the chain must have one; a certificate that names none is refused). There is no soft-fail mode.
+             */
+            certificate_revocation_mode?: string | null;
             /** Description */
             description?: string | null;
             /** Discovery Cache Ttl */
@@ -22042,6 +27489,11 @@ export interface components {
             jwks_uri?: string | null;
             /** Logo Url */
             logo_url?: string | null;
+            /**
+             * Max Token Lifetime S
+             * @description This issuer's ceiling on a token's exp - iat, in seconds: 60 to 3600 (entra: to 86400). null: the global 3600. Not accepted for aws_iam.
+             */
+            max_token_lifetime_s?: number | null;
             /** Name */
             name?: string | null;
             /** Protocol */
@@ -22054,6 +27506,11 @@ export interface components {
             revocation_endpoint?: string | null;
             /** Scopes Supported */
             scopes_supported?: string[] | null;
+            /**
+             * Spiffe Trust Domain
+             * @description The SPIFFE trust domain this issuer vouches for ([a-z0-9._-], at most 255 characters); set exactly when workload_kind is spiffe.
+             */
+            spiffe_trust_domain?: string | null;
             /** Supports Client Credentials */
             supports_client_credentials?: boolean | null;
             /** Supports Pkce */
@@ -22064,6 +27521,16 @@ export interface components {
             token_endpoint?: string | null;
             /** Token Endpoint Auth Methods */
             token_endpoint_auth_methods?: string[] | null;
+            /**
+             * Trust Bundle Grace S
+             * @description SPIFFE issuers: seconds an endpoint source's last good bundle stays usable after its first failed refresh, 0 to 86400 (0: fail closed at the first failed refresh). Applies to bundle endpoints only; stored and shown for an issuer whose sources are PEM. Default 14400.
+             */
+            trust_bundle_grace_s?: number | null;
+            /**
+             * Trust Bundle Quorum
+             * @description SPIFFE issuers: how many serving trust bundle sources must publish an authority before it is trusted, 1 to the number of sources (at most 8). Default 1 (the union of the sources).
+             */
+            trust_bundle_quorum?: number | null;
             /** Type */
             type?: string | null;
             /** Userinfo Endpoint */
@@ -22077,6 +27544,11 @@ export interface components {
              * @description Accepted `aud` values for workload-identity (agent) tokens from this IdP. A workload token is accepted only when its `aud` matches one of these. Empty or null: this IdP authenticates no workloads.
              */
             workload_audiences?: string[] | null;
+            /**
+             * Workload Kind
+             * @description The workload issuer preset: spiffe, kubernetes, github_actions, gcp, entra (token exchange only), aws_iam (token exchange only) or generic_oidc. null: not a workload issuer, so the gateway authenticates no agent with this provider, whatever its workload_audiences. An explicit null clears it.
+             */
+            workload_kind?: ("spiffe" | "kubernetes" | "github_actions" | "gcp" | "entra" | "aws_iam" | "generic_oidc") | null;
         };
         /**
          * IdPDetailResponse
@@ -22164,6 +27636,13 @@ export interface components {
          * @description Why an Identity Provider is not deleted, and what uses it.
          */
         IdPInUse: {
+            /**
+             * Code
+             * @description The refusal's code: in_use.
+             * @default in_use
+             * @constant
+             */
+            code?: "in_use";
             /**
              * Message
              * @description The refusal as a sentence, naming what uses the provider.
@@ -22287,6 +27766,181 @@ export interface components {
             /** Name */
             name: string;
         };
+        /** IdPVerifyActingGroup */
+        IdPVerifyActingGroup: {
+            /** Id */
+            id: string;
+            /** Name */
+            name?: string | null;
+        };
+        /** IdPVerifyAgent */
+        IdPVerifyAgent: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Stands */
+            stands: boolean;
+        };
+        /** IdPVerifyCertificateCheck */
+        IdPVerifyCertificateCheck: {
+            /**
+             * Check
+             * @description The check's name; today one of: format, chain_size, leaf_profile, spiffe_id, lifetime, trust_domain, distrust, bundle, chain, validity, denied, revocation_published, revocation, agent, credential_binding, acting_group, policy
+             */
+            check: string;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pass" | "fail" | "skipped";
+        };
+        /** IdPVerifyCertificateFacts */
+        IdPVerifyCertificateFacts: {
+            /** Lifetime S */
+            lifetime_s?: number | null;
+            /** Not After */
+            not_after?: string | null;
+            /** Not Before */
+            not_before?: string | null;
+            /** Sha256 Prefix */
+            sha256_prefix?: string | null;
+            /** Spiffe Id */
+            spiffe_id?: string | null;
+            /** X5T S256 */
+            x5t_s256?: string | null;
+        };
+        /**
+         * IdPVerifyCertificateRequest
+         * @description A certificate chain (PEM, leaf first) to verify as a credential of the
+         *     identity provider. Never stored, never logged.
+         */
+        IdPVerifyCertificateRequest: {
+            /**
+             * Certificate Pem
+             * @description The chain as PEM, leaf first (at most 65536 bytes)
+             */
+            certificate_pem: string;
+            /**
+             * Resource Group Id
+             * @description The acting group to judge the call for; null resolves it as the gateway would
+             */
+            resource_group_id?: string | null;
+        };
+        /**
+         * IdPVerifyCertificateResponse
+         * @description The gateway's verdict on a certificate: the checks in a fixed order,
+         *     what the certificate is, the agent it maps to, the level, and the
+         *     leaf's full `x5t#S256` (what a denial of it names).
+         */
+        IdPVerifyCertificateResponse: {
+            acting_group?: components["schemas"]["IdPVerifyActingGroup"] | null;
+            agent?: components["schemas"]["IdPVerifyAgent"] | null;
+            certificate?: components["schemas"]["IdPVerifyCertificateFacts"] | null;
+            /** Checks */
+            checks: components["schemas"]["IdPVerifyCertificateCheck"][];
+            /** Credential Binding */
+            credential_binding?: ("any" | "token" | "mtls" | "pop") | null;
+            /** Level */
+            level?: string | null;
+            /** Note */
+            note?: string | null;
+            verdict?: components["schemas"]["IdPVerifyVerdict"] | null;
+            /** Verified */
+            verified: boolean;
+            /**
+             * X5T S256
+             * @description RFC 8705 x5t#S256 of the leaf (what Deny this certificate names)
+             */
+            x5t_s256?: string | null;
+        };
+        /** IdPVerifyCheck */
+        IdPVerifyCheck: {
+            /**
+             * Check
+             * @description The check's name; today one of: format, idp, issuer, key, algorithm, signature, audience, expiry, not_before, issued_at, lifetime, subject, spiffe_id, trust_domain, aws_request, aws_sts, aws_principal, agent, required_claims, acting_group, policy
+             */
+            check: string;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pass" | "fail" | "skipped";
+        };
+        /**
+         * IdPVerifyClaims
+         * @description The registered claims only; no other claim value is ever shown.
+         */
+        IdPVerifyClaims: {
+            /** Alg */
+            alg?: string | null;
+            /** Aud */
+            aud?: string[] | null;
+            /** Exp */
+            exp?: number | null;
+            /** Iat */
+            iat?: number | null;
+            /** Iss */
+            iss?: string | null;
+            /** Kid */
+            kid?: string | null;
+            /** Nbf */
+            nbf?: number | null;
+            /** Sub */
+            sub?: string | null;
+        };
+        /**
+         * IdPVerifyTokenRequest
+         * @description A token to verify as a credential of the identity provider. Never
+         *     stored, never logged.
+         */
+        IdPVerifyTokenRequest: {
+            /**
+             * Resource Group Id
+             * @description The acting group to judge the call for; null resolves it as the gateway would
+             */
+            resource_group_id?: string | null;
+            /**
+             * Token
+             * @description The token (at most 16384 characters). For an aws_iam provider: the signed-request subject token of the token exchange.
+             */
+            token: string;
+        };
+        /**
+         * IdPVerifyTokenResponse
+         * @description The core's verdict: the checks in a fixed order, each pass, fail or
+         *     skipped (after a failure it depends on), and what the token would act
+         *     as.
+         */
+        IdPVerifyTokenResponse: {
+            acting_group?: components["schemas"]["IdPVerifyActingGroup"] | null;
+            agent?: components["schemas"]["IdPVerifyAgent"] | null;
+            /** Checks */
+            checks: components["schemas"]["IdPVerifyCheck"][];
+            claims?: components["schemas"]["IdPVerifyClaims"] | null;
+            /** Level */
+            level?: string | null;
+            /** Usable On */
+            usable_on?: ("governed_routes" | "token_exchange_only") | null;
+            verdict?: components["schemas"]["IdPVerifyVerdict"] | null;
+            /** Verified */
+            verified: boolean;
+        };
+        /** IdPVerifyVerdict */
+        IdPVerifyVerdict: {
+            /** Ai System Id */
+            ai_system_id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Reason */
+            reason?: string | null;
+            /** Required */
+            required?: string | null;
+        };
         /** IdentityCallsByLevel */
         IdentityCallsByLevel: {
             /**
@@ -22315,6 +27969,17 @@ export interface components {
              */
             workload_pop?: number;
         };
+        /** IdentityClientSighting */
+        IdentityClientSighting: {
+            /** Calls */
+            calls: number;
+            /** Client Label */
+            client_label: string;
+            /** First Seen */
+            first_seen?: string | null;
+            /** Last Seen */
+            last_seen?: string | null;
+        };
         /** IdentityCredentialItem */
         IdentityCredentialItem: {
             /** Agent Id */
@@ -22327,6 +27992,10 @@ export interface components {
             below_policy_calls: number;
             /** Calls */
             calls: number;
+            /** Certificate Count */
+            certificate_count?: number | null;
+            /** Certificate Denial Count */
+            certificate_denial_count?: number | null;
             /** Credential Assurance */
             credential_assurance?: string | null;
             /** Credential Kind */
@@ -22335,10 +28004,19 @@ export interface components {
             credential_ref?: string | null;
             /** First Seen */
             first_seen?: string | null;
+            /** Last Network Class */
+            last_network_class?: string | null;
             /** Last Seen */
             last_seen?: string | null;
+            /**
+             * Networks
+             * @default 0
+             */
+            networks?: number;
             /** Refused Calls */
             refused_calls: number;
+            /** Token Count */
+            token_count?: number | null;
         };
         /** IdentityCredentialsResponse */
         IdentityCredentialsResponse: {
@@ -22346,6 +28024,143 @@ export interface components {
             items: components["schemas"]["IdentityCredentialItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * IdentityFloorChange
+         * @description What a write did to the credential floor of an AI System in a
+         *     production stage: the floor before and after (it rose at once: the
+         *     gateway refuses calls below it from the next cache invalidation), and the
+         *     credentials it refuses from now on (at most 20, newest first, with the
+         *     total).
+         */
+        IdentityFloorChange: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Credentials Refused From Now */
+            credentials_refused_from_now: components["schemas"]["CredentialRefusedFromNow"][];
+            /**
+             * Min Assurance After
+             * @enum {string}
+             */
+            min_assurance_after: "key" | "bound_key" | "workload" | "workload_pop";
+            /**
+             * Min Assurance Before
+             * @enum {string}
+             */
+            min_assurance_before: "key" | "bound_key" | "workload" | "workload_pop";
+            /** Total */
+            total: number;
+        };
+        /** IdentityFloorEvidence */
+        IdentityFloorEvidence: {
+            /** Gate Exception */
+            gate_exception?: {
+                [key: string]: unknown;
+            } | null;
+            /** Lowered By */
+            lowered_by: ("gate_exception" | "tenant_setting")[];
+            /** Tenant Setting */
+            tenant_setting?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * IdentityFloorPreview
+         * @description The answer of a dry run (`?dry_run=true`): what the write would raise,
+         *     nothing written, audited, notified or raised.
+         */
+        IdentityFloorPreview: {
+            /**
+             * Dry Run
+             * @default true
+             * @constant
+             */
+            dry_run?: true;
+            /**
+             * Identity Floor Change
+             * @description Every AI System in a production stage whose credential floor this write raised (a group is above every system of its subtree), the system the group's own traffic is attributed to first; [] when no floor rose. The write is applied either way.
+             */
+            identity_floor_change?: components["schemas"]["IdentityFloorChange"][];
+        };
+        /** IdentityNetworkCounts */
+        IdentityNetworkCounts: {
+            /** By Class */
+            by_class: {
+                [key: string]: number;
+            };
+            /** Distinct */
+            distinct: number;
+        };
+        /** IdentityNetworkItem */
+        IdentityNetworkItem: {
+            /** Agent Identity Id */
+            agent_identity_id?: string | null;
+            /** Api Key Id */
+            api_key_id?: string | null;
+            /** Api Key Name */
+            api_key_name?: string | null;
+            /** Bound */
+            bound?: boolean | null;
+            /** Client Labels */
+            client_labels: components["schemas"]["IdentityClientSighting"][];
+            /**
+             * Client Labels Total
+             * @description Every client label the credential was used with in the window
+             */
+            client_labels_total: number;
+            /**
+             * Credential Class
+             * @enum {string}
+             */
+            credential_class: "key" | "workload";
+            /** Credential Ref */
+            credential_ref: string;
+            /** Networks */
+            networks: components["schemas"]["IdentityNetworkSighting"][];
+            /**
+             * Networks Total
+             * @description Every network the credential was used from in the window
+             */
+            networks_total: number;
+        };
+        /** IdentityNetworkSighting */
+        IdentityNetworkSighting: {
+            /** Calls */
+            calls: number;
+            /** Expected */
+            expected: boolean;
+            /** First Seen */
+            first_seen?: string | null;
+            /** Last Seen */
+            last_seen?: string | null;
+            /** Network Class */
+            network_class: string;
+            /** Network Label */
+            network_label?: string | null;
+            /** Source Network */
+            source_network: string;
+        };
+        /** IdentityNetworksResponse */
+        IdentityNetworksResponse: {
+            /** Items */
+            items: components["schemas"]["IdentityNetworkItem"][];
+            /** Total */
+            total: number;
+        };
+        /** IdentityOpenFindings */
+        IdentityOpenFindings: {
+            /** Below Policy */
+            below_policy: number;
+            /** Concurrent Networks */
+            concurrent_networks: number;
+            /** External */
+            external: number;
+            /** First Seen Client */
+            first_seen_client: number;
+            /** First Seen Network */
+            first_seen_network: number;
+            /** Key In Production */
+            key_in_production: number;
         };
         /** IdentityOutcomes */
         IdentityOutcomes: {
@@ -22386,6 +28201,11 @@ export interface components {
              */
             allowed_issuers: string[] | null;
             /**
+             * Key Refused Network Classes
+             * @description Network classes an API key of the group may not be used from (loopback, private, cgnat, link_local, cloud, other); [] refuses nothing. A key used from one follows the policy mode: in audit mode the call is recorded as would refuse, in enforce mode it is refused. A rule naming cloud or other refuses keys from public addresses while the cloud IP ranges are missing or older than 30 days. Stored sorted.
+             */
+            key_refused_network_classes: ("loopback" | "private" | "cgnat" | "link_local" | "cloud" | "other")[];
+            /**
              * Max Key Ttl Days
              * @description Longest API key lifetime in days; null = no ceiling
              */
@@ -22412,10 +28232,15 @@ export interface components {
              * @enum {string}
              */
             mode: "audit" | "enforce";
+            /**
+             * Network Findings Include Workload
+             * @description Also raise the network findings (first seen network, concurrent networks, first seen client) for workload credentials. They always run for API keys.
+             */
+            network_findings_include_workload: boolean;
         };
         /**
          * IdentityPolicyModel
-         * @description A group's identity policy: all six members, no other.
+         * @description A group's identity policy: all eight members, no other.
          */
         IdentityPolicyModel: {
             /**
@@ -22428,6 +28253,11 @@ export interface components {
              * @description OIDC IdP ids whose workload tokens are accepted; null = any issuer
              */
             allowed_issuers: string[] | null;
+            /**
+             * Key Refused Network Classes
+             * @description Network classes an API key of the group may not be used from (loopback, private, cgnat, link_local, cloud, other); [] refuses nothing. A key used from one follows the policy mode: in audit mode the call is recorded as would refuse, in enforce mode it is refused. A rule naming cloud or other refuses keys from public addresses while the cloud IP ranges are missing or older than 30 days. Stored sorted.
+             */
+            key_refused_network_classes: ("loopback" | "private" | "cgnat" | "link_local" | "cloud" | "other")[];
             /**
              * Max Key Ttl Days
              * @description Longest API key lifetime in days; null = no ceiling
@@ -22450,6 +28280,11 @@ export interface components {
              * @enum {string}
              */
             mode: "audit" | "enforce";
+            /**
+             * Network Findings Include Workload
+             * @description Also raise the network findings (first seen network, concurrent networks, first seen client) for workload credentials. They always run for API keys.
+             */
+            network_findings_include_workload: boolean;
         };
         /**
          * IdentityPolicyPut
@@ -22463,6 +28298,15 @@ export interface components {
         IdentityPolicyResponse: {
             /** Attributed To Ai System */
             attributed_to_ai_system: boolean;
+            /**
+             * Compliance Frameworks
+             * @description The group's compliance profile framework blocks (empty without a profile). Read with the EU AI Act tier for the high-risk decision: Korea's `classification: high_impact` counts as high risk.
+             */
+            compliance_frameworks?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /** Effective */
             effective: {
                 [key: string]: unknown;
@@ -22533,6 +28377,14 @@ export interface components {
             effective: {
                 [key: string]: unknown;
             };
+            /** Lowered By */
+            lowered_by: ("gate_exception" | "tenant_setting")[];
+            /** Network Attributed Share */
+            network_attributed_share?: number | null;
+            /** Network Findings Guarded */
+            network_findings_guarded: boolean;
+            networks: components["schemas"]["IdentityNetworkCounts"];
+            open_findings: components["schemas"]["IdentityOpenFindings"];
             outcomes: components["schemas"]["IdentityOutcomes"];
             runs_by_min_level: components["schemas"]["IdentityRunsByMinLevel"];
             /** Window Days */
@@ -22540,6 +28392,13 @@ export interface components {
         };
         /** InUse */
         InUse: {
+            /**
+             * Code
+             * @description The refusal's code: in_use.
+             * @default in_use
+             * @constant
+             */
+            code?: "in_use";
             /**
              * Message
              * @description The refusal as a sentence, naming what uses the row.
@@ -22559,6 +28418,22 @@ export interface components {
          */
         InUseRefusal: {
             detail: components["schemas"]["InUse"];
+        };
+        /** InboxCategoriesResponse */
+        InboxCategoriesResponse: {
+            /** Categories */
+            categories: components["schemas"]["InboxCategoryResponse"][];
+        };
+        /** InboxCategoryResponse */
+        InboxCategoryResponse: {
+            /** Builtin */
+            builtin: boolean;
+            /** Name */
+            name: string;
+            /** Severities */
+            severities: string[];
+            /** Title */
+            title?: string | null;
         };
         /** InboxCountsResponse */
         InboxCountsResponse: {
@@ -22610,6 +28485,8 @@ export interface components {
             assignee_admin?: string | null;
             /** Category */
             category: string;
+            /** Category Title */
+            category_title?: string | null;
             /** Disposition */
             disposition?: string | null;
             /**
@@ -22628,6 +28505,12 @@ export interface components {
             fingerprint: string;
             /** First Seen At */
             first_seen_at?: string | null;
+            /**
+             * Health Exempt
+             * @description true = never counts toward health or review debt (a partner source whose policy does not affect health)
+             * @default false
+             */
+            health_exempt?: boolean;
             /** Id */
             id: string;
             /** Last Seen At */
@@ -22642,6 +28525,11 @@ export interface components {
             resolved_by?: string | null;
             /** Severity */
             severity: string;
+            /**
+             * Source
+             * @description null = raised by Brutor; external:<source_name> = posted by a partner (not verified by Brutor)
+             */
+            source?: string | null;
             /** State */
             state: string;
             /** Tenant Id */
@@ -22661,6 +28549,8 @@ export interface components {
             assignee_admin?: string | null;
             /** Category */
             category: string;
+            /** Category Title */
+            category_title?: string | null;
             /** Disposition */
             disposition?: string | null;
             /**
@@ -22674,6 +28564,12 @@ export interface components {
             fingerprint: string;
             /** First Seen At */
             first_seen_at?: string | null;
+            /**
+             * Health Exempt
+             * @description true = never counts toward health or review debt (a partner source whose policy does not affect health)
+             * @default false
+             */
+            health_exempt?: boolean;
             /** Id */
             id: string;
             /** Last Seen At */
@@ -22688,6 +28584,11 @@ export interface components {
             resolved_by?: string | null;
             /** Severity */
             severity: string;
+            /**
+             * Source
+             * @description null = raised by Brutor; external:<source_name> = posted by a partner (not verified by Brutor)
+             */
+            source?: string | null;
             /** State */
             state: string;
             /** Tenant Id */
@@ -23187,6 +29088,581 @@ export interface components {
             /** Name */
             name?: string | null;
         };
+        /** InitialAccessTokenInfo */
+        InitialAccessTokenInfo: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Idp Id */
+            idp_id: string;
+            /** Label */
+            label: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Max Uses */
+            max_uses: number;
+            /** Revoked At */
+            revoked_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "expired" | "used_up" | "revoked";
+            /** Uses */
+            uses: number;
+        };
+        /**
+         * InitialAccessTokenPage
+         * @description One page of a provider's initial access tokens, newest first.
+         */
+        InitialAccessTokenPage: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Tokens */
+            tokens: components["schemas"]["InitialAccessTokenInfo"][];
+            /**
+             * Total
+             * @description Every initial access token of the provider, not only this page's
+             */
+            total: number;
+        };
+        /** InspectRequest */
+        InspectRequest: {
+            /**
+             * Handle
+             * Format: password
+             * @description The run handle (`brr_v1.<kid>.<sealed>`), at most 2048 bytes.
+             */
+            handle: string;
+            /**
+             * Tenant Id
+             * @description The tenant the handle was issued in: a system administrator names it; a tenant administrator's is its own.
+             */
+            tenant_id?: string | null;
+        };
+        /**
+         * IntegrationCredentialInfo
+         * @description An integration credential. Never a secret or its hash.
+         */
+        IntegrationCredentialInfo: {
+            /**
+             * Auth Method
+             * @description oidc and mtls are preferred; secret is the fallback
+             */
+            auth_method: string;
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /**
+             * Id
+             * @description int-<ULID>
+             */
+            id: string;
+            /**
+             * Key Prefix
+             * @description secret only: the secret's first 16 characters
+             */
+            key_prefix?: string | null;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Mtls Idp Server Id */
+            mtls_idp_server_id?: string | null;
+            /** Mtls Spiffe Id */
+            mtls_spiffe_id?: string | null;
+            /** Name */
+            name: string;
+            /** Oidc Audience */
+            oidc_audience?: string | null;
+            /** Oidc Idp Server Id */
+            oidc_idp_server_id?: string | null;
+            /** Oidc Subject */
+            oidc_subject?: string | null;
+            /**
+             * Previous Key Expires At
+             * @description secret only: the end of the rotation overlap
+             */
+            previous_key_expires_at?: string | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Revoked By */
+            revoked_by: string | null;
+            /**
+             * Rotated At
+             * @description The last rotation (secret) or renewal (oidc, mtls)
+             */
+            rotated_at?: string | null;
+            /** Scope */
+            scope: string;
+            /**
+             * Source Name
+             * @description The partner, as in an Inbox item's external:<source_name>
+             */
+            source_name: string;
+            /**
+             * State
+             * @description expiring: within 14 days of its expiry
+             * @enum {string}
+             */
+            state: "active" | "expiring" | "expired" | "suspended" | "revoked";
+            /** Suspended At */
+            suspended_at: string | null;
+            /**
+             * Suspended Reason
+             * @description rate_abuse, rejected_abuse or administrator
+             */
+            suspended_reason?: string | null;
+        };
+        /**
+         * IntegrationCredentialIssued
+         * @description A credential and, for a shared secret, the secret: shown this once.
+         */
+        IntegrationCredentialIssued: {
+            /**
+             * Auth Method
+             * @description oidc and mtls are preferred; secret is the fallback
+             */
+            auth_method: string;
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /**
+             * Id
+             * @description int-<ULID>
+             */
+            id: string;
+            /**
+             * Key Prefix
+             * @description secret only: the secret's first 16 characters
+             */
+            key_prefix?: string | null;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Mtls Idp Server Id */
+            mtls_idp_server_id?: string | null;
+            /** Mtls Spiffe Id */
+            mtls_spiffe_id?: string | null;
+            /** Name */
+            name: string;
+            /** Oidc Audience */
+            oidc_audience?: string | null;
+            /** Oidc Idp Server Id */
+            oidc_idp_server_id?: string | null;
+            /** Oidc Subject */
+            oidc_subject?: string | null;
+            /**
+             * Previous Key Expires At
+             * @description secret only: the end of the rotation overlap
+             */
+            previous_key_expires_at?: string | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Revoked By */
+            revoked_by: string | null;
+            /**
+             * Rotated At
+             * @description The last rotation (secret) or renewal (oidc, mtls)
+             */
+            rotated_at?: string | null;
+            /** Scope */
+            scope: string;
+            /**
+             * Secret
+             * @description secret only: the bearer secret, shown this once and stored as its SHA-256. Send it as `Authorization: Bearer <secret>` with `X-Tenant-ID`.
+             */
+            secret?: string | null;
+            /**
+             * Source Name
+             * @description The partner, as in an Inbox item's external:<source_name>
+             */
+            source_name: string;
+            /**
+             * State
+             * @description expiring: within 14 days of its expiry
+             * @enum {string}
+             */
+            state: "active" | "expiring" | "expired" | "suspended" | "revoked";
+            /** Suspended At */
+            suspended_at: string | null;
+            /**
+             * Suspended Reason
+             * @description rate_abuse, rejected_abuse or administrator
+             */
+            suspended_reason?: string | null;
+        };
+        /**
+         * IntegrationCredentialList
+         * @description One page of the tenant's credentials, by source then name.
+         */
+        IntegrationCredentialList: {
+            /** Credentials */
+            credentials: components["schemas"]["IntegrationCredentialInfo"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every credential of the tenant, not only this page's
+             */
+            total: number;
+        };
+        /**
+         * IntegrationSourceChange
+         * @description Any of these members, and no other. Raising `max_severity` to
+         *     `critical` or turning `affects_health` on widens what the partner can do:
+         *     audited with the before and after values.
+         *
+         *     The members are checked in the order given, by
+         *     `source_policy.validate_change`, before the fields are: the first unknown
+         *     or wrong member is refused 422 `integration_source_policy_invalid` naming
+         *     it, and no value is coerced (a number as text, a boolean for a number).
+         *     A body that is not an object is the framework's 422. Read the change with
+         *     `model_dump(exclude_unset=True)`: a member left out is left as it is.
+         */
+        IntegrationSourceChange: {
+            /**
+             * Affects Health
+             * @description Changing it re-stamps the source's open items at once
+             */
+            affects_health?: boolean | null;
+            /** Allowed Kinds */
+            allowed_kinds?: ("anomalous_usage" | "bot_activity" | "credential_compromise" | "credential_leak" | "other" | "policy_violation")[] | null;
+            /** Burst Per Minute */
+            burst_per_minute?: number | null;
+            /** Display Name */
+            display_name?: string | null;
+            /** Max Findings Per Hour Per Credential */
+            max_findings_per_hour_per_credential?: number | null;
+            /** Max Findings Per Hour Per System */
+            max_findings_per_hour_per_system?: number | null;
+            /** Max Open Items */
+            max_open_items?: number | null;
+            /** Max Severity */
+            max_severity?: ("info" | "warning" | "critical") | null;
+            /** Suspend On Abuse */
+            suspend_on_abuse?: boolean | null;
+        };
+        /** IntegrationSourceInfo */
+        IntegrationSourceInfo: {
+            /**
+             * Affects Health
+             * @description false: its Inbox items never count toward health or review debt
+             */
+            affects_health: boolean;
+            /** Allowed Kinds */
+            allowed_kinds: string[];
+            /** Burst Per Minute */
+            burst_per_minute: number;
+            /**
+             * Credentials
+             * @description Credentials that are active or expiring
+             */
+            credentials: number;
+            /** Display Name */
+            display_name: string | null;
+            /**
+             * Findings Last 24H
+             * @description New findings in the last 24 hours
+             */
+            findings_last_24h: number;
+            /** Max Findings Per Hour Per Credential */
+            max_findings_per_hour_per_credential: number;
+            /** Max Findings Per Hour Per System */
+            max_findings_per_hour_per_system: number;
+            /** Max Open Items */
+            max_open_items: number;
+            /**
+             * Max Severity
+             * @description The highest severity its findings carry; higher ones are capped
+             */
+            max_severity: string;
+            /**
+             * Open Items
+             * @description Inbox items of the source that are not resolved
+             */
+            open_items: number;
+            /**
+             * Rate Limited Last 24H
+             * @description Requests answered 429 in the last 24 hours
+             */
+            rate_limited_last_24h: number;
+            /** Source Name */
+            source_name: string;
+            /** Suspend On Abuse */
+            suspend_on_abuse: boolean;
+            /** Updated At */
+            updated_at: string | null;
+            /** Updated By */
+            updated_by: string;
+        };
+        /**
+         * IntegrationSourceList
+         * @description One page of the tenant's sources, by name.
+         */
+        IntegrationSourceList: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Sources */
+            sources: components["schemas"]["IntegrationSourceInfo"][];
+            /**
+             * Total
+             * @description Every source of the tenant, not only this page's
+             */
+            total: number;
+        };
+        /** InventoryResponse */
+        InventoryResponse: {
+            /** Inventory */
+            inventory: {
+                [key: string]: unknown;
+            };
+            /** Skill Id */
+            skill_id: string;
+        };
+        /** IssueInitialAccessToken */
+        IssueInitialAccessToken: {
+            /**
+             * Expires In Hours
+             * @description How long it is good for
+             * @default 24
+             */
+            expires_in_hours?: number;
+            /**
+             * Label
+             * @description What the token is for
+             */
+            label: string;
+            /**
+             * Max Uses
+             * @description How many clients it may register
+             * @default 1
+             */
+            max_uses?: number;
+        };
+        /** IssueToken */
+        IssueToken: {
+            /**
+             * Expires In Days
+             * @default 90
+             */
+            expires_in_days?: number;
+            /**
+             * Name
+             * @description What the token is for
+             */
+            name: string;
+            /**
+             * Permissions
+             * @description Narrower than the account's; omitted: the account's
+             */
+            permissions?: string[] | null;
+        };
+        /** IssuedInitialAccessToken */
+        IssuedInitialAccessToken: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Idp Id */
+            idp_id: string;
+            /** Label */
+            label: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Max Uses */
+            max_uses: number;
+            /** Revoked At */
+            revoked_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "expired" | "used_up" | "revoked";
+            /**
+             * Token
+             * @description The token: shown this once, never stored
+             */
+            token: string;
+            /** Uses */
+            uses: number;
+        };
+        /** IssuedToken */
+        IssuedToken: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Last Used Ip */
+            last_used_ip: string | null;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[] | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Revoked By */
+            revoked_by: string | null;
+            /** Service Account Id */
+            service_account_id: string;
+            /** State */
+            state: string;
+            /**
+             * Token
+             * @description The token: shown this once, never stored. Send it as `Authorization: Bearer <token>`.
+             */
+            token: string;
+            /** Token Prefix */
+            token_prefix: string;
+        };
+        /** IssuerKeyOut */
+        IssuerKeyOut: {
+            /**
+             * Activate At
+             * @description A staged key's activation: it signs from then on
+             */
+            activate_at: string | null;
+            /** Algorithm */
+            algorithm: string;
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Kid */
+            kid: string;
+            /**
+             * Recorded Status
+             * @description The state the key table records
+             */
+            recorded_status: string;
+            /**
+             * Retire After
+             * @description The end of the key's overlap: it verifies no token from then on
+             */
+            retire_after: string | null;
+            /** Retired At */
+            retired_at: string | null;
+            /**
+             * Status
+             * @description The state now, by its times: staged, active, retiring or retired
+             */
+            status: string;
+        };
+        /** IssuerKeyRetiredOut */
+        IssuerKeyRetiredOut: {
+            /** Issuer */
+            issuer: string;
+            /** Kid */
+            kid: string;
+            /** Retired At */
+            retired_at: string;
+        };
+        /** IssuerKeyStageIn */
+        IssuerKeyStageIn: {
+            /**
+             * Activation Delay Secs
+             * @description Seconds until the new key signs. Every verifier, each Core Gateway replica included, reads it before then.
+             * @default 120
+             */
+            activation_delay_secs?: number;
+            /**
+             * Overlap Secs
+             * @description How long the current key still verifies the tokens it signed after the new key's activation. Default: the longest a token of the issuer lives, plus the clock leeway, so every one of them works until it expires. 0 ends them at the activation (a key that may be compromised). At most the default.
+             */
+            overlap_secs?: number | null;
+        };
+        /** IssuerKeyStagedOut */
+        IssuerKeyStagedOut: {
+            /** Activate At */
+            activate_at: string;
+            /** Issuer */
+            issuer: string;
+            /** Previous Kid */
+            previous_kid: string | null;
+            /** Previous Retire After */
+            previous_retire_after: string | null;
+            /** Staged Kid */
+            staged_kid: string;
+        };
+        /** IssuerOut */
+        IssuerOut: {
+            /**
+             * Activation Delay Min Secs
+             * @description The least time from staging a key to its activation
+             */
+            activation_delay_min_secs: number;
+            /** Alg */
+            alg: string;
+            /**
+             * Aud
+             * @description The aud claim of its tokens
+             */
+            aud: string[];
+            /**
+             * Default Overlap Secs
+             * @description How long a replaced key verifies after its successor's activation by default
+             */
+            default_overlap_secs: number;
+            /**
+             * Iss
+             * @description The iss claim of its tokens
+             */
+            iss: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Jwks Uri
+             * @description Its public JWK Set (no sign-in needed)
+             */
+            jwks_uri: string;
+            /** Keys */
+            keys: components["schemas"]["IssuerKeyOut"][];
+            /** Leeway Secs */
+            leeway_secs: number;
+            /** Max Token Lifetime Secs */
+            max_token_lifetime_secs: number;
+            /**
+             * Session Typ
+             * @description The typ claim of the session its tokens are; null: no session
+             */
+            session_typ: string | null;
+            /** Signs */
+            signs: string;
+            /**
+             * Typ
+             * @description The JOSE typ of its tokens
+             */
+            typ: string;
+        };
+        /** IssuersOut */
+        IssuersOut: {
+            /** Issuers */
+            issuers: components["schemas"]["IssuerOut"][];
+        };
         /**
          * ItemLimitsUpdate
          * @description Schema for updating per-item limits
@@ -23200,16 +29676,54 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** JwkSet */
+        JwkSet: {
+            /** Keys */
+            keys: components["schemas"]["PublicJwk"][];
+        };
+        /**
+         * KeyRotationIn
+         * @description Optional: which key the tenant's new key is. Empty, the core makes a key
+         *     of its configured custody (`BRUTOR_EVIDENCE_TENANT_KEY_CUSTODY`: a sealed
+         *     seed, or a key it creates on the keyring's key backend).
+         */
+        KeyRotationIn: {
+            /**
+             * Algorithm
+             * @description ES256 by default for a backend key, EdDSA for a sealed one
+             */
+            algorithm?: ("EdDSA" | "ES256") | null;
+            /**
+             * Key Ref
+             * @description An existing key on the keyring's key backend, in the backend's spelling (a KMS key ARN, a Cloud KMS key version, a Key Vault key URL with its version, a Vault Transit <mount>/keys/<name>/<version>, a PKCS#11 URI). Platform operators only: a system administrator, or in the Community Edition the tenant's administrator. Never disabled by the core when rotated away from.
+             */
+            key_ref?: string | null;
+        };
         /**
          * KeyRotationOut
          * @description The core's rotation answer. Its members are the core's to extend, so
          *     unknown ones pass through instead of being stripped.
          */
         KeyRotationOut: {
+            /**
+             * Algorithm
+             * @description EdDSA | ES256
+             */
+            algorithm?: string | null;
             /** Created At */
             created_at?: string | null;
+            /**
+             * Custody
+             * @description sealed | created | referenced
+             */
+            custody?: string | null;
             /** Kid */
             kid?: string | null;
+            /**
+             * Previous Key Disabled
+             * @description Whether the previous key, created by the core on the backend, is disabled there
+             */
+            previous_key_disabled?: boolean | null;
             /** Previous Kid */
             previous_kid?: string | null;
             /** Rotation Record Id */
@@ -23218,6 +29732,95 @@ export interface components {
             tenant_id?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** KeyVersionOut */
+        KeyVersionOut: {
+            /** Activate At */
+            activate_at: number | null;
+            /** Backend */
+            backend: string | null;
+            /** Created At */
+            created_at: number;
+            /** Created By */
+            created_by: string | null;
+            /** Deactivated At */
+            deactivated_at: number | null;
+            /** Encrypting */
+            encrypting: boolean;
+            /** Key Ref */
+            key_ref: string;
+            /**
+             * Keys Asserted Ids
+             * @description Whether this is the keying version: the asserted run and session ids (X-Brutor-Run-Id, X-Brutor-Session-Id) are keyed by it, through every rotation. Retiring it splits them, and is refused unless the retirement says split_asserted_ids
+             */
+            keys_asserted_ids: boolean;
+            /** Kid */
+            kid: string;
+            /**
+             * Origin
+             * @description wrapped (a random root a key backend wraps), bootstrap, or destroyed (a retired version's root, erased)
+             */
+            origin: string;
+            /**
+             * Recorded State
+             * @description The state the key table records; null for the bootstrap version of an installation that has not rotated
+             */
+            recorded_state: string | null;
+            /**
+             * Retirable At
+             * @description The earliest time a decrypt_only version may be retired
+             */
+            retirable_at: number | null;
+            /** Retired At */
+            retired_at: number | null;
+            /**
+             * State
+             * @description The state now: a staged version past its activation time is active
+             */
+            state: string;
+        };
+        /** KeyringStatusOut */
+        KeyringStatusOut: {
+            /** Activation Floor Secs */
+            activation_floor_secs: number;
+            /**
+             * Active Backend
+             * @description The key backend new versions are wrapped by (BRUTOR_KEYRING_BACKEND)
+             */
+            active_backend: string;
+            /**
+             * Asserted Ids Kid
+             * @description The keying version: the one the asserted run and session ids are keyed by (the oldest active or decrypt_only version)
+             */
+            asserted_ids_kid: string;
+            /**
+             * Backends
+             * @description Every configured key backend and its last health check
+             */
+            backends: components["schemas"]["BackendHealthOut"][];
+            /** Encrypting Kid */
+            encrypting_kid: string;
+            /** Now */
+            now: number;
+            /**
+             * Recorded
+             * @description Whether the key table holds the versions (false: the bootstrap version)
+             */
+            recorded: boolean;
+            /** Reencryption */
+            reencryption: components["schemas"]["ReencryptionOut"][];
+            /**
+             * Require Hsm
+             * @description Whether a provider key outside an HSM is refused
+             */
+            require_hsm: boolean;
+            /**
+             * Retirement Wait Secs
+             * @description How long a version decrypts only before it may be retired
+             */
+            retirement_wait_secs: number;
+            /** Versions */
+            versions: components["schemas"]["KeyVersionOut"][];
         };
         /**
          * LLMGlobalGovernanceResponse
@@ -23603,6 +30206,16 @@ export interface components {
              */
             auth_type?: string;
             /**
+             * Batch Cost Per Input Token
+             * @description The provider's batch price for the model, USD per 1M input tokens. A batch job is costed at it, and at cost_per_input_token where it is not set.
+             */
+            batch_cost_per_input_token?: number | null;
+            /**
+             * Batch Cost Per Output Token
+             * @description The provider's batch price for the model, USD per 1M output tokens. A batch job is costed at it, and at cost_per_output_token where it is not set.
+             */
+            batch_cost_per_output_token?: number | null;
+            /**
              * Capabilities
              * @description Additional capabilities
              */
@@ -23714,7 +30327,7 @@ export interface components {
             max_audio_duration_seconds?: number | null;
             /**
              * Max Concurrent Requests
-             * @description Max simultaneous in-flight requests to this model, enforced by a per-model semaphore in the Rust proxy. Leave empty for unbounded (defer to the rate-limit rpm/tpm knobs instead).
+             * @description Max simultaneous in-flight requests to this model, counted across every gateway instance: a call beyond it is refused with 429 and Retry-After (a routed call falls over to the next model). A changed value applies to the next call. Leave empty for unbounded.
              */
             max_concurrent_requests?: number | null;
             /**
@@ -24085,10 +30698,59 @@ export interface components {
             /** Auth Type */
             auth_type: string;
             /**
+             * Aws Batch Input S3 Uri
+             * @description Where the gateway writes a Bedrock batch job's input (s3://bucket/prefix)
+             */
+            aws_batch_input_s3_uri?: string | null;
+            /**
+             * Aws Batch Output Kms Key Id
+             * @description The KMS key Bedrock encrypts a batch job's output with; null for S3's default
+             */
+            aws_batch_output_kms_key_id?: string | null;
+            /**
+             * Aws Batch Output S3 Uri
+             * @description Where Bedrock writes a batch job's output (s3://bucket/prefix)
+             */
+            aws_batch_output_s3_uri?: string | null;
+            /**
+             * Aws Batch Role Arn
+             * @description The IAM service role Bedrock batch inference assumes (Amazon Bedrock)
+             */
+            aws_batch_role_arn?: string | null;
+            /**
              * Aws Region
              * @description The AWS region stored in provider_config (Amazon Bedrock); null when none is
              */
             aws_region?: string | null;
+            /**
+             * Azure Auth Method
+             * @description How an azure_ad model signs in to Microsoft Entra ID: client_secret, client_certificate, managed_identity or workload_identity
+             */
+            azure_auth_method?: string | null;
+            /**
+             * Azure Authority Host
+             * @description The Entra authority host; null for login.microsoftonline.com
+             */
+            azure_authority_host?: string | null;
+            /**
+             * Azure Client Id
+             * @description The Entra application (or user-assigned managed identity) of an azure_ad model
+             */
+            azure_client_id?: string | null;
+            /**
+             * Azure Scope
+             * @description The scope the token is asked for; null for https://cognitiveservices.azure.com/.default
+             */
+            azure_scope?: string | null;
+            /**
+             * Azure Tenant Id
+             * @description The Entra tenant of an azure_ad model
+             */
+            azure_tenant_id?: string | null;
+            /** Batch Cost Per Input Token */
+            batch_cost_per_input_token?: number | null;
+            /** Batch Cost Per Output Token */
+            batch_cost_per_output_token?: number | null;
             /** Capabilities */
             capabilities?: {
                 [key: string]: unknown;
@@ -24131,6 +30793,11 @@ export interface components {
              * @description Admin who created this resource. System-set; read-only.
              */
             created_by?: string | null;
+            /**
+             * Credential Configured
+             * @description Whether the model has the credential the gateway authenticates its requests with, by the gateway's rule: Amazon Bedrock its own access key id and secret access key, Vertex AI its own service account, a Google Speech-to-Text model with auth_type gcp_service_account its own service account, auth_type azure_ad on Azure its Entra sign-in in provider_config (a client secret, a certificate, or the gateway's own managed or workload identity), auth_type none nothing, every other model its api_key. False for a stored credential this installation cannot decrypt and for a cloud auth_type on a provider that cannot use it (provider_auth_unsupported). Null for a routing-group model: its members carry the credentials. It says nothing of whether the provider accepts the credential (the health check does), and never returns a value.
+             */
+            credential_configured?: boolean | null;
             /** Default Max Tokens */
             default_max_tokens: number;
             /** Default Temperature */
@@ -24152,6 +30819,16 @@ export interface components {
             fallback_models?: string[] | null;
             /** Frequency Penalty */
             frequency_penalty?: number | null;
+            /**
+             * Gcp Batch Input Gcs Uri
+             * @description Where the gateway writes a Vertex AI batch job's input (gs://bucket/prefix)
+             */
+            gcp_batch_input_gcs_uri?: string | null;
+            /**
+             * Gcp Batch Output Gcs Uri
+             * @description Where Vertex AI writes a batch job's predictions (gs://bucket/prefix)
+             */
+            gcp_batch_output_gcs_uri?: string | null;
             /**
              * Gcp Location
              * @description The Google Cloud location stored in provider_config (Vertex AI); null when none is
@@ -24231,7 +30908,7 @@ export interface components {
             provider?: string | null;
             /**
              * Provider Config Keys
-             * @description For each secret key of provider_config (aws_access_key_id, aws_secret_access_key, aws_session_token, gcp_credentials_json): whether a value is stored. The values are never returned.
+             * @description For each secret key of provider_config (aws_access_key_id, aws_secret_access_key, aws_session_token, gcp_credentials_json, azure_client_secret, azure_client_certificate): whether a value is stored. The values are never returned.
              */
             provider_config_keys?: {
                 [key: string]: boolean;
@@ -24508,7 +31185,7 @@ export interface components {
             supports_vision?: boolean | null;
             /**
              * Tags
-             * @description Search by tags stored in capabilities.tags (OR logic). Example: ['production', 'gpt-5', 'high-quality']
+             * @description Models carrying any of these tags (whole tag, any case). Example: ['production', 'gpt-5', 'high-quality']
              */
             tags?: string[] | null;
         };
@@ -24628,6 +31305,16 @@ export interface components {
             api_version?: string | null;
             /** Auth Type */
             auth_type?: string | null;
+            /**
+             * Batch Cost Per Input Token
+             * @description The provider's batch price for the model, USD per 1M input tokens. A batch job is costed at it, and at cost_per_input_token where it is not set.
+             */
+            batch_cost_per_input_token?: number | null;
+            /**
+             * Batch Cost Per Output Token
+             * @description The provider's batch price for the model, USD per 1M output tokens. A batch job is costed at it, and at cost_per_output_token where it is not set.
+             */
+            batch_cost_per_output_token?: number | null;
             /** Capabilities */
             capabilities?: {
                 [key: string]: unknown;
@@ -25067,6 +31754,12 @@ export interface components {
             candidate_successors?: {
                 [key: string]: unknown;
             }[];
+            /** Compliance Frameworks */
+            compliance_frameworks?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /** Current Stage */
             current_stage?: string | null;
             /** Eu Ai Act Risk Tier */
@@ -25133,6 +31826,120 @@ export interface components {
              * @description Other groups drawing on the same budget, with their limits
              */
             siblings?: components["schemas"]["SiblingLimitInfo"][];
+        };
+        /**
+         * LiveRun
+         * @description A run in flight, with the run detail's field names. Counts and totals
+         *     are so far: the run is still adding steps.
+         */
+        LiveRun: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Agent Impl Name */
+            agent_impl_name?: string | null;
+            /** Agent Impl Version */
+            agent_impl_version?: string | null;
+            /**
+             * Ai System Id
+             * @description The nearest AI System at or above the run's first group
+             */
+            ai_system_id?: string | null;
+            /** Ai System Name */
+            ai_system_name?: string | null;
+            /** Client Label */
+            client_label?: string | null;
+            /** Credential Assurance Min */
+            credential_assurance_min?: string | null;
+            /**
+             * Credential Attribution
+             * @description What the run's weakest credential attributes it to, as on the run
+             *     detail: `possession`, `network`, `workload`; null outside the ladder.
+             */
+            readonly credential_attribution: ("possession" | "network" | "workload") | null;
+            /** Credential Mixed */
+            credential_mixed?: boolean | null;
+            /** Credential Refs */
+            credential_refs?: string[] | null;
+            /**
+             * Error Count
+             * @default 0
+             */
+            error_count?: number;
+            intervention?: components["schemas"]["LiveRunIntervention"] | null;
+            /** Last Step At */
+            last_step_at?: string | null;
+            /**
+             * Llm Call Count
+             * @default 0
+             */
+            llm_call_count?: number;
+            /**
+             * Resource Group Id
+             * @description The group the run started in (its first grouped step)
+             */
+            resource_group_id?: string | null;
+            /** Root Task Id */
+            root_task_id: string;
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Step Count
+             * @default 0
+             */
+            step_count?: number;
+            /** Subject Id */
+            subject_id?: string | null;
+            /** Subject Kind */
+            subject_kind?: string | null;
+            /**
+             * Tool Call Count
+             * @default 0
+             */
+            tool_call_count?: number;
+            /**
+             * Total Cost Usd
+             * @default 0
+             */
+            total_cost_usd?: number;
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens?: number;
+        };
+        /**
+         * LiveRunIntervention
+         * @description An abort in force on the run: "I clicked stop" (`requested`) or "the
+         *     run stopped" (`effective`).
+         */
+        LiveRunIntervention: {
+            /** Id */
+            id: string;
+            /** Reason */
+            reason: string;
+            /** Requested At */
+            requested_at?: string | null;
+            /** Status */
+            status: string;
+        };
+        /**
+         * LiveRunsResponse
+         * @description One page of the runs in flight, the latest step first.
+         */
+        LiveRunsResponse: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Runs */
+            runs: components["schemas"]["LiveRun"][];
+            /**
+             * Total
+             * @description Every live run matching the filter, not only this page's.
+             */
+            total: number;
+            /** Window Seconds */
+            window_seconds: number;
         };
         /**
          * LivenessExpectationResponse
@@ -25313,6 +32120,10 @@ export interface components {
         LlmCatalogCreateRequest: {
             /** Additional Drop Params */
             additional_drop_params?: string[] | null;
+            /** Batch Cost Per Input Token */
+            batch_cost_per_input_token?: number | null;
+            /** Batch Cost Per Output Token */
+            batch_cost_per_output_token?: number | null;
             /**
              * Capabilities
              * @description Free-form capability flags (vision / etc.).
@@ -25406,6 +32217,10 @@ export interface components {
         LlmCatalogEntryResponse: {
             /** Additional Drop Params */
             additional_drop_params?: string[] | null;
+            /** Batch Cost Per Input Token */
+            batch_cost_per_input_token?: number | null;
+            /** Batch Cost Per Output Token */
+            batch_cost_per_output_token?: number | null;
             /** Capabilities */
             capabilities?: {
                 [key: string]: unknown;
@@ -25512,7 +32327,7 @@ export interface components {
             enabled?: boolean | null;
             /**
              * Group Ids
-             * @description Resource group ids to assign the imported model to. Empty / null assigns the tenant Default group (accessible to all users).
+             * @description Resource group ids to assign the imported model to. Empty / null assigns the tenant Default group (available to its members).
              */
             group_ids?: string[] | null;
             /**
@@ -25539,6 +32354,10 @@ export interface components {
         LlmCatalogUpdateRequest: {
             /** Additional Drop Params */
             additional_drop_params?: string[] | null;
+            /** Batch Cost Per Input Token */
+            batch_cost_per_input_token?: number | null;
+            /** Batch Cost Per Output Token */
+            batch_cost_per_output_token?: number | null;
             /** Capabilities */
             capabilities?: {
                 [key: string]: unknown;
@@ -25811,17 +32630,17 @@ export interface components {
             module: string;
             /**
              * Override At
-             * @description ISO-8601 timestamp the override was last written.
+             * @description ISO-8601 time the stored level was set. NULL when none is stored.
              */
             override_at?: string | null;
             /**
              * Override By
-             * @description Admin id that applied the override. Currently always NULL — attribution lives in the audit log, this surface is a snapshot for the Logs page only.
+             * @description Id of the administrator who stored the level. NULL when none is stored.
              */
             override_by?: string | null;
             /**
              * Override Level
-             * @description Persisted override level. NULL when no override row exists.
+             * @description The level stored for every replica. NULL when none is stored.
              */
             override_level?: ("trace" | "debug" | "info" | "warn" | "error") | null;
         };
@@ -26027,7 +32846,7 @@ export interface components {
              * Proxy Types
              * @description Filter by proxy types
              */
-            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal")[] | null;
+            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal" | "run")[] | null;
             /**
              * Q
              * @description Substring search across request/response body previews, target_url, and error_message.
@@ -26560,8 +33379,23 @@ export interface components {
             mcp_endpoint_path: string;
             /** Name */
             name: string;
+            /** Service Oauth Client Id */
+            service_oauth_client_id?: string | null;
             /** Timeout */
             timeout?: number | null;
+            /** Tool Fact Trust */
+            tool_fact_trust?: {
+                [key: string]: unknown;
+            }[];
+            /** Tool Pricing */
+            tool_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Trusted Fact Source
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /**
              * Wants Listener
              * @default true
@@ -26790,6 +33624,19 @@ export interface components {
              */
             default_tool_access?: ("enabled" | "approval_required" | "disabled") | null;
         };
+        /** McpLimits */
+        McpLimits: {
+            /** Bytes */
+            bytes: number;
+            /** Max Bytes */
+            max_bytes: number;
+            /** Max Resources */
+            max_resources: number;
+            /** Resources */
+            resources: number;
+            /** Within */
+            within: boolean;
+        };
         /**
          * McpLimitsDocument
          * @description MCP limits. `execution` and `data` hold the four execution limits the gateway enforces on a call; `frequency` and `per_tool` hold its rate limits. Where a group (with its ancestors), the server's tenant-wide limits and the group's binding of the server state the same limit, the most restrictive applies. A stated execution limit that is not a positive number (a concurrency: a positive whole number) is refused at save: the gateway would refuse every call of the group to the server.
@@ -26838,6 +33685,43 @@ export interface components {
              * @default false
              */
             system?: boolean;
+        };
+        /**
+         * McpToolChoice
+         * @description A tool an `mcp_tool` grant can name, as its server reports it.
+         */
+        McpToolChoice: {
+            /**
+             * Description
+             * @default
+             */
+            description?: string;
+            /** Name */
+            name: string;
+        };
+        /**
+         * McpToolServer
+         * @description An MCP server of the tenant, with the tools an `mcp_tool` grant on it
+         *     can name: the target is `<server_id>/<tool>`.
+         */
+        McpToolServer: {
+            /**
+             * Server Id
+             * @description The server part of an mcp_tool grant's target.
+             */
+            server_id: string;
+            /** Server Name */
+            server_name: string;
+            /**
+             * System
+             * @description A built-in system server (Agent Skills, Web Search).
+             */
+            system: boolean;
+            /**
+             * Tools
+             * @description The tools the server reports (its discovered capabilities); empty when not discovered yet.
+             */
+            tools: components["schemas"]["McpToolChoice"][];
         };
         /** MediaGlobalGovernanceResponse */
         MediaGlobalGovernanceResponse: {
@@ -26904,7 +33788,7 @@ export interface components {
         MediaGlobalLimitsUpdate: {
             /**
              * Media Global Limits
-             * @description Per-mode media usage limits keyed by LLModelMode value. Not available in this release, and refused: every `monthly_*` key, `daily_warning_percent`, `monthly_warning_percent`, `hard_stop: false` (every media limit blocks when reached) and every key of the `embedding` mode (embeddings are counted against the group's LLM limits).
+             * @description Per-mode media usage limits keyed by LLModelMode value: requests, billing units and dollars per day (`daily_*`) and per month (`monthly_*`), and the percentages at which an alert warns (`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). Refused: `hard_stop: false` (every media limit blocks when reached) and every key of the `embedding` mode (embeddings are counted against the group's LLM limits).
              */
             media_global_limits: {
                 [key: string]: unknown;
@@ -26980,6 +33864,134 @@ export interface components {
              * @default 0
              */
             request_count?: number;
+        };
+        /**
+         * MetadataReviewOverride
+         * @description An administrator's acceptance of the findings of exactly the metadata
+         *     with `metadata_hash` (the hash a `tool_metadata_injection` refusal
+         *     names). Stored and audited; it covers no other metadata.
+         */
+        MetadataReviewOverride: {
+            /**
+             * Metadata Hash
+             * @description SHA-256 of the reviewed metadata, from the refusal
+             */
+            metadata_hash: string;
+            /**
+             * Reason
+             * @description Why the findings are accepted
+             */
+            reason: string;
+        };
+        /** MethodPerformance */
+        MethodPerformance: {
+            /** Avg Duration Ms */
+            avg_duration_ms: number;
+            /** Count */
+            count: number;
+            /** Error Count */
+            error_count: number;
+            /** Max Duration Ms */
+            max_duration_ms: number;
+            /** Method */
+            method: string;
+            /** Min Duration Ms */
+            min_duration_ms: number;
+            /** Success Rate */
+            success_rate: number;
+        };
+        /**
+         * MethodsPerformancePage
+         * @description One page of the MCP methods, the most called first.
+         */
+        MethodsPerformancePage: {
+            /** Limit */
+            limit: number;
+            /** Methods */
+            methods: components["schemas"]["MethodPerformance"][];
+            /** Offset */
+            offset: number;
+            /** Period Hours */
+            period_hours: number;
+            /** Server Id */
+            server_id?: string | null;
+            /** Tenant Id */
+            tenant_id: string;
+            /**
+             * Total
+             * @description Every method called in the period, not only this page's.
+             */
+            total: number;
+        };
+        /** MfaReset */
+        MfaReset: {
+            /** Admin Type */
+            admin_type: string;
+            /** Approved By */
+            approved_by: string | null;
+            /** Cancelled At */
+            cancelled_at: string | null;
+            /** Cancelled By */
+            cancelled_by: string | null;
+            /** Completed At */
+            completed_at: string | null;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Reason */
+            reason: string;
+            /** Requested At */
+            requested_at: string | null;
+            /** Requested By */
+            requested_by: string;
+            /** Requested By Id */
+            requested_by_id: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "completed" | "cancelled" | "expired";
+            /** Target Admin Id */
+            target_admin_id: string;
+            /** Target Username */
+            target_username: string;
+            /** Tenant Id */
+            tenant_id: string | null;
+            /** Via */
+            via: string;
+        };
+        /**
+         * MfaResetList
+         * @description One page of the resets in the caller's scope, newest first.
+         */
+        MfaResetList: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Resets */
+            resets: components["schemas"]["MfaReset"][];
+            /**
+             * Total
+             * @description Every reset matching, not only this page's
+             */
+            total: number;
+        };
+        /** MfaResetRequest */
+        MfaResetRequest: {
+            /** Admin Id */
+            admin_id: string;
+            /**
+             * Admin Type
+             * @description The principal of the administrator to reset: tenant or system
+             */
+            admin_type: string;
+            /**
+             * Reason
+             * @description Why, and how the administrator's identity was checked (kept in the record)
+             */
+            reason: string;
         };
         /** MintResponse */
         MintResponse: {
@@ -27127,6 +34139,88 @@ export interface components {
              * @default 0
              */
             total_tokens?: number;
+        };
+        /** NamedAction */
+        NamedAction: {
+            /** Named At */
+            named_at?: string | null;
+            /** Pattern */
+            pattern: string;
+        };
+        /** NetworkClassificationDatabase */
+        NetworkClassificationDatabase: {
+            /** Build Epoch */
+            build_epoch?: number | null;
+            /** Database Type */
+            database_type?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Loaded */
+            loaded: boolean;
+        };
+        /** NetworkClassificationKeyRule */
+        NetworkClassificationKeyRule: {
+            /** Ranges Usable */
+            ranges_usable: boolean;
+            /** Stale After Days */
+            stale_after_days: number;
+        };
+        /** NetworkClassificationMmdb */
+        NetworkClassificationMmdb: {
+            /** Configured */
+            configured: boolean;
+            /** Files */
+            files?: components["schemas"]["NetworkClassificationDatabase"][];
+        };
+        /** NetworkClassificationProvider */
+        NetworkClassificationProvider: {
+            /** Error */
+            error?: string | null;
+            /** Fetched At */
+            fetched_at?: string | null;
+            /** Level */
+            level: ("fresh" | "warning" | "critical" | "stale") | null;
+            /** Loaded */
+            loaded: boolean;
+            /**
+             * Prefixes
+             * @default 0
+             */
+            prefixes?: number;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws" | "gcp" | "azure";
+            /** Sha256 */
+            sha256?: string | null;
+            /**
+             * Stale
+             * @default false
+             */
+            stale?: boolean;
+        };
+        /** NetworkClassificationRanges */
+        NetworkClassificationRanges: {
+            /** Configured */
+            configured: boolean;
+            /** Error */
+            error?: string | null;
+            /** Providers */
+            providers?: components["schemas"]["NetworkClassificationProvider"][];
+            /**
+             * Stale
+             * @default false
+             */
+            stale?: boolean;
+        };
+        /** NetworkClassificationResponse */
+        NetworkClassificationResponse: {
+            cloud_ranges: components["schemas"]["NetworkClassificationRanges"];
+            key_rule: components["schemas"]["NetworkClassificationKeyRule"];
+            /** Loaded At */
+            loaded_at?: string | null;
+            mmdb: components["schemas"]["NetworkClassificationMmdb"];
         };
         /**
          * NoCurrentTenant
@@ -27281,7 +34375,7 @@ export interface components {
         OAuthAppClientCreate: {
             /**
              * Allowed Grant Types
-             * @description Allowed OAuth grant types
+             * @description Allowed OAuth grant types, each one of: authorization_code_pkce, authorization_code, client_credentials, refresh_token. client_credentials (the gateway obtains an MCP server's service token with this client) needs a confidential client with a secret.
              */
             allowed_grant_types?: string[];
             /**
@@ -27335,6 +34429,11 @@ export interface components {
              * @default true
              */
             supports_pkce?: boolean;
+            /**
+             * Token Audience
+             * @description The resource indicator (RFC 8707 `resource`) the gateway sends with the client credentials grant: an absolute URI without a fragment (https://api.example/mcp, urn:example:api). Empty or null sends none.
+             */
+            token_audience?: string | null;
         };
         /**
          * OAuthAppClientListResponse
@@ -27390,6 +34489,11 @@ export interface components {
             scopes: string[];
             /** Supports Pkce */
             supports_pkce: boolean;
+            /**
+             * Token Audience
+             * @description The resource indicator (RFC 8707 `resource`) the gateway sends with the client credentials grant: an absolute URI without a fragment (https://api.example/mcp, urn:example:api). Empty or null sends none.
+             */
+            token_audience?: string | null;
             /** Updated At */
             updated_at: string;
         };
@@ -27398,7 +34502,10 @@ export interface components {
          * @description Schema for updating an OAuth app client
          */
         OAuthAppClientUpdate: {
-            /** Allowed Grant Types */
+            /**
+             * Allowed Grant Types
+             * @description Allowed OAuth grant types, each one of: authorization_code_pkce, authorization_code, client_credentials, refresh_token. client_credentials (the gateway obtains an MCP server's service token with this client) needs a confidential client with a secret.
+             */
             allowed_grant_types?: string[] | null;
             /** Client Id */
             client_id?: string | null;
@@ -27416,6 +34523,11 @@ export interface components {
             scopes?: string[] | null;
             /** Supports Pkce */
             supports_pkce?: boolean | null;
+            /**
+             * Token Audience
+             * @description The resource indicator (RFC 8707 `resource`) the gateway sends with the client credentials grant: an absolute URI without a fragment (https://api.example/mcp, urn:example:api). Empty or null sends none. Leave it out to keep it; send an empty string to remove it.
+             */
+            token_audience?: string | null;
         };
         /**
          * OAuthClientInfo
@@ -27652,13 +34764,26 @@ export interface components {
              */
             total?: number;
         };
-        /** OAuthTokensListResponse */
+        /**
+         * OAuthTokensListResponse
+         * @description One page of the tokens, newest first.
+         */
         OAuthTokensListResponse: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** @description Every token the server, IdP and user filters match, by status (not narrowed by the status filter, not cut by the page). */
             summary: components["schemas"]["OAuthTokenSummary"];
             /** Timestamp */
             timestamp: string;
             /** Tokens */
             tokens: components["schemas"]["OAuthTokenResponse"][];
+            /**
+             * Total
+             * @description Every token every filter (the status filter included) matches, not only this page's.
+             */
+            total: number;
         };
         /** ObligationDetailResponse */
         ObligationDetailResponse: {
@@ -27919,6 +35044,24 @@ export interface components {
             /** System Name */
             system_name?: string | null;
         };
+        /** OffendingAction */
+        OffendingAction: {
+            /**
+             * Action
+             * @description The protected action (its data-scope name).
+             */
+            action: string;
+            /** Calls */
+            calls: number;
+            /**
+             * Continuity
+             * @description The weaker proof it ran with: a run id the caller asserted, or none at all.
+             * @enum {string}
+             */
+            continuity: "asserted" | "minted";
+            /** Last Seen */
+            last_seen?: string | null;
+        };
         /** OffendingCredential */
         OffendingCredential: {
             /** Calls */
@@ -27931,6 +35074,49 @@ export interface components {
             credential_ref?: string | null;
             /** Last Seen */
             last_seen?: string | null;
+        };
+        /** OffendingRunPolicy */
+        OffendingRunPolicy: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /** Policy Id */
+            policy_id: string;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** OptionItem */
+        OptionItem: {
+            /** Detail */
+            detail?: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name?: string | null;
+        };
+        /**
+         * OriginRule
+         * @description What a version of one origin needs.
+         */
+        OriginRule: {
+            /**
+             * Dependency Pinning
+             * @description What the version's dependency inventory needs: off (nothing), pinned (every declared or locked dependency pinned to one version, or resolved by a lockfile of its directory) or pinned_and_hashed (also hashed). Both need a complete inventory: a manifest that is not supported or does not parse blocks. No exception waives it.
+             * @default off
+             * @enum {string}
+             */
+            dependency_pinning?: "off" | "pinned" | "pinned_and_hashed";
+            /**
+             * Required Scanners
+             * @description Scanners whose clean (or below-threshold) fresh result for the version's exact content hash is required. A scanner's error, timeout, partial analysis or not running blocks.
+             */
+            required_scanners?: string[];
+            /**
+             * Separation Of Duties
+             * @description The publisher must not be one of the version's authors (who created it or last changed it or one of its files, an importer or a sync included).
+             */
+            separation_of_duties: boolean;
         };
         /**
          * OutcomeActionRow
@@ -27950,6 +35136,28 @@ export interface components {
              * @default 0
              */
             runs?: number;
+        };
+        /**
+         * OutcomeBasisDecl
+         * @description What the delegate must report its outcome rests on — normalised: the
+         *     outcome's and every variant's (`ai_system_outcome_catalogue._basis`).
+         */
+        OutcomeBasisDecl: {
+            /**
+             * Max Validity Seconds
+             * @description How long at most a caller may rely on the basis (1–86400).
+             */
+            max_validity_seconds: number;
+            /**
+             * Require
+             * @description The basis fields the delegate must report, in the canonical order: `record`, `as_of`, `ruleset`, `expires`.
+             */
+            require: string[];
+            /**
+             * Require Signature
+             * @description `true`: the delegate must sign its basis with a key on its card. Absent when not required.
+             */
+            require_signature?: boolean | null;
         };
         /**
          * OutcomeCostRow
@@ -27981,6 +35189,8 @@ export interface components {
          * @description One declared outcome — normalised (`ai_system_outcome_catalogue`).
          */
         OutcomeDecl: {
+            /** @description What the delegate must report this outcome rests on; null = no basis. */
+            basis?: components["schemas"]["OutcomeBasisDecl"] | null;
             /** Counts Toward Baseline */
             counts_toward_baseline: boolean;
             /** Description */
@@ -28202,6 +35412,54 @@ export interface components {
              * @description Tenant the cards were scoped to. Always equals the authenticated admin's tenant unless a system admin specified ?tenant_id=
              */
             tenant_id: string;
+            /**
+             * Warnings
+             * @description Readiness warnings, e.g. Agent Cards trusted with no signature. Empty when there are none.
+             */
+            warnings?: components["schemas"]["OverviewWarning"][];
+        };
+        /**
+         * OverviewWarning
+         * @description A readiness warning the Overview lists beside the health cards.
+         *
+         *     A warning is not an outage: the platform works, and something should be
+         *     changed before production. `items` names what it is about; `setting_route`
+         *     is the tab that holds the setting that clears it.
+         */
+        OverviewWarning: {
+            /**
+             * Code
+             * @description Stable identifier, e.g. `unsigned_agent_cards`.
+             */
+            code: string;
+            /** Count */
+            count: number;
+            /** Detail */
+            detail: string;
+            /** Items */
+            items: components["schemas"]["OverviewWarningItem"][];
+            /**
+             * Setting Route
+             * @description Admin-UI tab id of the setting that clears the warning.
+             */
+            setting_route: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * OverviewWarningItem
+         * @description One thing a warning is about (an Agent Card).
+         */
+        OverviewWarningItem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Target Route
+             * @description Admin-UI tab id the item links to.
+             */
+            target_route: string;
         };
         /**
          * OwningSystemRef
@@ -28214,6 +35472,88 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+        };
+        /**
+         * PackageUses
+         * @description One page of the versions that use a package.
+         */
+        PackageUses: {
+            /** Ecosystem */
+            ecosystem: string | null;
+            /** Limit */
+            limit: number;
+            /** Name */
+            name: string;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every use matching, not only this page's.
+             */
+            total: number;
+            /** Uses */
+            uses: {
+                [key: string]: unknown;
+            }[];
+        };
+        /**
+         * PageInfo
+         * @description Where a page sits in the whole list.
+         */
+        PageInfo: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Returned
+             * @description The rows on this page.
+             */
+            returned: number;
+            /**
+             * Total
+             * @description Every row matching, not only this page's.
+             */
+            total: number;
+        };
+        /** PassOut */
+        PassOut: {
+            /**
+             * Conflicts
+             * @default 0
+             */
+            conflicts?: number;
+            /** Error */
+            error?: string | null;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed?: number;
+            /**
+             * Not Sealed
+             * @default 0
+             */
+            not_sealed?: number;
+            /**
+             * Remaining
+             * @default {}
+             */
+            remaining?: {
+                [key: string]: number;
+            };
+            /**
+             * Rewrapped
+             * @default 0
+             */
+            rewrapped?: number;
+            /**
+             * Scanned
+             * @default 0
+             */
+            scanned?: number;
+            /** Store */
+            store: string;
         };
         /**
          * PerModelCapacityInfo
@@ -28398,57 +35738,94 @@ export interface components {
              */
             total_permissions: number;
         };
+        /** PinRequest */
+        PinRequest: {
+            /**
+             * Skill Id
+             * @description A published version of the name, assigned to the group
+             */
+            skill_id: string;
+        };
+        /** PinResponse */
+        PinResponse: {
+            /** Group Id */
+            group_id: string;
+            /** Name */
+            name: string;
+            /** Previous Skill Id */
+            previous_skill_id?: string | null;
+            /** Skill Id */
+            skill_id?: string | null;
+        };
+        /**
+         * PoisonedMetadataRule
+         * @description One rule of the built-in tool-metadata injection baseline a field breaks.
+         */
+        PoisonedMetadataRule: {
+            /**
+             * Description
+             * @description What the rule catches
+             */
+            description: string;
+            /**
+             * Excerpt
+             * @description The matched text with context; invisible characters shown as U+XXXX
+             */
+            excerpt: string;
+            /**
+             * Rule
+             * @description The rule's id, e.g. instruction_override, invisible_characters
+             */
+            rule: string;
+        };
         /**
          * PoisonedToolFinding
-         * @description One tool whose metadata matched the prompt-injection
-         *     detector during registration-time scanning. Returned inline on
-         *     Create / Update so the admin UI can show a synchronous warning
-         *     modal at click-time. The async Mission Control system_alert is
-         *     also raised in parallel.
-         *
-         *     A single tool can produce MULTIPLE PoisonedToolFinding rows
-         *     when more than one of its metadata fields trips the detector
-         *     (e.g. both a poisoned `name` and a poisoned `description` →
-         *     two findings, two alerts, each acknowledged independently).
-         *     `field_kind` names the offending field.
+         * @description One metadata field (of a tool, resource or prompt) that breaks the
+         *     built-in injection baseline. A tool whose name and description both
+         *     break it is two findings.
          */
         PoisonedToolFinding: {
             /**
-             * Confidence
-             * @description Detector confidence (0.0-1.0); lower bound = pattern matched, upper bound = high-signal canonical injection
+             * Capability
+             * @description tool, resource or prompt
+             * @default tool
              */
-            confidence: number;
+            capability?: string;
             /**
              * Description Excerpt
-             * @description First 500 chars of the matched field's text (named `description_excerpt` for backward compat — carries whichever field tripped per field_kind)
+             * @description The first 500 characters of the field's text
              */
             description_excerpt: string;
             /**
              * Description Truncated
-             * @description True if the matched field's text was longer than 500 chars
+             * @description Whether the text is longer than 500 characters
              */
             description_truncated: boolean;
             /**
              * Field Kind
-             * @description Which tool metadata field tripped the detector: 'description', 'name', or 'title'
+             * @description Which field: 'name', 'title', 'description' or 'argument:<name>'
              * @default description
              */
             field_kind?: string;
             /**
-             * Patterns Matched
-             * @description Number of injection-pattern matches in the field
+             * Rules
+             * @description Every baseline rule the field breaks
              */
-            patterns_matched: number;
-            /**
-             * Suspicious Indicator Count
-             * @description Count of suspicious keyword indicators (ignore, override, etc.)
-             */
-            suspicious_indicator_count: number;
+            rules: components["schemas"]["PoisonedMetadataRule"][];
             /**
              * Tool Name
-             * @description Name of the affected tool
+             * @description The entry's name as a client sees it
              */
             tool_name: string;
+        };
+        /** PolicyDraft */
+        PolicyDraft: {
+            backtest: components["schemas"]["BacktestResult"];
+            /** Definition */
+            definition: {
+                [key: string]: unknown;
+            };
+            rationale: components["schemas"]["DraftRationale"];
         };
         /** PolicyListResponse */
         PolicyListResponse: {
@@ -28586,7 +35963,7 @@ export interface components {
         PoolRecycleRequest: {
             /**
              * Kind
-             * @description Which pool to dispose. 'postgres' calls engine.dispose(); 'redis' is currently a noop with a clear status line.
+             * @description Which pool to recycle. 'postgres' disposes the Control Plane's pool; 'redis' reopens every gateway replica's Redis connection, acknowledged per replica.
              * @enum {string}
              */
             kind: "postgres" | "redis";
@@ -28595,6 +35972,28 @@ export interface components {
              * @description Operator-supplied reason for the recycle — persisted into the system_operation_log payload so the Audit tab shows it.
              */
             reason?: string | null;
+        };
+        /**
+         * PopCapabilitiesView
+         * @description What the gateway answered of proof of possession for the tenant.
+         */
+        PopCapabilitiesView: {
+            /** Certificate Forms Available */
+            certificate_forms_available: boolean;
+            /** Dpop */
+            dpop: boolean;
+            /** Forwarded Client Cert */
+            forwarded_client_cert: string;
+            /** Forwarded Self Test */
+            forwarded_self_test: string;
+            /** Mtls Listener */
+            mtls_listener: boolean;
+            /** Mtls Public Url */
+            mtls_public_url?: string | null;
+            /** Proxy Listener */
+            proxy_listener: boolean;
+            /** Replica Id */
+            replica_id?: string | null;
         };
         /**
          * PortalVisibilityUpdate
@@ -28606,6 +36005,69 @@ export interface components {
              * @description Show this bound model in the end-user portal model picker.
              */
             portal_visible: boolean;
+        };
+        /** PresentabilityView */
+        PresentabilityView: {
+            /** Agents Total */
+            agents_total: number;
+            /** Agents Unable */
+            agents_unable: components["schemas"]["AgentUnableView"][];
+            /** Agents Unable Total */
+            agents_unable_total: number;
+            /** Docs Url */
+            docs_url: string;
+            /** Forms At Level */
+            forms_at_level: string[];
+            /** Installation Offers Level */
+            installation_offers_level: boolean;
+            /** Lowered By */
+            lowered_by: ("gate_exception" | "tenant_setting")[];
+            /** Offered Forms */
+            offered_forms: components["schemas"]["CredentialFormView"][];
+            /**
+             * Required
+             * @enum {string}
+             */
+            required: "key" | "bound_key" | "workload" | "workload_pop";
+            /** Stage */
+            stage: string;
+        };
+        /** PreviewReplayRequested */
+        PreviewReplayRequested: {
+            /** Base Run Id */
+            base_run_id: string;
+            /** Draft Run Id */
+            draft_run_id: string;
+            /** Preview Id */
+            preview_id: string;
+            /** Suite Id */
+            suite_id: string;
+        };
+        /** PreviewReplayView */
+        PreviewReplayView: {
+            /** Base Run */
+            base_run: {
+                [key: string]: unknown;
+            };
+            /** Cases */
+            cases?: components["schemas"]["CaseChangeView"][];
+            /**
+             * Counts
+             * @description Cases per change.
+             */
+            counts?: {
+                [key: string]: number;
+            };
+            /** Draft Run */
+            draft_run: {
+                [key: string]: unknown;
+            };
+            /** Finished */
+            finished: boolean;
+            /** Suite Id */
+            suite_id: string;
+            /** Suite Name */
+            suite_name?: string | null;
         };
         /**
          * PreviewRequest
@@ -28662,6 +36124,26 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** PrincipalCeiling */
+        PrincipalCeiling: {
+            /**
+             * Source
+             * @description `envelope`: declared in the operating envelope; `default`: the gateway's default, which applies whenever the envelope declares none, whatever the run continuity.
+             * @enum {string}
+             */
+            source: "envelope" | "default";
+            /**
+             * Value
+             * @description The bound.
+             */
+            value: number;
+        };
+        /** PrincipalCeilings */
+        PrincipalCeilings: {
+            max_new_runs_per_window: components["schemas"]["PrincipalCeiling"];
+            max_open_runs_per_principal: components["schemas"]["PrincipalCeiling"];
+            new_runs_window_seconds: components["schemas"]["PrincipalCeiling"];
+        };
         /** ProfileOut */
         ProfileOut: {
             /** Ai System Id */
@@ -28682,6 +36164,8 @@ export interface components {
             frameworks?: {
                 [key: string]: unknown;
             };
+            /** Identity Floor Change */
+            identity_floor_change?: components["schemas"]["IdentityFloorChange"][] | null;
             /** Seal Detail */
             seal_detail?: string | null;
             /** Seal Error */
@@ -28708,6 +36192,69 @@ export interface components {
             frameworks?: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * ProofOfWork
+         * @description The answer to the challenge of a `428 proof_of_work_required`.
+         */
+        ProofOfWork: {
+            /**
+             * Challenge
+             * @description The `challenge` of the refusal, as it was given
+             */
+            challenge: string;
+            /**
+             * Nonce
+             * @description A value for which SHA-256(`challenge` + ':' + `nonce`) has `difficulty_bits` leading zero bits
+             */
+            nonce: string;
+        };
+        /** Proposal */
+        Proposal: {
+            /** Drafts */
+            drafts?: components["schemas"]["PolicyDraft"][];
+            envelope_draft?: components["schemas"]["EnvelopeDraft"] | null;
+            /** Runs */
+            runs: number;
+            /** Window Days */
+            window_days: number;
+        };
+        /**
+         * ProposeBody
+         * @description Draft policies from the system's observed baseline of one metric.
+         */
+        ProposeBody: {
+            /**
+             * Margin
+             * @description Headroom above the observed p99, 0 to 1
+             * @default 0.2
+             */
+            margin?: number;
+            /**
+             * Metric Key
+             * @description `tool_call_count`, `tool_mix` or `cost_per_run`
+             */
+            metric_key: string;
+            /**
+             * Window Days
+             * @description The days of runs the baseline is read over, 7 to 30
+             * @default 14
+             */
+            window_days?: number;
+        };
+        /** ProtectedAction */
+        ProtectedAction: {
+            /**
+             * Action
+             * @description The data-scope name: the bare MCP tool name, `skill:<skill name>` or `a2a:<agent card name>`.
+             */
+            action: string;
+            /**
+             * Source
+             * @description What protects it: an enforced data-scope rule names it.
+             * @constant
+             */
+            source: "data_scope";
         };
         /**
          * ProxyLogPaginationInfo
@@ -28739,6 +36286,70 @@ export interface components {
              * @description Total matching records
              */
             total: number;
+        };
+        /** PublicJwk */
+        PublicJwk: {
+            /** Alg */
+            alg: string;
+            /** Crv */
+            crv: string;
+            /** Kid */
+            kid: string;
+            /** Kty */
+            kty: string;
+            /** Use */
+            use: string;
+            /** X */
+            x: string;
+            /** Y */
+            y: string;
+        };
+        /** PublishedIssuer */
+        PublishedIssuer: {
+            /**
+             * Alg
+             * @description The one algorithm its tokens are signed with
+             */
+            alg: string;
+            /**
+             * Aud
+             * @description The aud claim of its tokens
+             */
+            aud: string[];
+            /**
+             * Iss
+             * @description The iss claim of its tokens
+             */
+            iss: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Jwks Uri
+             * @description Its JWK Set, relative to the control plane's address
+             */
+            jwks_uri: string;
+            /**
+             * Leeway Secs
+             * @description The clock skew exp and iat are accepted with
+             */
+            leeway_secs: number;
+            /** Max Token Lifetime Secs */
+            max_token_lifetime_secs: number;
+            /**
+             * Session Typ
+             * @description The typ claim of the session its tokens are; null: they are no session anywhere
+             */
+            session_typ: string | null;
+            /**
+             * Typ
+             * @description The JOSE typ of its tokens
+             */
+            typ: string;
+        };
+        /** PublishedIssuers */
+        PublishedIssuers: {
+            /** Issuers */
+            issuers: components["schemas"]["PublishedIssuer"][];
         };
         /** ReachPreviewGroup */
         ReachPreviewGroup: {
@@ -29038,6 +36649,72 @@ export interface components {
             /** Verdict */
             verdict: string;
         };
+        /** RecordedBasisAge */
+        RecordedBasisAge: {
+            /**
+             * Count
+             * @description Outcomes whose basis gave an as_of
+             */
+            count: number;
+            /**
+             * P50
+             * @description Median received_at − as_of, whole seconds
+             */
+            p50?: number | null;
+            /**
+             * P95
+             * @description 95th percentile (nearest rank), whole seconds
+             */
+            p95?: number | null;
+        };
+        /** RecoveryCodesRequest */
+        RecoveryCodesRequest: {
+            /**
+             * Code
+             * @description Current TOTP code to confirm
+             */
+            code: string;
+        };
+        /** RecycledConnection */
+        RecycledConnection: {
+            /**
+             * Client Id
+             * @description The new connection's id.
+             */
+            client_id: number;
+            /**
+             * Previous Client Id
+             * @description The connection's id on the Redis server before.
+             */
+            previous_client_id: number;
+        };
+        /** ReencryptOut */
+        ReencryptOut: {
+            activated: components["schemas"]["ChangeOut"] | null;
+            /** Passes */
+            passes: components["schemas"]["PassOut"][];
+        };
+        /** ReencryptionOut */
+        ReencryptionOut: {
+            /** Conflicts */
+            conflicts: number;
+            /** Encrypting Kid */
+            encrypting_kid: string;
+            /** Failed */
+            failed: number;
+            /** Finished At */
+            finished_at: unknown;
+            /** Remaining */
+            remaining: {
+                [key: string]: number;
+            };
+            /** Rewrapped */
+            rewrapped: number;
+            /** Scanned */
+            scanned: number;
+            /** Store */
+            store: string;
+        };
         /**
          * RefreshCapabilitiesResponse
          * @description Response from the one-click `POST /mcp-servers/{id}/discover-capabilities`
@@ -29099,16 +36776,59 @@ export interface components {
              */
             success: boolean;
             /**
+             * Tool Pricing Unknown Prompts
+             * @description Prompts the server's price table names that the refreshed capabilities do not have (sorted, at most 50).
+             */
+            tool_pricing_unknown_prompts?: string[];
+            /**
+             * Tool Pricing Unknown Tools
+             * @description Tools the server's price table names that the refreshed capabilities do not have (sorted, at most 50).
+             */
+            tool_pricing_unknown_tools?: string[];
+            /**
+             * Tool Pricing Unmatched Patterns
+             * @description Resource URI patterns of the price table that match no refreshed resource or template (sorted, at most 50).
+             */
+            tool_pricing_unmatched_patterns?: string[];
+            /**
              * Tools Count
              * @description Tools advertised after refresh
              * @default 0
              */
             tools_count?: number;
         };
+        /** ReinstateIntegrationCredential */
+        ReinstateIntegrationCredential: {
+            /**
+             * Reason
+             * @description Why the suspension is lifted (audited)
+             */
+            reason: string;
+        };
         /** RejectRequest */
         RejectRequest: {
             /** Reason */
             reason: string;
+        };
+        /** RemoveAgent */
+        RemoveAgent: {
+            /** Agent Id */
+            agent_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "remove_agent";
+        };
+        /** RemoveAgentGrant */
+        RemoveAgentGrant: {
+            /** Grant Id */
+            grant_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "remove_agent_grant";
         };
         /**
          * RemoveMembersRequest
@@ -29121,10 +36841,72 @@ export interface components {
              */
             end_user_ids: number[];
         };
+        /** RenewIntegrationCredential */
+        RenewIntegrationCredential: {
+            /**
+             * Expires At
+             * @description Default and ceiling: now + 365 days
+             */
+            expires_at?: string | null;
+        };
+        /** RenormalisedTable */
+        RenormalisedTable: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @description mcp_server, skill or agent_card.
+             */
+            kind: string;
+            /** Name */
+            name?: string | null;
+        };
         /** ReopenRequest */
         ReopenRequest: {
             /** Reason */
             reason: string;
+        };
+        /** ReplayCaseList */
+        ReplayCaseList: {
+            /** Cases */
+            cases: components["schemas"]["ReplayCaseResponse"][];
+            /** Critical Cases */
+            critical_cases: number;
+            /** Suite Id */
+            suite_id: string;
+        };
+        /** ReplayCaseResponse */
+        ReplayCaseResponse: {
+            /**
+             * Criticality
+             * @enum {string}
+             */
+            criticality: "normal" | "critical";
+            /** Enabled */
+            enabled: boolean;
+            /** Id */
+            id: string;
+            /** Recorded Action Count */
+            recorded_action_count?: number | null;
+            /** Recorded Terminal State */
+            recorded_terminal_state?: string | null;
+            /** Side Effect Policy */
+            side_effect_policy: string;
+            /** Source Root Task Id */
+            source_root_task_id?: string | null;
+            /** Source Run Id */
+            source_run_id?: string | null;
+            /** Stratum */
+            stratum?: string | null;
+        };
+        /** ReplayCaseUpdate */
+        ReplayCaseUpdate: {
+            /**
+             * Criticality
+             * @description critical: the gate requires zero outcome_changed on this case, whatever the pass rate.
+             * @enum {string}
+             */
+            criticality: "normal" | "critical";
         };
         /** ReplayStatus */
         ReplayStatus: {
@@ -29138,6 +36920,17 @@ export interface components {
              * @default 0
              */
             case_count?: number;
+            /**
+             * Case Set Accepted At
+             * @description When the suite was accepted without its removed cases; only a later run counts.
+             */
+            case_set_accepted_at?: string | null;
+            /**
+             * Cases Removed
+             * @description Cases removed since the suite was built: their subject was erased or their source data reached its retention window.
+             * @default 0
+             */
+            cases_removed?: number;
             /** Coverage */
             coverage?: {
                 [key: string]: number;
@@ -29148,8 +36941,15 @@ export interface components {
              */
             enabled?: boolean;
             /**
+             * Gate Contract Id
+             * @description The contract the promotion gate binds the replay requirement to: the latest, the one being promoted. Only a run of it counts.
+             */
+            gate_contract_id?: string | null;
+            /** Gate Contract Version */
+            gate_contract_version?: number | null;
+            /**
              * Gate State
-             * @description no_suite | never_run | not_replayable | running | passing | failing
+             * @description no_suite | not_replayable | disabled | stale | no_contract | config_drifted | never_run | running | passing | failing (measured against the gate's contract)
              * @default no_suite
              */
             gate_state?: string;
@@ -29157,6 +36957,11 @@ export interface components {
             last_run?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Last Run Contract Version
+             * @description The version of the contract `last_run` evaluated.
+             */
+            last_run_contract_version?: number | null;
             /** Not Replayable Reason */
             not_replayable_reason?: string | null;
             /** Pass Threshold */
@@ -29166,10 +36971,94 @@ export interface components {
              * @default true
              */
             replayable?: boolean;
+            /** Stale Reason */
+            stale_reason?: string | null;
+            /**
+             * Stale Since
+             * @description Set while cases have been removed and nobody has accepted the smaller suite. A stale suite does not gate promotion: rebuild it, or accept it.
+             */
+            stale_since?: string | null;
             /** Suite Id */
             suite_id?: string | null;
             /** Suite Name */
             suite_name?: string | null;
+        };
+        /**
+         * ReplicaAcknowledgement
+         * @description How the live gateway replicas answered an action. The action's
+         *     audit record carries the same document.
+         */
+        ReplicaAcknowledgement: {
+            /**
+             * Acknowledged
+             * @description Replicas that answered before the deadline.
+             */
+            acknowledged: number;
+            /**
+             * Applied
+             * @description Replicas that carried the action out.
+             */
+            applied: number;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Deadline Ms */
+            deadline_ms: number;
+            /**
+             * Failed
+             * @description Instance ids of replicas that answered without carrying it out.
+             */
+            failed: string[];
+            /**
+             * Missing
+             * @description Instance ids of live replicas that did not answer in time.
+             */
+            missing: string[];
+            /**
+             * Outcome
+             * @description `applied`: every live replica carried it out; `partial`: some did, and `missing` / `failed` name the others; `not_applied`: none did (or no replica is live).
+             * @enum {string}
+             */
+            outcome: "applied" | "partial" | "not_applied";
+            /** Replica Answers */
+            replica_answers: components["schemas"]["ReplicaAnswer"][];
+            /**
+             * Replicas
+             * @description Live replicas: counted before the action, and any that answered.
+             */
+            replicas: number;
+        };
+        /**
+         * ReplicaAnswer
+         * @description One live gateway replica's part in an acknowledged action.
+         */
+        ReplicaAnswer: {
+            /**
+             * Answered
+             * @description Whether it answered before the deadline.
+             */
+            answered: boolean;
+            /**
+             * Applied
+             * @description Whether it carried the action out.
+             */
+            applied: boolean;
+            /**
+             * Error
+             * @description Why it did not carry it out.
+             */
+            error?: string | null;
+            /**
+             * Instance Id
+             * @description The replica's id (unique per process): what its listener connection is named.
+             */
+            instance_id: string;
+            /**
+             * Local Removed
+             * @description Keys removed from the replica's own state.
+             */
+            local_removed?: number | null;
+            recycle?: components["schemas"]["RecycledConnection"] | null;
+            shared?: components["schemas"]["SharedCountersOutcome"] | null;
         };
         /** ReportGenerateRequest */
         ReportGenerateRequest: {
@@ -29206,11 +37095,21 @@ export interface components {
             report: components["schemas"]["ReportOut"];
             seal: components["schemas"]["SealStatus"];
         };
-        /** ReportListResponse */
+        /**
+         * ReportListResponse
+         * @description One page of the generated reports, newest period first.
+         */
         ReportListResponse: {
             /** Items */
             items: components["schemas"]["ReportSummaryOut"][];
-            /** Total */
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every report matching the filters, not only this page's.
+             */
             total: number;
         };
         /** ReportOut */
@@ -29308,6 +37207,13 @@ export interface components {
         /** RequestRunResponse */
         RequestRunResponse: {
             /**
+             * Contract Id
+             * @description The contract the run evaluates: every recorded step is re-decided under it.
+             */
+            contract_id: string;
+            /** Contract Version */
+            contract_version: number;
+            /**
              * Note
              * @description Execution happens in gateway-core, which picks the row up.
              * @default Queued. The proxy executes replay runs; poll GET .../replay for the result.
@@ -29318,20 +37224,71 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** RequiredClaimProblem */
+        RequiredClaimProblem: {
+            /**
+             * Member
+             * @description The claim's name; null for a problem of the whole set
+             */
+            member?: string | null;
+            /** Problem */
+            problem: string;
+        };
+        /** RequiredClaimsCheckRequest */
+        RequiredClaimsCheckRequest: {
+            /**
+             * Idp Server Id
+             * @description The identity's issuer, to check what its workload preset needs pinned; null for none
+             */
+            idp_server_id?: string | null;
+            /**
+             * Required Claims
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             */
+            required_claims?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** RequiredClaimsCheckResponse */
+        RequiredClaimsCheckResponse: {
+            /**
+             * Preset Problem
+             * @description What the issuer's workload preset needs pinned and the claims do not (422 required_claims_missing_for_preset at save); judged once `problems` is empty
+             */
+            preset_problem?: string | null;
+            /**
+             * Problems
+             * @description What a save would refuse the claim set for (422 required_claims_invalid, the same list)
+             */
+            problems?: components["schemas"]["RequiredClaimProblem"][];
+            /**
+             * Valid
+             * @description Whether a create or update would accept these claims
+             */
+            valid: boolean;
+        };
         /** RequirementResponse */
         RequirementResponse: {
             /** Detail */
             detail?: string | null;
+            evidence?: components["schemas"]["IdentityFloorEvidence"] | null;
             /** Key */
             key: string;
             /** Label */
             label: string;
+            /** Offending Actions */
+            offending_actions?: components["schemas"]["OffendingAction"][] | null;
             /** Offending Credentials */
             offending_credentials?: components["schemas"]["OffendingCredential"][] | null;
+            /** Offending Policies */
+            offending_policies?: components["schemas"]["OffendingRunPolicy"][] | null;
             /** Offending Total */
             offending_total?: number | null;
+            presentability?: components["schemas"]["PresentabilityView"] | null;
             /** Satisfied */
             satisfied: boolean;
+            /** Unmet Reasons */
+            unmet_reasons?: ("identity_policy_unresolved" | "identity_policy_below_production" | "required_level_not_presentable" | "credentials_below_level" | "run_continuity_optional" | "protected_actions_without_continuity")[] | null;
         };
         /** ResolveResponse */
         ResolveResponse: {
@@ -29527,8 +37484,14 @@ export interface components {
             a2a_global_limits?: {
                 [key: string]: unknown;
             } | null;
+            /** A2A Pending Timeout Seconds */
+            a2a_pending_timeout_seconds?: number | null;
             /** Ancestors */
             ancestors?: components["schemas"]["GroupAncestorInfo"][] | null;
+            /** Approval Escalation Percent */
+            approval_escalation_percent?: number | null;
+            /** Approval Reminder Percent */
+            approval_reminder_percent?: number | null;
             /** Approval Window Seconds */
             approval_window_seconds?: number | null;
             /** Autonomy Level */
@@ -29547,6 +37510,11 @@ export interface components {
             declared_outcomes?: {
                 [key: string]: unknown;
             }[] | null;
+            /**
+             * Delegate Basis Health
+             * @default false
+             */
+            delegate_basis_health?: boolean;
             /** Description */
             description: string | null;
             /** Display Name */
@@ -29556,6 +37524,11 @@ export interface components {
              * @default false
              */
             enforce_accepted_callers?: boolean;
+            /**
+             * Enforce Declared Skills
+             * @default false
+             */
+            enforce_declared_skills?: boolean;
             /** Eu Ai Act Risk Tier */
             eu_ai_act_risk_tier?: ("minimal" | "limited" | "high" | "unacceptable") | null;
             /** Eu Ai Act Role */
@@ -29569,6 +37542,11 @@ export interface components {
             icon: string | null;
             /** Id */
             id: string;
+            /**
+             * Identity Floor Change
+             * @description Every AI System in a production stage whose credential floor this write raised (a group is above every system of its subtree), the system the group's own traffic is attributed to first; [] when no floor rose. The write is applied either way.
+             */
+            identity_floor_change?: components["schemas"]["IdentityFloorChange"][] | null;
             /** Inherit Resources */
             inherit_resources: boolean;
             /** Intended Client Labels */
@@ -29590,7 +37568,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** Llm Models */
-            llm_models?: components["schemas"]["LLModelInfo"][] | null;
+            llm_models?: components["schemas"]["GroupLlmModelRef"][] | null;
             /** Mcp Global Governance */
             mcp_global_governance?: components["schemas"]["McpGovernanceDocument"] | null;
             /** Mcp Global Limits */
@@ -29627,7 +37605,7 @@ export interface components {
             /** Sensitive Data */
             sensitive_data?: boolean | null;
             /** Server Configs */
-            server_configs?: components["schemas"]["ServerConfigInfo"][] | null;
+            server_configs?: components["schemas"]["GroupServerConfigRef"][] | null;
             /** Skill Discovery Enabled */
             skill_discovery_enabled?: boolean | null;
             /** Skill Execution Mode */
@@ -29709,12 +37687,22 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * A2A Pending Timeout Seconds
+             * @description Seconds a dispatched A2A step may wait for its task's terminal state before its run-history event is final error, reason a2a_pending_timeout. Pass null to fall back to the platform default: 1 hour (3600 s).
+             */
+            a2a_pending_timeout_seconds?: number | null;
+            /**
              * Autonomy Level
              * @description Autonomy level. Pass null to clear.
              */
             autonomy_level?: ("autonomous" | "approval_required" | "restricted" | "suspended") | null;
             /** Color */
             color?: string | null;
+            /**
+             * Delegate Basis Health
+             * @description AI Systems only (422 otherwise): count this system's outcome-basis deviations as a delegate (missing or invalid basis on the outcomes it returns) in its health and served-call baselines. Off by default. Omit to leave unchanged.
+             */
+            delegate_basis_health?: boolean | null;
             /** Description */
             description?: string | null;
             /** Display Name */
@@ -29724,6 +37712,11 @@ export interface components {
              * @description AI Systems only (422 otherwise): refuse A2A callers not in intended_client_systems. Omit to leave unchanged.
              */
             enforce_accepted_callers?: boolean | null;
+            /**
+             * Enforce Declared Skills
+             * @description AI Systems only (422 otherwise): the gateway refuses a skill whose resolved version or content hash the active contract does not declare (proxy subtype skill_contract_undeclared) instead of flagging it on the record. Part of the contract when on. Off by default. Omit to leave unchanged.
+             */
+            enforce_declared_skills?: boolean | null;
             /**
              * Eu Ai Act Risk Tier
              * @description EU AI Act risk classification. Pass null to clear.
@@ -29793,7 +37786,7 @@ export interface components {
             rollup_exclusion?: components["schemas"]["RollupExclusion"] | null;
             /**
              * Run Idle Timeout Seconds
-             * @description Seconds a run may sit idle before it is closed as abandoned. Pass null to fall back to the platform default (120s).
+             * @description Seconds a run may sit idle before it is closed as abandoned. Pass null to fall back to the platform default: 24 hours (86400 s).
              */
             run_idle_timeout_seconds?: number | null;
             /**
@@ -29824,10 +37817,17 @@ export interface components {
             /** Name */
             name?: string | null;
         };
-        /** ResponseHistory */
+        /**
+         * ResponseHistory
+         * @description One page of the findings and what the loop did; the counts are over every finding.
+         */
         ResponseHistory: {
             /** Acted Count */
             acted_count: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /**
              * Pending Count
              * @description Findings the loop has not considered yet. A number that stays high is how an operator notices the closed loop has stopped running.
@@ -29836,7 +37836,10 @@ export interface components {
             pending_count?: number;
             /** Responses */
             responses: components["schemas"]["ResponseRecord"][];
-            /** Total */
+            /**
+             * Total
+             * @description Every finding of the system, not only this page's.
+             */
             total: number;
         };
         /** ResponseRecord */
@@ -29956,6 +37959,15 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** RetireIn */
+        RetireIn: {
+            /**
+             * Split Asserted Ids
+             * @description Retire the keying version though it keys the asserted run and session ids: every run and session a client asserts again then starts anew under the next version's key (its spend and ceilings with it). Refused without it; ignored for any other version
+             * @default false
+             */
+            split_asserted_ids?: boolean;
+        };
         /** ReviewGradeRequest */
         ReviewGradeRequest: {
             /**
@@ -29974,7 +37986,10 @@ export interface components {
             review: components["schemas"]["ReviewOut"];
             seal: components["schemas"]["SealStatus"];
         };
-        /** ReviewListResponse */
+        /**
+         * ReviewListResponse
+         * @description One page of the review queue, latest week first.
+         */
         ReviewListResponse: {
             agreement: components["schemas"]["AgreementOut"];
             /** Counts */
@@ -29983,13 +37998,22 @@ export interface components {
             };
             /** Items */
             items: components["schemas"]["ReviewOut"][];
-            /** Total */
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every review matching the status filter, not only this page's.
+             */
             total: number;
         };
         /** ReviewOut */
         ReviewOut: {
             /** Adjudication Record Id */
             adjudication_record_id?: string | null;
+            /** @description Where the seal of the grade's adjudication record stands; null until graded */
+            adjudication_seal?: components["schemas"]["SealRetryState"] | null;
             /** Assessment Record Id */
             assessment_record_id?: string | null;
             /**
@@ -30055,6 +38079,14 @@ export interface components {
             mcp_server_id: string;
             /** Token Id */
             token_id: number;
+        };
+        /** RewrapIn */
+        RewrapIn: {
+            /**
+             * Backend
+             * @description The configured key backend to re-wrap under; default: the active one
+             */
+            backend?: string | null;
         };
         /**
          * RoleListResponse
@@ -30185,6 +38217,32 @@ export interface components {
              * @enum {string}
              */
             reason: "retired" | "deprecated" | "no_evidence_acknowledged" | "scheduled_offline";
+        };
+        /** RotateIntegrationCredential */
+        RotateIntegrationCredential: {
+            /**
+             * Expires At
+             * @description Default and ceiling: now + 90 days
+             */
+            expires_at?: string | null;
+            /**
+             * Overlap Hours
+             * @description 1 to 168: how long the replaced secret stays valid
+             * @default 24
+             */
+            overlap_hours?: number;
+        };
+        /** RotatedPredecessor */
+        RotatedPredecessor: {
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Rotation Overlap Until
+             * Format: date-time
+             */
+            rotation_overlap_until: string;
         };
         /**
          * RouterCacheStatus
@@ -30478,7 +38536,14 @@ export interface components {
         RouterTestHistoryResponse: {
             /** Items */
             items: components["schemas"]["RouterTestResponse"][];
-            /** Total */
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every result the history holds for the filter, not only this page's.
+             */
             total: number;
         };
         /**
@@ -31211,7 +39276,10 @@ export interface components {
             capability?: string | null;
             /** Correlation Id */
             correlation_id?: string | null;
-            /** Cost Usd */
+            /**
+             * Cost Usd
+             * @description Model cost of a model call (llm_estimated_cost_usd)
+             */
             cost_usd?: number | null;
             /**
              * Delegate System Id
@@ -31265,16 +39333,68 @@ export interface components {
              */
             number?: string | null;
             /**
+             * Opened By
+             * @description The opening of a run (`proxy_type` `run`, subtype `run_open`): who opened it, `api` for the run API, else the extension's name. Null on every action. The opening is not an action: it has no number, target or turn.
+             */
+            opened_by?: string | null;
+            /**
              * Outcome
              * @description answered | error | blocked | held — the connector lines' row classification (ai_system_connection_status)
              */
             outcome?: string | null;
+            /**
+             * Outcome Basis
+             * @description Outbound A2A calls: the basis the delegate reported, as sealed in the audit chain (record ids as keyed hashes id_hmac, the raw text as raw_hmac)
+             */
+            outcome_basis?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Outcome Basis Clear
+             * @description The clear record ids and raw text of the basis (outside the audit chain, erasable); only for a caller who may read stored bodies
+             */
+            outcome_basis_clear?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Outcome Basis Clear Withheld
+             * @description The clear basis is stored and the caller may not read stored bodies
+             * @default false
+             */
+            outcome_basis_clear_withheld?: boolean;
+            /**
+             * Outcome Basis Conformance
+             * @description How the basis was judged at call time; null = not judged
+             */
+            outcome_basis_conformance?: ("none" | "ok" | "capped" | "missing" | "invalid") | null;
+            /**
+             * Outcome Basis Erased
+             * @description The clear basis was erased (the sealed keyed hashes stay)
+             * @default false
+             */
+            outcome_basis_erased?: boolean;
+            /**
+             * Outcome Basis Unreadable
+             * @description The stored basis is not of the stored form; nothing of it is returned
+             * @default false
+             */
+            outcome_basis_unreadable?: boolean;
+            /**
+             * Outcome Id
+             * @description Outbound A2A calls: the outcome id the delegate reported
+             */
+            outcome_id?: string | null;
             /**
              * Own
              * @description The run's root took it (THE own-rows rule); false = a delegate's step
              * @default true
              */
             own?: boolean;
+            /**
+             * Priced Kind
+             * @description Price kind of a dispatched priceable call: tool, resource, prompt, skill, a2a_task
+             */
+            priced_kind?: string | null;
             /** Proxy Subtype */
             proxy_subtype?: string | null;
             /** Proxy Type */
@@ -31316,6 +39436,36 @@ export interface components {
             target_name?: string | null;
             /** Timestamp */
             timestamp?: string | null;
+            /**
+             * Tool Charge Waived
+             * @description True on a dispatched priced call not charged: its price is charged only on success and the answer was an error
+             */
+            tool_charge_waived?: boolean | null;
+            /**
+             * Tool Cost Usd
+             * @description Declared price charged for a dispatched priced call (0 = declared free); null = not priced, not dispatched or not priceable
+             */
+            tool_cost_usd?: number | null;
+            /**
+             * Tool Fx Rate
+             * @description US dollars per unit of tool_list_currency the declared price was converted at ("1" for USD); tool_cost_usd is the US-dollar price charged
+             */
+            tool_fx_rate?: string | null;
+            /**
+             * Tool List Currency
+             * @description Currency the price of a priced or waived call was declared in (ISO 4217; USD for a table declared in US dollars)
+             */
+            tool_list_currency?: string | null;
+            /**
+             * Tool List Price
+             * @description The declared price in tool_list_currency, as an exact decimal string
+             */
+            tool_list_price?: string | null;
+            /**
+             * Tool Unpriced
+             * @description True on a dispatched priceable call with no declared price
+             */
+            tool_unpriced?: boolean | null;
             /** Total Tokens */
             total_tokens?: number | null;
             /** Trace Continuity */
@@ -31324,6 +39474,91 @@ export interface components {
             turn_id?: string | null;
             /** Turn Seq */
             turn_seq?: number | null;
+        };
+        /**
+         * RunContinuityCounts
+         * @description How the run's steps joined it, counted over its steps (the opening of
+         *     the run is not a step).
+         */
+        RunContinuityCounts: {
+            /**
+             * Asserted
+             * @description Steps that named the run themselves; nothing proves they belong to it.
+             * @default 0
+             */
+            asserted?: number;
+            /**
+             * Chain
+             * @description Steps that arrived with a verified delegation chain.
+             * @default 0
+             */
+            chain?: number;
+            /**
+             * Handle
+             * @description Steps that echoed the run handle issued to the same principal.
+             * @default 0
+             */
+            handle?: number;
+            /**
+             * Minted
+             * @description Steps that carried no handle, chain or run id the gateway accepted.
+             * @default 0
+             */
+            minted?: number;
+        };
+        /** RunContinuityResponse */
+        RunContinuityResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Config Drifted
+             * @description Changing run continuity changes the resolved closure: the active contract no longer matches live config until a new version is minted and approved.
+             * @default false
+             */
+            config_drifted?: boolean;
+            /**
+             * Effective
+             * @description What the gateway asks of the steps acting in this AI System: the strictest of the declared values and production defaults of every AI System it is nested in, itself included.
+             * @enum {string}
+             */
+            effective: "optional" | "required_for_protected" | "required";
+            /** @description Where the effective value comes from; null when it is optional. */
+            effective_source?: components["schemas"]["RunContinuitySource"] | null;
+            /** @description What one principal acting in this AI System is bounded by. */
+            principal_ceilings: components["schemas"]["PrincipalCeilings"];
+            /**
+             * Protected Actions
+             * @description The actions a step must carry a run handle or a verified delegation chain for under `required_for_protected`.
+             */
+            protected_actions?: components["schemas"]["ProtectedAction"][];
+            /**
+             * Run Continuity
+             * @description The value declared for this AI System.
+             * @enum {string}
+             */
+            run_continuity: "optional" | "required_for_protected" | "required";
+        };
+        /** RunContinuitySource */
+        RunContinuitySource: {
+            /**
+             * Group Id
+             * @description The AI System whose value it is: this one, or one it is nested in.
+             */
+            group_id: string;
+            /**
+             * Kind
+             * @description `setting`: a declared value above the default of its AI System; `production_default`: the default of an AI System in production (active or deprecated) that enforces a data-scope rule.
+             * @enum {string}
+             */
+            kind: "setting" | "production_default";
+        };
+        /** RunContinuityUpdateRequest */
+        RunContinuityUpdateRequest: {
+            /**
+             * Run Continuity
+             * @description `optional`, `required_for_protected` or `required` (full replace). Any other value is refused 422 `run_continuity_invalid` with the values accepted.
+             */
+            run_continuity: string;
         };
         /**
          * RunDetail
@@ -31342,9 +39577,15 @@ export interface components {
             action_count?: number;
             /**
              * Actions
-             * @description The run's actions in order — the run's timeline. Capped; action_count on the summary is authoritative for totals.
+             * @description The run's actions in order — the run's timeline: the first 500 when the run has more (actions_total says how many).
              */
             actions?: components["schemas"]["RunAction"][];
+            /**
+             * Actions Total
+             * @description Every action of the run's timeline, not only those listed
+             * @default 0
+             */
+            actions_total?: number;
             /**
              * Active Duration Ms
              * @description duration_ms minus awaiting_human_ms: the system's own execution time. What the per-run duration ceiling measures.
@@ -31399,6 +39640,8 @@ export interface components {
             completion_tokens?: number;
             /** Context Growth */
             context_growth?: number | null;
+            /** @description How the run's steps joined it, counted on read; null when none of its steps is on record. */
+            continuity?: components["schemas"]["RunContinuityCounts"] | null;
             /** Contract Hash */
             contract_hash?: string | null;
             /** Contract Id */
@@ -31407,10 +39650,25 @@ export interface components {
             created_at?: string | null;
             /** Credential Assurance Min */
             credential_assurance_min?: string | null;
+            /**
+             * Credential Attribution
+             * @description What the run's weakest credential attributes it to: `possession`
+             *     (a key), `network` (a network-bound key: any process inside the
+             *     allowed ranges holding a copy counts as this system), `workload`
+             *     (workload identity); null outside the ladder. Derived from
+             *     `credential_assurance_min`, never stored.
+             */
+            readonly credential_attribution: ("possession" | "network" | "workload") | null;
             /** Credential Mixed */
             credential_mixed?: boolean | null;
             /** Credential Refs */
             credential_refs?: string[] | null;
+            /**
+             * Delegate Basis Deviation Count
+             * @description Delegated segments of this run whose delegate gave no valid basis for its outcome (basis conformance missing or invalid); never part of the run class
+             * @default 0
+             */
+            delegate_basis_deviation_count?: number;
             /**
              * Distinct Tools
              * @default 0
@@ -31456,8 +39714,13 @@ export interface components {
             guardrail_trip_count?: number;
             /** Id */
             id: string;
-            /** Implementation Fingerprint */
-            implementation_fingerprint?: string | null;
+            /**
+             * Implementation Fingerprints
+             * @description What the run's software presented, per component (`user_agent.<surface>`, `mcp_client`, `instructions`): the `sha256:` fingerprints of the distinct values. A component the run did not present is absent.
+             */
+            implementation_fingerprints?: {
+                [key: string]: string[];
+            } | null;
             /**
              * Input Bytes
              * @default 0
@@ -31474,11 +39737,6 @@ export interface components {
              */
             is_fragmented?: boolean;
             /**
-             * Is Replay
-             * @default false
-             */
-            is_replay?: boolean;
-            /**
              * Is Successful
              * @default false
              */
@@ -31493,6 +39751,11 @@ export interface components {
              * @default 0
              */
             max_delegation_depth?: number;
+            /**
+             * Model Cost Usd
+             * @description Model spend of the run: total_cost_usd − tool_cost_usd. Derived, never stored.
+             */
+            readonly model_cost_usd: number;
             /** Models Used */
             models_used?: {
                 [key: string]: unknown;
@@ -31559,6 +39822,42 @@ export interface components {
             root_task_id: string;
             /** Run Class */
             run_class?: ("success" | "no_work" | "deviation" | "failed" | "not_decisive") | null;
+            /**
+             * Run History Events
+             * @description Events recorded in the run's history
+             * @default 0
+             */
+            run_history_events?: number;
+            /**
+             * Run History Incomplete
+             * @description Rows of the run's history were lost; steps a run policy applies to are refused
+             * @default false
+             */
+            run_history_incomplete?: boolean;
+            /**
+             * Run History Level
+             * @description 0; 80 at 80 % of a published history limit; 100 when the run reached one
+             * @default 0
+             */
+            run_history_level?: number;
+            /**
+             * Run Policy Audit Hit Count
+             * @description Audit-mode run-policy verdicts other than pass
+             * @default 0
+             */
+            run_policy_audit_hit_count?: number;
+            /**
+             * Run Policy Denial Count
+             * @description Enforce run-policy denials that refused a step
+             * @default 0
+             */
+            run_policy_denial_count?: number;
+            /**
+             * Run Policy Hold Count
+             * @description Enforce run-policy holds that held a step for approval
+             * @default 0
+             */
+            run_policy_hold_count?: number;
             /** Scope Declared */
             scope_declared?: boolean | null;
             /** Scope Unbound Count */
@@ -31601,6 +39900,12 @@ export interface components {
              */
             tool_call_count?: number;
             /**
+             * Tool Cost Usd
+             * @description Declared tool spend of the run: the declared prices of every dispatched priced tool call, resource read, prompt get, skill invocation and A2A task. Included in total_cost_usd. Calls an agent makes outside the gateway are not counted.
+             * @default 0
+             */
+            tool_cost_usd?: number;
+            /**
              * Tool Error Count
              * @default 0
              */
@@ -31617,6 +39922,7 @@ export interface components {
             tools_used?: string[] | null;
             /**
              * Total Cost Usd
+             * @description What the run cost: model spend plus declared tool spend (tool_cost_usd).
              * @default 0
              */
             total_cost_usd?: number;
@@ -31637,8 +39943,161 @@ export interface components {
              * @default 0
              */
             turn_count?: number;
+            /**
+             * Unpriced By Kind
+             * @description Unpriced dispatched calls per price kind (tool, resource, prompt, skill, a2a_task); non-zero kinds only
+             */
+            unpriced_by_kind?: {
+                [key: string]: number;
+            };
+            /**
+             * Unpriced Tool Call Count
+             * @description Dispatched priceable calls of the run with no declared price, all kinds
+             * @default 0
+             */
+            unpriced_tool_call_count?: number;
             /** Via System Ids */
             via_system_ids?: string[];
+        };
+        /**
+         * RunEvent
+         * @description One event of a run: a governed step, its decision, outcome, inputs and facts.
+         */
+        RunEvent: {
+            /** Action */
+            action: string;
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Decided At */
+            decided_at?: string | null;
+            /**
+             * Decision
+             * @description allowed, refused or held
+             */
+            decision: string;
+            /**
+             * Durability
+             * @description sync: written before the step acted; async: by the background writer
+             */
+            durability: string;
+            /**
+             * Duration Ms
+             * @description The step's duration in milliseconds, from its audit row (fractional, as recorded)
+             */
+            duration_ms?: number | null;
+            /** Error Type */
+            error_type?: string | null;
+            /**
+             * Facts
+             * @description Facts extracted from the result; a sensitive value as "(sensitive)"
+             */
+            facts?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Facts State
+             * @description none, extracted, untrusted, unparseable or oversize
+             */
+            facts_state: string;
+            /**
+             * Final Reason
+             * @description Why the gateway made the event final without its outcome: a2a_pending_timeout (the A2A task reported no terminal state within the AI System's pending timeout); NULL otherwise
+             */
+            final_reason?: string | null;
+            /**
+             * Inputs
+             * @description Argument values the run's policies read; a sensitive value as "(sensitive)"
+             */
+            inputs?: {
+                [key: string]: unknown;
+            } | null;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /**
+             * Pending
+             * @description Whether the event is still waiting for its outcome: dispatched (or a delegate's placeholder) and not yet completed. Read from the stored event, not inferred from its facts
+             */
+            pending: boolean;
+            /**
+             * Phase
+             * @description The final phase: request, response or error
+             */
+            phase: string;
+            /** Provenance */
+            provenance: string;
+            /** Proxy Log Id */
+            proxy_log_id: string;
+            /** Seq */
+            seq: number;
+            /** Server Id */
+            server_id?: string | null;
+            /** Skill Id */
+            skill_id?: string | null;
+            /**
+             * Source Trusted
+             * @description Whether the source was a trusted fact source when the step ran: false when its result was untrusted, true when facts were read from it, NULL when no extractor read it
+             */
+            source_trusted?: boolean | null;
+            /**
+             * Status Code
+             * @description The step's HTTP status, from its audit row
+             */
+            status_code?: number | null;
+            /** Success */
+            success?: boolean | null;
+        };
+        /** RunEventsResponse */
+        RunEventsResponse: {
+            /** Events */
+            events: components["schemas"]["RunEvent"][];
+            history: components["schemas"]["RunHistoryState"];
+            /**
+             * Next After Seq
+             * @description Pass as after_seq for the next page; NULL at the end
+             */
+            next_after_seq?: number | null;
+            /** Root Task Id */
+            root_task_id: string;
+            /**
+             * Run Id
+             * @description The finalized run's id; NULL while the run is open
+             */
+            run_id?: string | null;
+        };
+        /**
+         * RunHistoryState
+         * @description The run's history against its published limits.
+         */
+        RunHistoryState: {
+            /**
+             * Events
+             * @description Events recorded so far (the highest seq)
+             * @default 0
+             */
+            events?: number;
+            /**
+             * Incomplete
+             * @description Rows of the history were lost
+             * @default false
+             */
+            incomplete?: boolean;
+            /**
+             * Level
+             * @description 0; 80 at 80 % of a published limit; 100 at a limit
+             * @default 0
+             */
+            level?: number;
+            /**
+             * Max Events
+             * @description The published limit of events per run
+             * @default 100000
+             */
+            max_events?: number;
+            /**
+             * Total Bytes
+             * @description Recorded event data in bytes, when the core has reported it; NULL otherwise
+             */
+            total_bytes?: number | null;
         };
         /** RunListResponse */
         RunListResponse: {
@@ -31650,6 +40109,408 @@ export interface components {
             runs: components["schemas"]["RunSummary"][];
             /** Total */
             total: number;
+        };
+        /**
+         * RunPolicyBody
+         * @description A run policy as written: `kind` and its members, `effect`, `mode`.
+         */
+        RunPolicyBody: {
+            /**
+             * Applies To
+             * @description {action}: the canonical action or a glob of one the rule judges
+             */
+            applies_to?: unknown;
+            /**
+             * Condition
+             * @description A CEL expression over the pending step (1 to 4096 bytes): the rule applies only where it holds
+             */
+            condition?: unknown;
+            /**
+             * Correlate
+             * @description A pair (or up to 3) tying the event to the step's arguments
+             */
+            correlate?: unknown;
+            /**
+             * Effect
+             * @description deny, approval_required or warn
+             */
+            effect?: unknown;
+            /**
+             * Enabled
+             * @description A disabled policy is kept but never judged
+             * @default true
+             */
+            enabled?: boolean;
+            /**
+             * Event
+             * @description {action, phase, provenance?, where?}: the earlier event the rule reads
+             */
+            event?: unknown;
+            /**
+             * Id
+             * @description Slug: 3 to 64 lower-case letters, digits and '-'; immutable
+             */
+            id?: unknown;
+            /**
+             * Invalidated By
+             * @description requires only: a later event that undoes the earlier one
+             */
+            invalidated_by?: unknown;
+            /**
+             * Kind
+             * @description requires, forbids_after, at_most, sum_at_most, exclusive, once_per or consumes
+             */
+            kind?: unknown;
+            /**
+             * Match
+             * @description consumes only: {record: {kind, action_arg, version_arg?}, ruleset?}
+             */
+            match?: unknown;
+            /**
+             * Max
+             * @description sum_at_most only: the largest total, a decimal above 0 up to 10^12
+             */
+            max?: unknown;
+            /**
+             * Max Age Seconds
+             * @description consumes only: how old the delegate's data may be, 1 to 86400
+             */
+            max_age_seconds?: unknown;
+            /**
+             * Message
+             * @description What the refused agent is told, 1 to 500 characters
+             */
+            message?: unknown;
+            /**
+             * Mode
+             * @description audit (default) or enforce
+             */
+            mode?: unknown;
+            /**
+             * N
+             * @description at_most only: the count, 1 to 10000
+             */
+            n?: unknown;
+            /**
+             * Outcome
+             * @description consumes only: {dependency, id} of the delegate outcome the step relies on
+             */
+            outcome?: unknown;
+            /**
+             * Per
+             * @description once_per only: the enabling event, one use for each
+             */
+            per?: unknown;
+            /**
+             * Sides
+             * @description exclusive only: the two events of which a run may take one
+             */
+            sides?: unknown;
+            /**
+             * Sum
+             * @description sum_at_most only: JSON Pointer to the amount in the step's arguments
+             */
+            sum?: unknown;
+            /**
+             * Within
+             * @description ISO 8601 duration, PT1S to PT24H
+             */
+            within?: unknown;
+        };
+        /**
+         * RunPolicyCheck
+         * @description A save-time finding on a rule.
+         */
+        RunPolicyCheck: {
+            /**
+             * Code
+             * @description unreachable_prerequisite, contradiction, never_applies, ... or a condition_* warning
+             */
+            code: string;
+            /** Docs Url */
+            docs_url: string;
+            /**
+             * Field
+             * @description The JSON path in the rule the check is about
+             * @default
+             */
+            field?: string;
+            /** Message */
+            message: string;
+            /** Reason */
+            reason?: string | null;
+            /** Related Policy Ids */
+            related_policy_ids?: string[];
+            /**
+             * Severity
+             * @description blocking_in_enforce (refuses an enabled enforce rule) or warning
+             */
+            severity: string;
+        };
+        /**
+         * RunPolicyCheckBody
+         * @description A draft rule to check (nothing is saved): its `id` names the rule it
+         *     edits, which is then compared against the others, not itself.
+         */
+        RunPolicyCheckBody: {
+            /**
+             * Definition
+             * @description The full authoring form, with its id and kind
+             */
+            definition: {
+                [key: string]: unknown;
+            };
+            /**
+             * Enabled
+             * @description Whether the rule would be enabled
+             * @default true
+             */
+            enabled?: boolean;
+        };
+        /** RunPolicyCheckProblem */
+        RunPolicyCheckProblem: {
+            /** Code */
+            code?: string | null;
+            /** Field */
+            field?: string | null;
+            /** Path */
+            path: string;
+            /** Problem */
+            problem: string;
+        };
+        /** RunPolicyCheckResponse */
+        RunPolicyCheckResponse: {
+            /** Checks */
+            checks?: components["schemas"]["RunPolicyCheck"][];
+            /**
+             * Problems
+             * @description What stops the save (`422 run_policy_invalid` on a save)
+             */
+            problems?: components["schemas"]["RunPolicyCheckProblem"][];
+            /**
+             * References
+             * @description What each condition of the draft reads, by condition path
+             */
+            references?: {
+                [key: string]: components["schemas"]["RunPolicyReferences"] | null;
+            };
+            /**
+             * Save
+             * @description What a save would do: saved, run_policy_check_failed or run_policy_invalid
+             */
+            save: string;
+        };
+        /** RunPolicyDecisionItem */
+        RunPolicyDecisionItem: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Correlation Ref */
+            correlation_ref?: string | null;
+            /** Decided At */
+            decided_at?: string | null;
+            /** Kind */
+            kind: string;
+            /**
+             * Mode
+             * @description audit or enforce
+             */
+            mode: string;
+            /** Policy Id */
+            policy_id: string;
+            /** Policy Version */
+            policy_version: number;
+            /** Proxy Log Id */
+            proxy_log_id: string;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Relied On Seqs
+             * @description The events the verdict rested on
+             */
+            relied_on_seqs?: number[];
+            /** Seq */
+            seq: number;
+            /**
+             * Verdict
+             * @description pass, deny, approval_required or warn
+             */
+            verdict: string;
+        };
+        /** RunPolicyDecisionsResponse */
+        RunPolicyDecisionsResponse: {
+            /** Decisions */
+            decisions: components["schemas"]["RunPolicyDecisionItem"][];
+            /** Root Task Id */
+            root_task_id: string;
+            /** Run Id */
+            run_id?: string | null;
+        };
+        /** RunPolicyHits */
+        RunPolicyHits: {
+            /**
+             * Approval Required
+             * @default 0
+             */
+            approval_required?: number;
+            /**
+             * Audit
+             * @description Audit-mode verdicts other than pass
+             * @default 0
+             */
+            audit?: number;
+            /**
+             * Deny
+             * @default 0
+             */
+            deny?: number;
+            /**
+             * Warn
+             * @default 0
+             */
+            warn?: number;
+        };
+        /** RunPolicyListResponse */
+        RunPolicyListResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Max Policies
+             * @default 50
+             */
+            max_policies?: number;
+            /**
+             * Named Actions
+             * @description The actions the policies name: their steps are written to the database before they act
+             */
+            named_actions?: components["schemas"]["NamedAction"][];
+            /** Policies */
+            policies: components["schemas"]["RunPolicyResponse"][];
+        };
+        /**
+         * RunPolicyReferences
+         * @description What one condition reads, as the core's compile answers it.
+         */
+        RunPolicyReferences: {
+            /**
+             * Arg Paths
+             * @description JSON Pointers read under action.args
+             */
+            arg_paths?: string[];
+            /**
+             * Event Facts
+             * @description Fact names read under event.facts
+             */
+            event_facts?: string[];
+            /**
+             * Event Input Paths
+             * @description JSON Pointers read under event.inputs
+             */
+            event_input_paths?: string[];
+            /**
+             * Variables
+             * @description action, event, principal, chain, time
+             */
+            variables?: string[];
+        };
+        /** RunPolicyResponse */
+        RunPolicyResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Applies To */
+            applies_to?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Applies Within Seconds
+             * @description On a write: the core applies the change within this many seconds
+             */
+            applies_within_seconds?: number | null;
+            /**
+             * Checks
+             * @description The rule's save-time checks now: on every write and read
+             */
+            checks?: components["schemas"]["RunPolicyCheck"][] | null;
+            /** Condition */
+            condition?: string | null;
+            /** Correlate */
+            correlate?: unknown;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Effect */
+            effect: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Event */
+            event?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Non-pass verdicts of the last 7 days */
+            hits_7d?: components["schemas"]["RunPolicyHits"];
+            /** Id */
+            id: string;
+            /** Invalidated By */
+            invalidated_by?: {
+                [key: string]: unknown;
+            } | null;
+            /** Kind */
+            kind: string;
+            /** Match */
+            match?: {
+                [key: string]: unknown;
+            } | null;
+            /** Max */
+            max?: string | null;
+            /** Max Age Seconds */
+            max_age_seconds?: number | null;
+            /** Message */
+            message?: string | null;
+            /** Mode */
+            mode: string;
+            /** N */
+            n?: number | null;
+            /** Outcome */
+            outcome?: {
+                [key: string]: unknown;
+            } | null;
+            /** Per */
+            per?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * References
+             * @description What each condition reads, by condition path (`/condition`, `/event/condition`, ...); null for one the core could not compile
+             */
+            references?: {
+                [key: string]: components["schemas"]["RunPolicyReferences"] | null;
+            } | null;
+            /** Sides */
+            sides?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Sum */
+            sum?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+            /**
+             * Warnings
+             * @description On a write: advice that did not stop the save, `{path, warning}` each
+             */
+            warnings?: components["schemas"]["RunPolicyWarning"][] | null;
+            /** Within */
+            within?: string | null;
+        };
+        /** RunPolicyWarning */
+        RunPolicyWarning: {
+            /** Path */
+            path: string;
+            /** Warning */
+            warning: string;
         };
         /**
          * RunResultResponse
@@ -31764,6 +40625,27 @@ export interface components {
             chain_integrity: string;
             /** Client Label */
             client_label?: string | null;
+            /** Credential Assurance Min */
+            credential_assurance_min?: string | null;
+            /**
+             * Credential Attribution
+             * @description What the run's weakest credential attributes it to: `possession`
+             *     (a key), `network` (a network-bound key: any process inside the
+             *     allowed ranges holding a copy counts as this system), `workload`
+             *     (workload identity); null outside the ladder. Derived from
+             *     `credential_assurance_min`, never stored.
+             */
+            readonly credential_attribution: ("possession" | "network" | "workload") | null;
+            /** Credential Mixed */
+            credential_mixed?: boolean | null;
+            /** Credential Refs */
+            credential_refs?: string[] | null;
+            /**
+             * Delegate Basis Deviation Count
+             * @description Delegated segments of this run whose delegate gave no valid basis for its outcome (basis conformance missing or invalid); never part of the run class
+             * @default 0
+             */
+            delegate_basis_deviation_count?: number;
             /**
              * Distinct Tools
              * @default 0
@@ -31795,13 +40677,13 @@ export interface components {
             guardrail_block_count?: number;
             /** Id */
             id: string;
-            /** Implementation Fingerprint */
-            implementation_fingerprint?: string | null;
             /**
-             * Is Replay
-             * @default false
+             * Implementation Fingerprints
+             * @description What the run's software presented, per component (`user_agent.<surface>`, `mcp_client`, `instructions`): the `sha256:` fingerprints of the distinct values. A component the run did not present is absent.
              */
-            is_replay?: boolean;
+            implementation_fingerprints?: {
+                [key: string]: string[];
+            } | null;
             /**
              * Llm Call Count
              * @default 0
@@ -31812,6 +40694,11 @@ export interface components {
              * @default 0
              */
             max_delegation_depth?: number;
+            /**
+             * Model Cost Usd
+             * @description Model spend of the run: total_cost_usd − tool_cost_usd. Derived, never stored.
+             */
+            readonly model_cost_usd: number;
             /** Outcome Conformance */
             outcome_conformance?: ("declared" | "undeclared" | "unreported") | null;
             /** Outcome Contract Version */
@@ -31845,6 +40732,42 @@ export interface components {
             root_task_id: string;
             /** Run Class */
             run_class?: ("success" | "no_work" | "deviation" | "failed" | "not_decisive") | null;
+            /**
+             * Run History Events
+             * @description Events recorded in the run's history
+             * @default 0
+             */
+            run_history_events?: number;
+            /**
+             * Run History Incomplete
+             * @description Rows of the run's history were lost; steps a run policy applies to are refused
+             * @default false
+             */
+            run_history_incomplete?: boolean;
+            /**
+             * Run History Level
+             * @description 0; 80 at 80 % of a published history limit; 100 when the run reached one
+             * @default 0
+             */
+            run_history_level?: number;
+            /**
+             * Run Policy Audit Hit Count
+             * @description Audit-mode run-policy verdicts other than pass
+             * @default 0
+             */
+            run_policy_audit_hit_count?: number;
+            /**
+             * Run Policy Denial Count
+             * @description Enforce run-policy denials that refused a step
+             * @default 0
+             */
+            run_policy_denial_count?: number;
+            /**
+             * Run Policy Hold Count
+             * @description Enforce run-policy holds that held a step for approval
+             * @default 0
+             */
+            run_policy_hold_count?: number;
             /** Scope Declared */
             scope_declared?: boolean | null;
             /** Scope Unbound Count */
@@ -31877,6 +40800,12 @@ export interface components {
              */
             tool_call_count?: number;
             /**
+             * Tool Cost Usd
+             * @description Declared tool spend of the run: the declared prices of every dispatched priced tool call, resource read, prompt get, skill invocation and A2A task. Included in total_cost_usd. Calls an agent makes outside the gateway are not counted.
+             * @default 0
+             */
+            tool_cost_usd?: number;
+            /**
              * Tool Error Count
              * @default 0
              */
@@ -31885,6 +40814,7 @@ export interface components {
             tools_used?: string[] | null;
             /**
              * Total Cost Usd
+             * @description What the run cost: model spend plus declared tool spend (tool_cost_usd).
              * @default 0
              */
             total_cost_usd?: number;
@@ -31900,6 +40830,19 @@ export interface components {
              * @default 0
              */
             turn_count?: number;
+            /**
+             * Unpriced By Kind
+             * @description Unpriced dispatched calls per price kind (tool, resource, prompt, skill, a2a_task); non-zero kinds only
+             */
+            unpriced_by_kind?: {
+                [key: string]: number;
+            };
+            /**
+             * Unpriced Tool Call Count
+             * @description Dispatched priceable calls of the run with no declared price, all kinds
+             * @default 0
+             */
+            unpriced_tool_call_count?: number;
             /** Via System Ids */
             via_system_ids?: string[];
         };
@@ -31919,6 +40862,7 @@ export interface components {
             cost_per_processed_outcome?: number | null;
             /**
              * Cost Usd
+             * @description Spend of the bucket's runs: model plus declared tool spend
              * @default 0
              */
             cost_usd?: number;
@@ -31974,6 +40918,12 @@ export interface components {
              * @default 0
              */
             tool_calls?: number;
+            /**
+             * Tool Cost Usd
+             * @description Declared tool spend of the bucket's runs; included in cost_usd
+             * @default 0
+             */
+            tool_cost_usd?: number;
             /** Tool Error Rate */
             tool_error_rate?: number | null;
             /**
@@ -32115,6 +41065,48 @@ export interface components {
             /** Name */
             name?: string | null;
         };
+        /** ScanRequest */
+        ScanRequest: {
+            /**
+             * Scanners
+             * @description Scanner ids; default every scanner
+             */
+            scanners?: string[] | null;
+        };
+        /**
+         * ScanRequestList
+         * @description One page of a version's scan requests, newest first.
+         */
+        ScanRequestList: {
+            /** Content Hash */
+            content_hash: string | null;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Requests */
+            requests: {
+                [key: string]: unknown;
+            }[];
+            /** Skill Id */
+            skill_id: string;
+            /**
+             * Total
+             * @description Every scan request matching, not only this page's.
+             */
+            total: number;
+        };
+        /** ScanResponse */
+        ScanResponse: {
+            /** Admission */
+            admission: {
+                [key: string]: unknown;
+            };
+            /** Requests */
+            requests: {
+                [key: string]: unknown;
+            }[];
+        };
         /**
          * SchedulerActionRequest
          * @description Body of `POST /v1/admin/system/tasks/pause`, `/tasks/resume` and
@@ -32215,6 +41207,31 @@ export interface components {
             state: "running" | "paused" | "unknown";
         };
         /**
+         * SealRetryState
+         * @description Where the seal of a judged-evidence row stands: `sealed`, `pending`
+         *     (a retry is due at `next_attempt_at`), `exhausted` (the retries gave
+         *     up; they resume when a seal for the tenant succeeds) or `refused` (the
+         *     core refused the record). `counted` is false while the row does not
+         *     count (the `fail_closed` seal policy and not sealed).
+         */
+        SealRetryState: {
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts?: number;
+            /** Counted */
+            counted: boolean;
+            /** Detail */
+            detail?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Next Attempt At */
+            next_attempt_at?: string | null;
+            /** State */
+            state: string;
+        };
+        /**
          * SealStatus
          * @description Whether the write was sealed into the tenant log. `sealed: false`
          *     with `seal_error` (`evidence_disabled`, `core_unreachable`, …) means
@@ -32286,6 +41303,17 @@ export interface components {
             searxng_base_url?: string | null;
             /** Tenant Id */
             tenant_id?: string | null;
+        };
+        /** SelectionResponse */
+        SelectionResponse: {
+            /** Active */
+            active?: {
+                [key: string]: unknown;
+            } | null;
+            /** Name */
+            name: string;
+            /** Previous Skill Id */
+            previous_skill_id?: string | null;
         };
         /** SemanticPolicyCreateRequest */
         SemanticPolicyCreateRequest: {
@@ -32444,6 +41472,7 @@ export interface components {
             caller_system_name?: string | null;
             /**
              * Cost Usd
+             * @description The service's slice of the run: model plus declared tool spend
              * @default 0
              */
             cost_usd?: number;
@@ -32473,6 +41502,11 @@ export interface components {
              * @default 0
              */
             llm_call_count?: number;
+            /**
+             * Model Cost Usd
+             * @description Model spend of the slice: cost_usd − tool_cost_usd. Derived.
+             */
+            readonly model_cost_usd: number;
             /** Models */
             models?: string[];
             /**
@@ -32480,6 +41514,18 @@ export interface components {
              * @description answered | rejected | failed | timed_out | blocked (gateway refusal)
              */
             outcome: string;
+            /**
+             * Outcome Basis
+             * @description The delegate's basis on the call that decided this segment, in sealed form only (record ids as keyed hashes); re-judged against the segment's contract
+             */
+            outcome_basis?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Outcome Basis Conformance
+             * @description That re-judgement; null = not judged
+             */
+            outcome_basis_conformance?: ("none" | "ok" | "capped" | "missing" | "invalid") | null;
             /** Outcome Conformance */
             outcome_conformance?: string | null;
             /** Outcome Id */
@@ -32510,10 +41556,29 @@ export interface components {
              */
             tool_call_count?: number;
             /**
+             * Tool Cost Usd
+             * @description Declared tool spend of the service's slice; included in cost_usd
+             * @default 0
+             */
+            tool_cost_usd?: number;
+            /**
              * Total Tokens
              * @default 0
              */
             total_tokens?: number;
+            /**
+             * Unpriced By Kind
+             * @description Unpriced dispatched calls of the slice per price kind
+             */
+            unpriced_by_kind?: {
+                [key: string]: number;
+            };
+            /**
+             * Unpriced Tool Call Count
+             * @description Dispatched priceable calls of the slice with no declared price, all kinds
+             * @default 0
+             */
+            unpriced_tool_call_count?: number;
         };
         /** ServedCallListResponse */
         ServedCallListResponse: {
@@ -32556,7 +41621,7 @@ export interface components {
             enabled?: boolean;
             /**
              * Group Ids
-             * @description Resource group IDs (empty/null = available to all users)
+             * @description Resource groups granted this server. MCP servers are denied by default: a config bound to no group reaches no one
              */
             group_ids?: string[] | null;
             /**
@@ -32736,12 +41801,6 @@ export interface components {
             default_configs: number;
             /** Enabled Configs */
             enabled_configs: number;
-            /**
-             * Global Configs
-             * @description Number of configs with no groups (global)
-             * @default 0
-             */
-            global_configs?: number;
             /** Never Used */
             never_used: number;
             /**
@@ -32760,6 +41819,12 @@ export interface components {
             total_configs: number;
             /** Total Usage */
             total_usage: number;
+            /**
+             * Unassigned Configs
+             * @description Number of configs bound to no group (they reach no one)
+             * @default 0
+             */
+            unassigned_configs?: number;
         };
         /**
          * ServerConfigUpdate
@@ -32810,7 +41875,8 @@ export interface components {
         };
         /**
          * ServerCreateRequest
-         * @description Request model for creating a new MCP server
+         * @description Request model for creating a new MCP server. The Control Plane gives
+         *     the server its id.
          */
         ServerCreateRequest: {
             /**
@@ -32820,7 +41886,7 @@ export interface components {
             auth_token?: string | null;
             /**
              * Auth Type
-             * @description Authentication type (none, bearer, oauth)
+             * @description How the gateway authenticates to the server: none; bearer (the static auth_token); oauth (the caller's own token, obtained through the identity provider); oauth_client_credentials (a service token the gateway obtains itself with the OAuth App Client named by service_oauth_client_id).
              * @default none
              */
             auth_type?: string;
@@ -32858,10 +41924,12 @@ export interface components {
             mcp_apps_enabled?: boolean;
             /**
              * Mcp Endpoint Path
-             * @description MCP endpoint path (e.g., /mcp or /api/mcp)
+             * @description MCP endpoint path (e.g., /mcp or /api/mcp), joined onto base_url. A plain path only: no @, ?, #, \, empty segment, dot-segment or control character.
              * @default
              */
             mcp_endpoint_path?: string;
+            /** @description An administrator's acceptance of discovered metadata that breaks the built-in injection baseline: the metadata_hash a tool_metadata_injection refusal names, and a reason */
+            metadata_review?: components["schemas"]["MetadataReviewOverride"] | null;
             /**
              * Name
              * @description Server display name
@@ -32873,8 +41941,13 @@ export interface components {
              */
             region?: string | null;
             /**
+             * Service Oauth Client Id
+             * @description For auth_type oauth_client_credentials, and required for it: the OAuth App Client the gateway obtains the server's service token with (client credentials grant). It must be an active, confidential client of this tenant with a stored secret and client_credentials among its allowed grant types, of an enabled identity provider that offers the grant and has a token endpoint. The server's idp_id is the client's. Refused for any other auth type; saving the server with another auth type clears it.
+             */
+            service_oauth_client_id?: string | null;
+            /**
              * Tenant Governance
-             * @description Tenant-wide default MCP governance/policy; min-wins with RG.
+             * @description Tenant-wide default MCP governance/policy; min-wins with RG. default_*_access (enabled, approval_required, disabled) is a ceiling over every group's access; approval_timeout_seconds (1 to 604800) is a ceiling on the approval window of every hold of the server's capabilities: the smaller of it and the capability filter's or group-wide window applies.
              */
             tenant_governance?: {
                 [key: string]: unknown;
@@ -32890,6 +41963,19 @@ export interface components {
              * @default 30
              */
             timeout?: number;
+            /**
+             * Tool Pricing
+             * @description Declared prices of this server, in `currency` (an ISO 4217 code: "USD", or any other currency the tenant has an exchange rate for): per tool call (`default_per_call`, `tools`), per resource read (`resources`: a default and URI patterns) and per prompt get (`prompts`), with an optional `source` note. A price is at least 0 with at most four more decimals than the currency's minor unit (USD six), and at most 1000 US dollars once converted at the tenant's rate; an entry without its price is unpriced against the default; `charge_on` "success" on an entry charges it only on an answer without an error (the default is "dispatch": charged whatever the upstream answers). Stored converted to US dollars (round half to even, to the micro-dollar) with the declared currency, amounts and rate beside them; a table that prices nothing is stored as null. Null on PATCH removes the table. Refused with 422 `tool_pricing_invalid` and the offending `field` and `problem` (`currency_rate_missing` when the tenant has no rate for the currency).
+             */
+            tool_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this server's results as facts. Setting it needs mcp:server:update and run_policy:manage. Per-tool overrides: /tool-fact-trust.
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /**
              * Version
              * @description Operator-authored version label (defaults to '1.0'). A handle for humans — change history lives in the audit log, not here.
@@ -32914,7 +42000,7 @@ export interface components {
             message: string;
             /**
              * Poisoned Tools
-             * @description THREAT-01 findings from the registration-time prompt-injection scan over the upstream's tools/list descriptions. Empty when no description tripped the detector. Populated only when both `mcp_registration_enabled` AND `prompt_injection_enabled` are on for an active guardrail config in this tenant.
+             * @description Findings of the tool-metadata injection baseline over the upstream's tools/list names, titles and descriptions. Empty when no field breaks it; otherwise the findings an administrator reviewed and accepted.
              */
             poisoned_tools?: components["schemas"]["PoisonedToolFinding"][];
             /** @description Created server information */
@@ -33064,6 +42150,12 @@ export interface components {
              */
             max_concurrent_requests?: number | null;
             /**
+             * Mcp Apps Enabled
+             * @description Governance flag for the MCP Apps extension: when False the gateway suppresses `_meta.ui.resourceUri` for this server
+             * @default true
+             */
+            mcp_apps_enabled?: boolean;
+            /**
              * Mcp Endpoint Path
              * @description MCP endpoint path
              */
@@ -33093,6 +42185,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * Service Oauth Client Id
+             * @description For auth_type oauth_client_credentials: the OAuth App Client the gateway obtains the server's service token with. Null for any other auth type.
+             */
+            service_oauth_client_id?: string | null;
+            /**
              * Tenant Governance
              * @description Tenant-wide default MCP governance/policy (min-wins with RG).
              */
@@ -33111,6 +42208,48 @@ export interface components {
              * @description Request timeout in seconds
              */
             timeout: number;
+            /**
+             * Tool Fact Trust
+             * @description Per-tool overrides of trusted_fact_source: [{tool_name, trusted}], sorted by tool
+             */
+            tool_fact_trust?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Tool Pricing
+             * @description Declared prices of this server as declared: in their currency, the form to edit and send back; null = nothing on it is priced.
+             */
+            tool_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Tool Pricing Normalised
+             * @description The same table as stored and charged: every price in US dollars, and for a table declared in another currency a `declared` member with that currency, the rate it was converted at (id, usd_per_unit, effective_at) and the declared amounts.
+             */
+            tool_pricing_normalised?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Tool Pricing Unknown Prompts
+             * @description Prompts the price table names that capability discovery has not found (sorted, at most 50).
+             */
+            tool_pricing_unknown_prompts?: string[];
+            /**
+             * Tool Pricing Unknown Tools
+             * @description Tools the price table names that capability discovery has not found (sorted, at most 50).
+             */
+            tool_pricing_unknown_tools?: string[];
+            /**
+             * Tool Pricing Unmatched Patterns
+             * @description Resource URI patterns of the price table that match no discovered resource or resource template (sorted, at most 50).
+             */
+            tool_pricing_unmatched_patterns?: string[];
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this server's results as facts
+             * @default false
+             */
+            trusted_fact_source?: boolean;
             /**
              * Updated At
              * @description When this resource was last modified (ISO 8601). Read-only.
@@ -33150,7 +42289,7 @@ export interface components {
             auth_token?: string | null;
             /**
              * Auth Type
-             * @description Authentication type (none, bearer, oauth)
+             * @description How the gateway authenticates to the server: none; bearer (the static auth_token); oauth (the caller's own token, obtained through the identity provider); oauth_client_credentials (a service token the gateway obtains itself with the OAuth App Client named by service_oauth_client_id).
              */
             auth_type?: string | null;
             /**
@@ -33185,7 +42324,7 @@ export interface components {
             mcp_apps_enabled?: boolean | null;
             /**
              * Mcp Endpoint Path
-             * @description MCP endpoint path
+             * @description MCP endpoint path, joined onto base_url (a plain path, as on create)
              */
             mcp_endpoint_path?: string | null;
             /**
@@ -33199,8 +42338,13 @@ export interface components {
              */
             region?: string | null;
             /**
+             * Service Oauth Client Id
+             * @description For auth_type oauth_client_credentials, and required for it: the OAuth App Client the gateway obtains the server's service token with (client credentials grant). It must be an active, confidential client of this tenant with a stored secret and client_credentials among its allowed grant types, of an enabled identity provider that offers the grant and has a token endpoint. The server's idp_id is the client's. Refused for any other auth type; saving the server with another auth type clears it.
+             */
+            service_oauth_client_id?: string | null;
+            /**
              * Tenant Governance
-             * @description Tenant-wide default MCP governance/policy; min-wins with RG.
+             * @description Tenant-wide default MCP governance/policy; min-wins with RG. default_*_access (enabled, approval_required, disabled) is a ceiling over every group's access; approval_timeout_seconds (1 to 604800) is a ceiling on the approval window of every hold of the server's capabilities: the smaller of it and the capability filter's or group-wide window applies.
              */
             tenant_governance?: {
                 [key: string]: unknown;
@@ -33215,6 +42359,18 @@ export interface components {
              * @description Request timeout in seconds
              */
             timeout?: number | null;
+            /**
+             * Tool Pricing
+             * @description Declared prices of this server, in `currency` (an ISO 4217 code: "USD", or any other currency the tenant has an exchange rate for): per tool call (`default_per_call`, `tools`), per resource read (`resources`: a default and URI patterns) and per prompt get (`prompts`), with an optional `source` note. A price is at least 0 with at most four more decimals than the currency's minor unit (USD six), and at most 1000 US dollars once converted at the tenant's rate; an entry without its price is unpriced against the default; `charge_on` "success" on an entry charges it only on an answer without an error (the default is "dispatch": charged whatever the upstream answers). Stored converted to US dollars (round half to even, to the micro-dollar) with the declared currency, amounts and rate beside them; a table that prices nothing is stored as null. Null on PATCH removes the table. Refused with 422 `tool_pricing_invalid` and the offending `field` and `problem` (`currency_rate_missing` when the tenant has no rate for the currency).
+             */
+            tool_pricing?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Trusted Fact Source
+             * @description Whether run policies may rely on this server's results as facts. Changing it needs mcp:server:update and run_policy:manage.
+             */
+            trusted_fact_source?: boolean | null;
             /**
              * Version
              * @description Operator-authored version label (defaults to '1.0'). A handle for humans — change history lives in the audit log, not here.
@@ -33238,6 +42394,92 @@ export interface components {
             message: string;
             /** @description Updated server information */
             server: components["schemas"]["ServerResponse"];
+        };
+        /** ServiceAccountInfo */
+        ServiceAccountInfo: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Description */
+            description: string | null;
+            /** Id */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+            /** Tenant Id */
+            tenant_id: string;
+            /** Updated At */
+            updated_at: string | null;
+        };
+        /**
+         * ServiceAccountList
+         * @description One page of the tenant's service accounts, by name.
+         */
+        ServiceAccountList: {
+            /** Limit */
+            limit: number;
+            /**
+             * Not Grantable
+             * @description Permissions no service account can hold
+             */
+            not_grantable: string[];
+            /** Offset */
+            offset: number;
+            /** Service Accounts */
+            service_accounts: components["schemas"]["ServiceAccountInfo"][];
+            /**
+             * Total
+             * @description Every service account of the tenant, not only this page's
+             */
+            total: number;
+        };
+        /**
+         * ServiceTokenStatus
+         * @description What the gateway holds for one MCP server with auth type
+         *     `oauth_client_credentials`. Never the token or its ciphertext.
+         */
+        ServiceTokenStatus: {
+            /** Expires At */
+            expires_at?: string | null;
+            /** Mcp Server Id */
+            mcp_server_id: string;
+            /** Mcp Server Name */
+            mcp_server_name: string;
+            /**
+             * Oauth Client Id
+             * @description The OAuth App Client the server's token is obtained with.
+             */
+            oauth_client_id?: string | null;
+            /** Oauth Client Name */
+            oauth_client_name?: string | null;
+            /** Obtained At */
+            obtained_at?: string | null;
+            /**
+             * Scope
+             * @description The scope the identity provider granted.
+             */
+            scope?: string | null;
+            /**
+             * Status
+             * @description active: the gateway holds a token that has not expired; expired: the token it holds has expired (the gateway obtains a new one on the next call); not_obtained: it holds none yet.
+             */
+            status: string;
+            /** Token Type */
+            token_type?: string | null;
+        };
+        /** ServiceTokensListResponse */
+        ServiceTokensListResponse: {
+            /** Service Tokens */
+            service_tokens: components["schemas"]["ServiceTokenStatus"][];
+            /** Timestamp */
+            timestamp: string;
         };
         /**
          * SessionEntry
@@ -33316,8 +42558,17 @@ export interface components {
              * @enum {string}
              */
             kind: "admin" | "portal" | "api_key";
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /** Tenant Id */
             tenant_id: string;
+            /**
+             * Total
+             * @description Every live session of the kind, not only this page's.
+             */
+            total: number;
         };
         /**
          * SessionRevokeRequest
@@ -33378,6 +42629,31 @@ export interface components {
             /** Tenant Id */
             tenant_id: string;
         };
+        /** SetAgentDefaultDeny */
+        SetAgentDefaultDeny: {
+            /** Agent Id */
+            agent_id: string;
+            /** Default Deny */
+            default_deny: boolean;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "set_agent_default_deny";
+        };
+        /** SetAutonomyLevel */
+        SetAutonomyLevel: {
+            /**
+             * Level
+             * @description autonomous | approval_required | restricted | suspended; null inherits
+             */
+            level?: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "set_autonomy_level";
+        };
         /**
          * SetLogLevelRequest
          * @description Body for POST /v1/admin/system/logs/levels.
@@ -33401,7 +42677,7 @@ export interface components {
             reason?: string | null;
             /**
              * Scope
-             * @description 'all' — fan out via NOTIFY so every replica picks up the change. 'self' — mutate only the replica that received the request. Use 'self' when troubleshooting a single replica under load.
+             * @description 'all': stored, and every replica applies it within seconds and at every start. 'self': only the replica that received the request, not stored (it holds until a level for the module is stored again or the replica restarts). Use 'self' when troubleshooting a single replica under load.
              * @default all
              * @enum {string}
              */
@@ -33459,6 +42735,31 @@ export interface components {
             group_id: string;
         };
         /**
+         * Severity
+         * @enum {string}
+         */
+        Severity: "info" | "low" | "medium" | "high" | "critical";
+        /**
+         * SharedCountersOutcome
+         * @description What a reset or a release did on the shared counters, as one replica
+         *     reports it.
+         */
+        SharedCountersOutcome: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Outcome
+             * @description `applied`: this replica's run of the atomic script reset them; `already_applied`: another replica's run had; `unreachable`: Redis could not be reached.
+             * @enum {string}
+             */
+            outcome: "applied" | "already_applied" | "unreachable";
+            /**
+             * Removed
+             * @description Keys the script removed.
+             */
+            removed?: number | null;
+        };
+        /**
          * SiblingLimitInfo
          * @description Sibling group limit allocation for capacity planning
          */
@@ -33493,8 +42794,20 @@ export interface components {
         };
         /** SigningKeyOut */
         SigningKeyOut: {
+            /**
+             * Backend
+             * @description The key backend holding a backend key
+             */
+            backend?: string | null;
             /** Created At */
             created_at?: string | null;
+            /**
+             * Custody
+             * @description sealed | created | referenced
+             */
+            custody?: string | null;
+            /** Disabled At */
+            disabled_at?: string | null;
             /** Kid */
             kid: string;
             /** Retired At */
@@ -33511,6 +42824,79 @@ export interface components {
              * @description active | retired
              */
             status: string;
+        };
+        /** SkillActivationResponse */
+        SkillActivationResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Config Drifted
+             * @description Changing these settings changes the resolved closure: the active contract no longer matches live config until a new version is minted and approved.
+             * @default false
+             */
+            config_drifted?: boolean;
+            /**
+             * Run Continuity
+             * @description The AI System's declared run continuity (`required` is needed by `required`).
+             * @enum {string}
+             */
+            run_continuity: "optional" | "required_for_protected" | "required";
+            /**
+             * Skill Activation
+             * @description `required`: every skill verb, and every call a skill scopes, must present its skill activation handle (refused `SKILL_ACTIVATION_REQUIRED` otherwise). `optional`: a call that presents none is still judged under every skill active in its run.
+             * @enum {string}
+             */
+            skill_activation: "optional" | "required";
+            /**
+             * Ttl Secs
+             * @description How long an activation stays usable after its last use (sliding), in seconds: 60 to 86400. Never past a day from its issue.
+             */
+            ttl_secs: number;
+        };
+        /** SkillActivationUpdateRequest */
+        SkillActivationUpdateRequest: {
+            /**
+             * Skill Activation
+             * @description `optional` or `required` (full replace). `required` is accepted only while the AI System's run continuity is `required` (422 `skill_activation_needs_run_continuity`).
+             * @enum {string}
+             */
+            skill_activation: "optional" | "required";
+            /**
+             * Ttl Secs
+             * @description The sliding lifetime of an activation, in seconds (60 to 86400; default 1800).
+             * @default 1800
+             */
+            ttl_secs?: number;
+        };
+        /** SkillAdmissionPolicyResponse */
+        SkillAdmissionPolicyResponse: {
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Is Default */
+            is_default: boolean;
+            policy: components["schemas"]["AdmissionPolicy"];
+            /** Reason */
+            reason?: string | null;
+            /** Version */
+            version: number;
+        };
+        /** SkillAdmissionPolicyUpdate */
+        SkillAdmissionPolicyUpdate: {
+            /**
+             * Expected Version
+             * @description The version in force this change replaces
+             */
+            expected_version: number;
+            policy: components["schemas"]["AdmissionPolicy"];
+            /** Reason */
+            reason?: string | null;
+        };
+        /** SkillAdmissionPolicyVersions */
+        SkillAdmissionPolicyVersions: {
+            /** Versions */
+            versions: components["schemas"]["SkillAdmissionPolicyResponse"][];
         };
         /**
          * SkillBulkDeleteRequest
@@ -33571,6 +42957,114 @@ export interface components {
              * @description Skill ID that was skipped
              */
             skill_id: string;
+        };
+        /** SkillConformanceArchive */
+        SkillConformanceArchive: {
+            /** Conforms */
+            conforms: boolean;
+            /**
+             * Diagnostics
+             * @description Problems of the archive as a whole
+             */
+            diagnostics: components["schemas"]["SkillConformanceDiagnostic"][];
+            /** Ignored Files */
+            ignored_files: string[];
+            /** Skills */
+            skills: components["schemas"]["SkillConformanceSkill"][];
+            /** Unassigned Files */
+            unassigned_files: string[];
+            /** Zip Filename */
+            zip_filename: string;
+        };
+        /**
+         * SkillConformanceDiagnostic
+         * @description One rule broken.
+         */
+        SkillConformanceDiagnostic: {
+            /**
+             * Field
+             * @description The frontmatter or settings field it is about
+             */
+            field?: string | null;
+            /** Message */
+            message: string;
+            /**
+             * Path
+             * @description The file it is about
+             */
+            path?: string | null;
+            /**
+             * Rule
+             * @description The rule, for example name.consecutive_hyphens or archive.entry_type
+             */
+            rule: string;
+            /**
+             * Source
+             * @description agentskills: the Agent Skills specification at the pinned revision; brutor: a limit or safety rule of this product
+             */
+            source: string;
+        };
+        /** SkillConformanceRowReport */
+        SkillConformanceRowReport: {
+            /** Conforms */
+            conforms: boolean;
+            /** Diagnostics */
+            diagnostics: components["schemas"]["SkillConformanceDiagnostic"][];
+            /** Name */
+            name: string;
+            /** Skill Id */
+            skill_id: string;
+            /** Status */
+            status: string;
+            upstream: components["schemas"]["SkillConformanceUpstream"];
+            /** Version */
+            version: string;
+        };
+        /** SkillConformanceSkill */
+        SkillConformanceSkill: {
+            /** Conforms */
+            conforms: boolean;
+            /** Diagnostics */
+            diagnostics: components["schemas"]["SkillConformanceDiagnostic"][];
+            /**
+             * Directory
+             * @description The directory name the skill's name must equal
+             */
+            directory: string;
+            /** Files Count */
+            files_count: number;
+            /**
+             * Folder
+             * @description The skill's top-level folder in the zip ('' for a root SKILL.md)
+             */
+            folder: string;
+            /**
+             * Has Settings
+             * @description Whether the skill has a brutor.skill.yaml
+             */
+            has_settings: boolean;
+            /** Name */
+            name: string;
+            /** Version */
+            version?: string | null;
+        };
+        /** SkillConformanceUploadReport */
+        SkillConformanceUploadReport: {
+            /** Archives */
+            archives: components["schemas"]["SkillConformanceArchive"][];
+            /** Conforms */
+            conforms: boolean;
+            upstream: components["schemas"]["SkillConformanceUpstream"];
+        };
+        /** SkillConformanceUpstream */
+        SkillConformanceUpstream: {
+            /** Repository */
+            repository: string;
+            /**
+             * Revision
+             * @description The commit of the specification the rules are read from
+             */
+            revision: string;
         };
         /**
          * SkillDeprecateRequest
@@ -33807,6 +43301,33 @@ export interface components {
             skill_name: string;
         };
         /**
+         * SkillNewVersionRequest
+         * @description Create a new draft version of a skill, copied from the version addressed.
+         */
+        SkillNewVersionRequest: {
+            /**
+             * Version
+             * @description The new version (major.minor.patch), higher than the version it is copied from. Omitted: the next patch after the highest version of the skill's name.
+             */
+            version?: string | null;
+        };
+        /**
+         * SkillOrigin
+         * @description Where a version's content came from (`agent_skills.origin_type`).
+         *
+         *     MANUAL: written in the Admin Console or the API by an administrator.
+         *     ZIP: imported from an archive. GIT: synchronised from a skill source.
+         *     NEW_VERSION: a copy of another version (`parent_version_id`). MCP:
+         *     reserved for an MCP Skills import; the database refuses it until one
+         *     exists.
+         *
+         *     A new version is NEW_VERSION; its lineage's origin is
+         *     agent_skill_provenance.lineage_origin(skill), and that is the origin
+         *     admission judges it by.
+         * @enum {string}
+         */
+        SkillOrigin: "manual" | "zip" | "git" | "new_version" | "mcp";
+        /**
          * SkillSourceCreate
          * @description Admin POST body to register a new skill source.
          */
@@ -33826,8 +43347,11 @@ export interface components {
              * @default main
              */
             git_ref?: string;
-            /** Github Token Secret Ref */
-            github_token_secret_ref?: string | null;
+            /**
+             * Github Token
+             * @description The tenant's own GitHub token for this repository (write-only). Tested against the repository before it is saved, stored encrypted, never returned. Required for a repository that is not public.
+             */
+            github_token?: string | null;
             /** Name */
             name: string;
             /** Repo Url */
@@ -33839,6 +43363,42 @@ export interface components {
              * @default 3600
              */
             sync_interval_seconds?: number;
+        };
+        /**
+         * SkillSourceCredential
+         * @description The source's credential as it is shown: never its value.
+         */
+        SkillSourceCredential: {
+            /** Checked At */
+            checked_at?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Ref */
+            ref?: string | null;
+            scope?: components["schemas"]["SkillSourceCredentialScope"] | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "not_set" | "valid" | "invalid";
+            /** Token Kind */
+            token_kind?: string | null;
+        };
+        /**
+         * SkillSourceCredentialScope
+         * @description What GitHub said of the credential when it was last tested.
+         */
+        SkillSourceCredentialScope: {
+            /** Expires At */
+            expires_at?: string | null;
+            /** Permissions */
+            permissions?: string[];
+            /** Repository */
+            repository: string;
+            /** Repository Private */
+            repository_private: boolean;
+            /** Token Scopes */
+            token_scopes?: string[] | null;
         };
         /**
          * SkillSourceIngestRequest
@@ -33862,6 +43422,13 @@ export interface components {
          * @description What the ingest endpoint returns to the scheduler.
          */
         SkillSourceIngestSummary: {
+            /** Auto Publish Refused */
+            auto_publish_refused?: string[];
+            /**
+             * Auto Published
+             * @default 0
+             */
+            auto_published?: number;
             /** Commit Sha */
             commit_sha: string;
             /**
@@ -33907,6 +43474,7 @@ export interface components {
             created_at?: string | null;
             /** Created By */
             created_by?: string | null;
+            credential: components["schemas"]["SkillSourceCredential"];
             /**
              * Discovered Skill Count
              * @default 0
@@ -33916,18 +43484,23 @@ export interface components {
             enabled: boolean;
             /** Git Ref */
             git_ref: string;
-            /** Github Token Secret Ref */
-            github_token_secret_ref?: string | null;
             /** Id */
             id: string;
             /** Last Attempted At */
             last_attempted_at?: string | null;
             /** Last Commit Sha */
             last_commit_sha?: string | null;
+            /** Last Sync Credential Ref */
+            last_sync_credential_ref?: string | null;
             /** Last Synced At */
             last_synced_at?: string | null;
             /** Name */
             name: string;
+            /**
+             * Platform Token Allowed
+             * @default false
+             */
+            platform_token_allowed?: boolean;
             /** Repo Url */
             repo_url: string;
             /** Status */
@@ -33962,10 +43535,19 @@ export interface components {
         SkillSourceUpdate: {
             /** Auto Publish */
             auto_publish?: boolean | null;
+            /**
+             * Clear Github Token
+             * @description Delete the stored credential. Refused for a repository that is not public without one.
+             * @default false
+             */
+            clear_github_token?: boolean;
             /** Enabled */
             enabled?: boolean | null;
-            /** Github Token Secret Ref */
-            github_token_secret_ref?: string | null;
+            /**
+             * Github Token
+             * @description The tenant's own GitHub token for this repository (write-only). Tested against the repository before it is saved, stored encrypted, never returned. Required for a repository that is not public. A new token replaces the stored one (a rotation).
+             */
+            github_token?: string | null;
             /** Name */
             name?: string | null;
             /** Subpath */
@@ -34050,6 +43632,34 @@ export interface components {
             /** Validated At */
             validated_at: string;
         };
+        /** SkillVersionRevokeRequest */
+        SkillVersionRevokeRequest: {
+            /**
+             * Reason
+             * @description Why the version is withdrawn: shown to operators and on every refusal
+             */
+            reason: string;
+        };
+        /** SkillVersionRevokeResponse */
+        SkillVersionRevokeResponse: {
+            /** Revocation */
+            revocation: {
+                [key: string]: unknown;
+            };
+            /** Skill */
+            skill: {
+                [key: string]: unknown;
+            };
+        };
+        /** StageIn */
+        StageIn: {
+            /**
+             * Activation Delay Secs
+             * @description Seconds until the new version seals; every component reads it before then
+             * @default 300
+             */
+            activation_delay_secs?: number;
+        };
         /**
          * StatisticsResponse
          * @description Response model for statistics
@@ -34093,6 +43703,31 @@ export interface components {
             mcp?: components["schemas"]["MCPStats"] | null;
             oauth?: components["schemas"]["OAuthStats"] | null;
             virtual_mcp?: components["schemas"]["VirtualMCPStats"] | null;
+        };
+        /** StepChangeView */
+        StepChangeView: {
+            /**
+             * Base
+             * @description allowed | approval_required | denied, under the configuration now
+             */
+            base: string;
+            /**
+             * Draft
+             * @description allowed | approval_required | denied, with the change
+             */
+            draft: string;
+            /**
+             * Index
+             * @description The step's position in the recorded run.
+             */
+            index: number;
+            /**
+             * Reason
+             * @description Why the draft decides the step as it does.
+             */
+            reason?: string | null;
+            /** Target */
+            target?: string | null;
         };
         /** StepErrorKindRow */
         StepErrorKindRow: {
@@ -34147,6 +43782,13 @@ export interface components {
              * @default 0
              */
             total_errors?: number;
+        };
+        /** StepRunCount */
+        StepRunCount: {
+            /** Runs */
+            runs: number;
+            /** Steps */
+            steps: number;
         };
         /**
          * StreamTicketResponse
@@ -34423,7 +44065,7 @@ export interface components {
              * Proxy Types
              * @description Filter by proxy types
              */
-            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal")[] | null;
+            proxy_types?: ("mcp" | "virtual-mcp" | "llm" | "skill" | "oauth" | "a2a" | "batch" | "portal" | "run")[] | null;
             /**
              * Q
              * @description Substring search across request/response body previews, target_url, and error_message.
@@ -34596,6 +44238,14 @@ export interface components {
              */
             well_known_url?: string | null;
         };
+        /** SuspendIntegrationCredential */
+        SuspendIntegrationCredential: {
+            /**
+             * Reason
+             * @description Why the credential is suspended (audited)
+             */
+            reason: string;
+        };
         /** SystemAlertResolveRequest */
         SystemAlertResolveRequest: {
             /**
@@ -34656,15 +44306,27 @@ export interface components {
             /** Title */
             title: string;
         };
-        /** SystemAlertsListResponse */
+        /**
+         * SystemAlertsListResponse
+         * @description One page of the alerts; the summary counts every alert matching.
+         */
         SystemAlertsListResponse: {
             /** Alerts */
             alerts: components["schemas"]["SystemAlertResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             summary: components["schemas"]["SystemAlertsSummary"];
             /** Tenant Scope */
             tenant_scope: string;
             /** Timestamp */
             timestamp: string;
+            /**
+             * Total
+             * @description Every alert the filters match, not only this page's.
+             */
+            total: number;
         };
         /**
          * SystemAlertsSummary
@@ -34815,6 +44477,25 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** TenantA2ASettingsResponse */
+        TenantA2ASettingsResponse: {
+            /**
+             * Require Signed Cards
+             * @description The gateway publishes and routes to no card without a verified signature, except a card whose own rule says otherwise
+             */
+            require_signed_cards: boolean;
+            /** Tenant Id */
+            tenant_id: string;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+        };
+        /** TenantA2ASettingsUpdateRequest */
+        TenantA2ASettingsUpdateRequest: {
+            /** Require Signed Cards */
+            require_signed_cards: boolean;
+        };
         /**
          * TenantAdminLoginRequest
          * @description Login request for tenant administrators
@@ -34830,6 +44511,8 @@ export interface components {
              * @description Tenant admin password
              */
             password: string;
+            /** @description Required after a `428 proof_of_work_required`: the answer to its challenge */
+            proof_of_work?: components["schemas"]["ProofOfWork"] | null;
             /**
              * Tenant Id
              * @description Tenant ID (optional: resolved from the user name when omitted)
@@ -34837,13 +44520,74 @@ export interface components {
             tenant_id?: string | null;
             /**
              * Username
-             * @description Tenant admin username
+             * @description Tenant admin username (any case)
              */
             username: string;
         };
         /**
+         * TenantAdminSessionListResponse
+         * @description One page of tenant administrators' sessions, newest first.
+         */
+        TenantAdminSessionListResponse: {
+            /**
+             * Current Session Id
+             * @description The caller's own session, whichever page it is on (or none in scope).
+             */
+            current_session_id?: string | null;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Sessions */
+            sessions: components["schemas"]["TenantAdminSessionOut"][];
+            /**
+             * Total
+             * @description Every session matching the scope and filter, not only this page's.
+             */
+            total: number;
+        };
+        /**
+         * TenantAdminSessionOut
+         * @description One tenant administrator's session.
+         */
+        TenantAdminSessionOut: {
+            /** Admin Email */
+            admin_email?: string | null;
+            /** Admin Id */
+            admin_id: string;
+            /** Admin Username */
+            admin_username?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Deactivation Reason */
+            deactivation_reason?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Id */
+            id: string;
+            /** Ip Address */
+            ip_address?: string | null;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Is Current
+             * @description The session this request was made with.
+             */
+            is_current: boolean;
+            /** Is Expired */
+            is_expired: boolean;
+            /** Last Activity */
+            last_activity?: string | null;
+            /** Risk Score */
+            risk_score: number;
+            /** Tenant Id */
+            tenant_id: string;
+            /** User Agent */
+            user_agent?: string | null;
+        };
+        /**
          * TenantAlertsResponse
-         * @description Response for tenant-wide usage alerts listing
+         * @description One page of the tenant's usage alerts; the counts are over every match.
          */
         TenantAlertsResponse: {
             /**
@@ -34863,10 +44607,67 @@ export interface components {
              * @default 0
              */
             hard_stop_count?: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /** Tenant Id */
             tenant_id: string;
-            /** Total Count */
-            total_count: number;
+            /**
+             * Total
+             * @description Every alert the filters match, not only this page's.
+             */
+            total: number;
+        };
+        /**
+         * TenantAuditLogPage
+         * @description One page of the tenant admin audit log, newest first.
+         */
+        TenantAuditLogPage: {
+            /** Filters Applied */
+            filters_applied: {
+                [key: string]: unknown;
+            };
+            /** Limit */
+            limit: number;
+            /** Logs */
+            logs: {
+                [key: string]: unknown;
+            }[];
+            /** Offset */
+            offset: number;
+            /**
+             * Total
+             * @description Every entry the filters match, not only this page's.
+             */
+            total: number;
+        };
+        /** TenantCardKeysResponse */
+        TenantCardKeysResponse: {
+            /** Activation Delay Max Secs */
+            activation_delay_max_secs: number;
+            /** Activation Delay Min Secs */
+            activation_delay_min_secs: number;
+            /** Default Overlap Secs */
+            default_overlap_secs: number;
+            /**
+             * Jwks
+             * @description The JWK Set as the gateway serves it now
+             */
+            jwks: {
+                [key: string]: unknown;
+            };
+            /**
+             * Jwks Path
+             * @description Where the Core Gateway serves the tenant's JWK Set
+             */
+            jwks_path: string;
+            /** Keys */
+            keys: components["schemas"]["CardSigningKeyResponse"][];
+            /** Max Overlap Secs */
+            max_overlap_secs: number;
+            /** Tenant Id */
+            tenant_id: string;
         };
         /**
          * TenantResponse
@@ -34891,6 +44692,10 @@ export interface components {
             data_residency?: components["schemas"]["DataResidencyProfile"] | null;
             /** @description Per-tenant data retention policy (null = keep everything) */
             data_retention?: components["schemas"]["DataRetentionPolicy"] | null;
+            /** Default Approval Escalation Percent */
+            default_approval_escalation_percent?: number | null;
+            /** Default Approval Reminder Percent */
+            default_approval_reminder_percent?: number | null;
             /** Default Approval Window Seconds */
             default_approval_window_seconds?: number | null;
             /** Default Embedding Model Id */
@@ -34920,6 +44725,11 @@ export interface components {
             /** Last Active At */
             last_active_at: string | null;
             /**
+             * Max Price Per Call Usd
+             * @description The tenant's maximum price per call, US dollars (a decimal string).
+             */
+            max_price_per_call_usd?: string | null;
+            /**
              * Mfa Policy
              * @default optional
              * @enum {string}
@@ -34927,6 +44737,10 @@ export interface components {
             mfa_policy?: "optional" | "required_admins" | "required_all";
             /** Name */
             name: string;
+            /** Network Bound Keys In Production */
+            network_bound_keys_in_production?: {
+                [key: string]: unknown;
+            } | null;
             /** Organization Name */
             organization_name: string | null;
             /** Portal Google Drive Api Key */
@@ -34946,6 +44760,11 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
+             * Skills Mcp Extension
+             * @default false
+             */
+            skills_mcp_extension?: boolean;
+            /**
              * Stats
              * @description Resource counts
              */
@@ -34960,6 +44779,11 @@ export interface components {
             suspension_reason: string | null;
             /** @description Tenant theme configuration */
             theme?: components["schemas"]["TenantThemeConfig"] | null;
+            /**
+             * Tool Price Ceiling Usd
+             * @description The installation's ceiling on the maximum price per call (BRUTOR_TOOL_PRICE_CEILING_USD), US dollars.
+             */
+            tool_price_ceiling_usd?: string;
             /** Trial Ends At */
             trial_ends_at: string | null;
             /** Updated At */
@@ -34985,13 +44809,28 @@ export interface components {
              * @description Hours between automatic AI System assurance captures. Pass null to disable scheduled capture (the default). Health is refreshed on every scheduler tick regardless; this controls only how often an immutable report is captured. Max 8760 = one year.
              */
             assurance_capture_interval_hours?: number | null;
+            /**
+             * Confirm Price Limit Raise
+             * @description true confirms a raise of max_price_per_call_usd (409 price_limit_raise_unconfirmed without it).
+             */
+            confirm_price_limit_raise?: boolean | null;
             /** @description Per-tenant residency profile. Pass null to disable enforcement; pass an object with allowed_regions + block_global to enable. Field is omitted from the request entirely to leave the existing value untouched. */
             data_residency?: components["schemas"]["DataResidencyProfile"] | null;
             /** @description Per-tenant data retention policy. Pass null to store and keep everything; pass an object to set store_bodies and the body/log/run windows. Omit to leave unchanged. */
             data_retention?: components["schemas"]["DataRetentionPolicy"] | null;
             /**
+             * Default Approval Escalation Percent
+             * @description When a pending hold escalates to the AI System's owner and the tenant's approvers, as a percent of its window, where no Resource Group in its chain states it: 1 .. 99, later than the reminder; 0 for no escalation. Pass null for the platform default (80).
+             */
+            default_approval_escalation_percent?: number | null;
+            /**
+             * Default Approval Reminder Percent
+             * @description When a pending hold reminds the people who can decide it, as a percent of its window, where no Resource Group in its chain states it: 1 .. 99, 0 for no reminder. Pass null for the platform default (50).
+             */
+            default_approval_reminder_percent?: number | null;
+            /**
              * Default Approval Window Seconds
-             * @description Default seconds a human-approval hold stays open when neither the policy that raised it nor any Resource Group in its chain states a window. Pass null for the platform default (300). 60 .. 604800 (7 days).
+             * @description Default seconds a human-approval hold stays open when neither the policy that raised it nor any Resource Group in its chain states a window. Pass null for the platform default (86400, a day). 60 .. 604800 (7 days).
              */
             default_approval_window_seconds?: number | null;
             /**
@@ -35011,10 +44850,20 @@ export interface components {
             /** @description The tenant's identity default: an identity policy (all six members) plus `max_user_key_ttl_days`, the longest a personal API key may live. It takes part in every group's effective identity policy, stricter wins. Pass null for no tenant default. Setting it also needs `identity_policy:manage`. */
             identity_policy_default?: components["schemas"]["IdentityPolicyDefaultModel"] | null;
             /**
+             * Max Price Per Call Usd
+             * @description The highest price one call, read, get, invocation or task may declare, in US dollars after conversion: a price table with a price above it is refused at save, and a call priced above it is refused. From 0 to the installation's ceiling (tool_price_ceiling_usd, BRUTOR_TOOL_PRICE_CEILING_USD), at most six decimals. Raising it needs confirm_price_limit_raise: true; lowering it is refused while a stored price is above the new value.
+             */
+            max_price_per_call_usd?: number | string | null;
+            /**
              * Mfa Policy
              * @description Two-factor policy of the tenant. `optional`: nobody is required to have 2FA. `required_admins`: every administrator of the tenant must have 2FA; one without it gets no session at sign-in until they enrol. `required_all`: the same, and Portal users too. A tenant administrator can set a value other than `optional` only when their own account has 2FA (409 otherwise). Making the policy stricter signs out the people it now covers who have no 2FA. Omit to leave unchanged.
              */
             mfa_policy?: ("optional" | "required_admins" | "required_all") | null;
+            /**
+             * Network Bound Keys In Production
+             * @description Network-bound keys accepted in production: null (off, the default) or `{"min_ipv4_prefix_length": 28, "min_ipv6_prefix_length": 64}` (both optional, 28 to 32 and 64 to 128). On, the production floor of every AI System that is not high risk accepts `bound_key` (an API key bound to networks at least that narrow, with an expiry within 90 days) instead of workload identity, never personal keys; that traffic is labelled network-attributed everywhere. The server adds `enabled_at` and `enabled_by`, which a request may not send. Setting it also needs `identity_policy:manage`.
+             */
+            network_bound_keys_in_production?: unknown | null;
             /** Organization Name */
             organization_name?: string | null;
             /**
@@ -35035,6 +44884,11 @@ export interface components {
             settings?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Skills Mcp Extension
+             * @description Beta. true: the tenant's Agent Skills server declares the MCP Skills extension (io.modelcontextprotocol/skills, ext-skills v0.1.0) in server/discover and serves skills/list, skills/get, resources/directory/read and resources/read of skill:// URIs, only for versions a caller may use whose standard distribution is on and cleared by admission. false (the default): none of it. Not null.
+             */
+            skills_mcp_extension?: boolean | null;
         };
         /**
          * TenantThemeConfig
@@ -35273,6 +45127,52 @@ export interface components {
             /** Tier */
             tier?: string | null;
         };
+        /** TokenInfo */
+        TokenInfo: {
+            /** Created At */
+            created_at: string | null;
+            /** Created By */
+            created_by: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Last Used Ip */
+            last_used_ip: string | null;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[] | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Revoked By */
+            revoked_by: string | null;
+            /** Service Account Id */
+            service_account_id: string;
+            /** State */
+            state: string;
+            /** Token Prefix */
+            token_prefix: string;
+        };
+        /**
+         * TokenPage
+         * @description One page of an account's tokens, newest first.
+         */
+        TokenPage: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Tokens */
+            tokens: components["schemas"]["TokenInfo"][];
+            /**
+             * Total
+             * @description Every token of the account, not only this page's
+             */
+            total: number;
+        };
         /**
          * ToolApprovalCountResponse
          * @description Pending approval count for badge display
@@ -35298,6 +45198,11 @@ export interface components {
             created_at?: string | null;
             /** Decision */
             decision?: string | null;
+            /**
+             * Escalated At
+             * @description When this hold escalated to the AI System's owner and the tenant's approvers; null = not yet.
+             */
+            escalated_at?: string | null;
             /** Expires At */
             expires_at?: string | null;
             /** Id */
@@ -35312,6 +45217,11 @@ export interface components {
              * @description What kind of call the trace root is, as the gateway labelled it; null with the root.
              */
             originating_trace_root_kind?: string | null;
+            /**
+             * Reminded At
+             * @description When the people who can decide this hold were reminded of it; null = not yet.
+             */
+            reminded_at?: string | null;
             /** Request Metadata */
             request_metadata?: {
                 [key: string]: unknown;
@@ -35477,6 +45387,109 @@ export interface components {
              */
             total_tool_errors?: number;
         };
+        /** ToolFactTrust */
+        ToolFactTrust: {
+            /**
+             * Tool Name
+             * @description The exact MCP tool name
+             */
+            tool_name: string;
+            /** Trusted */
+            trusted: boolean;
+        };
+        /** ToolFactTrustBody */
+        ToolFactTrustBody: {
+            /**
+             * Overrides
+             * @description At most 256; full replace
+             */
+            overrides?: components["schemas"]["ToolFactTrust"][];
+        };
+        /** ToolFactTrustResponse */
+        ToolFactTrustResponse: {
+            /** Applies Within Seconds */
+            applies_within_seconds?: number | null;
+            /** Mcp Server Id */
+            mcp_server_id: string;
+            /** Overrides */
+            overrides: components["schemas"]["ToolFactTrust"][];
+            /**
+             * Trusted Fact Source
+             * @description The server's own trust
+             */
+            trusted_fact_source: boolean;
+        };
+        /**
+         * ToolPricingResolveRequest
+         * @description One item to price by the gateway's rules.
+         */
+        ToolPricingResolveRequest: {
+            /**
+             * Item
+             * @description The tool name, the resource URI or the prompt name.
+             */
+            item: string;
+            /**
+             * Kind
+             * @description What the call is: a tools/call, a resources/read or a prompts/get.
+             * @enum {string}
+             */
+            kind: "tool" | "resource" | "prompt";
+            /**
+             * Table
+             * @description A price table to try instead of the server's stored one (not saved). Validated as on save: refused with 422 tool_pricing_invalid. Null tries the server without a table. Omitted: the server's stored table. Converted at the tenant's rate in effect, as on save.
+             */
+            table?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * ToolPricingResolveResponse
+         * @description What the gateway would charge for one call of the item: `priced` (in
+         *     micro-USD) with `amount` and `charge_on`, or `unpriced: true`.
+         */
+        ToolPricingResolveResponse: {
+            /**
+             * Amount
+             * @description The price in US dollars as the shortest decimal string ("0.4"). Absent when unpriced.
+             */
+            amount?: string | null;
+            /**
+             * Charge On
+             * @description When the price is charged: dispatch (whatever the upstream answers) or success (only on an answer without an error). Absent when unpriced.
+             */
+            charge_on?: ("dispatch" | "success") | null;
+            /**
+             * List Amount
+             * @description The declared price in list_currency, as an exact decimal string. Absent when unpriced.
+             */
+            list_amount?: string | null;
+            /**
+             * List Currency
+             * @description The currency the price was declared in (USD for a US-dollar table). Absent when unpriced.
+             */
+            list_currency?: string | null;
+            /**
+             * Matched Pattern
+             * @description For a resource read priced by a URI pattern: the pattern that won. Absent when the read default priced it, nothing did, or the kind is not resource.
+             */
+            matched_pattern?: string | null;
+            /**
+             * Priced
+             * @description The price in micro-USD (0 = declared free). Absent when unpriced.
+             */
+            priced?: number | null;
+            /**
+             * Unpriced
+             * @description True when no price applies (a call is then counted as unpriced). Absent when priced.
+             */
+            unpriced?: boolean | null;
+            /**
+             * Usd Per Unit
+             * @description The exchange rate the declared price was converted at: US dollars per unit of list_currency ("1" for USD). Absent when unpriced.
+             */
+            usd_per_unit?: string | null;
+        };
         /**
          * ToolUsageInfo
          * @description Per-tool usage breakdown
@@ -35518,6 +45531,27 @@ export interface components {
              */
             code: string;
         };
+        /**
+         * TraceListPage
+         * @description One page of the traces, the latest first.
+         */
+        TraceListPage: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Tenant Id */
+            tenant_id?: string | null;
+            /**
+             * Total
+             * @description Every trace matching, not only this page's.
+             */
+            total: number;
+            /** Traces */
+            traces: {
+                [key: string]: unknown;
+            }[];
+        };
         /** TrajectoryResponse */
         TrajectoryResponse: {
             /**
@@ -35525,6 +45559,16 @@ export interface components {
              * @default 0
              */
             action_count?: number;
+            /**
+             * Limit
+             * @default 0
+             */
+            limit?: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
             /** Root Task Id */
             root_task_id?: string | null;
             /** Run Id */
@@ -35537,6 +45581,12 @@ export interface components {
             /** Steps */
             steps?: components["schemas"]["TrajectoryStep"][];
             /**
+             * Total
+             * @description Every turn matching (the step filter applied), not only this page's
+             * @default 0
+             */
+            total?: number;
+            /**
              * Turn Attribution
              * @description client_asserted | inferred — never blend the two
              */
@@ -35546,7 +45596,10 @@ export interface components {
              * @default 0
              */
             turn_count?: number;
-            /** Turns */
+            /**
+             * Turns
+             * @description One page of the turns, in run order
+             */
             turns?: components["schemas"]["TrajectoryTurn"][];
             /**
              * Unphased
@@ -35762,18 +45815,364 @@ export interface components {
             /** Tree Size */
             tree_size: number;
         };
+        /** TrustBundleAuthority */
+        TrustBundleAuthority: {
+            /** Not After */
+            not_after: string;
+            /**
+             * Sha256
+             * @description Lower-case hex SHA-256 of the certificate's DER
+             */
+            sha256: string;
+            /** Subject */
+            subject: string;
+        };
+        /** TrustBundleCrlStatus */
+        TrustBundleCrlStatus: {
+            /** Entries */
+            entries?: number | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Last Fetch At */
+            last_fetch_at?: string | null;
+            /** Next Update */
+            next_update?: string | null;
+            /** This Update */
+            this_update?: string | null;
+            /** Url */
+            url: string;
+        };
+        /** TrustBundleDistrust */
+        TrustBundleDistrust: {
+            /** Distrusted At */
+            distrusted_at: string;
+            /**
+             * Effective Within S
+             * @description Every gateway replica refuses the trust domain on the change notification, and within this many seconds one that missed it
+             * @default 30
+             */
+            effective_within_s?: number;
+        };
+        /** TrustBundleDistrustRequest */
+        TrustBundleDistrustRequest: {
+            /**
+             * Reason
+             * @description Why the trust domain is distrusted (recorded)
+             */
+            reason: string;
+        };
+        /** TrustBundleDistrustResponse */
+        TrustBundleDistrustResponse: {
+            distrust: components["schemas"]["TrustBundleDistrust"];
+            /** Idp */
+            idp: {
+                [key: string]: unknown;
+            };
+        };
+        /** TrustBundleJwtAuthority */
+        TrustBundleJwtAuthority: {
+            /** Alg */
+            alg?: string | null;
+            /** Kid */
+            kid: string;
+            /** Kty */
+            kty?: string | null;
+            /** Sources */
+            sources?: number | null;
+            /** Thumbprint */
+            thumbprint?: string | null;
+        };
+        /** TrustBundleMergedAuthority */
+        TrustBundleMergedAuthority: {
+            /** Not After */
+            not_after?: string | null;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Sources
+             * @description How many serving sources publish it
+             */
+            sources?: number | null;
+            /** Subject */
+            subject: string;
+        };
+        /** TrustBundleOcspStatus */
+        TrustBundleOcspStatus: {
+            /** Cached Responses */
+            cached_responses?: number | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Responders */
+            responders?: number | null;
+        };
+        /**
+         * TrustBundlePemSummary
+         * @description What an answer shows of a PEM document: its authorities, never the PEM.
+         */
+        TrustBundlePemSummary: {
+            /** Authorities */
+            authorities: components["schemas"]["TrustBundleAuthority"][];
+        };
+        /**
+         * TrustBundleRetrustRequest
+         * @description Re-trust a distrusted trust domain: its name typed, and the new
+         *     material of every source that has material (every pem source, every
+         *     https_spiffe source of the own trust domain), and no other source.
+         */
+        TrustBundleRetrustRequest: {
+            /**
+             * Confirm Trust Domain
+             * @description The issuer's trust domain, typed
+             */
+            confirm_trust_domain: string;
+            /** Sources */
+            sources?: components["schemas"]["TrustBundleRetrustSource"][];
+        };
+        /** TrustBundleRetrustResponse */
+        TrustBundleRetrustResponse: {
+            /** Idp */
+            idp: {
+                [key: string]: unknown;
+            };
+            /**
+             * State Hint
+             * @description Each replica refuses the trust domain until it has loaded a bundle after the re-trust; the status route shows when one has
+             * @default awaiting_fetch
+             * @constant
+             */
+            state_hint?: "awaiting_fetch";
+        };
+        /**
+         * TrustBundleRetrustSource
+         * @description The new material of one source: `pem` for a pem source, `bootstrap_pem`
+         *     for an https_spiffe source of the issuer's own trust domain.
+         */
+        TrustBundleRetrustSource: {
+            /** Bootstrap Pem */
+            bootstrap_pem?: string | null;
+            /** Id */
+            id: string;
+            /** Pem */
+            pem?: string | null;
+        };
+        /** TrustBundleRevocationStatus */
+        TrustBundleRevocationStatus: {
+            /** Crls */
+            crls?: components["schemas"]["TrustBundleCrlStatus"][];
+            /** Mode */
+            mode?: ("if_published" | "require") | null;
+            ocsp?: components["schemas"]["TrustBundleOcspStatus"] | null;
+        };
+        /**
+         * TrustBundleSourceCreateRequest
+         * @description A new trust bundle source of a SPIFFE issuer. Each kind takes its own
+         *     fields and refuses the others (`field_not_for_kind`).
+         */
+        TrustBundleSourceCreateRequest: {
+            /**
+             * Bootstrap Pem
+             * @description https_spiffe in the issuer's own trust domain only (required there, refused otherwise): the authorities that verify the endpoint until its first bundle, as PEM.
+             */
+            bootstrap_pem?: string | null;
+            /**
+             * Endpoint Spiffe Id
+             * @description https_spiffe: the SPIFFE ID the endpoint's X.509-SVID must name exactly (a SPIFFE ID with a path). In the issuer's own trust domain the endpoint is verified with the source's latest bundle (and bootstrap_pem until the first); in another, with that trust domain's issuer of this tenant.
+             */
+            endpoint_spiffe_id?: string | null;
+            /**
+             * Kind
+             * @description https_web, https_spiffe or pem; it cannot change later
+             * @enum {string}
+             */
+            kind: "https_web" | "https_spiffe" | "pem";
+            /**
+             * Label
+             * @description What an administrator calls this source
+             */
+            label: string;
+            /**
+             * Pem
+             * @description pem: the trust domain's X.509 authorities as PEM (1 to 50 CA certificates).
+             */
+            pem?: string | null;
+            /**
+             * Url
+             * @description The SPIFFE bundle endpoint (https_web, https_spiffe): an https URL of at most 2048 characters, with no query, fragment or user part; unique among the issuer's sources.
+             */
+            url?: string | null;
+        };
+        /**
+         * TrustBundleSourceListResponse
+         * @description The issuer's sources, oldest first (`created_at`, then `id`): the same
+         *     objects, by the same serializer, as the issuer's `trust_bundle_sources`.
+         */
+        TrustBundleSourceListResponse: {
+            /** Items */
+            items: components["schemas"]["TrustBundleSourceResponse"][];
+            /** Total */
+            total: number;
+        };
+        /** TrustBundleSourceResponse */
+        TrustBundleSourceResponse: {
+            bootstrap_summary?: components["schemas"]["TrustBundlePemSummary"] | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Endpoint Spiffe Id */
+            endpoint_spiffe_id?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "https_web" | "https_spiffe" | "pem";
+            /** Label */
+            label: string;
+            pem_summary?: components["schemas"]["TrustBundlePemSummary"] | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Url */
+            url?: string | null;
+        };
+        /** TrustBundleSourceStatus */
+        TrustBundleSourceStatus: {
+            /** Authorities */
+            authorities?: components["schemas"]["TrustBundleMergedAuthority"][];
+            /** Dropped Expired */
+            dropped_expired?: components["schemas"]["TrustBundleMergedAuthority"][];
+            /** First Failure At */
+            first_failure_at?: string | null;
+            /** Id */
+            id: string;
+            /** Jwt Authorities */
+            jwt_authorities?: components["schemas"]["TrustBundleJwtAuthority"][];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "https_web" | "https_spiffe" | "pem";
+            /** Label */
+            label?: string | null;
+            /** Last Attempt At */
+            last_attempt_at?: string | null;
+            /**
+             * Last Error
+             * @description A code, never a body
+             */
+            last_error?: string | null;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Refresh Hint S */
+            refresh_hint_s?: number | null;
+            /** Sequence */
+            sequence?: number | null;
+            /** Snapshot At */
+            snapshot_at?: string | null;
+            /** Stale After */
+            stale_after?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "grace" | "stale" | "error" | "not_loaded" | "awaiting_fetch";
+            /** Verified With */
+            verified_with?: ("bootstrap" | "latest" | "snapshot" | "webpki" | "pem" | "other_trust_domain") | null;
+        };
+        /**
+         * TrustBundleSourceUpdateRequest
+         * @description A change of a source: any field but its kind (a `kind` sent is
+         *     refused, `kind_immutable`). `bootstrap_pem: null` clears it where the
+         *     kind allows.
+         */
+        TrustBundleSourceUpdateRequest: {
+            /**
+             * Bootstrap Pem
+             * @description https_spiffe in the issuer's own trust domain only (required there, refused otherwise): the authorities that verify the endpoint until its first bundle, as PEM.
+             */
+            bootstrap_pem?: string | null;
+            /**
+             * Endpoint Spiffe Id
+             * @description https_spiffe: the SPIFFE ID the endpoint's X.509-SVID must name exactly (a SPIFFE ID with a path). In the issuer's own trust domain the endpoint is verified with the source's latest bundle (and bootstrap_pem until the first); in another, with that trust domain's issuer of this tenant.
+             */
+            endpoint_spiffe_id?: string | null;
+            /**
+             * Kind
+             * @description Refused: the kind of a source cannot change (kind_immutable)
+             */
+            kind?: string | null;
+            /** Label */
+            label?: string | null;
+            /**
+             * Pem
+             * @description pem: the trust domain's X.509 authorities as PEM (1 to 50 CA certificates).
+             */
+            pem?: string | null;
+            /**
+             * Url
+             * @description The SPIFFE bundle endpoint (https_web, https_spiffe): an https URL of at most 2048 characters, with no query, fragment or user part; unique among the issuer's sources.
+             */
+            url?: string | null;
+        };
+        /**
+         * TrustBundleStatusResponse
+         * @description The trust bundle state of a SPIFFE issuer as one gateway instance serves
+         *     it (`instance_id`); the gateway's metrics give the fleet's view.
+         */
+        TrustBundleStatusResponse: {
+            /** Authorities */
+            authorities?: components["schemas"]["TrustBundleMergedAuthority"][];
+            /**
+             * Denials
+             * @description How many certificate denials the tenant holds
+             */
+            denials?: number | null;
+            /**
+             * Detail
+             * @description Why the issuer serves nothing without the gateway having been asked: no_trust_bundle_source (a SPIFFE issuer with no trust bundle source yet; it authenticates nothing until one is added); null otherwise
+             */
+            detail?: "no_trust_bundle_source" | null;
+            /** Distrust Reason */
+            distrust_reason?: string | null;
+            /** Distrusted At */
+            distrusted_at?: string | null;
+            /** Distrusted By */
+            distrusted_by?: string | null;
+            /** Grace S */
+            grace_s?: number | null;
+            /**
+             * Instance Id
+             * @description The gateway instance that answered
+             */
+            instance_id?: string | null;
+            /** Jwt Authorities */
+            jwt_authorities?: components["schemas"]["TrustBundleJwtAuthority"][];
+            /** Jwt Kid Conflicts */
+            jwt_kid_conflicts?: string[];
+            /** Quorum */
+            quorum?: number | null;
+            /** Retrusted At */
+            retrusted_at?: string | null;
+            revocation?: components["schemas"]["TrustBundleRevocationStatus"] | null;
+            /** Sources */
+            sources?: components["schemas"]["TrustBundleSourceStatus"][];
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "degraded" | "grace" | "stale" | "error" | "not_loaded" | "distrusted" | "awaiting_fetch";
+        };
         /** TwoFactorLoginRequest */
         TwoFactorLoginRequest: {
             /**
              * Code
-             * @description TOTP code or backup code
+             * @description A 6-digit TOTP code, or a recovery code (`XXXX-XXXX-XXXX`; dashes, spaces and case do not matter)
              */
             code: string;
             /**
              * Temp Token
-             * @description Temporary token from password login
+             * @description Temporary token from password login. A browser sends none: its token is the second-step cookie the password step set.
              */
-            temp_token: string;
+            temp_token?: string | null;
         };
         /**
          * UnattributedGroup
@@ -35833,11 +46232,20 @@ export interface components {
         UnattributedRunsResponse: {
             /** Groups */
             groups?: components["schemas"]["UnattributedRunGroup"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
             /**
              * Period Hours
              * @default 0
              */
             period_hours?: number;
+            /**
+             * Total
+             * @description Every cluster of unattributed runs, not only this page's.
+             */
+            total: number;
             /**
              * Total Cost Usd
              * @default 0
@@ -35848,6 +46256,26 @@ export interface components {
              * @default 0
              */
             total_unattributed_runs?: number;
+        };
+        /** UnbindLlmModel */
+        UnbindLlmModel: {
+            /** Llm Model Id */
+            llm_model_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "unbind_llm_model";
+        };
+        /** UnbindServerConfig */
+        UnbindServerConfig: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "unbind_server_config";
+            /** Server Config Id */
+            server_config_id: string;
         };
         /**
          * UpdateAuditExportDestinationRequest
@@ -35861,8 +46289,13 @@ export interface components {
          */
         UpdateAuditExportDestinationRequest: {
             /**
+             * Address Hmac
+             * @description With the preset only (422 `address_hmac_needs_preset`): add `client_ip_hmac`, the HMAC-SHA256 of the client address under a key the control plane generates and never shows. Rows of one address can be linked without the address. false on an update removes the key.
+             */
+            address_hmac?: boolean | null;
+            /**
              * Config
-             * @description Configuration of the destination, by `destination_type`. `s3`: `bucket`, `access_key_id`, `secret_access_key`, and optionally `prefix`, `region`, `endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (http or https), and optionally `headers` (an object of strings) and `bearer_token`. `splunk_hec`: `url` (http or https), `token`, and optionally `index`, `sourcetype`, `source`, `host`. Any other key is refused. `secret_access_key`, `bearer_token`, `token` and a webhook's `headers` (they carry credentials) are secrets: they are stored encrypted and never returned; a response carries `has_secret_access_key`, `has_bearer_token`, `has_token` or `has_headers` instead, and `header_names` for the headers. On an update, `config` replaces the stored configuration except its secrets: a secret the request does not name stays as stored, a new value replaces it, and an empty string or null removes it (refused for a secret the destination type needs).
+             * @description Configuration of the destination, by `destination_type`. `s3`: `bucket`, `access_key_id`, `secret_access_key`, and optionally `prefix`, `region`, `endpoint_url`, `sse`, `sse_kms_key_id`. `webhook`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), and optionally `headers` (an object of strings) and `bearer_token`. `splunk_hec`: `url` (https; http only with BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED, non-production), `token`, and optionally `index`, `sourcetype`, `source`, `host`. Any other key is refused. `secret_access_key`, `bearer_token`, `token` and a webhook's `headers` (they carry credentials) are secrets: they are stored encrypted and never returned; a response carries `has_secret_access_key`, `has_bearer_token`, `has_token` or `has_headers` instead, and `header_names` for the headers. On an update, `config` replaces the stored configuration except its secrets: a secret the request does not name stays as stored, a new value replaces it, and an empty string or null removes it (refused for a secret the destination type needs).
              */
             config?: {
                 [key: string]: unknown;
@@ -35878,6 +46311,16 @@ export interface components {
             interval_seconds?: number | null;
             /** Name */
             name?: string | null;
+            /**
+             * Preset
+             * @description null: no preset (the allow-list applies). `abuse_detection`: metadata only, for a partner's abuse detection: every column the audit chain seals, the chain columns and the `chain` block (rows stay verifiable), the metering columns, and `source_network`, `network_class`, `network_label`; never `client_ip`, `user_agent`, e-mail or user names, headers, bodies, free text, labels, caller-asserted correlation ids or request shape. A preset and a `field_allowlist` are refused together (422 `preset_with_field_allowlist`).
+             */
+            preset?: "abuse_detection" | null;
+            /**
+             * Rotate Address Hmac Key
+             * @description true: replace the address key with a new one (the preset only). Rows exported before and after the rotation can no longer be linked by address.
+             */
+            rotate_address_hmac_key?: boolean | null;
         };
         /**
          * UpdateHealthCheckConfigRequest
@@ -35991,6 +46434,15 @@ export interface components {
             /** Searxng Base Url */
             searxng_base_url?: string | null;
         };
+        /** UpdateServiceAccount */
+        UpdateServiceAccount: {
+            /** Description */
+            description?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Permissions */
+            permissions?: string[] | null;
+        };
         /**
          * UpdateTenantAdminRequest
          * @description What `PATCH /v1/admin/users/tenant/{admin_id}` changes. A field that
@@ -36103,6 +46555,163 @@ export interface components {
              * @description Actual utilization percentage
              */
             utilization_pct: number;
+        };
+        /** UsageDeadLetterDetail */
+        UsageDeadLetterDetail: {
+            /** Attempts */
+            attempts: number;
+            /**
+             * Decodes
+             * @description False when the record no longer decoded as a usage row.
+             */
+            decodes: boolean;
+            /**
+             * Error
+             * @description The database's last refusal, as the gateway saw it.
+             */
+            error: string;
+            /**
+             * First Failed At
+             * Format: date-time
+             */
+            first_failed_at: string;
+            /** Id */
+            id: string;
+            /**
+             * In Ledger
+             * @description Whether usage_logs holds a record with this request_id.
+             */
+            in_ledger: boolean;
+            /** Last Reinsert At */
+            last_reinsert_at?: string | null;
+            /** Last Reinsert Error */
+            last_reinsert_error?: string | null;
+            /** Model Name */
+            model_name?: string | null;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Resolution */
+            resolution?: ("reinserted" | "already_in_ledger") | null;
+            /** Resolved At */
+            resolved_at?: string | null;
+            /** Resolved By */
+            resolved_by?: string | null;
+            /**
+             * Resolved Row
+             * @description The record as re-inserted, corrections applied.
+             */
+            resolved_row?: {
+                [key: string]: unknown;
+            } | null;
+            /** Resource Id */
+            resource_id?: string | null;
+            /** Resource Type */
+            resource_type?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
+            /**
+             * Usage Row
+             * @description The usage record as the gateway spooled it (a string when it no longer decoded).
+             */
+            usage_row: {
+                [key: string]: unknown;
+            } | string;
+        };
+        /** UsageDeadLetterListResponse */
+        UsageDeadLetterListResponse: {
+            /** Items */
+            items: components["schemas"]["UsageDeadLetterSummary"][];
+            /**
+             * Open
+             * @description Records still open.
+             */
+            open: number;
+            /**
+             * Total
+             * @description Records matching the status filter.
+             */
+            total: number;
+        };
+        /** UsageDeadLetterReinsertRequest */
+        UsageDeadLetterReinsertRequest: {
+            /**
+             * Corrections
+             * @description Values that replace the stored record's, by usage record column. The tenant and a request_id the record has cannot be changed; a record that names no tenant needs its tenant_id here.
+             */
+            corrections?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Reason
+             * @description Why the record is re-inserted; kept in the System audit.
+             */
+            reason: string;
+        };
+        /** UsageDeadLetterReinsertResponse */
+        UsageDeadLetterReinsertResponse: {
+            dead_letter: components["schemas"]["UsageDeadLetterDetail"];
+            /**
+             * Error
+             * @description The database's refusal, when refused.
+             */
+            error?: string | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "reinserted" | "already_in_ledger" | "already_resolved" | "refused";
+        };
+        /** UsageDeadLetterSummary */
+        UsageDeadLetterSummary: {
+            /** Attempts */
+            attempts: number;
+            /**
+             * Decodes
+             * @description False when the record no longer decoded as a usage row.
+             */
+            decodes: boolean;
+            /**
+             * Error
+             * @description The database's last refusal, as the gateway saw it.
+             */
+            error: string;
+            /**
+             * First Failed At
+             * Format: date-time
+             */
+            first_failed_at: string;
+            /** Id */
+            id: string;
+            /** Last Reinsert At */
+            last_reinsert_at?: string | null;
+            /** Last Reinsert Error */
+            last_reinsert_error?: string | null;
+            /** Model Name */
+            model_name?: string | null;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Resolution */
+            resolution?: ("reinserted" | "already_in_ledger") | null;
+            /** Resolved At */
+            resolved_at?: string | null;
+            /** Resolved By */
+            resolved_by?: string | null;
+            /** Resource Id */
+            resource_id?: string | null;
+            /** Resource Type */
+            resource_type?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
         };
         /**
          * UsageSummary
@@ -36256,6 +46865,8 @@ export interface components {
             display_name?: string | null;
             /** Email */
             email?: string | null;
+            /** Federation Links */
+            federation_links?: components["schemas"]["FederationLink"][];
             /** Id */
             id: number;
             /** Is Active */
@@ -36326,6 +46937,19 @@ export interface components {
              */
             statement_b64?: string | null;
         };
+        /** VersionsResponse */
+        VersionsResponse: {
+            /** Active */
+            active?: {
+                [key: string]: unknown;
+            } | null;
+            /** Name */
+            name: string;
+            /** Pins */
+            pins: unknown[];
+            /** Versions */
+            versions: unknown[];
+        };
         /** VideoJobCancelResponse */
         VideoJobCancelResponse: {
             /** Job Id */
@@ -36336,7 +46960,7 @@ export interface components {
              * New Status
              * @enum {string}
              */
-            new_status: "pending" | "submitted" | "succeeded" | "failed" | "cancelled";
+            new_status: "pending" | "submitted" | "cancelling" | "succeeded" | "failed" | "cancelled";
         };
         /** VideoJobDeleteResponse */
         VideoJobDeleteResponse: {
@@ -36396,7 +47020,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "submitted" | "succeeded" | "failed" | "cancelled";
+            status: "pending" | "submitted" | "cancelling" | "succeeded" | "failed" | "cancelled";
             /** Tenant Id */
             tenant_id: string;
             /**
@@ -36529,7 +47153,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "submitted" | "succeeded" | "failed" | "cancelled";
+            status: "pending" | "submitted" | "cancelling" | "succeeded" | "failed" | "cancelled";
             /** Tenant Id */
             tenant_id: string;
             /**
@@ -36622,7 +47246,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "submitted" | "succeeded" | "failed" | "cancelled";
+            status: "pending" | "submitted" | "cancelling" | "succeeded" | "failed" | "cancelled";
         };
         /**
          * VirtualMCPStats
@@ -36663,7 +47287,11 @@ export interface components {
              */
             tool_count?: number;
         };
-        /** VirtualServerRequest */
+        /**
+         * VirtualServerRequest
+         * @description A new virtual server. The Control Plane gives it its id, and its
+         *     owner is the administrator who creates it (an update hands it on).
+         */
         VirtualServerRequest: {
             /**
              * Capabilities
@@ -36677,6 +47305,14 @@ export interface components {
              * @description Description of the virtual server
              */
             description: string;
+            /**
+             * Enabled
+             * @description Whether the virtual server is enabled: the gateway serves only an enabled one
+             * @default true
+             */
+            enabled?: boolean;
+            /** @description An administrator's acceptance of the catalog's metadata that breaks the built-in injection baseline: the metadata_hash a tool_metadata_injection refusal names, and a reason */
+            metadata_review?: components["schemas"]["MetadataReviewOverride"] | null;
             /**
              * Name
              * @description Name of the virtual server
@@ -36702,6 +47338,8 @@ export interface components {
              * @description Whether the virtual server is enabled
              */
             enabled?: boolean | null;
+            /** @description An administrator's acceptance of the catalog's metadata that breaks the built-in injection baseline: the metadata_hash a tool_metadata_injection refusal names, and a reason */
+            metadata_review?: components["schemas"]["MetadataReviewOverride"] | null;
             /**
              * Name
              * @description Name of the virtual server
@@ -37443,6 +48081,7 @@ export interface operations {
                 only_blocked?: boolean;
                 period_hours?: number;
                 limit?: number;
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -37711,7 +48350,7 @@ export interface operations {
             };
         };
     };
-    get_tenant_public_key_v1_admin_agent_cards_tenant_key_get: {
+    get_a2a_settings_v1_admin_agent_cards_settings_get: {
         parameters: {
             query?: {
                 tenant_id?: string | null;
@@ -37728,7 +48367,141 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TenantA2ASettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_a2a_settings_v1_admin_agent_cards_settings_put: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantA2ASettingsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantA2ASettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tenant_keys_v1_admin_agent_cards_tenant_keys_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantCardKeysResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_tenant_key_v1_admin_agent_cards_tenant_keys_rotate_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardKeyRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardKeyRotateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retire_tenant_key_v1_admin_agent_cards_tenant_keys__kid__retire_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardKeyRetireResponse"];
                 };
             };
             /** @description Validation Error */
@@ -37989,12 +48762,48 @@ export interface operations {
             };
         };
     };
+    verify_partner_card_v1_admin_agent_cards__card_id__verify_partner_post: {
+        parameters: {
+            query?: {
+                timeout?: number;
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentCardDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_agents_v1_admin_agent_identities_get: {
         parameters: {
             query?: {
                 tenant_id?: string | null;
                 status?: string | null;
                 q?: string | null;
+                /** @description Also list deleted identities (tombstones) */
+                include_deleted?: boolean;
             };
             header?: never;
             path?: never;
@@ -38057,6 +48866,41 @@ export interface operations {
             };
         };
     };
+    check_required_claims_v1_admin_agent_identities_required_claims_check_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequiredClaimsCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequiredClaimsCheckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_agent_v1_admin_agent_identities__agent_id__get: {
         parameters: {
             query?: {
@@ -38078,6 +48922,46 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AgentIdentityResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_agent_v1_admin_agent_identities__agent_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentIdentityDeletionResponse"];
+                };
+            };
+            /** @description `agent_identity_in_use` or `agent_identity_deleted` (a coded refusal) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -38115,6 +48999,110 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AgentIdentityResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_certificate_denials_v1_admin_agent_identities__agent_id__certificate_denials_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateDenialListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_certificate_denial_v1_admin_agent_identities__agent_id__certificate_denials_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CertificateDenialCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateDenialResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_certificate_denial_v1_admin_agent_identities__agent_id__certificate_denials__denial_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                agent_id: string;
+                denial_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -38570,6 +49558,39 @@ export interface operations {
             };
         };
     };
+    conformance_of_uploads_v1_admin_agent_skills_conformance_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_conformance_of_uploads_v1_admin_agent_skills_conformance_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillConformanceUploadReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_execution_v1_admin_agent_skills_executions__execution_id__get: {
         parameters: {
             query?: never;
@@ -38754,6 +49775,139 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentSkillDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admission_status_v1_admin_agent_skills__skill_id__admission_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmissionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_exceptions_v1_admin_agent_skills__skill_id__admission_exceptions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExceptionList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    grant_exception_v1_admin_agent_skills__skill_id__admission_exceptions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExceptionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExceptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_exception_v1_admin_agent_skills__skill_id__admission_exceptions__exception_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+                exception_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdmissionExceptionRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExceptionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -38964,6 +50118,68 @@ export interface operations {
             };
         };
     };
+    conformance_of_skill_v1_admin_agent_skills__skill_id__conformance_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillConformanceRowReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dependency_inventory_v1_admin_agent_skills__skill_id__dependency_inventory_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     deprecate_skill_v1_admin_agent_skills__skill_id__deprecate_post: {
         parameters: {
             query?: never;
@@ -38986,6 +50202,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentSkillDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distribution_v1_admin_agent_skills__skill_id__distribution_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DistributionState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_distribution_v1_admin_agent_skills__skill_id__distribution_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DistributionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DistributionState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    evaluate_distribution_v1_admin_agent_skills__skill_id__distribution_evaluate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DistributionState"];
                 };
             };
             /** @description Validation Error */
@@ -39365,6 +50678,146 @@ export interface operations {
             };
         };
     };
+    revoke_skill_v1_admin_agent_skills__skill_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillVersionRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillVersionRevokeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_scan_requests_v1_admin_agent_skills__skill_id__scan_requests_get: {
+        parameters: {
+            query?: {
+                current?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScanRequestList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_scans_v1_admin_agent_skills__skill_id__scans_get: {
+        parameters: {
+            query?: {
+                current?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scan_skill_v1_admin_agent_skills__skill_id__scans_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ScanRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScanResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_scripts_v1_admin_agent_skills__skill_id__scripts_get: {
         parameters: {
             query?: never;
@@ -39549,6 +51002,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillValidationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_skill_version_v1_admin_agent_skills__skill_id__versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillNewVersionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentSkillDetailResponse"];
                 };
             };
             /** @description Validation Error */
@@ -39882,9 +51370,12 @@ export interface operations {
         parameters: {
             query?: {
                 tenant_id?: string | null;
+                /** @description Only the runs of this AI System */
+                ai_system_id?: string | null;
                 /** @description How far back a run's last step may be and still count as live */
                 window_seconds?: number;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -39898,9 +51389,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["LiveRunsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -39927,9 +51416,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
+                "application/json": components["schemas"]["AbortRunRequest"];
             };
         };
         responses: {
@@ -39956,6 +51443,41 @@ export interface operations {
         };
     };
     get_intervention_v1_admin_ai_systems_runs__root_task_id__intervention_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                root_task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_principal_v1_admin_ai_systems_runs__root_task_id__restore_principal_post: {
         parameters: {
             query?: {
                 tenant_id?: string | null;
@@ -40068,6 +51590,7 @@ export interface operations {
             query?: {
                 tenant_id?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -40186,6 +51709,245 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BaselineListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_previews_v1_admin_ai_systems__ai_system_id__change_previews_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangePreviewList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_preview_v1_admin_ai_systems__ai_system_id__change_previews_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangePreviewCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangePreviewView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_options_v1_admin_ai_systems__ai_system_id__change_previews_options_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeOptions"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                preview_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangePreviewView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    discard_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                preview_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__apply_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                preview_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangePreviewView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replay_preview_v1_admin_ai_systems__ai_system_id__change_previews__preview_id__replay_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+                /** @description The suite to replay; default: the one bound to the gate. */
+                suite_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                preview_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewReplayRequested"];
                 };
             };
             /** @description Validation Error */
@@ -40724,6 +52486,10 @@ export interface operations {
         parameters: {
             query?: {
                 framework?: string | null;
+                /** @description Exports per page */
+                limit?: number;
+                /** @description Exports to skip */
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -41006,6 +52772,313 @@ export interface operations {
             };
         };
     };
+    list_fact_extractors_v1_admin_ai_systems__ai_system_id__fact_extractors_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactExtractorListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactExtractorBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactExtractorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    test_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors_test_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactExtractorTestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactExtractorTestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                extractor_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactExtractorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__put: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                extractor_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactExtractorBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactExtractorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_fact_extractor_v1_admin_ai_systems__ai_system_id__fact_extractors__extractor_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                extractor_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_gate_exceptions_v1_admin_ai_systems__ai_system_id__gate_exceptions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateExceptionList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    grant_gate_exception_v1_admin_ai_systems__ai_system_id__gate_exceptions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GateExceptionCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateException"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_gate_exception_v1_admin_ai_systems__ai_system_id__gate_exceptions__exception_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ai_system_id: string;
+                exception_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     system_health_v1_admin_ai_systems__ai_system_id__health_get: {
         parameters: {
             query?: {
@@ -41041,6 +53114,40 @@ export interface operations {
             };
         };
     };
+    credential_forms_of_v1_admin_ai_systems__ai_system_id__identity_credential_forms_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialFormsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     identity_credentials_v1_admin_ai_systems__ai_system_id__identity_credentials_get: {
         parameters: {
             query?: {
@@ -41063,6 +53170,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IdentityCredentialsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    identity_networks_v1_admin_ai_systems__ai_system_id__identity_networks_get: {
+        parameters: {
+            query?: {
+                days?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityNetworksResponse"];
                 };
             };
             /** @description Validation Error */
@@ -41680,6 +53822,8 @@ export interface operations {
             query?: {
                 tenant_id?: string | null;
                 suite_id?: string | null;
+                /** @description The contract to evaluate, one of this AI System's. Default: its latest contract, the one being promoted. */
+                contract_id?: string | null;
             };
             header?: never;
             path: {
@@ -41733,6 +53877,113 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BuildSuiteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    accept_removed_cases_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__accept_removed_cases_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                suite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_replay_cases_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__cases_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                suite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayCaseList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_replay_case_v1_admin_ai_systems__ai_system_id__replay_suites__suite_id__cases__case_id__patch: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                suite_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplayCaseUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayCaseResponse"];
                 };
             };
             /** @description Validation Error */
@@ -41859,6 +54110,7 @@ export interface operations {
             query?: {
                 tenant_id?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -41927,6 +54179,536 @@ export interface operations {
             };
         };
     };
+    get_run_continuity_v1_admin_ai_systems__ai_system_id__run_continuity_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunContinuityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_run_continuity_v1_admin_ai_systems__ai_system_id__run_continuity_put: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunContinuityUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunContinuityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_run_policies_v1_admin_ai_systems__ai_system_id__run_policies_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_run_policy_v1_admin_ai_systems__ai_system_id__run_policies_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunPolicyBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    backtest_draft_v1_admin_ai_systems__ai_system_id__run_policies_backtest_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BacktestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacktestJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_backtest_job_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacktestJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_backtest_job_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacktestJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_backtest_samples_v1_admin_ai_systems__ai_system_id__run_policies_backtest_jobs__job_id__samples_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+                limit?: number;
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacktestSamplesPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_run_policy_v1_admin_ai_systems__ai_system_id__run_policies_check_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunPolicyCheckBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyCheckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_condition_schema_v1_admin_ai_systems__ai_system_id__run_policies_condition_schema_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConditionSchemaResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_policies_v1_admin_ai_systems__ai_system_id__run_policies_propose_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProposeBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__put: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunPolicyBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_run_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    backtest_policy_v1_admin_ai_systems__ai_system_id__run_policies__policy_id__backtest_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BacktestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacktestJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_runs_v1_admin_ai_systems__ai_system_id__runs_get: {
         parameters: {
             query?: {
@@ -41937,7 +54719,6 @@ export interface operations {
                 run_class?: string | null;
                 /** @description 0 = all time */
                 period_hours?: number;
-                include_replays?: boolean;
                 /** @description Find a run: case-insensitive substring of the run id, root task id, subject id, release name or version, or client label */
                 q?: string | null;
                 limit?: number;
@@ -42055,7 +54836,6 @@ export interface operations {
                 tenant_id?: string | null;
                 /** @description 0 = all time */
                 period_hours?: number;
-                include_replays?: boolean;
                 limit?: number;
                 offset?: number;
             };
@@ -42074,6 +54854,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ServedCallListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_skill_activation_v1_admin_ai_systems__ai_system_id__skill_activation_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillActivationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_skill_activation_v1_admin_ai_systems__ai_system_id__skill_activation_put: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillActivationUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillActivationResponse"];
                 };
             };
             /** @description Validation Error */
@@ -43218,6 +56068,7 @@ export interface operations {
                 tenant_id?: string | null;
                 backtest?: boolean | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -43253,6 +56104,7 @@ export interface operations {
                 /** @description pending | graded | skipped */
                 status?: string | null;
                 limit?: number;
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -43394,6 +56246,7 @@ export interface operations {
             query?: {
                 tenant_id?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -43461,6 +56314,8 @@ export interface operations {
                 severity?: string | null;
                 category?: string | null;
                 ai_system_id?: string | null;
+                /** @description native (raised by Brutor), external (posted by any partner) or external:<source_name> (posted by that partner) */
+                source?: string | null;
                 /** @description Required for system admins; ignored for tenant admins */
                 tenant_id?: string | null;
                 limit?: number;
@@ -43513,7 +56368,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxCountsResponse"];
+                    "application/json": components["schemas"]["BulkAcknowledgeResponse"];
                 };
             };
             /** @description Validation Error */
@@ -43523,6 +56378,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_categories_v1_admin_assurance_inbox_categories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxCategoriesResponse"];
                 };
             };
         };
@@ -43650,14 +56525,12 @@ export interface operations {
                     "application/json": components["schemas"]["InboxItemResponse"];
                 };
             };
-            /** @description Validation Error */
+            /** @description `assignee_not_tenant_administrator` (a coded refusal) */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
+                content?: never;
             };
         };
     };
@@ -43918,6 +56791,7 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -43931,9 +56805,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["AuditChainListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -44020,6 +56892,8 @@ export interface operations {
         parameters: {
             query?: {
                 tenant_id?: string | null;
+                /** @description Validate and answer what the declaration would change; write nothing */
+                dry_run?: boolean;
             };
             header?: never;
             path: {
@@ -44039,7 +56913,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProfileOut"];
+                    "application/json": components["schemas"]["ProfileOut"] | components["schemas"]["IdentityFloorPreview"];
                 };
             };
             /** @description Validation Error */
@@ -44196,7 +57070,6 @@ export interface operations {
                 from?: string | null;
                 to?: string | null;
                 format?: string;
-                limit?: number;
                 /** @description Add the registry statements block */
                 include_statements?: boolean;
             };
@@ -44233,7 +57106,6 @@ export interface operations {
                 from?: string | null;
                 to?: string | null;
                 format?: string;
-                limit?: number;
                 /** @description Add the registry statements block */
                 include_statements?: boolean;
             };
@@ -44990,6 +57862,7 @@ export interface operations {
                 ai_system_id?: string | null;
                 cadence?: string | null;
                 limit?: number;
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -45358,6 +58231,115 @@ export interface operations {
             };
         };
     };
+    list_rates_v1_admin_currency_rates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrencyRatesResponse"];
+                };
+            };
+        };
+    };
+    list_currencies_v1_admin_currency_rates_currencies_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrenciesResponse"];
+                };
+            };
+        };
+    };
+    set_rate_v1_admin_currency_rates__currency__put: {
+        parameters: {
+            query?: {
+                /** @description Run the conversion and roll it back: nothing is written, audited or announced. */
+                dry_run?: boolean;
+            };
+            header?: never;
+            path: {
+                currency: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CurrencyRateSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrencyRateSetResponse"] | components["schemas"]["CurrencyRateDryRunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rate_history_v1_admin_currency_rates__currency__history_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                currency: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrencyRateHistoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_events_v1_admin_data_erasure_get: {
         parameters: {
             query?: {
@@ -45434,6 +58416,7 @@ export interface operations {
                 drift_class?: string | null;
                 period_hours?: number;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -45594,9 +58577,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["EndUserGroupListPage"];
                 };
             };
             /** @description Validation Error */
@@ -45918,7 +58899,7 @@ export interface operations {
             query?: {
                 /** @description Filter by tenant (system admins only) */
                 tenant_id?: string | null;
-                /** @description Search by username or email */
+                /** @description Case-insensitive substring of the username, email or display name */
                 search?: string | null;
                 /** @description Filter active users only */
                 active_only?: boolean;
@@ -45941,9 +58922,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["EndUserListPage"];
                 };
             };
             /** @description Validation Error */
@@ -46140,6 +59119,118 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClaudeDesktopExportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_end_user_federation_links_v1_admin_end_users__user_id__federation_links_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederationLinkList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_end_user_federation_link_v1_admin_end_users__user_id__federation_links_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFederationLinkRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederationLink"];
+                };
+            };
+            /** @description No such person or identity provider in the tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A conflicting link exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_end_user_federation_link_v1_admin_end_users__user_id__federation_links__link_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+                link_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteFederationLinkResponse"];
                 };
             };
             /** @description Validation Error */
@@ -46464,7 +59555,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["KeyRotationIn"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -47466,6 +60561,8 @@ export interface operations {
             query?: {
                 /** @description If true, returns the delta without persisting changes. */
                 dry_run?: boolean;
+                /** @description The revision of the configuration the change was made against; required unless dry_run. A configuration changed since is not overwritten: 409 `stale_revision`. */
+                revision?: number | null;
             };
             header?: never;
             path: {
@@ -47491,6 +60588,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    network_classification_v1_admin_identity_network_classification_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkClassificationResponse"];
                 };
             };
         };
@@ -47665,6 +60782,175 @@ export interface operations {
             };
         };
     };
+    get_dcr_v1_admin_idps__idp_id__dcr_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcrSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_dcr_v1_admin_idps__idp_id__dcr_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DcrSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcrSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_tokens_v1_admin_idps__idp_id__dcr_initial_access_tokens_get: {
+        parameters: {
+            query?: {
+                /** @description Tokens per page */
+                limit?: number;
+                /** @description Tokens to skip */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitialAccessTokenPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    issue_token_v1_admin_idps__idp_id__dcr_initial_access_tokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueInitialAccessToken"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedInitialAccessToken"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_token_v1_admin_idps__idp_id__dcr_initial_access_tokens__token_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitialAccessTokenInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     discover_idp_v1_admin_idps__idp_id__discover_post: {
         parameters: {
             query?: {
@@ -47716,6 +61002,309 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IdPTestResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_trust_bundle_sources_v1_admin_idps__idp_id__trust_bundle_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleSourceListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustBundleSourceCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleSourceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources__source_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_trust_bundle_source_v1_admin_idps__idp_id__trust_bundle_sources__source_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustBundleSourceUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleSourceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trust_bundle_status_v1_admin_idps__idp_id__trust_bundle_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    distrust_trust_bundle_v1_admin_idps__idp_id__trust_bundle_distrust_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustBundleDistrustRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleDistrustResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retrust_trust_bundle_v1_admin_idps__idp_id__trust_bundle_retrust_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustBundleRetrustRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustBundleRetrustResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_certificate_v1_admin_idps__idp_id__verify_certificate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdPVerifyCertificateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdPVerifyCertificateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_token_v1_admin_idps__idp_id__verify_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idp_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdPVerifyTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdPVerifyTokenResponse"];
                 };
             };
             /** @description Validation Error */
@@ -47871,6 +61460,311 @@ export interface operations {
             };
         };
     };
+    list_credentials_v1_admin_integration_credentials_get: {
+        parameters: {
+            query?: {
+                /** @description Credentials per page */
+                limit?: number;
+                /** @description Credentials to skip */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_credential_v1_admin_integration_credentials_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIntegrationCredential"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialIssued"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_credential_v1_admin_integration_credentials__credential_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reinstate_credential_v1_admin_integration_credentials__credential_id__reinstate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReinstateIntegrationCredential"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    renew_credential_v1_admin_integration_credentials__credential_id__renew_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RenewIntegrationCredential"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_credential_v1_admin_integration_credentials__credential_id__rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RotateIntegrationCredential"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialIssued"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    suspend_credential_v1_admin_integration_credentials__credential_id__suspend_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuspendIntegrationCredential"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCredentialInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_sources_v1_admin_integration_sources_get: {
+        parameters: {
+            query?: {
+                /** @description Sources per page */
+                limit?: number;
+                /** @description Sources to skip */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationSourceList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_source_v1_admin_integration_sources__source_name__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IntegrationSourceChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationSourceInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     coverage_v1_admin_iso42001_coverage_get: {
         parameters: {
             query?: {
@@ -47957,6 +61851,257 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    keyring_status_v1_admin_keyring_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeyringStatusOut"];
+                };
+            };
+        };
+    };
+    activate_version_v1_admin_keyring_activate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeOut"];
+                };
+            };
+        };
+    };
+    issuers_status_v1_admin_keyring_issuers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuersOut"];
+                };
+            };
+        };
+    };
+    stage_issuer_key_v1_admin_keyring_issuers__issuer__keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The issuer: admin-session, sign-in or portal-session */
+                issuer: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["IssuerKeyStageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuerKeyStagedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retire_issuer_key_v1_admin_keyring_issuers__issuer__keys__kid__retire_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The issuer: admin-session, sign-in or portal-session */
+                issuer: string;
+                /** @description The key id (the key's JWK thumbprint) */
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuerKeyRetiredOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reencrypt_now_v1_admin_keyring_reencrypt_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReencryptOut"];
+                };
+            };
+        };
+    };
+    rewrap_roots_v1_admin_keyring_rewrap_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RewrapIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stage_version_v1_admin_keyring_versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["StageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retire_version_v1_admin_keyring_versions__kid__retire_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RetireIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeOut"];
                 };
             };
             /** @description Validation Error */
@@ -48586,6 +62731,7 @@ export interface operations {
             query?: {
                 routing_group_id?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -49776,7 +63922,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MetadataReviewOverride"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -49916,6 +64066,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tool_fact_trust_v1_admin_mcp_servers__server_id__tool_fact_trust_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolFactTrustResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_tool_fact_trust_v1_admin_mcp_servers__server_id__tool_fact_trust_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolFactTrustBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolFactTrustResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_tool_price_v1_admin_mcp_servers__server_id__tool_pricing_resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolPricingResolveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolPricingResolveResponse"];
                 };
             };
             /** @description Validation Error */
@@ -50155,7 +64406,7 @@ export interface operations {
     get_cost_series_v1_admin_metrics_cost_series_get: {
         parameters: {
             query?: {
-                /** @description provider | model | team */
+                /** @description provider | model | team | resource_type (model, tool) | price_kind (model, tool, resource, prompt, skill, a2a_task) */
                 dimension?: string;
                 /** @description Period in hours; 0 = all time */
                 period_hours?: number;
@@ -50349,8 +64600,10 @@ export interface operations {
         parameters: {
             query?: {
                 period_hours?: number;
-                /** @description Number of top methods */
+                /** @description Methods per page */
                 limit?: number;
+                /** @description Methods to skip */
+                offset?: number;
                 server_id?: string | null;
             };
             header?: never;
@@ -50365,9 +64618,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["MethodsPerformancePage"];
                 };
             };
             /** @description Validation Error */
@@ -50665,6 +64916,146 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_resets_v1_admin_mfa_resets_get: {
+        parameters: {
+            query?: {
+                /** @description A system administrator may name a tenant */
+                tenant_id?: string | null;
+                /** @description The effective status: a pending request past its expiry is expired */
+                status?: ("pending" | "completed" | "cancelled" | "expired") | null;
+                /** @description Resets per page */
+                limit?: number;
+                /** @description Resets to skip */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfaResetList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    request_reset_v1_admin_mfa_resets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MfaResetRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfaReset"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    approve_reset_v1_admin_mfa_resets__reset_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfaReset"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_reset_v1_admin_mfa_resets__reset_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfaReset"];
                 };
             };
             /** @description Validation Error */
@@ -51238,7 +65629,7 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
-            /** @description A server configuration uses the client; `detail.used_by.server_configs` lists them. */
+            /** @description A server configuration uses the client (`detail.used_by.server_configs`), or an MCP server's service token is obtained with it (`detail.used_by.mcp_servers`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51336,6 +65727,7 @@ export interface operations {
                 /** @description Filter by diagnostic status. One of: active, expired_with_refresh, expired_no_refresh, revoked, idp_unavailable */
                 status?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -51392,6 +65784,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_service_tokens_v1_admin_oauth_tokens_service_tokens_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceTokensListResponse"];
                 };
             };
         };
@@ -52057,7 +66469,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TraceListPage"];
                 };
             };
             /** @description Validation Error */
@@ -52159,6 +66571,8 @@ export interface operations {
                 group_type?: components["schemas"]["GroupType"] | null;
                 /** @description Filter by parent (null for root groups) */
                 parent_group_id?: string | null;
+                /** @description A case-insensitive part of the group's name, display name or ID (a search, not a pattern) */
+                q?: string | null;
                 /** @description Page number */
                 page?: number;
                 /** @description Page size */
@@ -52342,6 +66756,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_api_key_v1_admin_resource_groups_api_keys__key_id__rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["APIKeyRotate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIKeyRotatedResponse"];
                 };
             };
             /** @description Validation Error */
@@ -52544,8 +66993,10 @@ export interface operations {
                 alert_type?: string | null;
                 /** @description Optional: filter to a specific group ID */
                 group_id?: string | null;
-                /** @description Maximum number of alerts to return */
+                /** @description Alerts per page */
                 limit?: number;
+                /** @description Alerts to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -52675,7 +67126,10 @@ export interface operations {
     };
     update_resource_group_v1_admin_resource_groups__group_id__patch: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Validate and answer what the update would change; write nothing */
+                dry_run?: boolean;
+            };
             header?: never;
             path: {
                 group_id: string;
@@ -52694,7 +67148,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ResourceGroupResponse"];
+                    "application/json": components["schemas"]["ResourceGroupResponse"] | components["schemas"]["IdentityFloorPreview"];
                 };
             };
             /** @description Validation Error */
@@ -53116,6 +67570,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GroupAPIKeyUsageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_approval_reminders_v1_admin_resource_groups__group_id__approval_reminders_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalRemindersUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalWindowResponse"];
                 };
             };
             /** @description Validation Error */
@@ -54974,8 +69463,10 @@ export interface operations {
                 resource_type?: string | null;
                 /** @description Filter by alert type: 'warning' or 'hard_stop' */
                 alert_type?: string | null;
-                /** @description Maximum number of alerts to return */
+                /** @description Alerts per page */
                 limit?: number;
+                /** @description Alerts to skip */
+                offset?: number;
             };
             header?: never;
             path: {
@@ -55077,14 +69568,49 @@ export interface operations {
             };
         };
     };
+    inspect_v1_admin_runs_handles_inspect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandleContents"] | components["schemas"]["HandleNotRead"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     unattributed_runs_v1_admin_runs_unattributed_get: {
         parameters: {
             query?: {
                 tenant_id?: string | null;
                 /** @description 0 = all time */
                 period_hours?: number;
-                /** @description Groups to return */
+                /** @description Clusters per page */
                 limit?: number;
+                /** @description Clusters to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -55150,6 +69676,10 @@ export interface operations {
             query?: {
                 /** @description Look-ahead in actions */
                 within?: number;
+                /** @description Pairs per page */
+                limit?: number;
+                /** @description Pairs to skip */
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -55180,11 +69710,83 @@ export interface operations {
             };
         };
     };
+    run_events_v1_admin_runs__run_id__events_get: {
+        parameters: {
+            query?: {
+                after_seq?: number;
+                limit?: number;
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunEventsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_policy_decisions_v1_admin_runs__run_id__policy_decisions_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPolicyDecisionsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     run_trajectory_v1_admin_runs__run_id__trajectory_get: {
         parameters: {
             query?: {
                 /** @description Filter to one asserted step */
                 step_id?: string | null;
+                /** @description Turns per page */
+                limit?: number;
+                /** @description Turns to skip */
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -55839,6 +70441,305 @@ export interface operations {
             };
         };
     };
+    list_accounts_v1_admin_service_accounts_get: {
+        parameters: {
+            query?: {
+                /** @description Accounts per page */
+                limit?: number;
+                /** @description Accounts to skip */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_account_v1_admin_service_accounts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateServiceAccount"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_account_v1_admin_service_accounts__account_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_account_v1_admin_service_accounts__account_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_account_v1_admin_service_accounts__account_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateServiceAccount"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_tokens_v1_admin_service_accounts__account_id__tokens_get: {
+        parameters: {
+            query?: {
+                /** @description Tokens per page */
+                limit?: number;
+                /** @description Tokens to skip */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    issue_token_v1_admin_service_accounts__account_id__tokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueToken"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedToken"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revoke_token_v1_admin_service_accounts__account_id__tokens__token_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    current_session_v1_admin_session_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSessionResponse"];
+                };
+            };
+            /** @description No session, or it has ended */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     reset_session_budget_v1_admin_sessions__session_id__budget_reset_post: {
         parameters: {
             query?: {
@@ -55872,6 +70773,113 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    package_uses_v1_admin_skill_admission_dependencies_get: {
+        parameters: {
+            query: {
+                name: string;
+                ecosystem?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PackageUses"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_policy_v1_admin_skill_admission_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillAdmissionPolicyResponse"];
+                };
+            };
+        };
+    };
+    put_policy_v1_admin_skill_admission_policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillAdmissionPolicyUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillAdmissionPolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    policy_versions_v1_admin_skill_admission_policy_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillAdmissionPolicyVersions"];
                 };
             };
         };
@@ -56036,6 +71044,37 @@ export interface operations {
             };
         };
     };
+    test_credential_v1_admin_skill_sources__source_id__credential_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSourceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     refresh_source_v1_admin_skill_sources__source_id__refresh_post: {
         parameters: {
             query?: never;
@@ -56137,6 +71176,171 @@ export interface operations {
             };
         };
     };
+    get_versions_v1_admin_skill_versions__name__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    select_active_v1_admin_skill_versions__name__active_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActiveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_active_v1_admin_skill_versions__name__active_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pin_version_v1_admin_skill_versions__name__pins__group_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PinRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unpin_version_v1_admin_skill_versions__name__pins__group_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_standards_v1_admin_standards_get: {
         parameters: {
             query?: never;
@@ -56203,6 +71407,7 @@ export interface operations {
                 /** @description 'self' returns alerts for the caller's tenant (or platform-wide rows where tenant_id IS NULL). 'all' returns every row across tenants — system admins only. */
                 tenant_scope?: string;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -56640,12 +71845,12 @@ export interface operations {
         };
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AcknowledgedActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -56673,12 +71878,12 @@ export interface operations {
         };
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AcknowledgedActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -56909,6 +72114,7 @@ export interface operations {
             query: {
                 kind: string;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -57088,6 +72294,106 @@ export interface operations {
             };
         };
     };
+    list_usage_dead_letters_v1_admin_system_usage_dead_letters_get: {
+        parameters: {
+            query?: {
+                status?: string;
+                unattributed?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageDeadLetterListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_usage_dead_letter_v1_admin_system_usage_dead_letters__dead_letter_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dead_letter_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageDeadLetterDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reinsert_usage_dead_letter_v1_admin_system_usage_dead_letters__dead_letter_id__reinsert_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dead_letter_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UsageDeadLetterReinsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageDeadLetterReinsertResponse"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageDeadLetterReinsertResponse"];
+                };
+            };
+        };
+    };
     get_current_tenant_v1_admin_tenants_current_get: {
         parameters: {
             query?: never;
@@ -57184,8 +72490,10 @@ export interface operations {
     get_tenant_audit_logs_v1_admin_users_audit_logs_get: {
         parameters: {
             query?: {
-                /** @description Maximum number of logs to return */
+                /** @description Entries per page */
                 limit?: number;
+                /** @description Entries to skip */
+                offset?: number;
                 /** @description Filter by admin ID */
                 user_filter?: string | null;
                 /** @description Filter by action type */
@@ -57205,9 +72513,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["TenantAuditLogPage"];
                 };
             };
             /** @description Validation Error */
@@ -57282,9 +72588,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
+                "application/json": components["schemas"]["AuditLogFacetsRequest"];
             };
         };
         responses: {
@@ -57317,9 +72621,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
+                "application/json": components["schemas"]["AuditLogSearchRequest"];
             };
         };
         responses: {
@@ -57352,9 +72654,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    [key: string]: unknown;
-                };
+                "application/json": components["schemas"]["AuditLogSuggestRequest"];
             };
         };
         responses: {
@@ -57409,7 +72709,7 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description The account is locked or deactivated; `reason` says which */
+            /** @description The account is deactivated */
             423: {
                 headers: {
                     [name: string]: unknown;
@@ -57417,6 +72717,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AccountLockedResponse"];
                 };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -57451,7 +72758,7 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description The account is locked or deactivated; `reason` says which */
+            /** @description The account is deactivated */
             423: {
                 headers: {
                     [name: string]: unknown;
@@ -57459,6 +72766,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AccountLockedResponse"];
                 };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -57493,7 +72807,7 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description The account is locked or deactivated; `reason` says which */
+            /** @description The account is deactivated */
             423: {
                 headers: {
                     [name: string]: unknown;
@@ -57501,6 +72815,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AccountLockedResponse"];
                 };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -57574,6 +72895,46 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    regenerate_recovery_codes_v1_admin_users_me_2fa_recovery_codes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecoveryCodesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -57695,7 +73056,7 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description The account is locked or deactivated; `reason` says which */
+            /** @description The account is deactivated */
             423: {
                 headers: {
                     [name: string]: unknown;
@@ -57703,6 +73064,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AccountLockedResponse"];
                 };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -57983,6 +73351,20 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description `proof_of_work_required`: the account has had too many failed sign-ins; send the request again with `proof_of_work` answering `challenge` at `difficulty_bits` */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (too many requests from this address) or `sign_in_backoff` (too many wrong passwords from this address for this account), with `Retry-After` */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     list_tenant_admin_sessions_v1_admin_users_tenant_sessions_get: {
@@ -57993,6 +73375,7 @@ export interface operations {
                 /** @description If true, include revoked/expired sessions. Defaults to active-only. */
                 include_inactive?: boolean;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -58006,7 +73389,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TenantAdminSessionListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -58152,6 +73535,58 @@ export interface operations {
             };
         };
     };
+    clear_tenant_admin_failed_sign_ins_v1_admin_users_tenant__admin_id__failed_sign_ins_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                admin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminResponse"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Without the permission, or the administrator belongs to another tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such tenant administrator */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_admin_photo_v1_admin_users_tenant__admin_id__photo_get: {
         parameters: {
             query?: {
@@ -58271,58 +73706,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AdminResponse"];
                 };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    unlock_tenant_admin_v1_admin_users_tenant__admin_id__unlock_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                admin_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminResponse"];
-                };
-            };
-            /** @description Not signed in */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Without the permission, or the administrator belongs to another tenant */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description No such tenant administrator */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -58671,7 +74054,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MetadataReviewOverride"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -58707,7 +74094,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MetadataReviewOverride"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -58775,7 +74166,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MetadataReviewOverride"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -58910,12 +74305,71 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DCRRegistrationRequest"];
+                "application/json": {
+                    /**
+                     * Application Type
+                     * @description 'web' (default) or 'native'
+                     */
+                    application_type?: string | null;
+                    /**
+                     * Client Name
+                     * @description Human-readable client name (becomes oauth_app_clients.name)
+                     */
+                    client_name?: string | null;
+                    /**
+                     * Client Uri
+                     * @description Public-facing URL of the client homepage
+                     */
+                    client_uri?: string | null;
+                    /**
+                     * Contacts
+                     * @description Email addresses for the client's responsible party
+                     */
+                    contacts?: string[] | null;
+                    /**
+                     * Grant Types
+                     * @description authorization_code, refresh_token
+                     */
+                    grant_types?: string[] | null;
+                    /**
+                     * Logo Uri
+                     * @description Public-facing logo URL
+                     */
+                    logo_uri?: string | null;
+                    /** Policy Uri */
+                    policy_uri?: string | null;
+                    /**
+                     * Redirect Uris
+                     * @description OAuth redirect URIs the client will use (https; http only on loopback; a private-use scheme for a native application)
+                     */
+                    redirect_uris: string[];
+                    /**
+                     * Response Types
+                     * @description code
+                     */
+                    response_types?: string[] | null;
+                    /**
+                     * Scope
+                     * @description Space-separated list of requested OAuth scopes
+                     */
+                    scope?: string | null;
+                    /** Software Id */
+                    software_id?: string | null;
+                    /** Software Version */
+                    software_version?: string | null;
+                    /**
+                     * Token Endpoint Auth Method
+                     * @description client_secret_basic (default) or client_secret_post
+                     */
+                    token_endpoint_auth_method?: string | null;
+                    /** Tos Uri */
+                    tos_uri?: string | null;
+                };
             };
         };
         responses: {
             /** @description Successful Response */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -58923,7 +74377,7 @@ export interface operations {
                     "application/json": components["schemas"]["DCRRegistrationResponse"];
                 };
             };
-            /** @description Invalid client metadata */
+            /** @description invalid_redirect_uri or invalid_client_metadata */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -58932,7 +74386,16 @@ export interface operations {
                     "application/json": components["schemas"]["DCRErrorResponse"];
                 };
             };
-            /** @description Unknown tenant or IdP */
+            /** @description invalid_token: a missing or wrong bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description Unknown tenant or provider, or registration is off for it */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -58950,13 +74413,657 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Tenant DCR quota exceeded */
+            /** @description The tenant's quota of registered clients, or a rate limit (with Retry-After) */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    dcr_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+                idp_id: string;
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description invalid_redirect_uri or invalid_client_metadata */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description invalid_token: a missing or wrong bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The tenant's quota of registered clients, or a rate limit (with Retry-After) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+                idp_id: string;
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Application Type
+                     * @description 'web' (default) or 'native'
+                     */
+                    application_type?: string | null;
+                    /**
+                     * Client Name
+                     * @description Human-readable client name (becomes oauth_app_clients.name)
+                     */
+                    client_name?: string | null;
+                    /**
+                     * Client Uri
+                     * @description Public-facing URL of the client homepage
+                     */
+                    client_uri?: string | null;
+                    /**
+                     * Contacts
+                     * @description Email addresses for the client's responsible party
+                     */
+                    contacts?: string[] | null;
+                    /**
+                     * Grant Types
+                     * @description authorization_code, refresh_token
+                     */
+                    grant_types?: string[] | null;
+                    /**
+                     * Logo Uri
+                     * @description Public-facing logo URL
+                     */
+                    logo_uri?: string | null;
+                    /** Policy Uri */
+                    policy_uri?: string | null;
+                    /**
+                     * Redirect Uris
+                     * @description OAuth redirect URIs the client will use (https; http only on loopback; a private-use scheme for a native application)
+                     */
+                    redirect_uris: string[];
+                    /**
+                     * Response Types
+                     * @description code
+                     */
+                    response_types?: string[] | null;
+                    /**
+                     * Scope
+                     * @description Space-separated list of requested OAuth scopes
+                     */
+                    scope?: string | null;
+                    /** Software Id */
+                    software_id?: string | null;
+                    /** Software Version */
+                    software_version?: string | null;
+                    /**
+                     * Token Endpoint Auth Method
+                     * @description client_secret_basic (default) or client_secret_post
+                     */
+                    token_endpoint_auth_method?: string | null;
+                    /** Tos Uri */
+                    tos_uri?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description invalid_redirect_uri or invalid_client_metadata */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description invalid_token: a missing or wrong bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The tenant's quota of registered clients, or a rate limit (with Retry-After) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_registration_v1_auth_dcr__tenant_id___idp_id__register__client_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+                idp_id: string;
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description invalid_redirect_uri or invalid_client_metadata */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description invalid_token: a missing or wrong bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DCRErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The tenant's quota of registered clients, or a rate limit (with Retry-After) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    report_v1_csp_reports_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The body is over 64 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a report */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_finding_v1_integrations_findings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Ai System Id
+                     * @description An AI System of the tenant
+                     */
+                    ai_system_id?: string | null;
+                    /**
+                     * Api Key Id
+                     * @description An API key of the tenant
+                     */
+                    api_key_id?: string | null;
+                    /** Confidence */
+                    confidence?: number | null;
+                    /**
+                     * Credential Ref
+                     * @description api_key:<id>, token:<idp>:<sub>, x509:<spiffe_id>[#hash] or brutor_token:<jti>←<one of those>
+                     */
+                    credential_ref?: string | null;
+                    /**
+                     * Evidence
+                     * @description A JSON object: at most 16384 bytes, 8 levels, 200 members, strings of 2048 characters
+                     */
+                    evidence?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * External Id
+                     * @description The partner's id of the finding; a repost with the same id counts on the same finding
+                     */
+                    external_id: string;
+                    /**
+                     * Kind
+                     * @description What the partner found; the source's policy allows some kinds
+                     * @enum {string}
+                     */
+                    kind: "credential_compromise" | "credential_leak" | "anomalous_usage" | "bot_activity" | "policy_violation" | "other";
+                    /**
+                     * Observed At
+                     * @description RFC 3339 with an offset, at most 30 days ago and 5 minutes ahead
+                     */
+                    observed_at?: string | null;
+                    /**
+                     * Severity
+                     * @description Capped to the source's highest severity
+                     * @enum {string}
+                     */
+                    severity: "info" | "warning" | "critical";
+                    /**
+                     * Source
+                     * @description When sent, the credential's source name
+                     */
+                    source?: string | null;
+                    /**
+                     * Title
+                     * @description Plain text, 1 to 200 characters after NFC; no control, bidirectional or zero-width characters
+                     */
+                    title: string;
+                };
+            };
+        };
+        responses: {
+            /** @description A repost of a known finding, counted on it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalFindingAccepted"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalFindingAccepted"];
+                };
+            };
+            /** @description `integration_credential_invalid`, with `WWW-Authenticate: Bearer` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_credential_suspended`, `integration_scope_insufficient` or `finding_kind_not_allowed` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `payload_too_large`: the body is over 64 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `unsupported_media_type`: not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The member named in `field` is not valid (its own code) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_rate_limited` (with `limit` and `Retry-After`) or `external_findings_quota_exceeded` */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_issuer_unavailable`, with `Retry-After` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_forwarded_finding_v1_internal_integrations_findings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Ai System Id
+                     * @description An AI System of the tenant
+                     */
+                    ai_system_id?: string | null;
+                    /**
+                     * Api Key Id
+                     * @description An API key of the tenant
+                     */
+                    api_key_id?: string | null;
+                    /** Confidence */
+                    confidence?: number | null;
+                    /**
+                     * Credential Ref
+                     * @description api_key:<id>, token:<idp>:<sub>, x509:<spiffe_id>[#hash] or brutor_token:<jti>←<one of those>
+                     */
+                    credential_ref?: string | null;
+                    /**
+                     * Evidence
+                     * @description A JSON object: at most 16384 bytes, 8 levels, 200 members, strings of 2048 characters
+                     */
+                    evidence?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * External Id
+                     * @description The partner's id of the finding; a repost with the same id counts on the same finding
+                     */
+                    external_id: string;
+                    /**
+                     * Kind
+                     * @description What the partner found; the source's policy allows some kinds
+                     * @enum {string}
+                     */
+                    kind: "credential_compromise" | "credential_leak" | "anomalous_usage" | "bot_activity" | "policy_violation" | "other";
+                    /**
+                     * Observed At
+                     * @description RFC 3339 with an offset, at most 30 days ago and 5 minutes ahead
+                     */
+                    observed_at?: string | null;
+                    /**
+                     * Severity
+                     * @description Capped to the source's highest severity
+                     * @enum {string}
+                     */
+                    severity: "info" | "warning" | "critical";
+                    /**
+                     * Source
+                     * @description When sent, the credential's source name
+                     */
+                    source?: string | null;
+                    /**
+                     * Title
+                     * @description Plain text, 1 to 200 characters after NFC; no control, bidirectional or zero-width characters
+                     */
+                    title: string;
+                };
+            };
+        };
+        responses: {
+            /** @description A repost of a known finding, counted on it */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalFindingAccepted"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalFindingAccepted"];
+                };
+            };
+            /** @description `integration_credential_invalid`, with `WWW-Authenticate: Bearer` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_credential_suspended`, `integration_scope_insufficient` or `finding_kind_not_allowed` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `payload_too_large`: the body is over 64 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `unsupported_media_type`: not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The member named in `field` is not valid (its own code) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_rate_limited` (with `limit` and `Retry-After`) or `external_findings_quota_exceeded` */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_issuer_unavailable`, with `Retry-After` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_refusal_notice_v1_internal_integrations_findings_refused_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description `integration_credential_invalid`, with `WWW-Authenticate: Bearer` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_credential_suspended`, `integration_scope_insufficient` or `finding_kind_not_allowed` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `payload_too_large`: the body is over 64 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description `integration_refusal_notice_invalid`: not the notice's fixed shape */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `integration_rate_limited` (with `limit` and `Retry-After`) or `external_findings_quota_exceeded` */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    published_issuers_v1_issuers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublishedIssuers"];
+                };
+            };
+        };
+    };
+    issuer_jwks_v1_issuers__issuer__jwks_json_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The issuer: admin-session, sign-in, or portal-session where the Portal is installed */
+                issuer: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JwkSet"];
+                    "application/jwk-set+json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

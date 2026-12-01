@@ -19,8 +19,6 @@ Python is handed.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -45,7 +43,7 @@ URL = "/v1/admin/runs/unattributed"
 
 
 def _run(idx, *, tenant=TENANT, actor_type="agent", actor_id="a1",
-         hours_ago=1, cost=0.5, ai_system_id=None, is_replay=False):
+         hours_ago=1, cost=0.5, ai_system_id=None):
     return AISystemRun(
         id=f"run-{tenant}-{idx}",
         tenant_id=tenant,
@@ -55,7 +53,6 @@ def _run(idx, *, tenant=TENANT, actor_type="agent", actor_id="a1",
         actor_id=actor_id,
         total_cost_usd=cost,
         ai_system_id=ai_system_id,
-        is_replay=is_replay,
         terminal_state="completed",
         finalized_by="explicit",
     )
@@ -85,9 +82,8 @@ def h():
         s.add(_run("b1", actor_id="agent-beta", hours_ago=500, cost=0.25))
         # Cluster C: one run with no actor at all — the 'unknown:-' key.
         s.add(_run("c0", actor_type=None, actor_id=None, hours_ago=3, cost=0.1))
-        # Excluded: attributed to a system, and a replay.
+        # Excluded: attributed to a system.
         s.add(_run("x0", actor_id="agent-alpha", ai_system_id="ais-1", cost=99))
-        s.add(_run("x1", actor_id="agent-alpha", is_replay=True, cost=99))
         # Excluded: another tenant entirely.
         s.add(_run("t2", tenant="t2", actor_id="agent-alpha", cost=99))
 
@@ -150,6 +146,25 @@ def test_limit_caps_groups_but_not_the_totals(h):
     assert body["groups"][0]["resource_group_name"] == "agent:agent-alpha"
     assert body["total_unattributed_runs"] == 7
     assert body["total_cost_usd"] == pytest.approx(4.6)
+
+
+def test_every_cluster_is_reachable_page_by_page(h):
+    from tests.page_walk import refuses_out_of_range, walk
+
+    s = h.Factory()
+    try:
+        # Two more clusters tied with beta on its run count: the actor ends the order.
+        for actor in ("agent-gamma", "agent-delta"):
+            for i in range(2):
+                s.add(_run(f"{actor}-{i}", actor_id=actor, hours_ago=i + 1))
+        s.commit()
+    finally:
+        s.close()
+    keys, total = walk(h.client, f"{URL}?period_hours=0", h.headers(TENANT), items="groups", limit=2,
+                       key=lambda g: g["resource_group_name"])
+    assert total == 5
+    assert keys[0] == "agent:agent-alpha"
+    refuses_out_of_range(h.client, URL, h.headers(TENANT), max_limit=100)
 
 
 def test_no_unattributed_runs_is_an_empty_answer_not_an_error(h):

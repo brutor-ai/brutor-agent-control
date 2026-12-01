@@ -28,7 +28,9 @@ Strategy:
   * **Maintenance** state is read from the tenants row directly.
 
 Defensive shape: any probe that throws is caught and rendered as
-status='unknown' with the exception class in the `detail` line — the
+status='unknown' with the exception class in the `detail` line (never
+its text, which names internal hosts, ports and database users to every
+`system:read` holder: the text goes to the log, `failure_detail`) — the
 endpoint never 500s on a single dependency failure, since the whole
 point of the page is to make those failures visible. The exception
 is the database itself: if the SQL session can't open, the request
@@ -45,6 +47,8 @@ from sqlalchemy.orm import Session
 
 from app.composition.hooks import HOOKS, SYSTEM_OPS_DEPENDENCY_PROBES
 from app.core.logging_system import BrutorLogger
+from app.database.models.a2a_card_signing_key import TenantA2ASettings
+from app.database.models.agent_card import TRUST_TIER_UNSIGNED, AgentCard
 from app.database.models.llm_model import LLModel
 from app.database.models.mcp_server import MCPServer
 from app.database.models.system_alert import SystemAlert
@@ -93,6 +97,28 @@ def _now_iso() -> str:
 # ---------------------------------------------------------------------------
 
 
+logger = BrutorLogger("system-ops-overview")
+
+
+def failure_detail_text(exc_class: str) -> str:
+    """The card's `detail` for a probe that raised: the class only."""
+    return f"{exc_class}; the Control Plane log has the cause"
+
+
+def failure_detail(dependency: str, exc: BaseException) -> str:
+    """Log why `dependency`'s probe failed and answer the card's `detail`.
+
+    The exception's text stays in the log: a Postgres, Redis or Qdrant
+    error names the internal host and port (and for Postgres the user and
+    database), and the overview is read by every `system:read` holder,
+    a tenant's auditors and read-only users included."""
+    logger.warning(
+        "Dependency probe failed",
+        context={"dependency": dependency, "error": f"{type(exc).__name__}: {exc}"},
+    )
+    return failure_detail_text(type(exc).__name__)
+
+
 async def _probe_database(db: Session) -> Dict[str, Any]:
     """SELECT 1 against the same session the request runs on.
 
@@ -129,7 +155,7 @@ async def _probe_database(db: Session) -> Dict[str, Any]:
             card_id="database",
             label="Postgres",
             status="down",
-            detail=f"{type(exc).__name__}: {exc}",
+            detail=failure_detail("database", exc),
             latency_ms=None,
             target_route="system-connections",
         )
@@ -150,9 +176,9 @@ async def _probe_redis() -> Optional[Dict[str, Any]]:
     started = time.monotonic()
     try:
         # Import here so the probe is no-op when redis isn't installed
-        import redis.asyncio as redis_async  # type: ignore[import-untyped]
+        from app.services import redis_client
 
-        client = redis_async.from_url(
+        client = redis_client.from_url(
             redis_url, socket_timeout=PROBE_TIMEOUT_SECS
         )
         try:
@@ -197,10 +223,52 @@ async def _probe_redis() -> Optional[Dict[str, Any]]:
             card_id="redis",
             label="Redis",
             status="down",
-            detail=f"{type(exc).__name__}: {exc}",
+            detail=failure_detail("redis", exc),
             latency_ms=None,
             target_route="system-connections",
         )
+
+
+#: The `error_code` of the alert a gateway replica raises while it cannot
+#: reach the Redis its usage limits live on (re-raised every few seconds
+#: while it lasts, resolved when Redis answers again).
+LIMITS_STORE_ALERT = "limits_store_unavailable"
+#: An alert last raised longer ago than this is over (the replica that
+#: raised it stopped, or will resolve it).
+LIMITS_STORE_RECENT = timedelta(minutes=1)
+
+
+def with_limits_store(db: Session, card: Dict[str, Any]) -> Dict[str, Any]:
+    """The Redis card, with what the gateway replicas see of it.
+
+    The Control Plane's own PING can succeed while a gateway replica cannot
+    reach Redis (another network path, a connection that hangs): that
+    replica's alert is the truth for its limits. `down` while it refuses
+    the calls whose limits it must admit, `degraded` while it admits them
+    against its share of each limit (`BRUTOR_LIMITS_WITHOUT_REDIS`)."""
+    since = datetime.now(timezone.utc) - LIMITS_STORE_RECENT
+    alert = (
+        db.query(SystemAlert)
+        .filter(
+            SystemAlert.error_code == LIMITS_STORE_ALERT,
+            SystemAlert.status.in_(("active", "acknowledged")),
+            SystemAlert.last_seen_at >= since,
+        )
+        .order_by(SystemAlert.last_seen_at.desc())
+        .first()
+    )
+    if alert is None:
+        return card
+    context = alert.context if isinstance(alert.context, dict) else {}
+    degraded = bool(context.get("degraded"))
+    return {
+        **card,
+        "status": "degraded" if degraded else "down",
+        "detail": (
+            f"{alert.title} (gateway, since {context.get('unreachable_since') or alert.first_seen_at}). "
+            f"Control Plane: {card.get('detail')}"
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +446,50 @@ def _counters(cards: List[Dict[str, Any]]) -> Dict[str, int]:
     return counters
 
 
+def unsigned_card_warning(db: Session, tenant_id: str) -> Optional[Dict[str, Any]]:
+    """The readiness warning for Agent Cards the gateway trusts with no signature.
+
+    Signed cards are not required by default. An enabled, unsigned card is listed
+    when neither its own rule nor the tenant's requires a verified signature, that
+    is, when it is trusted only because signed cards are not required. A card a rule
+    gates is not trusted, so it is not listed; neither are signed, revoked or
+    disabled cards. Returns None when there are none.
+    """
+    settings = db.get(TenantA2ASettings, tenant_id)
+    tenant_requires = bool(settings.require_signed_cards) if settings else False
+    rows = (
+        db.query(AgentCard)
+        .filter(
+            AgentCard.tenant_id == tenant_id,
+            AgentCard.trust_tier == TRUST_TIER_UNSIGNED,
+            AgentCard.enabled == True,  # noqa: E712
+        )
+        .all()
+    )
+    trusted = [
+        c for c in rows
+        if not (c.require_signed_cards if c.require_signed_cards is not None else tenant_requires)
+    ]
+    if not trusted:
+        return None
+    trusted.sort(key=lambda c: c.name.lower())
+    count = len(trusted)
+    return {
+        "code": "unsigned_agent_cards",
+        "title": f"{count} unsigned Agent Card{'s' if count != 1 else ''} trusted",
+        "detail": (
+            "These cards carry no verified signature and are published and routed to only "
+            "because signed cards are not required. Require signed cards for the tenant, "
+            "or on each card, before production."
+        ),
+        "count": count,
+        "items": [
+            {"id": c.id, "name": c.name, "target_route": "a2a-agent-cards"} for c in trusted
+        ],
+        "setting_route": "a2a-tenant-key",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public orchestrator
 # ---------------------------------------------------------------------------
@@ -426,7 +538,7 @@ async def build_overview(
 
     cards: List[Dict[str, Any]] = [db_card]
     if redis_card is not None:
-        cards.append(redis_card)
+        cards.append(with_limits_store(db, redis_card))
     cards.extend(card for card in extra_cards if card is not None)
     # Sort LLM + MCP alphabetically within their kind so the grid
     # is stable across reloads (avoids cards reshuffling on every
@@ -440,6 +552,7 @@ async def build_overview(
         "counters": _counters(cards),
         "maintenance": maintenance,
         "cards": cards,
+        "warnings": [w for w in [unsigned_card_warning(db, tenant_id)] if w is not None],
     }
     logger.debug(
         "System overview built",

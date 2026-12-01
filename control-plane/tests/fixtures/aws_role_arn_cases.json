@@ -1,0 +1,25 @@
+{
+  "schema": "brutor/aws-role-arn-cases/1",
+  "about": "The subject of an aws_iam agent identity: a role ARN without a path, in any partition the gateway's STS check accepts (aws, aws-us-gov, aws-cn). The Control Plane (app/services/workload_presets.py) and the Admin Console (src/lib/workloadPresets.ts) both hold to these cases.",
+  "partitions": ["aws", "aws-us-gov", "aws-cn"],
+  "valid": [
+    "arn:aws:iam::123456789012:role/screener",
+    "arn:aws-us-gov:iam::123456789012:role/screener",
+    "arn:aws-cn:iam::123456789012:role/screener",
+    "arn:aws:iam::123456789012:role/Name+=,.@_-x",
+    "arn:aws:iam::123456789012:role/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "invalid": [
+    "arn:aws:iam::123456789012:role/team/screener",
+    "arn:aws-us-gov:iam::123456789012:role/team/screener",
+    "arn:aws:iam::123456789012:user/alice",
+    "arn:aws:iam::1234:role/x",
+    "arn:aws-iso:iam::123456789012:role/screener",
+    "arn:aws-us-gov-x:iam::123456789012:role/screener",
+    "arn:aws-cn:sts::123456789012:assumed-role/screener/session",
+    "arn:aws:iam::123456789012:role/",
+    "arn:aws:iam::123456789012:role/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    " arn:aws:iam::123456789012:role/screener",
+    "arn:aws:iam::123456789012:role/screener\n"
+  ]
+}

@@ -15,47 +15,20 @@
 //!   access tokens hidden from client-side environments.
 //! - **Lifecycle Hooks**: Handles auto-revocation if an IdP returns a 401 Unauthorized.
 
+use crate::services::cache::usage_state::store::StoreConn;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use serde::{Deserialize, Serialize};
+use brutor_time::{SignedDuration, UtcDateTime};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::models::db::{IdpServer, OAuthToken};
-use crate::services::encryption::EncryptionService;
+use crate::services::encryption::{EncryptionService, Row};
+use crate::services::mcp_access_token::{McpTokenClaims, McpTokenKeys};
 use crate::services::system_alerts::{SystemAlertInput, spawn_raise};
-
-const JWT_ISSUER: &str = "brutor-agent-control";
-
-/// MCP JWT claims — the token returned to clients after OAuth exchange.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpJwtClaims {
-    pub sub: String,
-    pub iat: i64,
-    pub exp: i64,
-    pub iss: String,
-    pub jti: String,
-    pub tenant_id: String,
-    pub user_id: String,
-    pub mcp_server_id: String,
-    /// The identity provider whose subject `sub` is.
-    /// A subject is only unique within its IdP, so the stored credential this
-    /// JWT stands for is the one of this IdP and no other. Required: a JWT
-    /// minted before the claim existed does not deserialize and is refused.
-    pub idp_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(rename = "type")]
-    pub token_type: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UserInfo {
@@ -68,101 +41,71 @@ pub struct UserInfo {
     pub name: Option<String>,
 }
 
+/// The secrets of one `oauth_tokens` row, each sealed for the row: its
+/// table, its column, its id and its tenant.
+struct SealedToken {
+    access: String,
+    refresh: Option<String>,
+    client_secret: Option<String>,
+}
+
+/// The row of `oauth_tokens` a column's secret is sealed for.
+pub(crate) fn token_row<'a>(column: &'a str, id: &'a str, tenant_id: &'a str) -> Row<'a> {
+    Row::new("oauth_tokens", column, id, Some(tenant_id))
+}
+
+impl SealedToken {
+    fn seal(
+        encryption: &EncryptionService,
+        id: i32,
+        tenant_id: &str,
+        tokens: &ExtractedTokens,
+        client_secret: Option<&str>,
+    ) -> Result<Self, OAuthError> {
+        let id = id.to_string();
+        let seal = |column: &str, value: &str| {
+            encryption
+                .encrypt_row(token_row(column, &id, tenant_id), value)
+                .map_err(|e| OAuthError::EncryptionError(e.to_string()))
+        };
+        Ok(Self {
+            access: seal("encrypted_access_token", &tokens.access_token)?,
+            refresh: tokens
+                .refresh_token
+                .as_deref()
+                .map(|t| seal("encrypted_refresh_token", t))
+                .transpose()?,
+            client_secret: client_secret
+                .filter(|s| !s.is_empty())
+                .map(|s| seal("encrypted_client_secret", s))
+                .transpose()?,
+        })
+    }
+}
+
 pub struct OAuthTokenManager {
     encryption: EncryptionService,
-    jwt_secret: String,
-    jwt_algorithm: String,
-    jwt_expires_in: i64,
+    /// The tenants' token signing keys, for the facade's MCP tokens.
+    mcp_token_keys: McpTokenKeys,
     http_client: reqwest::Client,
     /// Per-token refresh locks to prevent concurrent refreshes.
     refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl OAuthTokenManager {
-    pub fn new(
-        encryption: EncryptionService,
-        jwt_secret: String,
-        jwt_algorithm: String,
-        jwt_expires_in: i64,
-        http_client: reqwest::Client,
-    ) -> Self {
+    pub fn new(encryption: EncryptionService, db: PgPool, http_client: reqwest::Client) -> Self {
         Self {
+            mcp_token_keys: McpTokenKeys::new(db, encryption.clone()),
             encryption,
-            jwt_secret,
-            jwt_algorithm,
-            jwt_expires_in,
             http_client,
             refresh_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    // -----------------------------------------------------------------------
-    // MCP JWT creation & verification
-    // -----------------------------------------------------------------------
-
-    /// Create an MCP JWT for a client after successful OAuth exchange.
-    pub fn create_mcp_jwt(
-        &self,
-        tenant_id: &str,
-        idp_user_id: &str,
-        mcp_server_id: &str,
-        idp_id: &str,
-        username: Option<&str>,
-        email: Option<&str>,
-        name: Option<&str>,
-    ) -> Result<String, OAuthError> {
-        let now = Utc::now();
-        let claims = McpJwtClaims {
-            sub: idp_user_id.to_string(),
-            iat: now.timestamp(),
-            exp: (now + Duration::seconds(self.jwt_expires_in)).timestamp(),
-            iss: JWT_ISSUER.to_string(),
-            jti: uuid::Uuid::new_v4().to_string(),
-            tenant_id: tenant_id.to_string(),
-            user_id: idp_user_id.to_string(),
-            mcp_server_id: mcp_server_id.to_string(),
-            idp_id: idp_id.to_string(),
-            username: username.map(String::from),
-            email: email.map(String::from),
-            name: name.map(String::from),
-            token_type: "mcp_auth".to_string(),
-        };
-
-        let header = Header::new(match self.jwt_algorithm.as_str() {
-            "HS384" => jsonwebtoken::Algorithm::HS384,
-            "HS512" => jsonwebtoken::Algorithm::HS512,
-            _ => jsonwebtoken::Algorithm::HS256,
-        });
-
-        encode(
-            &header,
-            &claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )
-        .map_err(|e| OAuthError::JwtError(e.to_string()))
-    }
-
-    /// Verify an MCP JWT and return the claims.
-    pub fn verify_mcp_jwt(&self, token: &str) -> Result<McpJwtClaims, OAuthError> {
-        let mut validation = Validation::new(match self.jwt_algorithm.as_str() {
-            "HS384" => jsonwebtoken::Algorithm::HS384,
-            "HS512" => jsonwebtoken::Algorithm::HS512,
-            _ => jsonwebtoken::Algorithm::HS256,
-        });
-        validation.set_issuer(&[JWT_ISSUER]);
-
-        let data = decode::<McpJwtClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|e| OAuthError::JwtError(e.to_string()))?;
-
-        if data.claims.token_type != "mcp_auth" {
-            return Err(OAuthError::JwtError("Invalid token type".into()));
-        }
-
-        Ok(data.claims)
+    /// The tenants' token signing keys, which sign and verify the facade's
+    /// MCP access and refresh tokens (`services::mcp_access_token`).
+    pub fn mcp_token_keys(&self) -> &McpTokenKeys {
+        &self.mcp_token_keys
     }
 
     // -----------------------------------------------------------------------
@@ -360,73 +303,120 @@ impl OAuthTokenManager {
         client_secret: Option<&str>,
         issuer: Option<&str>,
     ) -> Result<(), OAuthError> {
-        let encrypted_access = self
-            .encryption
-            .encrypt(&tokens.access_token)
-            .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
+        let expires_at =
+            (UtcDateTime::now() + SignedDuration::from_secs(tokens.expires_in)).civil();
+        let now = UtcDateTime::now().civil();
+        let db_err = |e: sqlx::Error| OAuthError::DbError(e.to_string());
 
-        let encrypted_refresh = tokens
-            .refresh_token
-            .as_deref()
-            .map(|t| self.encryption.encrypt(t))
-            .transpose()
-            .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
-
-        let encrypted_secret = client_secret
-            .filter(|s| !s.is_empty())
-            .map(|s| self.encryption.encrypt(s))
-            .transpose()
-            .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
-
-        let expires_at = (Utc::now() + Duration::seconds(tokens.expires_in)).naive_utc();
-        let now = Utc::now().naive_utc();
-
-        // Upsert: INSERT ... ON CONFLICT UPDATE
-        sqlx::query(
-            r#"INSERT INTO oauth_tokens (
-                tenant_id, gateway_user_id, idp_user_id, mcp_server_id, idp_id,
-                client_id, encrypted_client_secret,
-                encrypted_access_token, encrypted_refresh_token,
-                token_type, expires_at, scopes,
-                revoked, created_at, refresh_count, updated_at, issuer
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, false, $13, 0, $13, $14)
-            ON CONFLICT (tenant_id, idp_id, idp_user_id, mcp_server_id)
-            DO UPDATE SET
-                issuer = COALESCE(EXCLUDED.issuer, oauth_tokens.issuer),
-                gateway_user_id = EXCLUDED.gateway_user_id,
-                encrypted_access_token = EXCLUDED.encrypted_access_token,
-                encrypted_refresh_token = COALESCE(EXCLUDED.encrypted_refresh_token, oauth_tokens.encrypted_refresh_token),
-                encrypted_client_secret = COALESCE(EXCLUDED.encrypted_client_secret, oauth_tokens.encrypted_client_secret),
-                client_id = COALESCE(EXCLUDED.client_id, oauth_tokens.client_id),
-                token_type = EXCLUDED.token_type,
-                expires_at = EXCLUDED.expires_at,
-                scopes = EXCLUDED.scopes,
-                revoked = false,
-                revoked_at = NULL,
-                last_refreshed_at = $13,
-                refresh_count = oauth_tokens.refresh_count + 1,
-                updated_at = $13
-            "#,
-        )
-        .bind(tenant_id)
-        .bind(gateway_user_id)
-        .bind(idp_user_id)
-        .bind(mcp_server_id)
-        .bind(idp_id)
-        .bind(client_id)
-        .bind(&encrypted_secret)
-        .bind(&encrypted_access)
-        .bind(&encrypted_refresh)
-        .bind(&tokens.token_type)
-        .bind(expires_at)
-        .bind(tokens.scope.as_deref())
-        .bind(now)
-        .bind(issuer)
-        .execute(db)
-        .await
-        .map_err(|e| OAuthError::DbError(e.to_string()))?;
-
-        Ok(())
+        // Every secret of the row is sealed for the row: its id is known
+        // before anything is sealed. The row of this credential (live or
+        // revoked) is renewed in place; a new one takes the next id of the
+        // table's sequence. Two code exchanges for one credential at once:
+        // the second waits on the first's row lock, or finds the row the
+        // first inserted and renews it.
+        for _ in 0..2 {
+            let mut tx = db.begin().await.map_err(db_err)?;
+            let existing: Option<(i32,)> = sqlx::query_as(
+                "SELECT id FROM oauth_tokens \
+                 WHERE tenant_id = $1 AND idp_id = $2 AND idp_user_id = $3 AND mcp_server_id = $4 \
+                 FOR UPDATE",
+            )
+            .bind(tenant_id)
+            .bind(idp_id)
+            .bind(idp_user_id)
+            .bind(mcp_server_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let id = match existing {
+                Some((id,)) => id,
+                None => {
+                    let (id,): (i64,) = sqlx::query_as(
+                        "SELECT nextval(pg_get_serial_sequence('oauth_tokens', 'id'))",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    i32::try_from(id)
+                        .map_err(|_| OAuthError::DbError("oauth_tokens id out of range".into()))?
+                }
+            };
+            let sealed = SealedToken::seal(&self.encryption, id, tenant_id, tokens, client_secret)?;
+            if existing.is_some() {
+                sqlx::query(
+                    r#"UPDATE oauth_tokens SET
+                           issuer = COALESCE($2, issuer),
+                           gateway_user_id = $3,
+                           encrypted_access_token = $4,
+                           encrypted_refresh_token = COALESCE($5, encrypted_refresh_token),
+                           encrypted_client_secret = COALESCE($6, encrypted_client_secret),
+                           client_id = COALESCE($7, client_id),
+                           token_type = $8,
+                           expires_at = $9,
+                           scopes = $10,
+                           revoked = false,
+                           revoked_at = NULL,
+                           last_refreshed_at = $11,
+                           refresh_count = refresh_count + 1,
+                           updated_at = $11
+                       WHERE id = $1"#,
+                )
+                .bind(id)
+                .bind(issuer)
+                .bind(gateway_user_id)
+                .bind(&sealed.access)
+                .bind(&sealed.refresh)
+                .bind(&sealed.client_secret)
+                .bind(client_id)
+                .bind(&tokens.token_type)
+                .bind(expires_at)
+                .bind(tokens.scope.as_deref())
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            } else {
+                let inserted = sqlx::query(
+                    r#"INSERT INTO oauth_tokens (
+                        id, tenant_id, gateway_user_id, idp_user_id, mcp_server_id, idp_id,
+                        client_id, encrypted_client_secret,
+                        encrypted_access_token, encrypted_refresh_token,
+                        token_type, expires_at, scopes,
+                        revoked, created_at, refresh_count, updated_at, issuer
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, false, $14, 0, $14, $15)
+                    ON CONFLICT (tenant_id, idp_id, idp_user_id, mcp_server_id) DO NOTHING"#,
+                )
+                .bind(id)
+                .bind(tenant_id)
+                .bind(gateway_user_id)
+                .bind(idp_user_id)
+                .bind(mcp_server_id)
+                .bind(idp_id)
+                .bind(client_id)
+                .bind(&sealed.client_secret)
+                .bind(&sealed.access)
+                .bind(&sealed.refresh)
+                .bind(&tokens.token_type)
+                .bind(expires_at)
+                .bind(tokens.scope.as_deref())
+                .bind(now)
+                .bind(issuer)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if inserted.rows_affected() == 0 {
+                    // Another exchange inserted this credential's row
+                    // meanwhile: renew that one.
+                    tx.rollback().await.map_err(db_err)?;
+                    continue;
+                }
+            }
+            tx.commit().await.map_err(db_err)?;
+            return Ok(());
+        }
+        Err(OAuthError::DbError(
+            "the credential's row changed twice while it was being stored".into(),
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -480,7 +470,7 @@ impl OAuthTokenManager {
 
         // Valid token — decrypt and return
         if token.is_valid() {
-            return self.encryption.decrypt(&token.encrypted_access_token).ok();
+            return self.open_access_token(&token);
         }
 
         // Expired but we can't refresh
@@ -523,7 +513,7 @@ impl OAuthTokenManager {
         };
 
         if token.is_valid() {
-            return self.encryption.decrypt(&token.encrypted_access_token).ok();
+            return self.open_access_token(&token);
         }
 
         // Actually refresh
@@ -562,6 +552,37 @@ impl OAuthTokenManager {
         }
     }
 
+    /// The identity-provider subject of the token the gateway user (the
+    /// person signed in to the gateway, not an MCP JWT) stored for one
+    /// server: the per-member lookup of a virtual server and of every caller
+    /// whose gateway identity is a person. Of the user's rows for
+    /// `mcp_server_id` and `idp_id`, the most recently updated live one,
+    /// read without opening or renewing it (its token is had through
+    /// [`Self::get_valid_token`] once the call may be sent). `Ok(None)` when
+    /// the user holds none; an unreadable table is an error, never "no
+    /// credential".
+    pub async fn subject_for_gateway_user(
+        &self,
+        db: &PgPool,
+        tenant_id: &str,
+        gateway_user_id: &str,
+        mcp_server_id: &str,
+        idp_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            r#"SELECT idp_user_id FROM oauth_tokens
+               WHERE tenant_id = $1 AND gateway_user_id = $2 AND mcp_server_id = $3
+                 AND idp_id = $4 AND revoked = false
+               ORDER BY updated_at DESC NULLS LAST, id DESC LIMIT 1"#,
+        )
+        .bind(tenant_id)
+        .bind(gateway_user_id)
+        .bind(mcp_server_id)
+        .bind(idp_id)
+        .fetch_optional(db)
+        .await
+    }
+
     /// Record (best-effort) that an agent principal exercised this user-held
     /// token via the secretless broker — the broker-side half of the
     /// on-behalf-of evidence (the per-request `proxy_logs.actor_agent_id` is the
@@ -591,6 +612,35 @@ impl OAuthTokenManager {
         .await;
         if let Err(e) = res {
             tracing::warn!(error = %e, agent = %agent_id, "failed to record agent use on oauth token");
+        }
+    }
+
+    /// Open a secret of a stored credential, sealed for its row.
+    fn open_secret(
+        &self,
+        token: &OAuthToken,
+        column: &str,
+        stored: &str,
+    ) -> Result<String, crate::services::encryption::EncryptionError> {
+        let id = token.id.to_string();
+        self.encryption
+            .decrypt_row(token_row(column, &id, &token.tenant_id), stored)
+    }
+
+    /// The access token of a live credential, or `None`: a row whose access
+    /// token was erased (revoked) or does not open serves no token, and the
+    /// caller asks the user to authorise again. Never the stored value.
+    fn open_access_token(&self, token: &OAuthToken) -> Option<String> {
+        let stored = token.encrypted_access_token.as_deref()?;
+        match self.open_secret(token, "encrypted_access_token", stored) {
+            Ok(access) => Some(access),
+            Err(e) => {
+                tracing::error!(
+                    token_id = token.id,
+                    "a stored OAuth access token does not open ({e}); no token is served"
+                );
+                None
+            }
         }
     }
 
@@ -633,18 +683,11 @@ impl OAuthTokenManager {
         tokens: &ExtractedTokens,
         issuer: &str,
     ) -> Result<(), OAuthError> {
-        let encrypted_access = self
-            .encryption
-            .encrypt(&tokens.access_token)
-            .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
-        let encrypted_refresh = tokens
-            .refresh_token
-            .as_deref()
-            .map(|t| self.encryption.encrypt(t))
-            .transpose()
-            .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
-        let now = Utc::now().naive_utc();
-        let expires_at = (Utc::now() + Duration::seconds(tokens.expires_in)).naive_utc();
+        let sealed = SealedToken::seal(&self.encryption, token.id, &token.tenant_id, tokens, None)?;
+        let (encrypted_access, encrypted_refresh) = (sealed.access, sealed.refresh);
+        let now = UtcDateTime::now().civil();
+        let expires_at =
+            (UtcDateTime::now() + SignedDuration::from_secs(tokens.expires_in)).civil();
 
         let written = sqlx::query(
             r#"UPDATE oauth_tokens SET
@@ -699,8 +742,7 @@ impl OAuthTokenManager {
             .ok_or_else(|| OAuthError::RefreshFailed("No refresh token".into()))?;
 
         let refresh_token = self
-            .encryption
-            .decrypt(encrypted_refresh)
+            .open_secret(token, "encrypted_refresh_token", encrypted_refresh)
             .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
 
         // Get IdP config
@@ -719,7 +761,7 @@ impl OAuthTokenManager {
         let client_secret = token
             .encrypted_client_secret
             .as_deref()
-            .map(|s| self.encryption.decrypt(s))
+            .map(|s| self.open_secret(token, "encrypted_client_secret", s))
             .transpose()
             .map_err(|e| OAuthError::EncryptionError(e.to_string()))?;
 
@@ -729,19 +771,19 @@ impl OAuthTokenManager {
         // under one authorization server must never be refreshed
         // against another. If the IdP's issuer changed since mint,
         // revoke and force a fresh authorization.
-        if let Some(stored_iss) = token.issuer.as_deref() {
-            if stored_iss != idp.issuer {
-                tracing::warn!(
-                    token_id = token.id,
-                    stored_issuer = %stored_iss,
-                    current_issuer = %idp.issuer,
-                    "OAuth token issuer changed since mint — revoking (re-authorization required)"
-                );
-                self.revoke_read_row(db, token).await;
-                return Err(OAuthError::RefreshFailed(
-                    "Authorization server issuer changed — re-authorization required".into(),
-                ));
-            }
+        if let Some(stored_iss) = token.issuer.as_deref()
+            && stored_iss != idp.issuer
+        {
+            tracing::warn!(
+                token_id = token.id,
+                stored_issuer = %stored_iss,
+                current_issuer = %idp.issuer,
+                "OAuth token issuer changed since mint — revoking (re-authorization required)"
+            );
+            self.revoke_read_row(db, token).await;
+            return Err(OAuthError::RefreshFailed(
+                "Authorization server issuer changed — re-authorization required".into(),
+            ));
         }
 
         let new_tokens = self
@@ -855,9 +897,9 @@ impl OAuthTokenManager {
     /// Create an idempotency key for token exchange deduplication.
     ///
     /// `proof` is what the caller proved the code with (its PKCE verifier or
-    /// client secret). A retry carries the same proof and finds the cached
-    /// answer, which is a live JWT; an intercepted code with any other proof
-    /// misses it and has to convince the IdP.
+    /// client secret). The claim keeps two concurrent redemptions of one code
+    /// from both reaching the IdP; a completed one holds no token, and a later
+    /// claim of it is the code used again (`services::facade_grants`).
     pub fn create_idempotency_key(
         idp_id: &str,
         code: &str,
@@ -871,117 +913,83 @@ impl OAuthTokenManager {
         format!("token_exchange:{}", &hash[..16])
     }
 
-    /// Check idempotency state in Redis. Returns:
-    /// - Ok(None) → proceed with exchange
-    /// - Ok(Some(result)) → return cached result
-    /// - Err → duplicate in progress (409)
+    /// Claim the exchange `key` in Redis before its code goes to the IdP.
+    ///
+    /// - `Ok(None)`: this caller holds the claim and makes the exchange.
+    /// - `Ok(Some(result))`: the same exchange completed; its answer.
+    /// - `Err(DuplicateExchange)`: the same exchange is in flight (409).
+    /// - `Err(ExchangeClaimUnavailable)`: Redis could not be written or read
+    ///   within [`EXCHANGE_CLAIM_TIMEOUT`], or holds a record this gateway
+    ///   does not recognise. The exchange is refused (503): proceeding would
+    ///   risk a second exchange of one code.
+    ///
+    /// The claim is one atomic `SET NX EX`, so of two concurrent callers
+    /// exactly one proceeds. It expires after [`EXCHANGE_CLAIM_TTL_SECS`], so
+    /// a gateway that dies mid-exchange does not lock the code for longer.
     pub async fn check_idempotency(
-        redis: &mut redis::aio::ConnectionManager,
+        redis: &mut StoreConn,
         key: &str,
     ) -> Result<Option<serde_json::Value>, OAuthError> {
-        let value: Option<String> = redis::cmd("GET")
-            .arg(key)
-            .query_async(redis)
-            .await
-            .unwrap_or(None);
-
-        match value {
-            None => {
-                // Mark as processing with 60s TTL
-                let _: () = redis::cmd("SET")
-                    .arg(key)
-                    .arg(r#"{"status":"processing"}"#)
-                    .arg("EX")
-                    .arg(60)
-                    .query_async(redis)
-                    .await
-                    .unwrap_or(());
-                Ok(None)
-            }
-            Some(stored) => {
-                let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap_or_default();
-                let status = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("");
-
-                match status {
-                    "processing" => Err(OAuthError::DuplicateExchange),
-                    "completed" => {
-                        let result = parsed.get("result").cloned();
-                        Ok(result)
-                    }
-                    _ => Ok(None),
-                }
-            }
+        match tokio::time::timeout(EXCHANGE_CLAIM_TIMEOUT, claim_exchange(redis, key)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(OAuthError::ExchangeClaimUnavailable(format!(
+                "Redis did not answer within {} ms",
+                EXCHANGE_CLAIM_TIMEOUT.as_millis()
+            ))),
         }
     }
 
-    /// Mark a token exchange as completed in Redis.
-    pub async fn mark_exchange_completed(
-        redis: &mut redis::aio::ConnectionManager,
-        key: &str,
-        result: &serde_json::Value,
-    ) {
+    /// Mark a token exchange as completed in Redis. The record holds no
+    /// token (RFC 6749 §4.1.2: a code is never answered twice): a later
+    /// claim of it reads `{"redeemed": true}`, which the caller answers as a
+    /// code used again.
+    ///
+    /// When the write fails the claim stays `processing` until it expires:
+    /// a retry is answered 409, never a second exchange.
+    pub async fn mark_exchange_completed(redis: &mut StoreConn, key: &str) {
         let value = serde_json::json!({
             "status": "completed",
-            "result": result,
+            "result": {"redeemed": true},
         });
-        let _: () = redis::cmd("SET")
+        let written: Result<(), redis::RedisError> = redis::cmd("SET")
             .arg(key)
             .arg(value.to_string())
             .arg("EX")
             .arg(300) // 5 minute TTL
             .query_async(redis)
-            .await
-            .unwrap_or(());
+            .await;
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "oauth: could not record a completed exchange; retries are refused until the claim expires");
+        }
     }
 
-    /// Clean up idempotency state on failure.
-    pub async fn cleanup_idempotency(redis: &mut redis::aio::ConnectionManager, key: &str) {
-        let _: () = redis::cmd("DEL")
-            .arg(key)
-            .query_async(redis)
-            .await
-            .unwrap_or(());
+    /// Release the claim after a failed exchange, so the client may retry.
+    ///
+    /// When the delete fails the claim expires by itself; until then a retry
+    /// is answered 409.
+    pub async fn cleanup_idempotency(redis: &mut StoreConn, key: &str) {
+        let deleted: Result<(), redis::RedisError> =
+            redis::cmd("DEL").arg(key).query_async(redis).await;
+        if let Err(e) = deleted {
+            tracing::warn!(error = %e, "oauth: could not release an exchange claim; it expires by itself");
+        }
     }
 
     // -----------------------------------------------------------------------
     // Refresh + reissue MCP JWT (for grant_type=refresh_token)
     // -----------------------------------------------------------------------
 
-    /// Verify an MCP JWT allowing expired tokens (for refresh flows).
-    /// The client's MCP JWT will be expired — that's why they're refreshing.
-    pub fn verify_mcp_jwt_allow_expired(&self, token: &str) -> Result<McpJwtClaims, OAuthError> {
-        let algo = match self.jwt_algorithm.as_str() {
-            "HS384" => jsonwebtoken::Algorithm::HS384,
-            "HS512" => jsonwebtoken::Algorithm::HS512,
-            _ => jsonwebtoken::Algorithm::HS256,
-        };
-        let mut validation = Validation::new(algo);
-        validation.set_issuer(&[JWT_ISSUER]);
-        validation.validate_exp = false; // Allow expired tokens for refresh
-
-        let data = decode::<McpJwtClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|e| OAuthError::JwtError(e.to_string()))?;
-
-        if data.claims.token_type != "mcp_auth" {
-            return Err(OAuthError::JwtError("Invalid token type".into()));
-        }
-
-        Ok(data.claims)
-    }
-
-    /// Refresh the stored OAuth token and reissue a new MCP JWT.
-    /// Called when a client sends grant_type=refresh_token with their MCP JWT.
-    pub async fn refresh_and_reissue_jwt(
+    /// Make the stored credential a verified refresh token stands for usable
+    /// again (refreshed with the IdP when it has expired and can be), before
+    /// the facade issues new tokens for it. Returns whether the credential
+    /// holds an IdP refresh token. Called for `grant_type=refresh_token`.
+    pub async fn refresh_for_reissue(
         &self,
         db: &PgPool,
-        claims: &McpJwtClaims,
-    ) -> Result<(String, bool), OAuthError> {
+        claims: &McpTokenClaims,
+    ) -> Result<bool, OAuthError> {
         let tenant_id = &claims.tenant_id;
-        let idp_user_id = &claims.user_id;
+        let idp_user_id = &claims.sub;
         let mcp_server_id = &claims.mcp_server_id;
         let idp_id = &claims.idp_id;
 
@@ -1056,18 +1064,7 @@ impl OAuthTokenManager {
             }
         }
 
-        // Mint new MCP JWT
-        let mcp_jwt = self.create_mcp_jwt(
-            tenant_id,
-            idp_user_id,
-            mcp_server_id,
-            idp_id,
-            claims.username.as_deref(),
-            claims.email.as_deref(),
-            claims.name.as_deref(),
-        )?;
-
-        Ok((mcp_jwt, has_refresh))
+        Ok(has_refresh)
     }
 
     // -----------------------------------------------------------------------
@@ -1127,7 +1124,7 @@ impl OAuthTokenManager {
         .await
         .map_err(|e| OAuthError::DbError(e.to_string()))?;
 
-        let now = Utc::now().naive_utc();
+        let now = UtcDateTime::now().civil();
         Ok(tokens
             .into_iter()
             .map(|t| {
@@ -1163,7 +1160,7 @@ impl OAuthTokenManager {
         tenant_id: Option<&str>,
         older_than_days: i64,
     ) -> Result<u64, OAuthError> {
-        let cutoff = (Utc::now() - Duration::days(older_than_days)).naive_utc();
+        let cutoff = (UtcDateTime::now() - brutor_time::days(older_than_days)).civil();
 
         let result = match tenant_id {
             Some(tid) => {
@@ -1224,6 +1221,62 @@ pub struct TokenStatistics {
     pub tokens_with_refresh: i64,
 }
 
+/// How long the exchange claim may take before the exchange is refused.
+pub const EXCHANGE_CLAIM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a claim of an exchange in flight lives.
+pub const EXCHANGE_CLAIM_TTL_SECS: u64 = 60;
+
+const EXCHANGE_PROCESSING: &str = r#"{"status":"processing"}"#;
+
+/// [`OAuthTokenManager::check_idempotency`] without its deadline.
+async fn claim_exchange(
+    redis: &mut crate::services::cache::usage_state::store::StoreConn,
+    key: &str,
+) -> Result<Option<serde_json::Value>, OAuthError> {
+    let unavailable = |e: redis::RedisError| OAuthError::ExchangeClaimUnavailable(e.to_string());
+    // A claim can expire between the refused SET and the GET; the second
+    // attempt then claims it. Two misses in a row are not a fresh start.
+    for _ in 0..2 {
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(key)
+            .arg(EXCHANGE_PROCESSING)
+            .arg("NX")
+            .arg("EX")
+            .arg(EXCHANGE_CLAIM_TTL_SECS)
+            .query_async(redis)
+            .await
+            .map_err(unavailable)?;
+        if claimed.is_some() {
+            return Ok(None);
+        }
+        let stored: Option<String> = redis::cmd("GET")
+            .arg(key)
+            .query_async(redis)
+            .await
+            .map_err(unavailable)?;
+        let Some(stored) = stored else { continue };
+        let parsed: serde_json::Value = serde_json::from_str(&stored).map_err(|_| {
+            OAuthError::ExchangeClaimUnavailable("the exchange record is not JSON".into())
+        })?;
+        return match parsed.get("status").and_then(|v| v.as_str()) {
+            Some("processing") => Err(OAuthError::DuplicateExchange),
+            Some("completed") => match parsed.get("result") {
+                Some(result) if !result.is_null() => Ok(Some(result.clone())),
+                _ => Err(OAuthError::ExchangeClaimUnavailable(
+                    "a completed exchange record holds no result".into(),
+                )),
+            },
+            _ => Err(OAuthError::ExchangeClaimUnavailable(
+                "the exchange record has an unknown status".into(),
+            )),
+        };
+    }
+    Err(OAuthError::ExchangeClaimUnavailable(
+        "the exchange claim could neither be taken nor read".into(),
+    ))
+}
+
 /// Classify an `OAuthError` into a short, stable error_code suitable for
 /// use as the dedup key on a downstream IdP alert. We only ever call this
 /// on errors that already passed the is-this-downstream filter, so every
@@ -1239,6 +1292,7 @@ fn classify_oauth_error(err: &OAuthError) -> String {
         OAuthError::UserInfoFailed(_) => "userinfo_failed".into(),
         OAuthError::DbError(_) => "db_error".into(),
         OAuthError::DuplicateExchange => "duplicate_exchange".into(),
+        OAuthError::ExchangeClaimUnavailable(_) => "exchange_claim_unavailable".into(),
     }
 }
 
@@ -1298,6 +1352,9 @@ pub enum OAuthError {
     DbError(String),
     #[error("Duplicate token exchange in progress")]
     DuplicateExchange,
+    /// The exchange could not be claimed in Redis: refused, never made.
+    #[error("Token exchange claim unavailable: {0}")]
+    ExchangeClaimUnavailable(String),
 }
 
 impl OAuthError {
@@ -1313,6 +1370,7 @@ impl OAuthError {
             OAuthError::UserInfoFailed(_) => StatusCode::UNAUTHORIZED,
             OAuthError::DbError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             OAuthError::DuplicateExchange => StatusCode::CONFLICT,
+            OAuthError::ExchangeClaimUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -1336,6 +1394,7 @@ mod tests {
             jwks_uri: jwks_uri.map(Into::into),
             userinfo_endpoint: None,
             registration_endpoint: None,
+            dcr_mode: None,
             supports_pkce: None,
             supports_refresh_tokens: None,
             supports_client_credentials: None,
@@ -1388,6 +1447,10 @@ mod tests {
             (OAuthError::UserInfoFailed("x".into()), "userinfo_failed"),
             (OAuthError::DbError("x".into()), "db_error"),
             (OAuthError::DuplicateExchange, "duplicate_exchange"),
+            (
+                OAuthError::ExchangeClaimUnavailable("x".into()),
+                "exchange_claim_unavailable",
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(
@@ -1413,12 +1476,148 @@ mod tests {
             OAuthError::UserInfoFailed("x".into()),
             OAuthError::DbError("x".into()),
             OAuthError::DuplicateExchange,
+            OAuthError::ExchangeClaimUnavailable("x".into()),
         ];
         for err in &sample_errors {
             let code = classify_oauth_error(err);
             assert!(!code.is_empty());
             assert_eq!(code, code.to_lowercase());
             assert!(!code.contains(' '));
+        }
+    }
+}
+
+/// The gateway's own short-lived tokens (the MCP OAuth session tokens, the
+/// Enterprise Portal's sign-in challenges): a compact JWS, HS256 under a key
+/// the installation keyring derives for one purpose and one context (the
+/// tenant), the keyring version named in the header's `kid`. Signed under
+/// the encrypting version; verified under the version the token names, as
+/// long as it decrypts. No key is shared with another component, and none
+/// is configured.
+pub mod keyed_jws {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hmac::Mac as _;
+    use serde_json::Value;
+
+    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+    /// The one algorithm.
+    pub const ALG: &str = "HS256";
+
+    fn mac(key: &brutor_keyring::SecretKey) -> Result<HmacSha256, String> {
+        HmacSha256::new_from_slice(key.expose()).map_err(|e| e.to_string())
+    }
+
+    /// `claims`, signed for `purpose` and `context`.
+    pub fn sign(
+        encryption: &crate::services::encryption::EncryptionService,
+        purpose: brutor_keyring::Purpose,
+        context: &[u8],
+        claims: &impl serde::Serialize,
+    ) -> Result<String, String> {
+        let key = encryption
+            .derive(purpose, context)
+            .map_err(|e| format!("no token key: {e}"))?;
+        let header = serde_json::json!({"alg": ALG, "typ": "JWT", "kid": key.kid});
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).map_err(|e| e.to_string())?),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|e| e.to_string())?)
+        );
+        let mut mac = mac(&key.key)?;
+        mac.update(signing_input.as_bytes());
+        Ok(format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        ))
+    }
+
+    /// The claims of `token` when it is HS256 under the key of `purpose`, of
+    /// the context `context_of` reads from its (unverified) claims, and of
+    /// the keyring version its `kid` names. Anything else is an error: the
+    /// key is chosen by the token's own claims, so a token whose claims were
+    /// changed does not verify.
+    pub fn verify(
+        encryption: &crate::services::encryption::EncryptionService,
+        purpose: brutor_keyring::Purpose,
+        token: &str,
+        context_of: impl Fn(&Value) -> Option<Vec<u8>>,
+    ) -> Result<Value, String> {
+        let parts: Vec<&str> = token.split('.').collect();
+        let [header_b64, payload_b64, tag_b64] = parts.as_slice() else {
+            return Err("not a compact JWS".into());
+        };
+        let read = |part: &str| -> Option<Value> {
+            URL_SAFE_NO_PAD
+                .decode(part)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        };
+        let header = read(header_b64).ok_or("the header cannot be read")?;
+        if header.get("alg").and_then(Value::as_str) != Some(ALG) {
+            return Err("the token is not signed HS256".into());
+        }
+        let kid = header
+            .get("kid")
+            .and_then(Value::as_str)
+            .ok_or("the token names no key")?;
+        let payload = read(payload_b64).ok_or("the claims cannot be read")?;
+        let context = context_of(&payload).ok_or("the token names no context")?;
+        let key = encryption
+            .derive_with(kid, purpose, &context)
+            .map_err(|_| "the token's key is not a key of this gateway".to_string())?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag_b64)
+            .map_err(|_| "the signature cannot be read".to_string())?;
+        let mut mac = mac(&key.key)?;
+        mac.update(header_b64.as_bytes());
+        mac.update(b".");
+        mac.update(payload_b64.as_bytes());
+        mac.verify_slice(&tag)
+            .map_err(|_| "the signature does not verify".to_string())?;
+        Ok(payload)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_token_verifies_under_its_purpose_and_context_only() {
+            let enc = crate::services::encryption::EncryptionService::new(
+                "unit-test-master-key-of-thirty-two-chars!",
+            );
+            let p = brutor_keyring::Purpose::PortalChallenge;
+            let claims = serde_json::json!({"tenant_id": "t1", "x": 1});
+            let token = sign(&enc, p, b"t1", &claims).unwrap();
+            let ctx = |c: &Value| {
+                c.get("tenant_id")
+                    .and_then(Value::as_str)
+                    .map(|t| t.as_bytes().to_vec())
+            };
+            assert_eq!(verify(&enc, p, &token, ctx).unwrap(), claims);
+            // Another purpose, another keyring, a changed claim: refused.
+            assert!(verify(&enc, brutor_keyring::Purpose::MediaLink, &token, ctx).is_err());
+            let other = crate::services::encryption::EncryptionService::new(
+                "another-master-key-of-thirty-two-chars!!",
+            );
+            assert!(verify(&other, p, &token, ctx).is_err());
+            let parts: Vec<&str> = token.split('.').collect();
+            let forged = format!(
+                "{}.{}.{}",
+                parts[0],
+                URL_SAFE_NO_PAD.encode(br#"{"tenant_id":"t2","x":1}"#),
+                parts[2]
+            );
+            assert!(verify(&enc, p, &forged, ctx).is_err());
+            // HS256 only, and the kid is required.
+            let none = format!(
+                "{}.{}.",
+                URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
+                parts[1]
+            );
+            assert!(verify(&enc, p, &none, ctx).is_err());
         }
     }
 }

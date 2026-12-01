@@ -116,7 +116,11 @@ fn authentication_refuses_a_key_no_group_governs() {
     let rule = body
         .find("unbound_key_refusal(&key)?")
         .expect("auth must apply the unbound-key rule");
-    let ctx = body.find("return Ok(AuthContext {").unwrap();
+    // The key's context is built, held to the agent's credential binding,
+    // then returned.
+    let ctx = body.find("let auth = AuthContext {").unwrap();
+    let issued = body.find("return Ok(auth);").unwrap();
+    assert!(ctx < issued, "the context is returned after it is built");
     assert!(
         valid < rule && rule < ctx,
         "the rule must run before an AuthContext is issued"

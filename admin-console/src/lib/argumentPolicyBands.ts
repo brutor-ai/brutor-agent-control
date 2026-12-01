@@ -7,15 +7,16 @@
  * Band logic for argument policies.
  *
  * A band is "allow below the threshold, hold for a human above it, refuse
- * far above it", expressed as ordered rules with per-rule severity. Two
+ * far above it", expressed as rules with per-rule severity. Two
  * things make that safe rather than decorative, and both are easy to get
  * wrong in a form:
  *
- * 1. **Ordering is the band.** Rules are evaluated in order and the first
- *    match wins, so a looser rule placed above a tighter one makes the
- *    tighter one unreachable. `> 1000 → approval` above `> 10000 → deny`
- *    means a 50,000 transfer only ever asks for approval. Nothing errors;
- *    the deny simply never runs.
+ * 1. **The strictest rule that matches decides.** Every rule is evaluated,
+ *    whatever its place, and `deny` wins over `approval_required` over
+ *    `warn`, so `> 1000 → approval` and `> 10000 → deny` refuse a 50,000
+ *    transfer in either order. What can still go unnoticed is a rule that
+ *    never decides: `> 10000 → warn` beside `> 1000 → deny` never shows,
+ *    because the deny matches every amount it would and wins.
  *
  * 2. **A threshold on a field the caller can omit is not a threshold.** A
  *    comparison predicate reading a missing field does not hold, so an agent
@@ -182,23 +183,29 @@ export function argumentPolicyRefusalText(error: unknown): string | undefined {
 }
 
 export interface ShadowedRule {
-    /** Index of the rule that can never run. */
+    /** Index of the rule that never decides. */
     index: number;
-    /** Index of the earlier, looser rule that swallows it. */
+    /** Index of the rule that matches everything it would and wins over it. */
     shadowedBy: number;
     field: string;
     message: string;
 }
 
 /**
- * Rules that can never run because an earlier, looser rule on the same field
- * always matches first.
+ * Rules that never decide a call: another rule on the same field matches
+ * every value they would, and wins over them.
  *
- * Only meaningful for the ordering predicates, where "looser" has a
- * direction: for `field_gt` / `field_gte` a LOWER threshold matches more
- * often, and for `field_lt` / `field_lte` a HIGHER one does.
+ * Every rule is evaluated and the strictest that matches decides; of equally
+ * strict ones, the first. So rule `j` wins over rule `i` when it is stricter,
+ * or as strict and placed before it. Only meaningful for the ordering
+ * predicates, where "matches every value" has a direction: for `field_gt` /
+ * `field_gte` a LOWER threshold matches more often, and for `field_lt` /
+ * `field_lte` a HIGHER one does.
  */
-export function shadowedRules(rules: ArgumentPolicyRule[]): ShadowedRule[] {
+export function shadowedRules(
+    rules: ArgumentPolicyRule[],
+    policySeverity: Severity,
+): ShadowedRule[] {
     // The form holds a threshold as the text of its input until it is saved.
     const threshold = (value: unknown): number | undefined => {
         if (typeof value === 'number') return value;
@@ -206,52 +213,44 @@ export function shadowedRules(rules: ArgumentPolicyRule[]): ShadowedRule[] {
         const n = Number(value);
         return Number.isNaN(n) ? undefined : n;
     };
-    const out: ShadowedRule[] = [];
     const direction: Record<string, 'upper' | 'lower'> = {
         field_gt: 'upper',
         field_gte: 'upper',
         field_lt: 'lower',
         field_lte: 'lower',
     };
+    const comparison = (rule: ArgumentPolicyRule) => {
+        const predicate = rule.deny_if || rule.allow_only_if;
+        const dir = predicate ? direction[predicate] : undefined;
+        const value = threshold(rule.value);
+        if (!dir || !rule.field || value === undefined) return undefined;
+        return { dir, field: rule.field, value, rank: SEVERITY_RANK[effectiveSeverity(rule, policySeverity)] };
+    };
+    const parsed = rules.map(comparison);
+    const out: ShadowedRule[] = [];
 
-    for (let i = 0; i < rules.length; i++) {
-        const later = rules[i];
-        const laterPredicate = later.deny_if || later.allow_only_if;
-        const laterDir = laterPredicate ? direction[laterPredicate] : undefined;
-        const laterValue = threshold(later.value);
-        if (!laterDir || !later.field || laterValue === undefined) continue;
-
-        for (let j = 0; j < i; j++) {
-            const earlier = rules[j];
-            const earlierPredicate = earlier.deny_if || earlier.allow_only_if;
-            const earlierDir = earlierPredicate ? direction[earlierPredicate] : undefined;
-            const earlierValue = threshold(earlier.value);
-            if (
-                !earlierDir ||
-                earlierDir !== laterDir ||
-                earlier.field !== later.field ||
-                earlierValue === undefined
-            ) {
-                continue;
+    parsed.forEach((rule, i) => {
+        if (!rule) return;
+        const by = parsed.findIndex((other, j) => {
+            if (!other || j === i || other.dir !== rule.dir || other.field !== rule.field) {
+                return false;
             }
-            // An earlier rule that matches everything the later one would.
-            const swallows =
-                laterDir === 'upper'
-                    ? earlierValue <= laterValue
-                    : earlierValue >= laterValue;
-            if (swallows) {
-                out.push({
-                    index: i,
-                    shadowedBy: j,
-                    field: later.field,
-                    message:
-                        `Rule ${i + 1} can never run: rule ${j + 1} already matches every ` +
-                        `${later.field} it would. Put the tighter threshold first.`,
-                });
-                break;
-            }
+            // `other` matches everything `rule` would.
+            const covers = rule.dir === 'upper' ? other.value <= rule.value : other.value >= rule.value;
+            const wins = other.rank > rule.rank || (other.rank === rule.rank && j < i);
+            return covers && wins;
+        });
+        if (by >= 0) {
+            out.push({
+                index: i,
+                shadowedBy: by,
+                field: rule.field,
+                message:
+                    `Rule ${i + 1} never decides: rule ${by + 1} matches every ${rule.field} it ` +
+                    `would and wins over it. Remove it, or make it the stricter rule.`,
+            });
         }
-    }
+    });
     return out;
 }
 

@@ -8,8 +8,8 @@
 
 component = "Brutor Agent Control Control Plane"
 root = ".."
-# The images' interpreter (`python:3.13-slim`).
-python = "3.13"
+# The images' interpreter (`python:3.14-slim-trixie`).
+python = "3.14"
 # The Linux wheel tags that interpreter installs (Debian trixie, glibc 2.41):
 # `regenerate` unpacks the wheels the image's build would choose (most
 # specific first, the order pip prefers them in).

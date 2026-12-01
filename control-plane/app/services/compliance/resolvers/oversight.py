@@ -393,6 +393,8 @@ RG_FLAG_TAGS = {"phi_resource", "sensitive_data"}
 
 @resolver("access.sensitive_reads_recorded")
 def sensitive_reads_recorded(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
+    from app.services.governed_calls import is_call_sql
+
     tag = str(spec.params.get("tag") or "")
     if not tag:
         return Outcome(NOT_EVALUABLE, detail="The statement names no tag.")
@@ -406,7 +408,7 @@ def sensitive_reads_recorded(ctx: ResolverContext, spec: EvidenceSpec) -> Outcom
             "SELECT count(*), count(p.record_id) FROM proxy_logs p "
             "LEFT JOIN resource_groups rg ON rg.id = p.resource_group_id "
             "WHERE p.tenant_id = :t AND p.timestamp >= :ws AND p.timestamp < :we "
-            f"AND p.resource_group_id = ANY(:gids) AND {where}"
+            f"AND p.resource_group_id = ANY(:gids) AND {is_call_sql('p')} AND {where}"
         ),
         params,
     ).first()

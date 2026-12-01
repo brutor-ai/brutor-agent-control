@@ -6,10 +6,12 @@
 /**
  * Contracts for one AI System.
  *
- * Three sub-tabs, one subject: what the system is signed off to do. **Active**
- * is the version list with the stored closure and the diff; **Operating
- * envelope** is the declared-bounds half of the same signature; **External
- * evidence** is what a third party attached. The lifecycle gate is not on
+ * Sub-tabs, one subject: what the system is signed off to do. **Active**
+ * is the version list with the stored closure and the diff; **Outcomes**
+ * how a run may end; **Operating envelope** is the declared-bounds half of
+ * the same signature; **Run continuity** how strictly its callers keep
+ * their steps in one run; **External evidence** is what a third party
+ * attached. The lifecycle gate is not on
  * this panel — it has its own tab (`LifecyclePanel`), because promoting a
  * contract is not a lifecycle transition and putting both sets of buttons
  * on one screen would say otherwise.
@@ -32,7 +34,7 @@
  * question, and it is the one an auditor asks first.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     AlertTriangle,
     ChevronDown,
@@ -47,11 +49,13 @@ import {
 import { HelpTip } from '../ui/HelpTip';
 import { ContractStatesDiagram } from './ContractLifecycleDiagram';
 import EnvelopePanel from './EnvelopePanel';
+import RunContinuityPanel from './RunContinuityPanel';
 import OutcomesPanel from './OutcomesPanel';
 import { ClosureOutcomes } from './ClosureOutcomes';
 import EvidencePanel from './EvidencePanel';
 import { ClosureDependencies, DiffEntryLine } from './ContractDependencies';
 
+import { mergeTabs, useSlot } from '../../app/slots';
 import { useGateway } from '../../hooks/useGateway';
 import { useAdminUsername } from '../../hooks/useAdminUsername';
 import { downloadJson } from '../../lib/downloadJson';
@@ -71,14 +75,22 @@ import {
     LifecycleResponse,
 } from '../../lib/aiSystemTypes';
 import { errorKind } from '../../lib/narrow';
+import RunPoliciesPanel from './RunPoliciesPanel';
+import type { RunPolicyRule } from '../../lib/runPolicies';
+import FactExtractorsPanel from './FactExtractorsPanel';
 
-export type ContractSubTab = 'active' | 'outcomes' | 'envelope' | 'evidence';
+export type ContractSubTab = 'active' | 'outcomes' | 'envelope' | 'run-continuity' | 'run-policies' | 'evidence';
 
 const SUB_TABS: { id: ContractSubTab; label: string }[] = [
     { id: 'active', label: 'Active' },
     // How a run may end, signed off with the rest.
     { id: 'outcomes', label: 'Outcomes' },
     { id: 'envelope', label: 'Operating envelope' },
+    // How strictly the system's callers keep their steps in one run, and
+    // the ceilings per principal that follow from it.
+    { id: 'run-continuity', label: 'Run continuity' },
+    // Rules that judge a step by what the run did before it, and the facts they read.
+    { id: 'run-policies', label: 'Run policies' },
     { id: 'evidence', label: 'External evidence' },
 ];
 
@@ -87,12 +99,23 @@ interface ContractsPanelProps {
     /** Which sub-tab to open on; the Lifecycle tab deep-links into
      *  `evidence` when a gate wants an impact assessment attached. */
     initialSubTab?: ContractSubTab;
+    /** The run policy a deep link selects in the Run policies sub-tab. */
+    selectedPolicyId?: string | null;
     /** The envelope and the evidence are part of what the gate and the
      *  closure render; the host re-queries them after a change. */
     onChanged?: () => void;
+    /** Opens a run (its root task id) in the run details; a backtest's refused steps link to it. */
+    onOpenRun?: (rootTaskId: string) => void;
+    /** Values to start the envelope editor from (a proposed ceiling), by term. */
+    envelopePrefill?: Readonly<Record<string, string>>;
+    /** A run policy proposed from a baseline: the run policy editor opens on it. */
+    proposedRule?: RunPolicyRule | null;
+    onProposalHandled?: () => void;
+    /** The console's navigation, given to the sub-tabs an extension contributes. */
+    setActiveTab?: (tab: string) => void;
 }
 
-export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: ContractsPanelProps) {
+export function ContractsPanel({ aiSystemId, initialSubTab, selectedPolicyId, onChanged, onOpenRun, envelopePrefill, proposedRule, onProposalHandled, setActiveTab }: ContractsPanelProps) {
     const {
         fetchAISystemContracts,
         fetchAISystemLifecycle,
@@ -103,7 +126,12 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
         exportContractDocument,
     } = useGateway();
 
-    const [subTab, setSubTab] = useState<ContractSubTab>(initialSubTab ?? 'active');
+    // The console's own sub-tabs, and those an extension contributes to the
+    // `ai-system.governance-tabs` slot (the Community Edition contributes none).
+    const slotTabs = useSlot('ai-system.governance-tabs');
+    const { tabs, contributed } = useMemo(() => mergeTabs(SUB_TABS, slotTabs), [slotTabs]);
+    const [subTab, setSubTab] = useState<string>(initialSubTab ?? 'active');
+    const contributedTab = contributed.get(subTab);
     const currentAdmin = useAdminUsername();
     useEffect(() => {
         if (initialSubTab) setSubTab(initialSubTab);
@@ -116,7 +144,23 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
 
+    // What is held belongs to one AI System: on a switch it is dropped in the
+    // same render (never one frame of the previous system's contracts), and
+    // only the newest read may land, so a late answer for the previous system
+    // cannot replace the current one's.
+    const [heldFor, setHeldFor] = useState(aiSystemId);
+    if (heldFor !== aiSystemId) {
+        setHeldFor(aiSystemId);
+        setContracts(null);
+        setLifecycle(null);
+        setError('');
+        setNotice('');
+        setLoading(true);
+    }
+    const readSeq = useRef(0);
+
     const load = useCallback(async () => {
+        const seq = ++readSeq.current;
         try {
             setLoading(true);
             setError('');
@@ -124,14 +168,16 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
                 fetchAISystemContracts(aiSystemId),
                 fetchAISystemLifecycle(aiSystemId),
             ]);
+            if (seq !== readSeq.current) return;
             setContracts(c);
             setLifecycle(l);
         } catch (err: unknown) {
+            if (seq !== readSeq.current) return;
             console.error('Failed to load contracts:', errorKind(err));
             setError(err instanceof Error ? err.message : 'Failed to load contracts');
             setContracts(null);
         } finally {
-            setLoading(false);
+            if (seq === readSeq.current) setLoading(false);
         }
     }, [aiSystemId, fetchAISystemContracts, fetchAISystemLifecycle]);
 
@@ -185,6 +231,10 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
     // record, and a button that mints an identical hash teaches people to
     // click it "just in case".
     const nothingChanged = !!contracts && contracts.total > 0 && !contracts.config_drifted;
+    // Until a read answers, or after it failed, whether anything changed or who attested is
+    // unknown, so neither button may offer to mint on the strength of that guess.
+    const unread = !contracts;
+    const unreadTitle = error ? 'The contracts could not be read' : 'Reading the contracts…';
     // Re-attestation is a *different* signature on the same rules. The admin
     // whose name is already on the governing version has nothing to add.
     const governing =
@@ -196,7 +246,7 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
         <div className="space-y-4" data-testid="contracts-panel">
             <div className="border-b border-default" data-testid="contract-subtabs">
                 <nav className="flex gap-1 -mb-px" role="tablist" aria-label="Contract">
-                    {SUB_TABS.map((t) => (
+                    {tabs.map((t) => (
                         <button
                             key={t.id}
                             type="button"
@@ -216,11 +266,21 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
                 </nav>
             </div>
 
+            {contributedTab?.render({ aiSystemId, setActiveTab })}
             {subTab === 'outcomes' && (
                 <OutcomesPanel aiSystemId={aiSystemId} onChanged={() => { void load(); onChanged?.(); }} />
             )}
             {subTab === 'envelope' && (
-                <EnvelopePanel aiSystemId={aiSystemId} onChanged={onChanged} />
+                <EnvelopePanel aiSystemId={aiSystemId} onChanged={onChanged} prefill={envelopePrefill} />
+            )}
+            {subTab === 'run-continuity' && (
+                <RunContinuityPanel aiSystemId={aiSystemId} onChanged={onChanged} onOpenEnvelope={() => setSubTab('envelope')} />
+            )}
+            {subTab === 'run-policies' && (
+                <div className="space-y-6">
+                    <RunPoliciesPanel aiSystemId={aiSystemId} selectedPolicyId={selectedPolicyId} onChanged={onChanged} onOpenRun={onOpenRun} proposedRule={proposedRule} onProposalHandled={onProposalHandled} />
+                    <FactExtractorsPanel aiSystemId={aiSystemId} />
+                </div>
             )}
             {subTab === 'evidence' && (
                 <EvidencePanel aiSystemId={aiSystemId} onChanged={onChanged} />
@@ -236,10 +296,12 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
                 <div className="flex items-center gap-2">
                     <button
                         type="button"
-                        disabled={busy === 'mint' || nothingChanged}
+                        disabled={busy === 'mint' || nothingChanged || unread}
                         onClick={() => void mint()}
                         title={
-                            nothingChanged
+                            unread
+                                ? unreadTitle
+                                : nothingChanged
                                 ? `Live configuration matches v${contracts?.active_version ?? governing?.version ?? ''} — nothing new to record`
                                 : 'Freeze the live configuration into a new version and hash it'
                         }
@@ -251,10 +313,12 @@ export function ContractsPanel({ aiSystemId, initialSubTab, onChanged }: Contrac
                     </button>
                     <button
                         type="button"
-                        disabled={busy === 'reattest' || alreadyAttested}
+                        disabled={busy === 'reattest' || alreadyAttested || unread}
                         onClick={() => void reattest()}
                         title={
-                            alreadyAttested
+                            unread
+                                ? unreadTitle
+                                : alreadyAttested
                                 ? `v${governing?.version} is already attested by ${currentAdmin}; re-attestation is for a different approver`
                                 : 'Mint a version with no configuration change, so a new approver can sign the current rules'
                         }

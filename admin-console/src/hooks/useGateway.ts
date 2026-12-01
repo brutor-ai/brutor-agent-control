@@ -42,7 +42,7 @@ import { useAgentSkillsGateway } from './gateway/agentSkills';
 export const useGateway = (options: UseGatewayOptions = {}) => {
     const core = useGatewayCore(options);
     const { clearErrors, dismissError, errors, gatewayClient, gatewayUrl, getErrorsBySeverity, hasCriticalErrors, hasErrors, initialLoading, isAuthenticated, llmProxyUrl } = core;
-    const { abortRun, acceptAISystemLiveness, acknowledgeDriftEvent, addGroupMembers, approveContract, buildReplaySuite, captureAssuranceReport, closeDriftEvent, createAISystemDependency, createAISystemEvidence, createIncidentWindow, createReachRule, createResourceGroup, createResponsePolicy, deleteAISystemDependency, deleteAISystemEvidence, deleteIncidentWindow, deleteReachRule, deleteResourceGroup, deleteResponsePolicy, exportAssuranceCertificate, exportContractDocument, fetchAISystemBaselineEpochs, fetchAISystemBaselines, fetchAISystemComposition, fetchAISystemContracts, fetchAISystemDrift, fetchAISystemEnvelope, fetchAISystemEvidence, fetchAISystemIncidentWindows, fetchAISystemLifecycle, fetchAISystemLiveness, fetchAISystemOutcomes, fetchAISystemRunStats, fetchAISystemRunTimeseries, fetchAISystemRuns, fetchAISystemServedCalls, fetchAISystems, fetchAssuranceHistory, fetchAssuranceReport, fetchContractVersion, fetchCurrentContract, fetchDataScope, fetchDataScopeActivity, fetchGroupHierarchyTree, fetchGroupMembers, fetchIncidentWindows, fetchLiveRuns, fetchMissionControlCards, fetchMissionControlExplainers, fetchObligationsBoard, fetchReachRules, fetchReplayStatus, fetchResourceGroup, fetchResponseHistory, fetchResponsePolicies, fetchRun, fetchRunConsequences, fetchRunIntervention, fetchRunTrajectory, fetchSystemHealth, fetchSystemObligations, fetchTenantDriftFeed, fetchUnattributedRuns, learnAISystemLiveness, listAgentCards, mintAISystemContract, previewReachRule, previewResponsePolicy, promoteContract, putAISystemEnvelope, putAISystemOutcomes, rejectContract, removeGroupMember, requestReplayRun, restoreAutonomy, searchActions, transitionAISystemLifecycle, updateAISystemDependency, updateAISystemLiveness, updateDataScope, updateIncidentWindow, updateReachRule, updateResourceGroup, updateResponsePolicy } = useResourceGroupsGateway(core);
+    const { abortRun, acceptAISystemLiveness, acknowledgeDriftEvent, addGroupMembers, approveContract, buildReplaySuite, captureAssuranceReport, closeDriftEvent, createAISystemDependency, createAISystemEvidence, createIncidentWindow, createReachRule, createResourceGroup, createResponsePolicy, deleteAISystemDependency, deleteAISystemEvidence, deleteIncidentWindow, deleteReachRule, deleteResourceGroup, deleteResponsePolicy, exportAssuranceCertificate, exportContractDocument, fetchAISystemBaselineEpochs, fetchAISystemBaselines, fetchAISystemComposition, fetchAISystemContracts, fetchAISystemDrift, fetchAISystemEnvelope, fetchAISystemEvidence, fetchAISystemIncidentWindows, fetchAISystemLifecycle, fetchAISystemLiveness, fetchAISystemOutcomes, fetchAISystemRunStats, fetchAISystemRunTimeseries, fetchAISystemRuns, fetchAISystemServedCalls, fetchAISystems, fetchAssuranceHistory, fetchAssuranceReport, fetchContractVersion, fetchCurrentContract, fetchDataScope, fetchDataScopeActivity, fetchGroupHierarchyTree, fetchGroupMembers, fetchIncidentWindows, fetchLiveRuns, fetchMissionControlCards, fetchMissionControlExplainers, fetchObligationsBoard, fetchReachRules, fetchReplayStatus, fetchResourceGroup, fetchResponseHistory, fetchResponsePolicies, fetchRun, fetchRunConsequences, fetchRunIntervention, fetchRunTrajectory, fetchSystemHealth, fetchSystemObligations, fetchTenantDriftFeed, fetchUnattributedRuns, learnAISystemLiveness, listAgentCards, mintAISystemContract, previewReachRule, previewResponsePolicy, promoteContract, putAISystemEnvelope, putAISystemOutcomes, rejectContract, removeGroupMember, setDelegateBasisHealth, setEnforceDeclaredSkills, requestReplayRun, listReplayCases, updateReplayCase, acceptRemovedReplayCases, getChangeOptions, createChangePreview, listChangePreviews, getChangePreview, replayChangePreview, applyChangePreview, discardChangePreview, restoreAutonomy, searchActions, transitionAISystemLifecycle, updateAISystemDependency, updateAISystemLiveness, updateDataScope, updateIncidentWindow, updateReachRule, updateResourceGroup, updateResponsePolicy } = useResourceGroupsGateway(core);
     const { createGuardrailConfig, deleteGuardrailConfig, fetchEffectiveGuardrails, fetchGuardrailConfig, fetchGuardrailProviders, getGuardrailConfigById, listGuardrailConfigs, setGuardrailGroups, testGuardrails, updateGuardrailConfig, updateGuardrailConfigById } = useGuardrailsGateway(core);
     const { createArgumentPolicy, deleteArgumentPolicy, exportArgumentPoliciesYaml, getArgumentPolicy, importArgumentPoliciesYaml, listArgumentPolicies, setArgumentPolicyGroups, updateArgumentPolicy } = useArgumentPoliciesGateway(core);
     const { addModelToGroup, addServerToGroup, clearMCPCapabilityFilters, createGroupAPIKey, disableAPIKey, enableAPIKey, fetchEffectiveAgentSkills, fetchEffectiveLLMModels, fetchEffectiveServerConfigs, fetchGroupAPIKeyUsage, fetchGroupAPIKeys, getMCPCapabilityFilters, removeModelFromGroup, removeServerFromGroup, removeSkillFromGroup, revokeAPIKey, updateMCPCapabilityFilters } = useGroupResourcesGateway(core);
@@ -265,9 +265,21 @@ export const useGateway = (options: UseGatewayOptions = {}) => {
         fetchReplayStatus,
         buildReplaySuite,
         requestReplayRun,
+        listReplayCases,
+        updateReplayCase,
+        acceptRemovedReplayCases,
+        getChangeOptions,
+        createChangePreview,
+        listChangePreviews,
+        getChangePreview,
+        replayChangePreview,
+        applyChangePreview,
+        discardChangePreview,
         fetchResourceGroup,
         createResourceGroup,
         updateResourceGroup,
+        setDelegateBasisHealth,
+        setEnforceDeclaredSkills,
         deleteResourceGroup,
         fetchGroupMembers,
         addGroupMembers,

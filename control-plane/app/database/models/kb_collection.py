@@ -17,7 +17,7 @@ Association table:
 """
 
 from sqlalchemy import (
-    Column, String, Boolean, DateTime, Float, Table,
+    CheckConstraint, Column, String, Boolean, DateTime, Float, Table,
     ForeignKey, Index, Integer, Text,
 )
 from sqlalchemy.sql import func
@@ -31,6 +31,11 @@ CHUNK_SIZE_MIN = 50
 CHUNK_SIZE_MAX = 8000
 DEFAULT_CHUNK_SIZE_TOKENS = 500
 DEFAULT_CHUNK_OVERLAP_TOKENS = 50
+
+# How a connector document's access list is enforced at retrieval.
+ACL_ENFORCEMENT_INDEX = "index"
+ACL_ENFORCEMENT_SOURCE = "source"
+ACL_ENFORCEMENTS = (ACL_ENFORCEMENT_INDEX, ACL_ENFORCEMENT_SOURCE)
 from app.database.models.resource_mixins import (
     ResourceAuthorshipMixin,
     ResourceVersionMixin,
@@ -155,6 +160,15 @@ class KbCollection(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         comment="Tokens two consecutive chunks share (0 to chunk_size_tokens - 1)",
     )
 
+    acl_enforcement = Column(
+        String(16), nullable=False, default=ACL_ENFORCEMENT_INDEX, server_default=ACL_ENFORCEMENT_INDEX,
+        comment=(
+            "How a connector document's access list is enforced at retrieval: 'index' (the vector "
+            "store's filter, then the database's current list) or 'source' (also checked live "
+            "against the source system for every result; a failed check withholds the result)"
+        ),
+    )
+
     system_prompt_template = Column(
         Text, nullable=True,
         comment=(
@@ -194,6 +208,7 @@ class KbCollection(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     __table_args__ = (
         Index("ix_kbc_tenant", "tenant_id"),
         Index("ix_kbc_tenant_name", "tenant_id", "name", unique=True),
+        CheckConstraint("acl_enforcement IN ('index','source')", name="ck_kb_collections_acl_enforcement"),
         {"comment": "Knowledge Base collections for RAG document retrieval"},
     )
 
@@ -267,6 +282,7 @@ class KbCollection(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "chunk_size_tokens": self.chunk_size_tokens,
             "chunk_overlap_tokens": self.chunk_overlap_tokens,
             "system_prompt_template": self.system_prompt_template,
+            "acl_enforcement": self.acl_enforcement,
             "group_ids": self.group_ids,
             "groups": [
                 {"id": g.id, "name": g.name, "display_name": getattr(g, "display_name", None)}

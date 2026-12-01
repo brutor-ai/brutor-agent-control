@@ -25,26 +25,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, cleanup, waitFor } from '@testing-library/react';
 
-const mocks = vi.hoisted(() => ({
-    validateToken: vi.fn(),
-    setAuthToken: vi.fn(),
-    login: vi.fn(),
-    logout: vi.fn(),
-}));
-
-vi.mock('../../lib/gatewayApiClient', () => ({
-    TOKEN_EXPIRED_EVENT: 'gateway_token_expired',
-    TokenExpiredError: class TokenExpiredError extends Error {},
-    GatewayApiClient: class {
-        setAuthToken = mocks.setAuthToken;
-        validateToken = mocks.validateToken;
-        login = mocks.login;
-        logout = mocks.logout;
-    },
-}));
+vi.mock('../../lib/gatewayApiClient', async () => (await import('../../test/auth/authClient')).gatewayApiClientModule());
 
 import { AuthProvider } from '../useAuth';
 import { useAdminUsername } from '../useAdminUsername';
+import { mocks, NO_SESSION, seedSession } from '../../test/auth/authClient';
 
 /** Renders exactly what a self-attributing panel would read. */
 function Probe() {
@@ -52,17 +37,10 @@ function Probe() {
     return <span data-testid="who">{username ?? 'NONE'}</span>;
 }
 
-function seedStoredSession() {
-    localStorage.setItem('gateway_auth_token', 'stored-jwt');
-    localStorage.setItem('gateway_user', JSON.stringify({ username: 'real_admin' }));
-    localStorage.setItem('gateway_admin_type', 'tenant');
-    localStorage.setItem('gateway_tenant_id', 'acme');
-}
-
 describe('useAdminUsername', () => {
     beforeEach(() => {
-        localStorage.clear();
         vi.clearAllMocks();
+        mocks.restoreSession.mockResolvedValue(NO_SESSION);
         vi.spyOn(console, 'error').mockImplementation(() => {});
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -79,16 +57,12 @@ describe('useAdminUsername', () => {
     });
 
     it('reports the signed-in username once the session validates', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockResolvedValue({
-            valid: true,
-            user: {
-                id: 'u-1',
-                username: 'real_admin',
-                email: 'admin@acme.test',
-                role_id: 'tenant_admin',
-                permissions: ['resourcegroup:read'],
-            },
+        seedSession({
+            id: 'u-1',
+            username: 'real_admin',
+            email: 'admin@acme.test',
+            role_id: 'tenant_admin',
+            permissions: ['resourcegroup:read'],
         });
 
         render(
@@ -101,7 +75,7 @@ describe('useAdminUsername', () => {
     });
 
     it('returns null under a provider with no signed-in user', async () => {
-        // No stored session — the provider settles anonymous without calling out.
+        // No session — the provider settles anonymous.
         render(
             <AuthProvider>
                 <Probe />
@@ -109,12 +83,10 @@ describe('useAdminUsername', () => {
         );
 
         await waitFor(() => expect(screen.getByTestId('who')).toHaveTextContent('NONE'));
-        expect(mocks.validateToken).not.toHaveBeenCalled();
     });
 
     it('returns null when the session is rejected, not a stale username', async () => {
-        seedStoredSession();
-        mocks.validateToken.mockResolvedValue({ valid: false });
+        mocks.restoreSession.mockResolvedValue({ valid: false });
 
         render(
             <AuthProvider>
@@ -122,8 +94,8 @@ describe('useAdminUsername', () => {
             </AuthProvider>
         );
 
-        // The stored blob carried `real_admin`; a hook that read storage rather
-        // than auth state would attribute an action to a rejected session.
+        // A hook that read anything but the auth state would attribute an
+        // action to a rejected session.
         await waitFor(() => expect(screen.getByTestId('who')).toHaveTextContent('NONE'));
     });
 });

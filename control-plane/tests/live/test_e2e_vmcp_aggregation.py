@@ -21,7 +21,7 @@ The two arms exercise two distinct things end-to-end:
     different upstreams.
   * **Tool-name rewrite**: the operator-chosen ``exposed_name``
     (``brutor_*_doc_search``) is what the model sees in
-    ``tools/list``; the VMCP's ``reverse_name_mapping`` translates
+    ``tools/list``; the VMCP's ``mappings.tools`` translates
     back to the original upstream tool at ``tools/call`` time.
 
 Opt-in: ``pytest -m live_e2e tests/live/test_e2e_vmcp_aggregation.py -v``.
@@ -304,8 +304,8 @@ class TestVmcpAggregationToolCall:
             missing = expected - names
             pytest.fail(
                 f"VMCP {vmcp_id} tools/list missing: {sorted(missing)}. "
-                f"Got: {sorted(names)}. Check the VMCP's source_mapping "
-                "+ reverse_name_mapping in the admin UI."
+                f"Got: {sorted(names)}. Check the VMCP's mappings.tools "
+                "in the admin UI."
             )
         tool_defs = [
             build_tool_def_from_mcp_tool(t)

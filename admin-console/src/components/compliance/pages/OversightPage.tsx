@@ -45,6 +45,7 @@ import {
     type WindowPreset,
 } from '../complianceFormat';
 import type { CompliancePageProps } from '../complianceSections';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
 
 const APPROVAL_KEYS: { key: string; label: string; help: string }[] = [
     { key: 'requested', label: 'Requested', help: 'Approval gates that opened in the window (awaiting_human records).' },
@@ -62,7 +63,7 @@ export default function OversightPage({ setActiveTab }: CompliancePageProps) {
     const [systemId, setSystemId] = useState('');
     const [openRecord, setOpenRecord] = useState<string | null>(null);
 
-    const systemsLoader = useCallback(() => fetchAISystems({ limit: 200 }), [fetchAISystems]);
+    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
     const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
 
     // Fixed until the preset changes. Recomputing it on every render would move

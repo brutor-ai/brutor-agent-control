@@ -27,15 +27,12 @@ Run: pytest tests/test_admin_self_service.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
 from typing import Optional
 
 import bcrypt
-import pyotp
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -66,11 +63,14 @@ from app.database.models.admin import (
 )
 from app.database.models.end_user import EndUser  # noqa: F401 — for create_all
 from app.database.models.tenant import Tenant
+from app.database.models.issuer_signing_key import IssuerSigningKey
 from app.composition.principals import PRINCIPALS
 from tests.app_factory import harness_extras
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
+from app.database.models.admin_mfa import AdminMfaReset, AdminRecoveryCode  # noqa: E402
+from tests.totp_codes import next_code, totp_steps  # noqa: F401 (totp_steps: an autouse fixture)
+
 
 
 REQUIRED_TABLES = [
@@ -84,6 +84,9 @@ REQUIRED_TABLES = [
     TenantAdminSession.__table__,
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
+    AdminRecoveryCode.__table__,
+    AdminMfaReset.__table__,
+    IssuerSigningKey.__table__,
 ]
 
 
@@ -130,7 +133,7 @@ def harness():
     client = TestClient(app)
 
     # Seed: one sysadmin, one tenant + tenant admin role + tenant admin.
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         harness_extras().seed_principals(auth, setup, 'Secret123!')
@@ -180,6 +183,10 @@ def harness():
             role_id=role.id,
         )
         setup.commit()
+        # The sign-in issuer's key, as the start makes it.
+        from app.services.issuer_keys import ensure_active_keys
+
+        ensure_active_keys(setup)
     finally:
         setup.close()
 
@@ -256,7 +263,7 @@ class TestTenantChangePassword:
 
 # Every principal the composition under test registers: `tenant`, and in an
 # Enterprise run `system`.
-@pytest.fixture(params=sorted(PRINCIPALS.names()))
+@pytest.fixture(params=sorted(n for n in PRINCIPALS.names() if PRINCIPALS.get(n).find_admin))
 def admin_token(request, harness):
     if request.param == "system":
         return harness.login_system(), request.param
@@ -340,7 +347,7 @@ class TestTotpSecretAtRest:
         r = harness.client.post(
             "/v1/admin/users/me/2fa/verify",
             headers=harness.bearer(token),
-            json={"code": pyotp.TOTP(secret).now()},
+            json={"code": next_code(secret)},
         )
         assert r.status_code == 401
 
@@ -354,7 +361,7 @@ class TestTwoFactorEnrollment:
         assert r.status_code == 200
         body = r.json()
         assert body["enabled"] is False
-        assert body["has_backup_codes"] is False
+        assert body["recovery_codes_remaining"] == 0
 
     def test_setup_then_verify_then_status(self, admin_token, harness):
         token, kind = admin_token
@@ -368,7 +375,7 @@ class TestTwoFactorEnrollment:
         assert secret
 
         # Verify with a real TOTP code derived from that secret.
-        code = pyotp.TOTP(secret).now()
+        code = next_code(secret)
         r = harness.client.post(
             "/v1/admin/users/me/2fa/verify",
             headers=harness.bearer(token),
@@ -377,7 +384,7 @@ class TestTwoFactorEnrollment:
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["enabled"] is True
-        assert len(body["backup_codes"]) == 10
+        assert len(body["recovery_codes"]) == 10
 
         # Status now reflects enrolled state.
         r = harness.client.get(
@@ -386,7 +393,7 @@ class TestTwoFactorEnrollment:
         assert r.status_code == 200
         body = r.json()
         assert body["enabled"] is True
-        assert body["has_backup_codes"] is True
+        assert body["recovery_codes_remaining"] == 10
 
         # And the matching DB row carries the columns.
         s = harness.new_session()
@@ -397,8 +404,8 @@ class TestTwoFactorEnrollment:
                 row = s.query(TenantAdmin).filter(TenantAdmin.username == "tadmin").one()
             assert row.totp_enabled is True
             assert secret not in row.totp_secret, "the secret is stored in clear"
-            assert verify_sealed_totp_code(row.totp_secret, pyotp.TOTP(secret).now())
-            assert row.backup_codes and len(row.backup_codes) == 10
+            assert verify_sealed_totp_code(row, next_code(secret), s)
+            assert s.query(AdminRecoveryCode).filter(AdminRecoveryCode.admin_id == row.id).count() == 10
         finally:
             s.close()
 
@@ -412,7 +419,7 @@ class TestTwoFactorEnrollment:
         harness.client.post(
             "/v1/admin/users/me/2fa/verify",
             headers=harness.bearer(token),
-            json={"code": pyotp.TOTP(secret).now()},
+            json={"code": next_code(secret)},
         )
 
         # Wrong code → 401, still enabled.
@@ -427,7 +434,7 @@ class TestTwoFactorEnrollment:
         r = harness.client.post(
             "/v1/admin/users/me/2fa/disable",
             headers=harness.bearer(token),
-            json={"code": pyotp.TOTP(secret).now()},
+            json={"code": next_code(secret)},
         )
         assert r.status_code == 200
         r = harness.client.get(
@@ -456,7 +463,7 @@ def _enrol_2fa(harness, kind: str) -> str:
     harness.client.post(
         "/v1/admin/users/me/2fa/verify",
         headers=harness.bearer(token),
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": next_code(secret)},
     )
     return secret
 
@@ -491,7 +498,7 @@ class TestTenant2FALogin:
 
         r = harness.client.post(
             "/v1/admin/users/login/2fa",
-            json={"temp_token": body["temp_token"], "code": pyotp.TOTP(secret).now()},
+            json={"temp_token": body["temp_token"], "code": next_code(secret)},
         )
         assert r.status_code == 200
         body2 = r.json()

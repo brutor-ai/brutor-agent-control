@@ -10,8 +10,8 @@ otherwise than the setting says). A value other than the default is refused
 when it is saved, with a sentence saying the setting is not available in this
 release, and the response does not present the setting as active. What the
 gateway is building now (MCP timeout, per-user and per-group concurrency and
-payload; the daily media images, audio seconds and video seconds) is still
-accepted.
+payload; the media caps per day and per month and their warning
+percentages; the A2A invocation warning percentages) is accepted.
 
 The Enterprise half (the response cache, Policy-as-Code bundles) is in
 `enterprise/tests/test_unenforced_controls_refused.py`.
@@ -71,14 +71,6 @@ def test_an_mcp_limit_the_gateway_is_building_is_accepted(section, key, value):
 @pytest.mark.parametrize(
     "mode,key,value",
     [
-        ("image_generation", "monthly_budget_usd", 10.0),
-        ("image_generation", "monthly_requests", 100),
-        ("image_generation", "monthly_images", 100),
-        ("audio_speech", "monthly_characters", 1000),
-        ("audio_transcription", "monthly_audio_seconds", 1000),
-        ("video_generation", "monthly_video_seconds", 100),
-        ("audio_speech", "daily_warning_percent", 80),
-        ("audio_speech", "monthly_warning_percent", 80),
         ("image_generation", "hard_stop", False),
         ("embedding", "daily_budget_usd", 1.0),
         ("embedding", "daily_input_tokens", 1000),
@@ -101,6 +93,17 @@ def test_an_unenforced_media_limit_is_refused(mode, key, value):
         ("image_generation", "daily_budget_usd", 5.0),
         ("image_generation", "daily_requests", 10),
         ("image_generation", "hard_stop", True),
+        # Counted per month beside the day, and alerted at their warning
+        # percentages (0 is no warning).
+        ("image_generation", "monthly_budget_usd", 10.0),
+        ("image_generation", "monthly_requests", 100),
+        ("image_generation", "monthly_images", 100),
+        ("audio_speech", "monthly_characters", 1000),
+        ("audio_transcription", "monthly_audio_seconds", 1000),
+        ("video_generation", "monthly_video_seconds", 100),
+        ("audio_speech", "daily_warning_percent", 80),
+        ("audio_speech", "monthly_warning_percent", 80),
+        ("audio_speech", "daily_warning_percent", 0),
     ],
 )
 def test_an_enforced_or_building_media_limit_is_accepted(mode, key, value):
@@ -152,7 +155,7 @@ def test_an_llm_budget_hard_stop_false_is_refused():
 
 
 @pytest.mark.parametrize(
-    "key,value", [("daily_warning_percent", 80), ("monthly_warning_percent", 80), ("hard_stop", False)]
+    "key,value", [("hard_stop", False)]
 )
 def test_an_unenforced_a2a_invocation_key_is_refused(key, value):
     ok, why = validate_a2a_limits({"invocations": {"daily_limit": 10, key: value}})
@@ -161,6 +164,10 @@ def test_an_unenforced_a2a_invocation_key_is_refused(key, value):
 
 def test_the_a2a_caps_are_accepted():
     assert validate_a2a_limits({"invocations": {"daily_limit": 10, "monthly_limit": 100, "hard_stop": True}}) == (True, None)
+    # Alerted at their warning percentages (0 is no warning).
+    assert validate_a2a_limits(
+        {"invocations": {"daily_limit": 10, "daily_warning_percent": 80, "monthly_warning_percent": 0}}
+    ) == (True, None)
 
 
 # --- Skills -------------------------------------------------------------------------------------

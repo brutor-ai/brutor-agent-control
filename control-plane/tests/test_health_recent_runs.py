@@ -31,7 +31,6 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -130,7 +129,7 @@ def _system(h, kind="agent") -> str:
     return gid
 
 
-def _run(h, sid, ended, state, *, replay=False, no_work=False) -> str:
+def _run(h, sid, ended, state, *, no_work=False) -> str:
     rid = f"rrun-{next(_n)}"
     h.seed(lambda s: s.add(AISystemRun(
         id=rid, tenant_id=TENANT, root_task_id=f"root-{rid}", ai_system_id=sid,
@@ -139,7 +138,7 @@ def _run(h, sid, ended, state, *, replay=False, no_work=False) -> str:
         **{**work_outcome(state),
            **({"outcome_id": "nothing_to_do", "outcome_counts_toward_baseline": False}
               if no_work else {})}, finalized_by="explicit",
-        is_replay=replay, action_count=5, llm_call_count=1, tool_call_count=3,
+        action_count=5, llm_call_count=1, tool_call_count=3,
         error_count=int(state == "errored"), chain_integrity="client_asserted",
     )))
     return rid
@@ -222,7 +221,6 @@ class TestRecentRuns:
         # An empty poll (a declared outcome that is not work)
         # is not evidence either.
         _run(h, sid, t + timedelta(minutes=12), "completed", no_work=True)
-        _run(h, sid, t + timedelta(minutes=14), "completed", replay=True)
         recent = _recent(h, sid)
         assert recent["verdict"] == "down", recent
 

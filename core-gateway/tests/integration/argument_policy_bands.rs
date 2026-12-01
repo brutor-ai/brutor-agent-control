@@ -59,7 +59,7 @@ async fn seed_band_policy(pool: &PgPool, rg_id: &str) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ('ap-band', $1, 'payments-threshold', 'mcp_input', 'transfer_funds', \
+         VALUES ('ap-band', $1, 'payments-threshold', 'mcp_input', 'ms-band/transfer_funds', \
                  '*', 'json', $2::jsonb, $3::jsonb, true, 'warn', now(), now()) \
          ON CONFLICT (id) DO NOTHING",
     )
@@ -184,7 +184,7 @@ async fn seed_inheriting_policy(pool: &PgPool, rg_id: &str, severity: &str) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ('ap-inherit', $1, 'payments-supervised', 'mcp_input', 'transfer_funds', \
+         VALUES ('ap-inherit', $1, 'payments-supervised', 'mcp_input', 'ms-band/transfer_funds', \
                  '*', 'json', NULL, $2::jsonb, true, $3, now(), now())",
     )
     .bind(T)
@@ -495,6 +495,41 @@ async fn a_band_on_an_enabled_tool_holds_for_the_filter_rows_window(pool: PgPool
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
+async fn a_band_hold_borrows_a_window_the_servers_caps(pool: PgPool) {
+    // The enabled row lends a day; the server's tenant governance caps
+    // every hold of its tools at ten minutes, a borrowed window included.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"unused": true})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let key = seed_topology(&pool, &mock.uri(), 9712).await;
+    seed_band_policy(&pool, "rg-band").await;
+    common::set_mcp_capability_filter_with_timeout(
+        &pool,
+        T,
+        "rg-band",
+        "sc-band",
+        "tool",
+        "transfer_funds",
+        "enabled",
+        Some(86_400),
+    )
+    .await;
+    common::set_mcp_server_tenant_governance(
+        &pool,
+        "ms-band",
+        Some(json!({"approval_timeout_seconds": 600})),
+    )
+    .await;
+
+    let (status, body) = call(&pool, &mock.uri(), &key, transfer(json!(8000))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["timeout_seconds"], json!(600), "{body}");
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
 async fn a_band_on_an_enabled_tool_without_a_window_uses_the_default(pool: PgPool) {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -517,7 +552,19 @@ async fn a_band_on_an_enabled_tool_without_a_window_uses_the_default(pool: PgPoo
 
     let (status, body) = call(&pool, &mock.uri(), &key, transfer(json!(8000))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["timeout_seconds"], json!(300), "{body}");
+    // No policy, group or tenant states a window: the platform's (a day).
+    let default = brutor_gateway_core::services::approval_window::PLATFORM_DEFAULT_SECONDS;
+    assert_eq!(body["timeout_seconds"], json!(default), "{body}");
+    let id = body["approval_request_id"].as_str().expect("approval id");
+    let stored: (i32, Option<String>) = sqlx::query_as(
+        "SELECT timeout_seconds, request_metadata->>'approval_window_source' \
+         FROM tool_approval_requests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("approval row");
+    assert_eq!(stored, (default, Some("platform".to_string())));
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -645,7 +692,7 @@ async fn seed_policy_with_config(pool: &PgPool, id: &str, config: Value) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ($1, $2, $1, 'mcp_input', 'transfer_funds', \
+         VALUES ($1, $2, $1, 'mcp_input', 'ms-band/transfer_funds', \
                  '*', 'json', $3::jsonb, $4::jsonb, true, 'deny', now(), now())",
     )
     .bind(id)
@@ -792,7 +839,7 @@ async fn a_policy_whose_rules_cannot_be_decoded_refuses_the_call(pool: PgPool) {
         "INSERT INTO argument_policies \
          (id, tenant_id, name, surface, target, argument_key, analyzer, \
           analyzer_config, rules, enabled, severity, created_at, updated_at) \
-         VALUES ('ap-undecodable', $1, 'undecodable', 'mcp_input', 'transfer_funds', \
+         VALUES ('ap-undecodable', $1, 'undecodable', 'mcp_input', 'ms-band/transfer_funds', \
                  '*', 'json', NULL, $2::jsonb, true, 'deny', now(), now())",
     )
     .bind(T)
@@ -829,4 +876,72 @@ async fn unreadable_argument_policies_refuse_the_call(pool: PgPool) {
     let (status, resp) = call(&pool, &mock.uri(), &key, transfer(json!(500))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
     assert_eq!(refusal_rule(&resp), &json!("policy_unavailable"), "{resp}");
+}
+
+/// Three policies on `transfer_funds` whose names sort warn, hold, deny: a
+/// judgement that stopped at the first violation would only ever warn.
+async fn seed_sorted_policies(pool: &PgPool, rg_id: &str) {
+    for (id, value, severity) in [
+        ("a-mcp-warn", 0, "warn"),
+        ("m-mcp-hold", 1000, "approval_required"),
+        ("z-mcp-deny", 10000, "deny"),
+    ] {
+        sqlx::query(
+            "INSERT INTO argument_policies \
+             (id, tenant_id, name, surface, target, argument_key, analyzer, \
+              analyzer_config, rules, enabled, severity, created_at, updated_at) \
+             VALUES ($1, $2, $1, 'mcp_input', 'ms-band/transfer_funds', '*', 'json', NULL, \
+                     $3::jsonb, true, $4, now(), now())",
+        )
+        .bind(id)
+        .bind(T)
+        .bind(json!([{"deny_if": "field_gt", "field": "amount", "value": value}]).to_string())
+        .bind(severity)
+        .execute(pool)
+        .await
+        .expect("seed policy");
+        sqlx::query(
+            "INSERT INTO resource_group_argument_policies \
+             (resource_group_id, argument_policy_id) VALUES ($1, $2)",
+        )
+        .bind(rg_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("bind policy to group");
+    }
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_warn_that_sorts_first_masks_neither_the_hold_nor_the_deny(pool: PgPool) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let key = seed_topology(&pool, &mock.uri(), 9711).await;
+    seed_sorted_policies(&pool, "rg-band").await;
+
+    let (status, body) = call(&pool, &mock.uri(), &key, transfer(json!(50_000))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the deny decides: {body}");
+    assert!(body.to_string().contains("z-mcp-deny"), "{body}");
+
+    let (status, body) = call(&pool, &mock.uri(), &key, transfer(json!(8000))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "the hold decides: {body}");
+    let id = body["approval_request_id"].as_str().expect("approval id");
+    let (meta,): (Option<Value>,) =
+        sqlx::query_as("SELECT request_metadata FROM tool_approval_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("approval row");
+    assert_eq!(meta.expect("metadata")["policy_name"], json!("m-mcp-hold"));
+
+    // The warning alone passes: the one upstream call.
+    let (status, body) = call(&pool, &mock.uri(), &key, transfer(json!(500))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

@@ -4,8 +4,9 @@
 """
 The route x principal matrix.
 
-Every admin route an application mounts is asked by every kind of caller, and
-the status of each answer is the matrix:
+Every admin route an application mounts, and the partner routes
+(`/v1/integrations/`, `/v1/internal/integrations/`), is asked by every kind of
+caller, and the status of each answer is the matrix:
 
 * `anonymous`: no token;
 * `tenant`: the full-permission administrator of tenant `t1`;
@@ -32,7 +33,10 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from fastapi.testclient import TestClient
 
-PREFIXES = ("/v1/admin/", "/v1/admin/users/")
+# The partner routes too: every admin route refuses an integration
+# credential, and the findings routes refuse every administrator; the
+# internal route takes the platform service key alone.
+PREFIXES = ("/v1/admin/", "/v1/admin/users/", "/v1/integrations/", "/v1/internal/integrations/")
 COLUMNS = ("anonymous", "tenant", "tenant_other", "system", "system_named")
 LOGOUT = ("POST", "/v1/admin/users/logout")
 
@@ -106,6 +110,18 @@ class no_leftovers:
         return False
 
 
+def unlimited_limiter():
+    """A rate limiter with every policy of the application, each limit
+    raised out of reach: for a test about something else that asks a limited
+    route over and over."""
+    from app.middleware.rate_limit import POLICIES, Limit, Policy, RateLimiter
+
+    return RateLimiter(None, {
+        name: Policy(name, tuple(Limit(lim.scope, 10**9, lim.period) for lim in policy.limits), policy.description)
+        for name, policy in POLICIES.items()
+    })
+
+
 def sweep(
     app,
     routes: Iterable[Route],
@@ -120,6 +136,10 @@ def sweep(
     route the next caller asks. `after_column` runs after each: the last route
     of a column is the logout, so the next caller has to sign in again.
     """
+    # The matrix records who is let in, not how often: every route is asked
+    # many times in a row, so the rate limits are lifted for the sweep
+    # (`tests/test_rate_limit.py` and the routes' own tests hold them).
+    app.state.rate_limiter = unlimited_limiter()
     client = TestClient(app, raise_server_exceptions=False)
     out: Dict[str, Dict[str, int]] = {key(route): {} for route in routes}
     named = {"tenant_other": "t2", "system_named": "t1"}
@@ -232,3 +252,17 @@ def community_app(get_db_override):
     mount_routers(app, build_services(setup_logging("INFO", use_json=False)), specs)
     app.dependency_overrides[get_db] = get_db_override
     return app
+
+
+def rerecorded(recorded: Dict[str, Dict[str, int]], measured: Dict[str, Dict[str, int]]) -> Dict[str, Dict[str, int]]:
+    """The recording after `measured` is recorded on it. The recording is the baseline the
+    intended changes are named against (a cell's status before the change), so the row of a
+    route it holds is kept as it is, whatever the route answers now: a difference stays a
+    difference until it is named or fixed. A route it does not hold gets the row it answers now;
+    a route that is no longer mounted leaves. Recording an unchanged tree changes nothing."""
+    out: Dict[str, Dict[str, int]] = {}
+    for route, row in measured.items():
+        if set(row) != set(COLUMNS):
+            raise ValueError(f"{route}: the row has the columns {sorted(row)}, not {sorted(COLUMNS)}")
+        out[route] = dict(recorded[route]) if route in recorded else dict(row)
+    return out

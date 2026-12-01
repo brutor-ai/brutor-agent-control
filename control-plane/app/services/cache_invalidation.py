@@ -84,6 +84,22 @@ INVALIDATION_CHANNEL = "brutor:cache:invalidate"
 #: core's `cache/mod.rs` match arm (pinned in tests/test_cache_invalidation.py).
 INVALIDATION_AI_SYSTEM_DEPENDENCY = "ai_system_dependency"
 
+#: An AI System's run policies, fact extractors or the trust of a fact
+#: source changed. The core drops the system's compiled policy set (cached
+#: 30 s), so the next step is judged by the new rules. Published on every
+#: run policy and fact extractor write and on every trust change of a server,
+#: tool, skill or agent card; the id is the AI System (`*` for a trust change,
+#: which reaches every system that reads the source). Wire contract with the
+#: core's invalidation registry (pinned in tests/test_cache_invalidation.py).
+INVALIDATION_RUN_POLICY = "run_policy"
+
+#: A token issuer's signing key was staged (`create`), its activation was
+#: written down (`update`), or it was retired (`delete`): the core drops its
+#: cached keys of that issuer at once. Installation-wide (`tenant_id` empty);
+#: `id` is `<issuer>:<kid>`. Wire contract with the core's invalidation
+#: registry.
+INVALIDATION_ISSUER_SIGNING_KEY = "issuer_signing_key"
+
 # Per-attempt bounds for the publisher's Redis client. Publishes run on the
 # admin request path and the pool reconnects lazily inside them, so every
 # attempt must fail fast when Redis is away. One retry (no backoff) lets a
@@ -160,11 +176,12 @@ def create_invalidation_publisher(redis_url: str):
     publish reconnects if needed — a Redis that was unreachable at boot no
     longer disables push invalidation for the life of the process.
     """
-    import redis.asyncio as redis_async
     from redis.asyncio.retry import Retry
     from redis.backoff import NoBackoff
 
-    return redis_async.from_url(
+    from app.services import redis_client
+
+    return redis_client.from_url(
         redis_url,
         encoding="utf-8",
         decode_responses=True,

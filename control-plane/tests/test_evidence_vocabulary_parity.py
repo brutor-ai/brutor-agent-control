@@ -15,7 +15,6 @@ Changing a verdict means editing both pins and the contracts doc together.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "x")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.database.models.action_record import (  # noqa: E402

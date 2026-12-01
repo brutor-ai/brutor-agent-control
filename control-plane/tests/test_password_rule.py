@@ -130,7 +130,7 @@ def test_no_stored_password_is_made_from_a_refused_one():
     from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
     from app.database.models.admin import SystemAdmin
 
-    for setter in (TenantAdmin().set_password, SystemAdmin().set_password, UnifiedAuthService(jwt_secret="x" * 40)._hash_password):
+    for setter in (TenantAdmin().set_password, SystemAdmin().set_password, UnifiedAuthService()._hash_password):
         with pytest.raises(PasswordRefused):
             setter(SHORT)
 

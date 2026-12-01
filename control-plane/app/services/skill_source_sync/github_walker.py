@@ -22,8 +22,13 @@ GitHub allows 5,000 req/hour authenticated, 60 unauthenticated. A
 typical skills repo (Anthropic's `claude-skills`) has ~12 skills with
 ~3 sibling files each ≈ 36 blob fetches + 1 tree fetch per sync. At
 the default 1h interval this is well below the limit even
-unauthenticated. We only hit the auth path if `github_token` is set
-on the source row.
+unauthenticated.
+
+# Credentials
+
+The walker sends the token it is given and no other. Which token a source
+reads with (the tenant's own, the platform token for an allow-listed public
+repository, or none) is decided in `credentials.py`.
 """
 
 from __future__ import annotations
@@ -35,7 +40,6 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import httpx
-from app.env_vars import BRUTOR_GITHUB_TOKEN
 
 
 log = logging.getLogger("brutor-skill-source-sync")
@@ -45,7 +49,7 @@ log = logging.getLogger("brutor-skill-source-sync")
 # hosts have a different base URL pattern; supporting GHE is a
 # follow-up (we'd need to parse the GHE host from repo_url and route
 # accordingly).
-_GITHUB_API_BASE = "https://api.github.com"
+GITHUB_API_BASE = "https://api.github.com"
 
 # Hard caps to keep a runaway repo from eating all our memory. A
 # 5 MB SKILL.md is already absurd (the spec says 1 KB description,
@@ -53,6 +57,15 @@ _GITHUB_API_BASE = "https://api.github.com"
 # data files but rejects accidental binary blobs.
 _MAX_SKILL_MD_BYTES = 5 * 1024 * 1024  # 5 MB
 _MAX_SIBLING_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def github_headers(token: Optional[str]) -> Dict[str, str]:
+    """The headers of a GitHub REST call: the token as a bearer when one is
+    given, nothing of a token otherwise."""
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 @dataclass(frozen=True)
@@ -172,10 +185,8 @@ async def fetch_tree(
     that case rather than silently miss skills — operators with
     monorepos should add a `subpath` to scope the source down.
     """
-    url = f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1"
-    headers = {"Accept": "application/vnd.github+json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{git_ref}?recursive=1"
+    headers = github_headers(token)
     try:
         resp = await client.get(url, headers=headers, timeout=30.0)
     except httpx.HTTPError as e:
@@ -223,10 +234,8 @@ async def fetch_blob(
 ) -> bytes:
     """Fetch a blob by SHA. GitHub returns it base64-encoded; we
     decode to raw bytes. Caller decides text vs base64 storage."""
-    url = f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/git/blobs/{sha}"
-    headers = {"Accept": "application/vnd.github+json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/blobs/{sha}"
+    headers = github_headers(token)
     try:
         resp = await client.get(url, headers=headers, timeout=30.0)
     except httpx.HTTPError as e:
@@ -384,7 +393,7 @@ def _raise_for_rate_limit(resp: httpx.Response, url: str) -> None:
         retry_after = resp.headers.get("Retry-After") or "unknown"
         raise GithubRateLimitedError(
             f"github: GET {url} returned 429 (secondary rate limit); "
-            f"Retry-After={retry_after}s. Configure a GitHub token to "
+            f"Retry-After={retry_after}s. Save a credential on the source to "
             f"raise the limit from 60/h to 5000/h."
         )
     if resp.status_code == 403:
@@ -395,25 +404,12 @@ def _raise_for_rate_limit(resp: httpx.Response, url: str) -> None:
             raise GithubRateLimitedError(
                 f"github: rate limit exceeded "
                 f"(X-RateLimit-Remaining={remaining}, reset={reset}). "
-                f"Anthropic-skills walks ~150-200 blobs per sync; the "
-                f"unauthenticated 60/h budget can't sustain that. Set "
-                f"BRUTOR_GITHUB_TOKEN (a fine-grained PAT with "
-                f"contents:read on this repo) to raise the limit to "
+                f"A large skills repository walks ~150-200 blobs per sync; "
+                f"the unauthenticated 60/h budget can't sustain that. Save "
+                f"a credential on the source (a fine-grained token with "
+                f"contents:read on this repository) to raise the limit to "
                 f"5000/h. URL: {url}"
             )
-
-
-def resolve_token_from_env() -> Optional[str]:
-    """Read a GitHub token from environment as a global fallback.
-
-    Source rows can carry a per-source `github_token_secret_ref` for
-    Secrets Manager (not yet wired); until that lands, this env-var
-    fallback lets operators get the rate-limit fix without DB
-    schema changes. The token is `BRUTOR_GITHUB_TOKEN`, and no other
-    name: a `GITHUB_TOKEN` in the environment belongs to whatever put it
-    there (a CI runner, a developer's shell) and is not read.
-    """
-    return BRUTOR_GITHUB_TOKEN.exact()
 
 
 def check_size_caps(entry: TreeEntry, kind: str) -> Optional[str]:

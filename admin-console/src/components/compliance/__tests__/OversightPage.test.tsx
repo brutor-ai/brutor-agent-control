@@ -25,6 +25,7 @@ vi.mock('../RecordDialog', () => ({
 }));
 
 import OversightPage from '../pages/OversightPage';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 
 const SUMMARY = {
     tenant_id: 'default', ai_system_id: null, window_start: '2026-08-23T00:00:00Z', window_end: '2026-09-22T00:00:00Z',
@@ -129,7 +130,8 @@ describe('OversightPage', () => {
         expect(getComplianceOversight).toHaveBeenCalledWith(expect.objectContaining({ ai_system_id: undefined }));
         fireEvent.change(await screen.findByTestId('oversight-system'), { target: { value: 'sys-1' } });
         await waitFor(() => expect(getComplianceOversight).toHaveBeenLastCalledWith(expect.objectContaining({ ai_system_id: 'sys-1' })));
-        fireEvent.change(screen.getByTestId('oversight-window'), { target: { value: '90d' } });
+        // A new filter swaps the page for its loading state; the window picker is back only once the new summary has loaded.
+        fireEvent.change(await screen.findByTestId('oversight-window'), { target: { value: '90d' } });
         await waitFor(() => expect(getComplianceOversight).toHaveBeenCalledTimes(3));
     });
 
@@ -143,5 +145,13 @@ describe('OversightPage', () => {
         getComplianceOversight.mockRejectedValueOnce(new Error('oversight down'));
         render(<OversightPage {...props()} />);
         expect(await screen.findByTestId('oversight-error')).toHaveTextContent('oversight down');
+    });
+
+    it('offers every AI System in the system filter, not only the first page', async () => {
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        render(<OversightPage {...props()} />);
+        const select = await screen.findByTestId('oversight-system');
+        await waitFor(() => expect(select.querySelector('option[value="sys-649"]')).not.toBeNull());
+        expect(select.querySelectorAll('option[value^="sys-"]')).toHaveLength(650);
     });
 });

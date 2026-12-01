@@ -23,8 +23,6 @@ SQLite, FastAPI TestClient, seeded system admin + tenants.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -37,6 +35,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.ai_system_runs import create_ai_system_runs_router
 from app.api.v1.endpoints.admin.ai_systems import create_ai_systems_router
@@ -57,6 +56,7 @@ from app.database.models.admin import (
 from app.database.models.agent_identity import AgentIdentity, ResourceGroupAgentMember
 from app.database.models.ai_system_health import AISystemHealth
 from app.database.models.ai_system_run import AISystemRun
+from app.database.models.cost_rollup import CostRollupDaily, CostRollupDay
 from app.database.models.proxy_log import ProxyLog
 from app.database.models.usage_log import UsageLog
 from app.database.models.end_user import EndUser
@@ -80,7 +80,6 @@ from app.database.models.resource_group import (
 from app.database.models.server_config import ServerConfig
 from app.database.models.tenant import Tenant
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     LLModel.__table__,
@@ -113,6 +112,9 @@ REQUIRED_TABLES = [
     # The monthly statement composes cost + runs + savings on top.
     UsageLog.__table__,
     ProxyLog.__table__,
+    # The statement's cost is read from the audit log and its daily roll-up.
+    CostRollupDaily.__table__,
+    CostRollupDay.__table__,
     AISystemRun.__table__,
 ]
 
@@ -135,15 +137,17 @@ def harness():
     # a184_composite_ai_systems — composition, liveness and conformance read these.
     # The composition index also reads active contracts
     # (stale pins), a2a_call grants (grant/edge checks) and open drift.
-    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'tool_approval_requests', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections', 'ai_system_contracts', 'agent_grants', 'ai_system_drift_events', 'ai_system_incident_windows', 'ai_system_baseline_epochs',
+    _extra = [Base.metadata.tables[n] for n in ['ai_system_run_segments', 'ai_system_compliance_profiles', 'tool_approval_requests', 'ai_system_dependencies', 'agent_cards', 'ai_system_liveness_expectations', 'kb_collections', 'resource_group_kb_collections', 'ai_system_runtime_hooks', 'ai_system_contracts', 'agent_grants', 'ai_system_drift_events', 'ai_system_incident_windows', 'ai_system_baseline_epochs',
               # include_card — the gallery card's gateway and eval reads.
               'mcp_servers', 'guardrail_configs', 'resource_group_guardrails', 'resource_group_agent_cards',
               'argument_policies', 'resource_group_argument_policies',
               'semantic_policies', 'resource_group_semantic_policies',
               'ai_system_response_policies', 'ai_system_data_scopes', 'ai_system_reach_rules',
-              'ai_system_replay_suites', 'ai_system_replay_runs']
+              'run_policies', 'run_fact_extractors', 'mcp_server_tool_fact_trust',
+              'ai_system_replay_suites', 'ai_system_replay_runs', 'ai_system_change_previews']
               if Base.metadata.tables[n] not in REQUIRED_TABLES]
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES + _extra)
+    install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -167,7 +171,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     s = Factory()
     try:
         for tid in ("t1", "t2"):
@@ -332,6 +336,22 @@ class TestProjection:
         assert row["owner"] == "payments"
         assert row["lifecycle_stage"] == "active"
         assert row["eu_ai_act_risk_tier"] == "high"
+        assert row["compliance_frameworks"] == {}
+
+    def test_the_profile_framework_blocks_are_returned(self, harness):
+        """The console reads them with the EU tier: Korea's high_impact is high risk."""
+        from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
+
+        _seed_fleet(harness)
+        s = harness.Factory()
+        s.add(AISystemComplianceProfile(ai_system_id="refund", tenant_id="t1",
+                                        frameworks={"korea": {"classification": "high_impact"}}))
+        s.commit()
+        s.close()
+        row = next(
+            r for r in harness.fleet("t1").json()["systems"] if r["id"] == "refund"
+        )
+        assert row["compliance_frameworks"] == {"korea": {"classification": "high_impact"}}
 
 
 class TestGovernanceGaps:
@@ -603,18 +623,16 @@ class TestMonthlyStatement:
         try:
             when = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
             outside = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
-            s.add(UsageLog(
-                tenant_id="t1", resource_type="llm", resource_id="m",
-                request_id="st-1", created_at=when, source="gateway",
-                currency="USD", provider="openai", model_name="gpt-5.2",
-                group_id="refund", total_tokens=100, estimated_cost=5.0,
-            ))
-            s.add(UsageLog(
-                tenant_id="t1", resource_type="llm", resource_id="m",
-                request_id="st-2", created_at=outside, source="gateway",
-                currency="USD", provider="openai", model_name="gpt-5.2",
-                group_id="refund", total_tokens=50, estimated_cost=2.0,
-            ))
+            # Governed cost is read from the audit log: one model call in
+            # the month and one in the month before.
+            for row_id, at, tokens, cost in (("st-1", when, 100, 5.0), ("st-2", outside, 50, 2.0)):
+                s.add(ProxyLog(
+                    id=row_id, tenant_id="t1", timestamp=at, created_at=at,
+                    http_method="POST", endpoint="/v1/proxy/llm/chat/completions",
+                    end_user_session_id="sess-1", success=True, http_status_code=200,
+                    resource_group_id="refund", proxy_type="llm", llm_provider="openai",
+                    llm_model_used="gpt-5.2", llm_total_tokens=tokens, llm_estimated_cost_usd=cost,
+                ))
             s.add(AISystemRun(
                 id="run-1", tenant_id="t1", root_task_id="run-1",
                 ai_system_id="refund", started_at=when,
@@ -682,7 +700,7 @@ class TestGalleryCardFacts:
 
     Pins the honesty rules: gateway counts are effective over the ancestor
     chain (guardrails additive, limits counted once per path), disabled
-    guardrails enforce nothing, replays never move a live KPI, and a system
+    guardrails enforce nothing, and a system
     with no runs reports None — never 0 — for every per-run figure.
     """
 
@@ -728,14 +746,6 @@ class TestGalleryCardFacts:
                     guardrail_block_count=1 if i == 0 else 0,
                     agent_impl_name="refund-agent", agent_impl_version=version,
                 ))
-            # A replay — a simulation, never a live KPI.
-            s.add(AISystemRun(
-                id="run-replay", tenant_id="t1", root_task_id="task-replay",
-                ai_system_id="refund", started_at=now, is_replay=True,
-                terminal_state="completed", finalized_by="explicit",
-                duration_ms=99999, action_count=100, total_cost_usd=50.0,
-                agent_impl_name="refund-agent", agent_impl_version="9.9",
-            ))
             s.commit()
         finally:
             s.close()
@@ -762,10 +772,10 @@ class TestGalleryCardFacts:
         agent = self._rows(harness)["refund"]["card"]["agent"]
         assert agent["identity_id"] == "agent-1"
         assert agent["identity_name"] == "refund-worker"
-        assert agent["impl_version"] == "1.2", "the replay's 9.9 must not win"
+        assert agent["impl_version"] == "1.2"
         assert agent["declared_outcomes"] == 2
 
-    def test_kpis_exclude_replays_and_use_nearest_rank(self, harness):
+    def test_kpis_use_nearest_rank(self, harness):
         self._seed(harness)
         k = self._rows(harness)["refund"]["card"]["kpis"]
         assert k["traces"] == 3

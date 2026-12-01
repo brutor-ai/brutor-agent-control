@@ -57,6 +57,7 @@ import {
     DEPENDENCY_HEALTH_LABELS,
     GOVERNANCE_GAP_LABELS,
 } from '../../lib/aiSystemTypes';
+import { highRiskClassification, isHighRiskTier } from '../../lib/aiAssetTypes';
 import { effectiveTierText } from '../../lib/composition';
 import AISystemRunsTab from './AISystemRunsTab';
 import { LivenessBadge } from './LivenessBadge';
@@ -69,6 +70,7 @@ import {
 } from '../../lib/groupTypes';
 import { resolveGroupIcon } from '../../lib/lucideIconMap';
 import { errorKind } from '../../lib/narrow';
+import { Pagination } from '../ui/Pagination';
 
 interface AISystemsFleetTabProps {
     /** Deep link: open directly on one system's detail view. */
@@ -90,6 +92,11 @@ interface AISystemsFleetTabProps {
     /** The run the route applies to the deep-linked system's Composition
      *  graph (`ai-systems:{id}:composition:{runId}`). */
     routeRunId?: string | null;
+    /** A run to open on its timeline (`ai-systems:{id}:runs:{runId}`). */
+    routeOpenRunId?: string | null;
+    /** The Contract sub-tab (`ai-systems:{id}:contract:run-policies`) and the policy selected in it. */
+    routeContractSub?: string | null;
+    routePolicyId?: string | null;
 }
 
 /** The system whose runs are being viewed, if any. */
@@ -132,16 +139,25 @@ function readStoredView(): FleetView {
     }
 }
 
-export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiveTab, routeRunId }: AISystemsFleetTabProps) {
+/** One page of the fleet: the route's default (`limit` 100, at most 500). */
+const FLEET_PAGE_SIZE = 100;
+
+export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiveTab, routeRunId, routeOpenRunId, routeContractSub, routePolicyId }: AISystemsFleetTabProps) {
     const { fetchAISystems } = useGateway();
 
     const [data, setData] = useState<AISystemFleetResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
-    const [kindFilter, setKindFilter] = useState('');
-    const [stageFilter, setStageFilter] = useState('');
-    const [roleFilter, setRoleFilter] = useState<AISystemRoleFilter | ''>('');
-    const [undocumentedOnly, setUndocumentedOnly] = useState(false);
+    const [kindFilter, setKindFilterState] = useState('');
+    const [stageFilter, setStageFilterState] = useState('');
+    const [roleFilter, setRoleFilterState] = useState<AISystemRoleFilter | ''>('');
+    const [undocumentedOnly, setUndocumentedOnlyState] = useState(false);
+    // The page of the fleet on screen; a filter change starts again at the first.
+    const [offset, setOffset] = useState(0);
+    const setKindFilter = (next: string) => { setKindFilterState(next); setOffset(0); };
+    const setStageFilter = (next: string) => { setStageFilterState(next); setOffset(0); };
+    const setRoleFilter = (next: AISystemRoleFilter | '') => { setRoleFilterState(next); setOffset(0); };
+    const setUndocumentedOnly = (next: boolean) => { setUndocumentedOnlyState(next); setOffset(0); };
     const [view, setViewState] = useState<FleetView>(readStoredView);
     const setView = (next: FleetView) => {
         setViewState(next);
@@ -171,6 +187,8 @@ export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiv
                 // The gallery card's agent / gateway / KPI facts — batched
                 // server-side, and only fetched when cards are on screen.
                 include_card: view === 'gallery' || undefined,
+                limit: FLEET_PAGE_SIZE,
+                offset,
             });
             setData(response);
         } catch (err: unknown) {
@@ -180,7 +198,7 @@ export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiv
         } finally {
             setLoading(false);
         }
-    }, [fetchAISystems, kindFilter, stageFilter, roleFilter, undocumentedOnly, view]);
+    }, [fetchAISystems, kindFilter, stageFilter, roleFilter, undocumentedOnly, view, offset]);
 
     useEffect(() => {
         void load();
@@ -218,6 +236,9 @@ export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiv
                     initialSection={initialSection}
                     setActiveTab={setActiveTab}
                     routeRunId={drilldown.id === initialDrilldownId ? routeRunId : null}
+                    routeOpenRunId={drilldown.id === initialDrilldownId ? routeOpenRunId : null}
+                    routeContractSub={drilldown.id === initialDrilldownId ? routeContractSub : null}
+                    routePolicyId={drilldown.id === initialDrilldownId ? routePolicyId : null}
                     identity={
                         <div className="flex items-center gap-3 min-w-0">
                             <button
@@ -422,6 +443,16 @@ export function AISystemsFleetTab({ initialDrilldownId, initialSection, setActiv
                     </table>
                 </div>
             )}
+            {!error && data && data.total > FLEET_PAGE_SIZE && (
+                <Pagination
+                    offset={offset}
+                    pageSize={FLEET_PAGE_SIZE}
+                    total={data.total}
+                    onChange={setOffset}
+                    testIdPrefix="fleet-pager"
+                    noun="AI Systems"
+                />
+            )}
         </div>
     );
 }
@@ -489,6 +520,10 @@ function AISystemCard({ system, onOpen }: { system: AISystemSummary; onOpen: () 
     const tierLifted = Boolean(
         system.risk_tier_effective && system.risk_tier_effective !== system.eu_ai_act_risk_tier,
     );
+    // High risk by another framework's classification (Korea's high_impact)
+    // while the EU tier is not: the card says so.
+    const highBy = highRiskClassification(effectiveTier, system.compliance_frameworks);
+    const highByOtherFramework = highBy !== null && highBy !== effectiveTier;
     const kind = systemKindLabel(system.system_kind) || 'AI System';
     const stage = system.lifecycle_stage
         ? LIFECYCLE_STAGE_LABELS[system.lifecycle_stage] ?? system.lifecycle_stage
@@ -655,8 +690,9 @@ function AISystemCard({ system, onOpen }: { system: AISystemSummary; onOpen: () 
                         label="Risk"
                         info={CARD_INFO.risk}
                         value={effectiveTier ?? 'not set'}
+                        testId={`card-risk-${system.id}`}
                         valueClass={
-                            effectiveTier === 'high' || effectiveTier === 'unacceptable'
+                            isHighRiskTier(effectiveTier, system.compliance_frameworks)
                                 ? 'text-red-600 dark:text-red-400'
                                 : effectiveTier === 'limited'
                                     ? 'text-amber-600 dark:text-amber-400'
@@ -664,7 +700,14 @@ function AISystemCard({ system, onOpen }: { system: AISystemSummary; onOpen: () 
                                         ? 'text-green-700 dark:text-green-400'
                                         : 'text-muted'
                         }
-                        note={tierLifted ? `declared ${system.eu_ai_act_risk_tier ?? 'not set'}` : undefined}
+                        note={
+                            [
+                                tierLifted ? `declared ${system.eu_ai_act_risk_tier ?? 'not set'}` : null,
+                                highByOtherFramework ? `high risk: Korea ${highBy}` : null,
+                            ]
+                                .filter(Boolean)
+                                .join(' · ') || undefined
+                        }
                     />
                     <Stat
                         label="Health"
@@ -979,10 +1022,11 @@ const CARD_INFO = {
         '(prompt: instructions, conversation, tool results and retrieved ' +
         'context sent to the model) and output (what the model generated). ' +
         'Output tokens are usually priced several times higher than input. ' +
-        'Replays are not included.',
+        'Replays send nothing, so they use no tokens.',
     evals:
-        'Offline evaluation: replay suites re-run recorded tasks against ' +
-        'the system and score the answers. Shows the pass rate of the most ' +
+        'Offline evaluation: a replay suite re-checks the authorization ' +
+        'decisions of recorded runs against a contract, without sending ' +
+        'anything; it does not score answers. Shows the pass rate of the most ' +
         'recent completed replay and how many suites are enabled. “Not ' +
         'run” = a suite exists but has never finished; “none” = no replay ' +
         'suite, so nothing tests the system outside live traffic.',
@@ -990,9 +1034,10 @@ const CARD_INFO = {
         'EU AI Act risk tier: minimal, limited, high or unacceptable. Shows ' +
         'the effective tier — raised to the tier of a riskier system that ' +
         'relies on this one for its decision, with “declared …” noting the ' +
-        'system’s own tier. High adds a human-approval floor to every ' +
-        'lifecycle transition and selects the obligations on the EU AI Act ' +
-        'board. It does not block runtime calls by itself.',
+        'system’s own tier. High or unacceptable adds a human-approval ' +
+        'floor to every lifecycle transition and the high-risk identity ' +
+        'floor (enforced, no personal keys; proof of possession in ' +
+        'production), and selects the obligations on the EU AI Act board.',
     health:
         'How the system is running right now, over a fixed 30-day period ' +
         'plus its latest runs. Worst-of its signals — liveness, behaviour, ' +
@@ -1377,7 +1422,7 @@ const HEADER_INFO: Record<string, HeaderInfo> = {
         operational: true,
         impact:
             'Stage transitions are gated: each move has evidence ' +
-            'requirements (tenant-configurable), and high-risk systems ' +
+            'requirements (tenant-configurable), and high-risk systems (risk tier high or unacceptable) ' +
             'require human approval on every transition. The stage itself ' +
             'does not stop runtime traffic — it is what assurance holds ' +
             'the system to.',

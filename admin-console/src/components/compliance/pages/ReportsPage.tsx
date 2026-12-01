@@ -14,7 +14,7 @@
  * Countersignature status is passed through as the stored bundle says.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Download, FileText, Loader2, RefreshCw } from 'lucide-react';
 
 import { useGateway } from '../../../hooks/useGateway';
@@ -46,11 +46,19 @@ import {
 } from '../complianceFormat';
 import { basisCountsText, groupReportRows, readReportRow, ROW_GROUP_TITLE, ROW_GROUPS } from '../reportRows';
 import type { CompliancePageProps } from '../complianceSections';
+import { fetchEveryAISystem } from '../../../lib/aiSystemList';
+import { Pagination } from '../../ui/Pagination';
+
+/** Reports per page; the server pages the list (`limit` + `offset` against `total`). */
+const PAGE_SIZE = 50;
 
 export default function ReportsPage({ framework, frameworks }: CompliancePageProps) {
     const { gatewayClient, fetchAISystems } = useGateway();
     const [scope, setScope] = useState<string>(''); // '' any · 'estate' · a system id
     const [cadence, setCadence] = useState<string>('');
+    const [offset, setOffset] = useState(0);
+    // Another framework's reports start on their first page.
+    useEffect(() => setOffset(0), [framework]);
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [openRecord, setOpenRecord] = useState<string | null>(null);
 
@@ -63,16 +71,23 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
     const [genError, setGenError] = useState('');
     const [generated, setGenerated] = useState<ReportGenerateResponse | null>(null);
 
-    const systemsLoader = useCallback(() => fetchAISystems({ limit: 200 }), [fetchAISystems]);
+    const systemsLoader = useCallback(() => fetchEveryAISystem(fetchAISystems), [fetchAISystems]);
     const systems = useKeyedLoad('systems', systemsLoader).data?.systems ?? [];
     const systemName = (id: string | null | undefined) =>
         id ? (systems.find((s) => s.id === id)?.display_name ?? systems.find((s) => s.id === id)?.name ?? id) : 'estate';
 
     const loader = useCallback(
-        () => gatewayClient.listComplianceReports({ framework, ai_system_id: scope || undefined, cadence: cadence || undefined, limit: 200 }),
-        [gatewayClient, framework, scope, cadence],
+        () =>
+            gatewayClient.listComplianceReports({
+                framework,
+                ai_system_id: scope || undefined,
+                cadence: cadence || undefined,
+                limit: PAGE_SIZE,
+                offset,
+            }),
+        [gatewayClient, framework, scope, cadence, offset],
     );
-    const { data, error, loading, reload } = useKeyedLoad(`${framework}:${scope}:${cadence}`, loader, 'Failed to load reports');
+    const { data, error, loading, reload } = useKeyedLoad(`${framework}:${scope}:${cadence}:${offset}`, loader, 'Failed to load reports');
     const items = data?.items ?? [];
     const registryEntry = frameworks.find((f) => f.id === framework);
 
@@ -164,7 +179,7 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
                 <div className="flex items-center gap-3 flex-wrap px-4 py-2 border-b border-default text-xs">
                     <label className="inline-flex items-center gap-2">
                         <span className="text-muted uppercase tracking-wide">Scope</span>
-                        <select value={scope} onChange={(e) => setScope(e.target.value)} className={INPUT_CLASS} data-testid="reports-scope">
+                        <select value={scope} onChange={(e) => { setScope(e.target.value); setOffset(0); }} className={INPUT_CLASS} data-testid="reports-scope">
                             <option value="">any</option>
                             <option value="estate">estate-wide only</option>
                             {systems.map((s) => (
@@ -176,7 +191,7 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
                     </label>
                     <label className="inline-flex items-center gap-2">
                         <span className="text-muted uppercase tracking-wide">Cadence</span>
-                        <select value={cadence} onChange={(e) => setCadence(e.target.value)} className={INPUT_CLASS} data-testid="reports-cadence">
+                        <select value={cadence} onChange={(e) => { setCadence(e.target.value); setOffset(0); }} className={INPUT_CLASS} data-testid="reports-cadence">
                             <option value="">any</option>
                             {REPORT_CADENCES.map((c) => (
                                 <option key={c} value={c}>
@@ -223,6 +238,17 @@ export default function ReportsPage({ framework, frameworks }: CompliancePagePro
                         ))}
                     </tbody>
                 </table>
+                {data && data.total > 0 && (
+                    <Pagination
+                        offset={offset}
+                        pageSize={PAGE_SIZE}
+                        total={data.total}
+                        onChange={setOffset}
+                        testIdPrefix="reports"
+                        noun="reports"
+                        className="px-4 py-2 border-t border-default"
+                    />
+                )}
             </div>
 
             {selectedId && <ReportDetail key={selectedId} reportId={selectedId} systemName={systemName} onOpenRecord={setOpenRecord} onClose={() => setSelectedId(null)} />}

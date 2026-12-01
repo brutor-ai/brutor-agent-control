@@ -29,8 +29,6 @@ import os
 from tests.pg_test_url import pg_test_url
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -38,26 +36,27 @@ from typing import Callable, Dict, Iterable, Optional
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import tests.conftest  # noqa: F401 — registers the SQLite JSONB/notify shims
 
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
-from app.core import account_lock
 from app.core.admin_user.permissions import Permission
 from tests.app_factory import every_permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
 from app.database import Base, get_db
+from app.database.stored_json import ENGINE_OPTIONS
 import app.database.models  # noqa: F401 — registers every model on Base.metadata
 from app.database.models.admin import TenantRole, TenantRolePermission
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
 from tests.app_factory import harness_extras
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 PASSWORD = "Secret123!"
 TENANTS = ("t1", "t2")
 
@@ -124,7 +123,7 @@ class AdminHarness:
                             id=f"perm-{uuid.uuid4().hex[:10]}", role_id=role.id, permission=value
                         )
                     )
-                UnifiedAuthService(jwt_secret=JWT_SECRET).create_tenant_admin(
+                UnifiedAuthService().create_tenant_admin(
                     username=username,
                     email=f"{username}@{tenant_id}.example",
                     password=PASSWORD,
@@ -158,6 +157,109 @@ class AdminHarness:
         self.engine.dispose()
 
 
+# The models schema on Postgres, built once per test process. `create_all`
+# over every model is some 3,700 DDL statements, one round trip each: 6-10 s
+# per database on a CI runner, and the suites build hundreds of harnesses.
+# Copying a database that already holds the schema (`CREATE DATABASE ...
+# TEMPLATE`) is a file-level copy of the same result, under 0.1 s. The
+# template is made by `create_all` itself, with every `after_create` listener
+# (triggers, functions), so a copy holds exactly what `create_all` would make.
+_models_template: Dict[tuple, str] = {}
+
+
+def _models_fingerprint() -> tuple:
+    """What the template was built from: a test that registers another table,
+    column, index or constraint gets a template of its own."""
+    return tuple(
+        (
+            name,
+            tuple(c.name for c in table.columns),
+            tuple(sorted(i.name or "" for i in table.indexes)),
+            tuple(sorted(c.name or "" for c in table.constraints)),
+        )
+        for name, table in sorted(Base.metadata.tables.items())
+    )
+
+
+def _drop_models_templates() -> None:
+    if not _models_template:
+        return
+    admin = make_url(pg_test_url())
+    server = create_engine(admin, isolation_level="AUTOCOMMIT", future=True)
+    try:
+        with server.connect() as c:
+            for name in _models_template.values():
+                c.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+    finally:
+        server.dispose()
+    _models_template.clear()
+
+
+def _models_template_database(server) -> str:
+    """The name of this process's template database for the current models,
+    built on first use with `create_all` and dropped when the process exits."""
+    key = _models_fingerprint()
+    name = _models_template.get(key)
+    if name is not None:
+        return name
+    if not _models_template:
+        import atexit
+
+        atexit.register(_drop_models_templates)
+    name = f"models_template_{os.getpid()}_{uuid.uuid4().hex[:10]}"
+    with server.connect() as c:
+        c.execute(text(f'CREATE DATABASE "{name}" TEMPLATE template0'))
+    _models_template[key] = name
+    builder = create_engine(make_url(pg_test_url()).set(database=name), future=True, **ENGINE_OPTIONS)
+    try:
+        Base.metadata.create_all(bind=builder)
+    finally:
+        # `CREATE DATABASE ... TEMPLATE` refuses a template with a session open.
+        builder.dispose()
+    return name
+
+
+def _install_models_schema_on_postgres(engine) -> None:
+    """The models schema in the caller's EMPTY Postgres database
+    (`throwaway_pg_database`): the database is made again, under the same
+    name, as a copy of the template. A database that already has tables, or
+    that another session holds open, gets `create_all` as before."""
+    url = engine.url
+    empty = not inspect(engine).get_table_names()
+    engine.dispose()
+    if not empty:
+        Base.metadata.create_all(bind=engine)
+        return
+    # The server `throwaway_pg_database` made the database on, through the
+    # same maintenance database.
+    admin = make_url(pg_test_url())
+    server = create_engine(admin, isolation_level="AUTOCOMMIT", future=True)
+    try:
+        template = _models_template_database(server)
+        with server.connect() as c:
+            try:
+                c.execute(text(f'DROP DATABASE "{url.database}"'))
+            except OperationalError as error:
+                # 55006 object_in_use: the caller holds a session on it.
+                if getattr(error.orig, "pgcode", None) != "55006":
+                    raise
+                Base.metadata.create_all(bind=engine)
+                return
+            c.execute(text(f'CREATE DATABASE "{url.database}" TEMPLATE "{template}"'))
+    finally:
+        server.dispose()
+
+
+_seed_password_hashes: Dict[str, str] = {}
+
+
+def _hash_seed_password(password: str) -> str:
+    """`UnifiedAuthService._hash_password`, once per distinct password."""
+    if password not in _seed_password_hashes:
+        _seed_password_hashes[password] = UnifiedAuthService()._hash_password(password)
+    return _seed_password_hashes[password]
+
+
 def build_admin_harness(
     routers: Iterable,
     *,
@@ -173,17 +275,31 @@ def build_admin_harness(
     `database_url` (optional) points the harness at an EMPTY Postgres database
     instead of in-memory SQLite, for endpoints whose raw SQL is
     Postgres-only (window functions, FILTER, jsonb). The caller owns creating
-    and dropping that database.
+    and dropping that database. An empty one is made again, under the same
+    name, as a copy of a template that holds the models schema (built once
+    per test process with `create_all`): see `_install_models_schema_on_postgres`.
     """
-    if database_url:
-        engine = create_engine(database_url, future=True)
+    if database_url and database_url.startswith("sqlite"):
+        # A file-backed SQLite database with a pool of its own connections, one
+        # per thread: a test of requests made at once (the in-memory default
+        # is ONE connection every request shares).
+        engine = create_engine(
+            database_url,
+            connect_args={"check_same_thread": False, "timeout": 30},
+            future=True,
+            **ENGINE_OPTIONS,
+        )
+    elif database_url:
+        engine = create_engine(database_url, future=True, **ENGINE_OPTIONS)
     else:
         engine = create_engine(
             "sqlite:///:memory:",
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
             future=True,
+            **ENGINE_OPTIONS,
         )
+    if engine.dialect.name == "sqlite":
 
         @event.listens_for(engine, "connect")
         def _fk(dbapi_conn, _rec):
@@ -191,7 +307,10 @@ def build_admin_harness(
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
 
-    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "postgresql":
+        _install_models_schema_on_postgres(engine)
+    else:
+        Base.metadata.create_all(bind=engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def override_get_db():
@@ -206,8 +325,6 @@ def build_admin_harness(
             s.close()
 
     app = FastAPI()
-    # As the application factory does: a 423 carries its reason.
-    account_lock.install(app)
     logger = BrutorLogger(logger_name)
     # What the edition under test adds: for the full
     # composition, the system administrator's login router and account. This
@@ -221,7 +338,11 @@ def build_admin_harness(
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
+    # Every seeded account has the one test password: it is hashed once per
+    # process (a real bcrypt hash at the service's cost) instead of once per
+    # account per harness. Logging in still runs the real bcrypt check.
+    auth._hash_password = _hash_seed_password
     s = factory()
     try:
         extras.seed_principals(auth, s, PASSWORD)
@@ -287,6 +408,10 @@ def build_admin_harness(
                 role_id=role.id,
             )
         s.commit()
+        # The issuers' first keys, as the start makes them.
+        from app.services.issuer_keys import ensure_active_keys
+
+        ensure_active_keys(s)
     finally:
         s.close()
 
@@ -317,7 +442,6 @@ def install_schema(url: str) -> None:
     env = {
         **os.environ,
         "DATABASE_URL": url,
-        "JWT_SECRET": os.environ.get("JWT_SECRET", "x" * 48),
         "ENCRYPTION_KEY": os.environ.get("ENCRYPTION_KEY", "a" * 44 + "="),
         "TMPDIR": tempfile.mkdtemp(prefix="pg-install-"),
     }
@@ -366,3 +490,19 @@ def throwaway_pg_database(prefix: str):
         with server.connect() as c:
             c.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         server.dispose()
+
+
+def patch_at_current_revision(client, url: str, body: dict, headers: dict):
+    """PATCH an argument policy (or its `/groups`) at the revision it has now.
+
+    An update states the revision it was made against; a test about some
+    other rule of the update reads the policy's current revision first. A
+    policy the caller cannot read (another tenant's, a missing one) is
+    patched at revision 1, so the route answers what it answers for it.
+    """
+    if "revision" not in body:
+        policy_url = url[: -len("/groups")] if url.endswith("/groups") else url
+        current = client.get(policy_url, headers=headers)
+        revision = current.json().get("revision", 1) if current.status_code == 200 else 1
+        body = {**body, "revision": revision}
+    return client.patch(url, json=body, headers=headers)

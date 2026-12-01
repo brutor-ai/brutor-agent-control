@@ -8,8 +8,8 @@
  *
  * A package imported under `src/` (`react-hot-toast`, say, which
  * `src/index.tsx` imports) but declared in `devDependencies` fails nothing
- * locally: the Dockerfile runs `npm ci` and CI runs
- * `npm ci --legacy-peer-deps`, and both install dev dependencies. The break
+ * locally: the Dockerfile and CI run `npm ci`, and both install dev
+ * dependencies. The break
  * only appears in a production install (`npm ci --omit=dev`), which is the
  * one place nobody runs by hand — so the failure would surface first in
  * whatever pipeline hardens its install, long after the change that caused it.
@@ -86,10 +86,13 @@ function importedPackages(source: string): Set<string> {
 // Packages resolved by the bundler or the runtime rather than by an import
 // this scan can see, or intentionally kept without a direct import.
 const ALLOWED_UNIMPORTED = new Set<string>([
-    // A peer of `recharts`, which imports it. The image installs with
-    // `--legacy-peer-deps`, which skips peers, so it has to be declared here
-    // or the Community image cannot build.
+    // Required peers of a direct dependency, which imports them: every
+    // workspace declares the peers its dependencies require, or a fresh
+    // resolve of the tree fails (`lockedInstall.test.ts`). `react-is` is
+    // `recharts`'s; `react-dom` is `react-hot-toast`'s in the Enterprise
+    // package, whose own source imports no react-dom.
     'react-is',
+    'react-dom',
 ])
 
 describe('dependency classification', () => {

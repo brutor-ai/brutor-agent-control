@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import asc
 from sqlalchemy.orm import Session
 
+from app.constants.proxy import NOT_A_CALL_PROXY_TYPES
 from app.core.logging_system import BrutorLogger
 from app.database.models.proxy_log import ProxyLog
 
@@ -61,6 +62,7 @@ KNOWN_ROOT_KINDS = {
 # ProxySubtype are in app/constants/proxy.py; it is still not wired to a
 # query parameter, and the comment no longer claims it is.
 KNOWN_CONTINUITY = {
+    "handle",
     "minted",
     "verified",
     "client_dropped",
@@ -155,12 +157,14 @@ class TraceService:
 
         spans = [self._span_row_to_dict(r) for r in rows]
         max_depth = max((r.delegation_depth or 0) for r in rows)
-        proxy_types = sorted({r.proxy_type for r in rows if r.proxy_type})
+        # The opening of a run is listed with the spans; it is not one.
+        calls = [r for r in rows if r.proxy_type not in NOT_A_CALL_PROXY_TYPES]
+        proxy_types = sorted({r.proxy_type for r in calls if r.proxy_type})
         return {
             "root_task_id": root_task_id,
             "tenant_id": tenant_id,
             "spans": spans,
-            "total_spans": len(spans),
+            "total_spans": len(calls),
             "max_depth": max_depth,
             "proxy_types": proxy_types,
         }
@@ -195,13 +199,15 @@ class TraceService:
                 user_id = r.gateway_user_id
                 break
         # Continuity hint: prefer "sig_failed" if any span failed
-        # verification, then "client_dropped", else "verified" or
-        # "minted". The audit UI uses this to flag suspect traces.
+        # verification, then "client_dropped", else "minted", "verified" or
+        # "handle" (a step that echoed its run handle is proven like a
+        # verified chain). The audit UI uses this to flag suspect traces.
         continuity_rank = {
             "sig_failed": 0,
             "client_dropped": 1,
             "minted": 2,
             "verified": 3,
+            "handle": 3,
         }
         worst_continuity = None
         for r in ordered:
@@ -211,18 +217,20 @@ class TraceService:
                 < continuity_rank.get(worst_continuity, 99)
             ):
                 worst_continuity = r.trace_continuity
+        # The opening of a run is a row of its trace, not a span of it.
+        calls = [r for r in ordered if r.proxy_type not in NOT_A_CALL_PROXY_TYPES]
         return {
             "root_task_id": root_id,
             "tenant_id": ordered[0].tenant_id,
             "started_at": started_at.isoformat() if started_at else None,
             "ended_at": ended_at.isoformat() if ended_at else None,
-            "span_count": len(ordered),
+            "span_count": len(calls),
             "max_depth": max((r.delegation_depth or 0) for r in ordered),
             "overall_success": not any_failed,
             "root_kind": root_kind,
             "gateway_user_id": user_id,
             "worst_continuity": worst_continuity,
-            "proxy_types": sorted({r.proxy_type for r in ordered if r.proxy_type}),
+            "proxy_types": sorted({r.proxy_type for r in calls if r.proxy_type}),
         }
 
     @staticmethod

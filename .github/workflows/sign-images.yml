@@ -1,0 +1,226 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Signs, attests and verifies the images a publish workflow has pushed
+# (publish-images.yml, and the Enterprise one), one job per image, by digest,
+# with Sigstore only (cosign, keyless): it runs in both repositories, and
+# GitHub's artifact attestations are not available to a private repository on
+# every plan, so nothing here depends on them.
+#
+#   1. a keyless signature: the certificate names this workflow of this
+#      repository at the release ref, and the signature is in Rekor, the
+#      public transparency log;
+#   2. the SLSA build provenance (scripts/slsa_provenance.py), a cosign
+#      attestation of type slsaprovenance1, pushed to the registry beside the
+#      image;
+#   3. a CycloneDX SBOM of the image (syft), a cosign attestation of type
+#      cyclonedx the same way, and attached to the release;
+#   4. all three verified before the job ends: a signature or an attestation
+#      that does not verify against this workflow's identity fails the
+#      publish.
+#
+# A consumer verifies an image the same way (docs: "Verify a release"):
+#   ID='^https://github.com/<owner>/<repo>/\.github/workflows/sign-images\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
+#   cosign verify <image>@<digest> --certificate-identity-regexp "$ID" \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#   cosign verify-attestation <image>@<digest> --type slsaprovenance1 (and --type cyclonedx) \
+#     --certificate-identity-regexp "$ID" --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#
+# cosign and syft run as their released binaries, each checked against the
+# sha256 of its release's checksums file before it runs. No secret: the
+# workflow token logs in to the registry and the job's OIDC token signs.
+
+name: Sign the images
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: The pushed images, as a JSON array of name:tag
+        required: true
+        type: string
+      release:
+        description: The release tag the SBOMs are attached to
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  COSIGN_VERSION: "v3.1.4"
+  # sha256 of cosign-linux-amd64, from the release's cosign_checksums.txt.
+  COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+  SYFT_VERSION: "1.56.0"
+  # sha256 of syft_1.56.0_linux_amd64.tar.gz, from the release's checksums file.
+  SYFT_SHA256: 1c2493cfcf52d3367d6cb25780d9190c111c2219c34c820574c43e8bae15c528
+
+jobs:
+  sign:
+    timeout-minutes: 30
+    name: Sign and attest ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write        # the signature and the attestations go to the registry
+      id-token: write        # the OIDC token keyless signing and attesting need
+    steps:
+      # The calling workflow's commit: scripts/slsa_provenance.py writes the provenance.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign and syft (pinned, checksums verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin" && mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          curl -fsSL -o "$RUNNER_TEMP/syft.tar.gz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  $RUNNER_TEMP/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$bin" syft
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # Everything below names the image by its digest, never by its tag: a tag
+      # can be moved to other bytes, the digest is the bytes.
+      - name: The image's digest
+        id: image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE"; exit 1; }
+          name="${IMAGE%:*}"
+          {
+            echo "name=$name"
+            echo "digest=$digest"
+            echo "ref=$name@$digest"
+            echo "file=$(basename "$name")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Sign the image (keyless)
+        env:
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: cosign sign --yes "${NAME}@${DIGEST}"
+
+      - name: Attest the build provenance (SLSA, keyless)
+        env:
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 scripts/slsa_provenance.py "$RUNNER_TEMP/provenance.json"
+          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/provenance.json" "${NAME}@${DIGEST}"
+
+      - name: The image's CycloneDX SBOM
+        env:
+          REF: ${{ steps.image.outputs.ref }}
+          FILE: ${{ steps.image.outputs.file }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sbom"
+          syft scan "registry:$REF" --quiet -o "cyclonedx-json=$RUNNER_TEMP/sbom/$FILE-$RELEASE.image.cdx.json"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "$RUNNER_TEMP/sbom/$FILE-$RELEASE.image.cdx.json" >/dev/null
+
+      - name: Attest the SBOM to the image (keyless)
+        env:
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          SBOM: ${{ runner.temp }}/sbom/${{ steps.image.outputs.file }}-${{ inputs.release }}.image.cdx.json
+        run: cosign attest --yes --type cyclonedx --predicate "$SBOM" "${NAME}@${DIGEST}"
+
+      # The identity is this workflow at the release ref: a signature made by
+      # any other workflow, repository or ref does not verify.
+      - name: Verify the signature, the provenance and the SBOM attestation
+        env:
+          REF: ${{ steps.image.outputs.ref }}
+          # The calling workflow, <owner>/<repository>/.github/workflows/<file>@<ref>:
+          # this workflow is the same repository's, at the same ref.
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          source_repo="${WORKFLOW_REF%%/.github/workflows/*}"
+          identity="https://github.com/${source_repo}/.github/workflows/sign-images.yml@${GITHUB_REF}"
+          cosign verify --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" >/dev/null
+          cosign verify-attestation --type slsaprovenance1 --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" >/dev/null
+          cosign verify-attestation --type cyclonedx --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REF" >/dev/null
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ steps.image.outputs.file }}
+          path: ${{ runner.temp }}/sbom/
+          if-no-files-found: error
+          retention-days: 90
+
+  # The SBOMs of every image, attached to the release (made here when the tag
+  # has none yet), each with two Sigstore bundles: its signature
+  # (<sbom>.sigstore.json) and its SLSA build provenance
+  # (<sbom>.provenance.sigstore.json), both verified before the upload.
+  release-sboms:
+    needs: sign
+    timeout-minutes: 15
+    name: Attach the image SBOMs to the release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          path: ${{ runner.temp }}/sbom
+          merge-multiple: true
+
+      - name: Install cosign (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin" && mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Sign each SBOM and attest its build provenance (keyless)
+        run: |
+          set -euo pipefail
+          python3 scripts/slsa_provenance.py "$RUNNER_TEMP/provenance.json"
+          for f in "$RUNNER_TEMP"/sbom/*.cdx.json; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            cosign attest-blob --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/provenance.json" --bundle "$f.provenance.sigstore.json" "$f"
+          done
+
+      - name: Verify each bundle, then attach them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${WORKFLOW_REF%%/.github/workflows/*}/.github/workflows/sign-images.yml@${GITHUB_REF}"
+          for f in "$RUNNER_TEMP"/sbom/*.cdx.json; do
+            cosign verify-blob --bundle "$f.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+            cosign verify-blob-attestation --bundle "$f.provenance.sigstore.json" --type slsaprovenance1 --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          if ! gh release view "$RELEASE" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --verify-tag --title "$RELEASE" --notes ""
+          fi
+          gh release upload "$RELEASE" --clobber "$RUNNER_TEMP"/sbom/*

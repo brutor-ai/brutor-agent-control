@@ -86,6 +86,7 @@
   <div class="tabs" role="tablist">
     <button role="tab" id="tab-bundle" aria-selected="true">Bundle</button>
     <button role="tab" id="tab-record" aria-selected="false">Record + statement</button>
+    <button role="tab" id="tab-audit" aria-selected="false">Audit chain</button>
   </div>
 
   <section id="pane-bundle">
@@ -105,7 +106,7 @@
     </div>
     <label class="field">Expected bundle digest (optional — from the producer's <code>ai.brutor.bundle</code> record)
       <input type="text" id="expected" placeholder="64 hex" spellcheck="false"></label>
-    <label class="field">Pinned witness keys (optional, Ed25519 hex, comma-separated)
+    <label class="field">Pinned witness keys (optional, hex, comma-separated: Ed25519, or the SPKI of a P-256 key)
       <input type="text" id="witness" placeholder="hex, hex" spellcheck="false"></label>
     <label class="field">Pinned TSA certificates (optional, SHA-256 of the certificate DER, comma-separated)
       <input type="text" id="tsa" placeholder="hex" spellcheck="false"></label>
@@ -128,6 +129,19 @@
     </div>
     <label class="field">Signed Statement (base64, optional)
       <textarea id="statement" spellcheck="false" placeholder="0oRY…"></textarea></label>
+  </section>
+
+  <section id="pane-audit" hidden>
+    <div class="grid">
+      <div class="drop" id="drop-audit" tabindex="0">
+        <strong>Audit chain export (JSON)</strong>
+        <span class="status">Rows (sequence, previous hash, row hash), checkpoints and sealed prune records of one chain.</span>
+        <div class="name" id="name-audit"></div>
+        <input type="file" id="file-audit" accept=".json,application/json">
+      </div>
+    </div>
+    <label class="field">Trusted audit keys (hex, comma-separated: Ed25519, or the SPKI of a P-256 key)
+      <input type="text" id="audit-keys" placeholder="hex, hex" spellcheck="false"></label>
   </section>
 
   <div class="row">
@@ -183,7 +197,7 @@
   });
 
   function refresh() {
-    var have = state.tab === "bundle" ? !!state.bundle : !!state.record;
+    var have = state.tab === "bundle" ? !!state.bundle : state.tab === "audit" ? !!state.audit : !!state.record;
     $("run").disabled = !(ready && have);
   }
 
@@ -233,15 +247,19 @@
     $("tab-record").setAttribute("aria-selected", tab === "record");
     $("pane-bundle").hidden = tab !== "bundle";
     $("pane-record").hidden = tab !== "record";
+    $("tab-audit").setAttribute("aria-selected", tab === "audit");
+    $("pane-audit").hidden = tab !== "audit";
     refresh();
   }
   $("tab-bundle").addEventListener("click", function () { selectTab("bundle"); });
   $("tab-record").addEventListener("click", function () { selectTab("record"); });
+  $("tab-audit").addEventListener("click", function () { selectTab("audit"); });
+  wireDrop("drop-audit", "file-audit", function (t, n) { state.audit = t; $("name-audit").textContent = n; refresh(); });
 
   $("clear").addEventListener("click", function () {
-    state.bundle = state.record = null; setKeys("", "");
-    ["name-bundle", "name-record"].forEach(function (id) { $(id).textContent = ""; });
-    ["expected", "witness", "tsa", "statement"].forEach(function (id) { $(id).value = ""; });
+    state.bundle = state.record = state.audit = null; setKeys("", "");
+    ["name-bundle", "name-record", "name-audit"].forEach(function (id) { $(id).textContent = ""; });
+    ["expected", "witness", "tsa", "statement", "audit-keys"].forEach(function (id) { $(id).value = ""; });
     $("out").innerHTML = ""; refresh();
   });
 
@@ -253,6 +271,8 @@
         witness_keys: list($("witness").value),
         tsa_pins: list($("tsa").value)
       }));
+    } else if (state.tab === "audit") {
+      raw = wasm_bindgen.verify_audit_chain_json(state.audit, $("audit-keys").value.trim());
     } else {
       raw = wasm_bindgen.verify_record_json(state.record, $("statement").value.trim(), state.keys);
     }

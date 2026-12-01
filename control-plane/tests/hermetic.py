@@ -26,7 +26,8 @@ test module is imported, for both suites and both editions:
 2. **The environment.** `DOCKER_HOST` names a socket that does not exist and
    `KUBECONFIG` an empty file, for this process and every process it starts
    (the import probes, a seed's subprocess). The in-cluster variables are
-   removed.
+   removed, and so is `REDIS_URL`: the developer's own Redis is no store of
+   the suite's.
 3. **A guard.** Constructing a real `docker.DockerClient` / `docker.APIClient`
    for anything but that dead socket, constructing a `kubernetes` `ApiClient`
    for a host that is not the library's default, a request of the
@@ -66,6 +67,10 @@ EMPTY_KUBECONFIG = os.path.join(_DIR, "kubeconfig")
 # The in-cluster configuration of the kubernetes client, and what would
 # select another runtime than the fake.
 REMOVED_ENV = ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+# A service of this machine that a test's code would make a client of: the
+# developer's own Redis (the rate limiter and the sign-in counters read
+# `REDIS_URL`). The suite's Redis is the throwaway one `TEST_REDIS_URL` names.
+REMOVED_SERVICE_ENV = ("REDIS_URL",)
 REFUSED_PROGRAMS = frozenset({"docker", "docker-compose", "kubectl", "helm"})
 
 # (operation, arguments) of every call the fakes received, in order.
@@ -218,6 +223,10 @@ class _Containers:
         DOCKER_CALLS.append(("containers.run", {"image": kwargs.get("image", args[0] if args else None)}))
         raise _no_daemon("containers.run")
 
+    def create(self, *args: Any, **kwargs: Any) -> Any:
+        DOCKER_CALLS.append(("containers.create", {"image": kwargs.get("image", args[0] if args else None)}))
+        raise _no_daemon("containers.create")
+
     def prune(self, filters: Optional[dict] = None) -> dict:
         DOCKER_CALLS.append(("containers.prune", {"filters": filters}))
         # What a daemon with nothing to prune answers: null, not an empty list.
@@ -274,6 +283,27 @@ class _Images:
         return {"ImagesDeleted": None, "SpaceReclaimed": 0}
 
 
+class FakeNetwork:
+    """A network a test planted: no container is on it."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.containers: list = []
+
+    def reload(self) -> None:
+        DOCKER_CALLS.append(("network.reload", {"name": self.name}))
+
+
+class _Volumes:
+    def get(self, name: Any) -> Any:
+        DOCKER_CALLS.append(("volumes.get", {"name": name}))
+        raise _not_found(f"volume: {name}")
+
+    def create(self, name: Any = None, **kwargs: Any) -> Any:
+        DOCKER_CALLS.append(("volumes.create", {"name": name}))
+        raise _no_daemon("volumes.create")
+
+
 class _Networks:
     def __init__(self) -> None:
         # The names a test planted (`client.networks.planted.add(name)`).
@@ -282,7 +312,7 @@ class _Networks:
     def get(self, name: Any) -> Any:
         DOCKER_CALLS.append(("networks.get", {"name": name}))
         if name in self.planted:
-            return type("FakeNetwork", (), {"name": name})()
+            return FakeNetwork(name)
         raise _not_found(f"network: {name}")
 
     def create(self, name: Any, **kwargs: Any) -> Any:
@@ -299,6 +329,7 @@ class FakeDockerClient:
         self.containers = _Containers()
         self.images = _Images()
         self.networks = _Networks()
+        self.volumes = _Volumes()
 
     def ping(self) -> bool:
         DOCKER_CALLS.append(("ping", {}))
@@ -314,6 +345,7 @@ class FakeDockerClient:
             "Containers": 0, "ContainersRunning": 0, "ContainersPaused": 0, "ContainersStopped": 0,
             "Images": 0, "Driver": "hermetic", "MemTotal": 0, "NCPU": 0, "OperatingSystem": "hermetic",
             "ServerVersion": "0.0.0-hermetic", "Name": "hermetic",
+            "SecurityOptions": ["name=seccomp,profile=builtin"],
         }
 
     def close(self) -> None:
@@ -349,6 +381,20 @@ def fake_docker_from_env(*args: Any, **kwargs: Any) -> FakeDockerClient:
     return FakeDockerClient()
 
 
+def answering_docker_client(answer: Any) -> Any:
+    """docker-py's own client, addressed at the dead socket, whose every
+    HTTP request is handed to `answer(method, url, **kwargs)` instead: the
+    test sees the exact requests docker-py builds (what the deployer judges),
+    and nothing is sent anywhere."""
+    import docker
+
+    client = docker.DockerClient(base_url=DEAD_DOCKER_HOST, version="1.43")
+    client.api.request = lambda method, url, **kwargs: answer(method, url, **kwargs)  # type: ignore[method-assign]
+    for verb in ("get", "post", "put", "delete", "head"):
+        setattr(client.api, verb, (lambda v: lambda url, **kwargs: answer(v.upper(), url, **kwargs))(verb))
+    return client
+
+
 # --- installation --------------------------------------------------------------
 
 
@@ -358,7 +404,7 @@ def _wall_environment() -> None:
     os.environ["DOCKER_HOST"] = DEAD_DOCKER_HOST
     os.environ["KUBECONFIG"] = EMPTY_KUBECONFIG
     os.environ["BRUTOR_GATEWAY_INTERNAL_URL"] = DEAD_GATEWAY_URL
-    for name in REMOVED_ENV:
+    for name in REMOVED_ENV + REMOVED_SERVICE_ENV:
         os.environ.pop(name, None)
 
 
@@ -462,6 +508,53 @@ DEAD_PORTS = frozenset({1, 9})
 LOOPBACK_OPT_IN: Dict[str, str] = {
     "tests/test_outbound_http.py": (
         "the outbound policy's own clients, tested against a local server the test starts and stops"
+    ),
+    "tests/test_rate_limit.py": (
+        "the rate limiter's Redis store, tested against the throwaway Redis `TEST_REDIS_URL` names "
+        "(skipped without it; the test flushes that database)"
+    ),
+    "tests/test_cost_rollup_watermark_redis.py": (
+        "the cost day close's read of the gateways' audit watermarks and spool on the throwaway Redis "
+        "`TEST_REDIS_URL` names (skipped without it; the test clears that database's watermark and spool keys)"
+    ),
+    "tests/test_integration_abuse_controls.py": (
+        "the integration abuse counters and the burst limit on the throwaway Redis `TEST_REDIS_URL` names, "
+        "as two workers share it (skipped without it; the test flushes that database)"
+    ),
+    "tests/test_extra_ca.py": (
+        "the Redis and outbound clients against the TLS-only Valkey of the run's fixture "
+        "(scripts/tls-test-fixture.sh, on loopback; tests/tls_fixture.py) and an HTTPS server the test "
+        "serves on loopback itself"
+    ),
+    "tests/test_first_party_tls.py": (
+        "the first-party clients, Qdrant's, the MCP Registry search's and the AWS SDK's against an HTTPS "
+        "server the test serves on loopback itself, with a certificate of a CA it makes"
+    ),
+    "tests/test_egress_proxy_live.py": (
+        "the outbound clients (httpx, the AWS SDK, the MCP Registry manager) through a CONNECT proxy the "
+        "test serves on loopback, to a destination it serves on loopback (TLS fixture's certificate)"
+    ),
+    "tests/egress_proxy_stub.py": (
+        "the CONNECT proxy the egress-proxy tests serve on loopback: it relays a tunnel to the "
+        "destination those tests serve on 127.0.0.1, and to nothing else"
+    ),
+    "tests/test_keyring_providers.py": (
+        "the keyring's REST backends against a server the test starts and stops on loopback, which "
+        "answers as the recorded Cloud KMS and Google token APIs"
+    ),
+    "tests/test_keyring_providers_emulated.py": (
+        "the keyring's backends against the emulators the run started on loopback "
+        "(crates/brutor-keyring/interop/run.sh: LocalStack, a Vault dev server, Lowkey Vault) and a "
+        "server the test serves as Entra ID; skipped without them"
+    ),
+    "enterprise/tests/test_portal_end_user_security.py": (
+        "clearing a Portal end user's failed sign-ins deletes the Core Gateway's keys in the shared Redis: "
+        "tested against the throwaway Redis `TEST_REDIS_URL` names (skipped without it; the test "
+        "flushes that database)"
+    ),
+    "enterprise/tests/test_deployer_rules.py": (
+        "the deployer's own HTTP door, started by the test on a loopback port in front of a Unix "
+        "socket the test serves: what reaches that socket is what the deployer let through"
     ),
     "tests/live/": (
         "the live suites (`-m live_e2e`, `-m live_api`): they are deselected by default and exist to "
@@ -618,6 +711,7 @@ def installed() -> bool:
 DAEMON_CHANGING = (
     "containers.prune", "images.prune", "images.remove", "containers.run", "images.build", "images.pull",
     "networks.create", "container.start", "container.stop", "container.restart", "container.remove",
+    "containers.create", "volumes.create",
 )
 
 

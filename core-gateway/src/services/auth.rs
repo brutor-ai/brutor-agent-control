@@ -12,9 +12,16 @@
 //! 2. **Gateway JWT**: Decodes internal `X-Gateway-Authorization` tokens for inter-service or dashboard access.
 //!    Whether a token is a credential, and whether its session stands, is asked of the token-type
 //!    registry (`services::credential_verifier`): a `typ` nobody registered is refused.
-//! 3. **Workload identity**: any other bearer is verified as an agent's own token against an
+//! 3. **Brutor tokens**: a bearer whose JOSE header says `typ: brutor-at+jwt` is verified only as
+//!    the token the token exchange issued (`services::token_service`), and never falls through.
+//! 4. **Workload identity**: any other bearer is verified as an agent's own token against an
 //!    identity provider of the tenant (`services::workload_identity`); anything else is refused.
-//! 4. **Anonymous**: Optional fallback for public-facing health or version endpoints.
+//! 5. **Anonymous**: Optional fallback for public-facing health or version endpoints.
+//!
+//! An API key with allowed networks (`api_keys.allowed_cidrs`) is refused (403
+//! `API_KEY_NETWORK_NOT_ALLOWED`, one refused row) when the client IP is in none of them or is
+//! unknown; used from inside them with an expiry it reaches `bound_key`, which the identity judge
+//! may still lower once the call's policy is known (`identity_policy::finalize_level`).
 //!
 //! Each strategy states the credential facts (`credential_kind`, `credential_assurance`,
 //! `credential_ref`) of the context it makes, once, with a `models::auth::Credential` constructor.
@@ -27,13 +34,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
-use jsonwebtoken::{DecodingKey, Validation, decode};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::models::auth::{AuthContext, AuthType, Credential, GatewayJwtClaims};
 use crate::models::db::ApiKey;
 use crate::services::credential_verifier::{CredentialVerifiers, VerifiedCredential};
+use crate::services::session_cookie::{Presented, SessionCookie};
 
 /// Authenticate a proxy request using the multi-strategy priority:
 ///   1. API Key (X-API-Key or Authorization: Bearer sk_brutor_api_...)
@@ -124,7 +131,8 @@ fn acting_group_of(memberships: &[String], requested: Option<&str>) -> Result<St
 /// `active`, not revoked and not past `expires_at`, judged on the
 /// database's clock exactly as the workload-token path judges it
 /// (`workload_identity::resolve_agent_from_token`). NULL for a key bound to
-/// no agent. Read with the key, on every request, so ending the agent ends
+/// no agent. Read with the key, with the agent's `credential_binding` (which
+/// the key must satisfy) and name, on every request, so ending the agent ends
 /// its key on the next call and no request pays a second round trip.
 macro_rules! agent_stands_sql {
     () => {
@@ -133,19 +141,577 @@ macro_rules! agent_stands_sql {
             WHERE ai.id = ak.agent_id AND ai.tenant_id = ak.tenant_id \
               AND ai.enabled = true AND ai.status = 'active' \
               AND ai.revoked_at IS NULL \
-              AND (ai.expires_at IS NULL OR ai.expires_at > now())) END AS agent_stands"
+              AND (ai.expires_at IS NULL OR ai.expires_at > now())) END AS agent_stands, \
+         (SELECT ai.credential_binding FROM agent_identities ai \
+           WHERE ai.id = ak.agent_id AND ai.tenant_id = ak.tenant_id) AS agent_credential_binding, \
+         (SELECT ai.name FROM agent_identities ai \
+           WHERE ai.id = ak.agent_id AND ai.tenant_id = ak.tenant_id) AS agent_name"
     };
 }
+
+/// The key row authentication reads: the key, and its allowed networks.
+#[derive(sqlx::FromRow)]
+struct KeyRow {
+    #[sqlx(flatten)]
+    key: ApiKey,
+    allowed_cidrs: Option<sqlx::types::Json<serde_json::Value>>,
+    /// The `credential_binding` of the agent identity the key is bound to,
+    /// read with the key (NULL for a key bound to no agent).
+    agent_credential_binding: Option<String>,
+    /// That agent's name, for a binding refusal's sentence.
+    agent_name: Option<String>,
+}
+
+/// The networks a key may be used from, read fail closed: `Ok(None)` for a
+/// key with none; `Err` for a stored value the core cannot read (the key is
+/// then refused from everywhere, and the operator told once per key).
+fn key_networks(
+    key_id: &str,
+    stored: Option<&serde_json::Value>,
+) -> Result<Option<Vec<crate::services::trusted_proxies::Cidr>>, ()> {
+    let Some(stored) = stored.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let parsed: Option<Vec<_>> = stored
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .and_then(crate::services::trusted_proxies::Cidr::parse)
+                })
+                .collect()
+        });
+    match parsed {
+        Some(cidrs) => Ok(Some(cidrs)),
+        None => {
+            static REPORTED: std::sync::OnceLock<dashmap::DashSet<String>> =
+                std::sync::OnceLock::new();
+            if REPORTED
+                .get_or_init(dashmap::DashSet::new)
+                .insert(key_id.to_string())
+            {
+                tracing::error!(
+                    api_key_id = %key_id,
+                    "API key refused: its allowed networks cannot be read; it is refused from \
+                     every network until they are corrected"
+                );
+            }
+            Err(())
+        }
+    }
+}
+
+/// The refusal of a network-bound key used from outside its networks: the
+/// 403, and its one refused row on the route's surface (written at the next
+/// flush of the refused-credential table).
+fn key_network_refusal(key: &ApiKey, client_ip: Option<&str>) -> AuthError {
+    let refusal = AuthError::KeyNetworkNotAllowed(key.name.clone());
+    let credential = Credential::api_key(&key.id, false);
+    let auth = AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail: Default::default(),
+        identity_verdict: None,
+        auth_type: AuthType::ApiKey,
+        tenant_id: key.tenant_id.clone(),
+        gateway_user_id: None,
+        gateway_username: None,
+        gateway_tenant_id: Some(key.tenant_id.clone()),
+        idp_user_id: None,
+        idp_username: None,
+        idp_email: None,
+        api_key_id: Some(key.id.clone()),
+        api_key_name: Some(key.name.clone()),
+        api_key_scope: Some(key.scope.clone()),
+        api_key_group_id: key.group_id.clone(),
+        api_key_is_platform: false,
+        api_key_user_id: key.user_id,
+        allowed_skill_ids: None,
+        client_ip: client_ip.map(str::to_owned),
+        session_key: None,
+        session_token_type: None,
+        resolved_group_id: key.group_id.clone(),
+        actor_agent_id: key.agent_id.clone(),
+        agent_impl: crate::services::agent_impl::request_carriers(),
+        admission_hold: None,
+    };
+    let (route, label, method) = crate::services::refused_agent_credential::current_request()
+        .unwrap_or_else(|| {
+            (
+                None,
+                crate::services::refused_agent_credential::ENDPOINT.to_string(),
+                None,
+            )
+        });
+    let (proxy_type, endpoint) = match route {
+        Some(route) => (route.proxy_type, route.label),
+        None => (crate::constants::proxy::OAUTH, label),
+    };
+    let sentence = refusal.to_string();
+    let mut log = crate::services::proxy_logger::build_proxy_log(
+        proxy_type,
+        &auth,
+        method.as_deref().unwrap_or("AUTH"),
+        &endpoint,
+        None,
+        None,
+        refusal.status_code().as_u16(),
+        0.0,
+        false,
+        Some(&sentence),
+        &ulid::Ulid::new().to_string(),
+    );
+    log.proxy_subtype = Some(crate::constants::proxy_subtype::ACCESS_DENIED.to_string());
+    log.error_type = Some(KEY_NETWORK_ERROR_TYPE.to_string());
+    log.credential_policy_outcome = Some(
+        crate::services::identity_policy::Outcome::Refused
+            .as_str()
+            .to_string(),
+    );
+    log.resource_group_id = key.group_id.clone();
+    crate::services::refused_agent_credential::record_network_refusal(log);
+    tracing::warn!(
+        api_key_id = %key.id,
+        api_key_name = %key.name,
+        client_ip = ?client_ip,
+        "API key refused: used from outside its allowed networks"
+    );
+    refusal
+}
+
+/// `proxy_logs.error_type` of a network-bound key's refusal.
+pub const KEY_NETWORK_ERROR_TYPE: &str = "credential_network";
+
+/// The code of a network-bound key's refusal.
+pub const KEY_NETWORK_CODE: &str = "API_KEY_NETWORK_NOT_ALLOWED";
 
 pub async fn authenticate_request(
     headers: &HeaderMap,
     tenant_id: &str,
-    jwt_secret: &str,
     db: &PgPool,
     verifiers: &CredentialVerifiers,
-    client_ip: Option<String>,
+    caller: &crate::routes::request::Caller,
     require_auth: bool,
 ) -> Result<AuthContext, AuthError> {
+    crate::services::dpop::note_tenant(tenant_id);
+    let result = match carried_certificate(headers, tenant_id, db, caller).await {
+        Ok(Some(carried)) => {
+            let caller = caller.with_carried_certificate(carried);
+            authenticate(headers, tenant_id, db, verifiers, &caller, require_auth).await
+        }
+        Ok(None) => authenticate(headers, tenant_id, db, verifiers, caller, require_auth).await,
+        Err(refusal) => Err(refusal),
+    };
+    if let Err(refusal) = &result {
+        note_answer(refusal);
+    }
+    result
+}
+
+/// The certificate a virtual MCP server verified and carried to this
+/// member route with the request (`services::carried_possession`, method
+/// `mtls`), once every check of it held: `Ok(None)` when the request
+/// carries no such record, or is on the `DPoP` scheme (whose rules read
+/// any record as a DPoP one). Checked once per request, before any
+/// credential: the record alone (no certificate of the request's own, no
+/// proof), its MAC, route, method and bearer (or none), the certificate it
+/// names judged again for the tenant, the agent its SPIFFE ID names now,
+/// the virtual server's membership and, last, a first use.
+async fn carried_certificate(
+    headers: &HeaderMap,
+    tenant_id: &str,
+    db: &PgPool,
+    caller: &crate::routes::request::Caller,
+) -> Result<Option<crate::mtls::svid::SvidIdentity>, AuthError> {
+    use crate::services::carried_possession::{self as carried, Refusal};
+    use crate::services::dpop::{CarriedCertificateFailure, Spent};
+    let records = headers.get_all(carried::HEADER);
+    let is_certificate = records
+        .iter()
+        .any(|v| v.to_str().is_ok_and(carried::is_certificate_record));
+    if !is_certificate || crate::services::dpop::dpop_scheme_token(headers).is_some() {
+        return Ok(None);
+    }
+    let refused =
+        |why: Refusal| AuthError::InvalidClientCertificate(CertificateReason::Carried(why));
+    // A certificate of the request's own beside a record is ambiguous: a
+    // handshake's, or one a pinned proxy forwarded (judged as it would be
+    // read, so a forwarded header that does not parse refuses as it does).
+    let presents_certificate = caller.certificate().is_some()
+        || forwarded_certificate(caller, headers, tenant_id)?.is_some();
+    let access_token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(credential_of)
+        .filter(|token| !token.is_empty());
+    let pop = caller.pop();
+    let (record, identity) = pop
+        .check_carried_certificate(
+            headers,
+            &crate::services::dpop::CarriedCertificateRequest {
+                path: caller.path(),
+                method: caller.method().as_str(),
+                tenant_id,
+                access_token,
+                presents_certificate,
+            },
+        )
+        .map_err(|failure| match failure {
+            CarriedCertificateFailure::Refused(why) => refused(why),
+            CarriedCertificateFailure::Certificate(why) => AuthError::from_certificate_refusal(why),
+        })?;
+    // The agent the certificate's SPIFFE ID names now, judged as on the
+    // certificate path, and the one the virtual route verified.
+    let (agent, _) = certificate_agent(db, tenant_id, &identity, caller.ip().as_deref()).await?;
+    if agent.agent_id != record.agent_id {
+        tracing::warn!(
+            %tenant_id,
+            check = Refusal::Agent.check(),
+            "carried certificate refused"
+        );
+        return Err(refused(Refusal::Agent));
+    }
+    let member = carried::member_of(caller.path()).unwrap_or_default();
+    match pop
+        .spend_carried(
+            db,
+            tenant_id,
+            member,
+            &record.virtual_server_id,
+            &record.rid,
+        )
+        .await
+    {
+        Ok(()) => {
+            tracing::debug!(
+                %tenant_id,
+                member_server_id = %member,
+                virtual_server_id = %record.virtual_server_id,
+                "certificate possession carried by a virtual server"
+            );
+            Ok(Some(identity))
+        }
+        Err(Spent::Refused(why)) => {
+            // A replay of a record that verified: someone holds a captured
+            // request of the gateway's own loopback.
+            if why == Refusal::Replayed {
+                crate::services::refused_agent_credential::record(
+                    crate::services::refused_agent_credential::Refused {
+                        credential: crate::services::refused_agent_credential::Credential::X509Svid,
+                        why: crate::services::refused_agent_credential::Why::CarriedPossessionReplayed,
+                        tenant_id: tenant_id.to_string(),
+                        agent_id: record.agent_id.clone(),
+                        api_key_id: None,
+                        api_key_name: None,
+                        group_id: None,
+                        client_ip: caller.ip(),
+                    },
+                );
+            }
+            Err(refused(why))
+        }
+        Err(Spent::MembershipUnavailable) => Err(AuthError::Unavailable(
+            "the members of the virtual server a carried possession names cannot be read".into(),
+        )),
+        Err(Spent::ReplayCacheUnavailable) => Err(AuthError::DpopReplayCacheUnavailable),
+    }
+}
+
+/// What a refusal adds to the answer of the surface that refused, for the
+/// application's possession layer (`dpop::pop_answers`): the RFC 9449
+/// challenge of a DPoP refusal, `Retry-After` of the possession outages, the
+/// `credential_binding` member of a binding refusal.
+fn note_answer(refusal: &AuthError) {
+    use crate::services::dpop::{Challenge, note_refusal};
+    let challenge = match refusal {
+        AuthError::InvalidDpopProof(why) => Some(Challenge::InvalidProof(why.code())),
+        AuthError::UseDpopNonce(why) => Some(Challenge::UseNonce(why.code())),
+        _ => None,
+    };
+    let retry_after = match refusal {
+        AuthError::DpopReplayCacheUnavailable | AuthError::DpopNonceKeyUnavailable => Some(1),
+        AuthError::TrustBundleUnavailable
+        | AuthError::CertificateStatusUnavailable
+        | AuthError::ForwardedCertificateUnavailable => Some(30),
+        _ => None,
+    };
+    let binding = match refusal {
+        AuthError::CredentialBindingRequired(refused) => Some(refused.to_json()),
+        _ => None,
+    };
+    note_refusal(challenge, retry_after, binding);
+    if matches!(refusal, AuthError::InvalidClientCertificate(_)) {
+        crate::services::dpop::note_certificate_refused();
+    }
+}
+
+/// How the request presented its token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Bearer,
+    Dpop,
+}
+
+/// `401 invalid_token`, `<reason>: <sentence>`.
+fn invalid_token(reason: &str, sentence: &str) -> AuthError {
+    AuthError::InvalidToken(format!("{reason}: {sentence}"))
+}
+
+fn token_not_dpop_bound() -> AuthError {
+    invalid_token(
+        "token_not_dpop_bound",
+        "the DPoP scheme is for a Brutor token bound to a DPoP key; present this credential \
+         as a Bearer token",
+    )
+}
+
+fn dpop_bound_token_as_bearer() -> AuthError {
+    invalid_token(
+        "dpop_bound_token_as_bearer",
+        "the Brutor token is bound to a DPoP key; present it with the DPoP scheme and a proof",
+    )
+}
+
+fn token_subject_not_certificate() -> AuthError {
+    invalid_token(
+        "token_subject_not_certificate",
+        "the token names another agent than the request's client certificate",
+    )
+}
+
+/// The client certificate the request presents, verified for `tenant_id`
+/// (the X.509-SVID profile, the tenant's identity provider for its trust
+/// domain, that provider's bundle, the chain, the times, the deny list and
+/// revocation): the one of this gateway's own mTLS handshake, or the one a
+/// pinned, trusted proxy forwarded on the proxy listener
+/// ([`trusted_proxies::forwarded_certificate`]). `Ok(None)` when it presents
+/// none. A certificate that does not verify refuses the request, whatever
+/// else it carries.
+///
+/// [`trusted_proxies::forwarded_certificate`]: crate::services::trusted_proxies::forwarded_certificate
+async fn verified_certificate(
+    caller: &crate::routes::request::Caller,
+    headers: &HeaderMap,
+    tenant_id: &str,
+) -> Result<
+    Option<(
+        crate::mtls::svid::SvidIdentity,
+        crate::mtls::CertificateSource,
+    )>,
+    AuthError,
+> {
+    // A certificate a virtual MCP server verified and carried to this
+    // member, accepted for this request ([`carried_certificate`]): it
+    // stands in for a presented one.
+    if let Some(identity) = caller.carried_certificate() {
+        return Ok(Some((identity.clone(), identity.source)));
+    }
+    let forwarded;
+    let presented = match caller.certificate() {
+        Some(direct) => direct,
+        None => match forwarded_certificate(caller, headers, tenant_id)? {
+            Some(chain) => {
+                forwarded = chain;
+                &forwarded
+            }
+            None => return Ok(None),
+        },
+    };
+    match crate::mtls::svid::verify_for_tenant(
+        caller.pop().trust(),
+        tenant_id,
+        presented,
+        brutor_time::UtcDateTime::now(),
+    )
+    .await
+    {
+        Ok(identity) => Ok(Some((identity, presented.source()))),
+        Err(refusal) => {
+            tracing::info!(
+                %tenant_id,
+                source = presented.source().as_str(),
+                reason = refusal.code(),
+                "client certificate refused"
+            );
+            Err(AuthError::from_certificate_refusal(refusal))
+        }
+    }
+}
+
+/// The certificate a pinned proxy forwarded for this request, as presented
+/// (rules 1 to 8 judged): `Ok(None)` when none is believed (no header, or
+/// a header ignored where it is not read: the mode, the listener, the hop).
+/// A forwarded header that is read and does not parse refuses the request;
+/// one that would be read while the self-test has not passed answers 503
+/// `FORWARDED_CERTIFICATE_UNAVAILABLE`.
+fn forwarded_certificate(
+    caller: &crate::routes::request::Caller,
+    headers: &HeaderMap,
+    tenant_id: &str,
+) -> Result<Option<crate::mtls::PresentedCertificate>, AuthError> {
+    use crate::services::trusted_proxies::{self, Forwarded};
+    let pop = caller.pop();
+    let test = pop.forwarded_self_test();
+    let now = brutor_time::UtcDateTime::now();
+    // The self-test proves each pinned proxy on its own: only a pass that
+    // this hop's proxy carried vouches for its forwarded certificates.
+    let proxy = caller
+        .proxy_hop()
+        .map(crate::services::forwarded_self_test::ProxyIdentity::of);
+    let proven = proxy.as_ref().is_some_and(|p| test.honours(p, now));
+    match trusted_proxies::forwarded_certificate(
+        headers,
+        caller.forwarding_hop(),
+        pop.trusted_proxies(),
+        test.mode(),
+        proven,
+        &trusted_proxies::leaf_uri_sans,
+    ) {
+        Forwarded::Absent | Forwarded::Ignored(_) => Ok(None),
+        Forwarded::Unproven => {
+            tracing::warn!(
+                %tenant_id,
+                "forwarded client certificate refused: the self-test has not proven this proxy"
+            );
+            if let Some(proxy) = proxy {
+                test.note_unproven(proxy, now);
+            }
+            Err(AuthError::ForwardedCertificateUnavailable)
+        }
+        Forwarded::Refused(why) => {
+            tracing::info!(%tenant_id, reason = why.code(), "forwarded client certificate refused");
+            Err(AuthError::InvalidClientCertificate(
+                CertificateReason::Forwarded(why),
+            ))
+        }
+        Forwarded::Chain(chain) => {
+            let chain = crate::mtls::PeerChain::new(
+                chain
+                    .into_iter()
+                    .map(rustls::pki_types::CertificateDer::from)
+                    .collect(),
+            )
+            .ok_or(AuthError::InvalidClientCertificate(
+                CertificateReason::Svid(crate::mtls::CertRefusal::Malformed),
+            ))?;
+            crate::mtls::PresentedCertificate::new(
+                crate::mtls::CertificateSource::Envoy,
+                chain,
+                pop.limits(),
+            )
+            .map(Some)
+            .map_err(AuthError::from_certificate_refusal)
+        }
+    }
+}
+
+/// The agent identity a verified certificate names, judged as on the
+/// certificate path: it stands and pins no claims. Its refusals are
+/// `invalid_client_certificate`; a fallen agent's is recorded.
+async fn certificate_agent(
+    db: &PgPool,
+    tenant_id: &str,
+    identity: &crate::mtls::svid::SvidIdentity,
+    client_ip: Option<&str>,
+) -> Result<
+    (
+        crate::services::workload_identity::CertificateAgent,
+        crate::models::auth::CredentialBinding,
+    ),
+    AuthError,
+> {
+    let agent = crate::services::workload_identity::certificate_agent(
+        db,
+        tenant_id,
+        &identity.idp_server_id,
+        &identity.spiffe_id,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "certificate: agent identity unreadable; refusing");
+        AuthError::Unavailable("the certificate's agent could not be read".into())
+    })?;
+    let Some(agent) = agent else {
+        return Err(AuthError::InvalidClientCertificate(
+            CertificateReason::AgentUnknown,
+        ));
+    };
+    if !agent.stands {
+        crate::services::refused_agent_credential::record(
+            crate::services::refused_agent_credential::Refused {
+                credential: crate::services::refused_agent_credential::Credential::X509Svid,
+                why: crate::services::refused_agent_credential::Why::AgentDoesNotStand,
+                tenant_id: tenant_id.to_string(),
+                agent_id: agent.agent_id.clone(),
+                api_key_id: None,
+                api_key_name: None,
+                group_id: None,
+                client_ip: client_ip.map(str::to_owned),
+            },
+        );
+        return Err(AuthError::InvalidClientCertificate(
+            CertificateReason::AgentUnknown,
+        ));
+    }
+    if agent.requires_claims {
+        return Err(AuthError::InvalidClientCertificate(
+            CertificateReason::AgentRequiresClaims,
+        ));
+    }
+    let Some(binding) = agent.credential_binding else {
+        tracing::error!(
+            agent_id = %agent.agent_id,
+            "certificate refused: the agent identity's credential_binding cannot be read"
+        );
+        return Err(AuthError::InvalidClientCertificate(
+            CertificateReason::AgentUnknown,
+        ));
+    };
+    Ok((agent, binding))
+}
+
+/// Refuse `form` when the agent's credential binding does not admit it:
+/// 403 `CREDENTIAL_BINDING_REQUIRED`, and one refused row on the route's
+/// surface.
+fn require_binding(
+    auth: &AuthContext,
+    agent_name: &str,
+    binding: crate::models::auth::CredentialBinding,
+    form: crate::models::auth::PresentedForm,
+) -> Result<(), AuthError> {
+    if binding.admits(form) {
+        return Ok(());
+    }
+    let refused = crate::models::auth::BindingRefusal {
+        agent_id: auth.actor_agent_id.clone().unwrap_or_default(),
+        agent_name: agent_name.to_string(),
+        required: binding,
+        presented: form,
+    };
+    let refusal = AuthError::CredentialBindingRequired(Box::new(refused));
+    crate::services::proxy_logger::record_binding_refusal(auth, &refusal.to_string());
+    tracing::warn!(
+        agent_id = ?auth.actor_agent_id,
+        required = binding.as_str(),
+        presented = form.as_str(),
+        "agent refused: its credential binding does not admit the presented form"
+    );
+    Err(refusal)
+}
+
+async fn authenticate(
+    headers: &HeaderMap,
+    tenant_id: &str,
+    db: &PgPool,
+    verifiers: &CredentialVerifiers,
+    caller: &crate::routes::request::Caller,
+    require_auth: bool,
+) -> Result<AuthContext, AuthError> {
+    let client_ip = caller.ip();
     // The caller's active workspace, stamped by the portal on every
     // request. Carried onto AuthContext.resolved_group_id so group-
     // scoped surfaces (the Agent Skills MCP server's tools/list) can
@@ -185,7 +751,7 @@ pub async fn authenticate_request(
         // not active.
 
         // Match Python: only filter by tenant_id if we have a real one (not from the key itself)
-        let api_key: Option<ApiKey> = if tenant_id == "n/a" || tenant_id.is_empty() {
+        let key_row: Option<KeyRow> = if tenant_id == "n/a" || tenant_id.is_empty() {
             sqlx::query_as(concat!(
                 "SELECT ak.*, rg.name as group_name, rg.is_active as group_active, ",
                 agent_stands_sql!(),
@@ -223,6 +789,16 @@ pub async fn authenticate_request(
             .await
         }
         .map_err(|e| AuthError::Internal(format!("DB error: {e}")))?;
+        // The key, and the networks it may be used from.
+        let (api_key, allowed_cidrs, agent_binding, agent_name) = match key_row {
+            Some(row) => (
+                Some(row.key),
+                row.allowed_cidrs,
+                row.agent_credential_binding,
+                row.agent_name,
+            ),
+            None => (None, None, None, None),
+        };
 
         // The tenant the key acts for. A shared
         // (`global`-scope) key is its own tenant's; it acts for another
@@ -316,10 +892,37 @@ pub async fn authenticate_request(
                 // runs, so no surface can treat "no group" as "no rules".
                 unbound_key_refusal(&key)?;
 
+                // A key bound to networks is used from inside them or not at
+                // all, in every lifecycle stage; inside them, with an expiry,
+                // it reaches `bound_key`. Only the client IP the trusted-proxy
+                // rule decided is read.
+                let client_addr = client_ip
+                    .as_deref()
+                    .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                    .map(crate::services::trusted_proxies::canonical);
+                let key_binding = if key.is_platform_service {
+                    None
+                } else {
+                    match key_networks(&key.id, allowed_cidrs.as_ref().map(|j| &j.0)) {
+                        Ok(None) => None,
+                        Ok(Some(cidrs)) => Some(crate::models::auth::KeyBinding {
+                            allowed_cidrs: cidrs,
+                            expires_at: key.expires_at.map(|at| at.unix_seconds()),
+                        }),
+                        Err(()) => return Err(key_network_refusal(&key, client_ip.as_deref())),
+                    }
+                };
+                let Ok(provisional) = crate::services::identity_policy::provisional_key_level(
+                    key_binding.as_ref(),
+                    client_addr,
+                ) else {
+                    return Err(key_network_refusal(&key, client_ip.as_deref()));
+                };
+
                 // Update usage count in background (fire-and-forget)
                 // Batched: one bulk UPDATE every few seconds instead of a
                 // spawned hot-row write per request (see api_key_usage.rs).
-                crate::services::api_key_usage::record(&key.id);
+                crate::services::api_key_usage::record_from(&key.id, client_addr);
 
                 // Audit every cross-tenant attribution: this is the capability a
                 // leaked global key would abuse, so it is never silent.
@@ -345,18 +948,56 @@ pub async fn authenticate_request(
                     )
                 };
 
-                // Parse allowed_skill_ids from JSON array
+                // The key's skill list: none stored (NULL) allows what its
+                // group allows; a stored value that is not a list of skill
+                // ids allows no skill (fail closed), never every skill.
                 let allowed_skill_ids: Option<Vec<String>> = key
                     .allowed_skill_ids
                     .as_ref()
-                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        serde_json::from_value::<Vec<String>>(v.clone()).unwrap_or_else(|_| {
+                            tracing::error!(
+                                api_key_id = %key.id,
+                                "API key's allowed_skill_ids cannot be read: it allows no skill"
+                            );
+                            Vec::new()
+                        })
+                    });
+
+                // The agent's credential binding, which the key must satisfy
+                // like every other credential of the agent: an API key is a
+                // bearer secret, so `mtls` and `pop` refuse it. A binding the
+                // core cannot read refuses it as the most restrictive one.
+                let agent_binding = match (&key.agent_id, agent_binding.as_deref()) {
+                    (None, _) => None,
+                    (Some(_), stored) => Some(
+                        stored
+                            .and_then(crate::models::auth::CredentialBinding::parse)
+                            .unwrap_or_else(|| {
+                                tracing::error!(
+                                    api_key_id = %key.id,
+                                    agent_id = ?key.agent_id,
+                                    "API key refused: the agent identity's credential_binding \
+                                     cannot be read"
+                                );
+                                crate::models::auth::CredentialBinding::Mtls
+                            }),
+                    ),
+                };
 
                 let credential = Credential::api_key(&key.id, key.is_platform_service);
-                return Ok(AuthContext {
+                let auth = AuthContext {
                     credential_kind: credential.kind,
-                    credential_assurance: credential.assurance,
+                    // The platform service key stays outside the ladder.
+                    credential_assurance: credential.assurance.map(|_| provisional),
                     credential_ref: credential.reference,
-                    credential_detail: Default::default(),
+                    credential_detail: crate::models::auth::CredentialDetail {
+                        key_binding: key_binding.filter(|_| {
+                            provisional == crate::models::auth::CredentialAssurance::BoundKey
+                        }),
+                        ..Default::default()
+                    },
                     identity_verdict: None,
                     auth_type: AuthType::ApiKey,
                     tenant_id: resolved_tenant.clone(),
@@ -380,7 +1021,16 @@ pub async fn authenticate_request(
                     actor_agent_id: key.agent_id,
                     agent_impl: crate::services::agent_impl::request_carriers(),
                     admission_hold: None,
-                });
+                };
+                if let Some(binding) = agent_binding {
+                    require_binding(
+                        &auth,
+                        agent_name.as_deref().unwrap_or_default(),
+                        binding,
+                        crate::models::auth::PresentedForm::Bearer,
+                    )?;
+                }
+                return Ok(auth);
             }
         }
     }
@@ -391,7 +1041,7 @@ pub async fn authenticate_request(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     {
-        match decode_gateway_jwt(gateway_token, jwt_secret, verifiers) {
+        match decode_gateway_jwt_reloading(gateway_token, verifiers).await {
             Ok(claims) => {
                 return gateway_session(
                     claims,
@@ -403,15 +1053,74 @@ pub async fn authenticate_request(
                 )
                 .await;
             }
-            // Signed with our secret and not a credential of this
-            // installation (its type has no verifier, or it has no type):
-            // a refusal, on every surface. Falling through would make the
+            // A session token of this installation that does not verify, or
+            // of a type it has no verifier for: a refusal, on every surface. Falling through would make the
             // request anonymous where anonymous is let in.
             Err(GatewayJwtError::NotACredentialHere(e)) => return Err(e),
             Err(GatewayJwtError::NotAGatewayJwt(e)) => {
                 tracing::debug!("Gateway JWT decode failed: {e}");
             }
         }
+    }
+
+    // 2b. The browser session cookie an extension registered, on a request
+    // that carries no credential header (`services::session_cookie`). On
+    // the MCP routes `Authorization` is the MCP server's own token, so there
+    // only `X-Gateway-Authorization` is a gateway credential header. A
+    // gateway that registered no cookie reads none.
+    if let Some(cookie) = verifiers.session_cookie()
+        && api_key_value.is_none()
+        && !headers.contains_key("x-gateway-authorization")
+        && (!headers.contains_key(axum::http::header::AUTHORIZATION)
+            || authorization_is_the_upstreams(caller.path()))
+    {
+        match cookie.presented(headers) {
+            Presented::None => {}
+            Presented::Several => {
+                return Err(cookie_ended(
+                    cookie,
+                    "the request carries more than one session cookie".into(),
+                ));
+            }
+            Presented::One(token) => {
+                // A client certificate is a credential the request presents:
+                // the certificate decides, never the cookie beside it.
+                if verified_certificate(caller, headers, tenant_id)
+                    .await?
+                    .is_none()
+                {
+                    return cookie_session(
+                        cookie,
+                        token,
+                        (tenant_id, db, verifiers),
+                        caller,
+                        headers,
+                        (client_ip, resolved_group_id),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    // 3. A `DPoP`-scheme token: only a Brutor token bound to a DPoP key is
+    // presented this way; anything else is refused, never retried as a
+    // bearer.
+    if let Some(token) = crate::services::dpop::dpop_scheme_token(headers) {
+        if !crate::services::token_service::is_brutor_token(token) {
+            return Err(token_not_dpop_bound());
+        }
+        let certificate = verified_certificate(caller, headers, tenant_id).await?;
+        return brutor_token_context(
+            db,
+            tenant_id,
+            (Scheme::Dpop, token),
+            headers,
+            caller,
+            certificate,
+            resolved_group_id.as_deref(),
+        )
+        .await;
     }
 
     // 3/4. Authorization header — non-API-key bearer.
@@ -432,153 +1141,78 @@ pub async fn authenticate_request(
                 .or_else(|| v.strip_prefix("Bearer: "))
         })
         .map(|v| v.trim())
+        && !auth_header.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX)
     {
-        if !auth_header.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX) {
-            match decode_gateway_jwt(auth_header, jwt_secret, verifiers) {
-                Ok(claims) => {
-                    return gateway_session(
-                        claims,
-                        tenant_id,
+        // An access or refresh token of the gateway's OAuth facade is a
+        // credential on the one MCP route it was issued for
+        // ([`authenticate_mcp_request`]) and on no route that asks here.
+        if crate::services::mcp_access_token::says_mcp_token(auth_header) {
+            return Err(AuthError::InvalidJwt(MCP_TOKEN_ELSEWHERE.into()));
+        }
+        match decode_gateway_jwt_reloading(auth_header, verifiers).await {
+            Ok(claims) => {
+                return gateway_session(
+                    claims,
+                    tenant_id,
+                    db,
+                    verifiers,
+                    client_ip,
+                    resolved_group_id,
+                )
+                .await;
+            }
+            Err(GatewayJwtError::NotACredentialHere(e)) => return Err(e),
+            Err(GatewayJwtError::NotAGatewayJwt(AuthError::ExpiredJwt)) => {
+                // A well-formed but expired gateway JWT — report expiry
+                // distinctly (still 401) so clients know to refresh.
+                return Err(AuthError::ExpiredJwt);
+            }
+            Err(GatewayJwtError::NotAGatewayJwt(_)) => {
+                // A workload credential on a request that presents a
+                // client certificate: the certificate is verified first,
+                // and one that does not verify refuses the request even
+                // with a bearer.
+                let certificate = verified_certificate(caller, headers, tenant_id).await?;
+                // A Brutor token is verified as one and nothing else.
+                if crate::services::token_service::is_brutor_token(auth_header) {
+                    return brutor_token_context(
                         db,
-                        verifiers,
-                        client_ip,
-                        resolved_group_id,
+                        tenant_id,
+                        (Scheme::Bearer, auth_header),
+                        headers,
+                        caller,
+                        certificate,
+                        resolved_group_id.as_deref(),
                     )
                     .await;
                 }
-                Err(GatewayJwtError::NotACredentialHere(e)) => return Err(e),
-                Err(GatewayJwtError::NotAGatewayJwt(AuthError::ExpiredJwt)) => {
-                    // A well-formed but expired gateway JWT — report expiry
-                    // distinctly (still 401) so clients know to refresh.
-                    return Err(AuthError::ExpiredJwt);
-                }
-                Err(GatewayJwtError::NotAGatewayJwt(_)) => {
-                    // Not a gateway JWT — try external-IdP **workload identity**:
-                    // an agent authenticating with its own OIDC/SPIFFE token.
-                    // Verifies signature + iss + exp against the tenant's IdP
-                    // JWKS and resolves the agent by (idp_server_id, sub).
-                    use crate::services::workload_identity::WorkloadToken;
-                    let workload = crate::services::workload_identity::resolve_workload_token(
-                        db,
-                        tenant_id,
-                        auth_header,
-                    )
-                    .await;
-                    // A verified token of an agent that does not stand: no
-                    // credential (the 401 below, as for a token of no
-                    // agent), and a record of the refusal.
-                    if let Ok(WorkloadToken::FallenAgent { agent_id }) = &workload {
-                        crate::services::refused_agent_credential::record(
-                            crate::services::refused_agent_credential::Refused {
-                                credential:
-                                    crate::services::refused_agent_credential::Credential::WorkloadToken,
-                                why: crate::services::refused_agent_credential::Why::AgentDoesNotStand,
-                                tenant_id: tenant_id.to_string(),
-                                agent_id: agent_id.clone(),
-                                api_key_id: None,
-                                api_key_name: None,
-                                group_id: None,
-                                client_ip: client_ip.clone(),
-                            },
-                        );
-                    }
-                    if let Ok(WorkloadToken::Agent(resolved)) = workload {
-                        // The ONE resource group the agent acts in
-                        // (`agent_acting_group`): the member group it
-                        // names, else its only one. A failed lookup, an
-                        // agent in no group or in several that named none,
-                        // and a named group it is not a member of refuse
-                        // the request: none may re-scope the agent.
-                        let agent_group = match agent_acting_group(
-                            db,
-                            tenant_id,
-                            &resolved.agent_id,
-                            resolved_group_id.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(group) => group,
-                            Err(AuthError::AgentNotBound) => {
-                                // Refusals are evidence: recorded as a
-                                // fallen agent's token is, bounded per agent.
-                                crate::services::refused_agent_credential::record(
-                                    crate::services::refused_agent_credential::Refused {
-                                        credential:
-                                            crate::services::refused_agent_credential::Credential::WorkloadToken,
-                                        why: crate::services::refused_agent_credential::Why::AgentNotBound,
-                                        tenant_id: tenant_id.to_string(),
-                                        agent_id: resolved.agent_id.clone(),
-                                        api_key_id: None,
-                                        api_key_name: None,
-                                        group_id: None,
-                                        client_ip: client_ip.clone(),
-                                    },
-                                );
-                                return Err(AuthError::AgentNotBound);
-                            }
-                            Err(refusal) => return Err(refusal),
-                        };
-                        // A subject too long to be named in the evidence
-                        // is no credential.
-                        let Some(credential) = Credential::workload_token(
-                            &resolved.idp_server_id,
-                            &resolved.idp_subject,
-                        ) else {
-                            return Err(AuthError::InvalidJwt(
-                                "the workload token's subject is too long".into(),
-                            ));
-                        };
-                        let credential_detail = crate::models::auth::CredentialDetail {
-                            idp_server_id: Some(resolved.idp_server_id.clone()),
-                            token_lifetime_s: Some(resolved.token_lifetime_s),
-                        };
-                        return Ok(AuthContext {
-                            credential_kind: credential.kind,
-                            credential_assurance: credential.assurance,
-                            credential_ref: credential.reference,
-                            credential_detail,
-                            identity_verdict: None,
-                            auth_type: AuthType::IdpOauth,
-                            tenant_id: tenant_id.to_string(),
-                            gateway_user_id: None,
-                            gateway_username: None,
-                            gateway_tenant_id: Some(tenant_id.to_string()),
-                            idp_user_id: Some(resolved.idp_subject.clone()),
-                            idp_username: Some(resolved.idp_subject),
-                            idp_email: None,
-                            api_key_id: None,
-                            api_key_name: None,
-                            api_key_scope: None,
-                            api_key_group_id: None,
-                            api_key_is_platform: false,
-                            api_key_user_id: None,
-                            allowed_skill_ids: None,
-                            client_ip,
-                            session_key: None,
-                            session_token_type: None,
-                            // Never the header's value as sent: the acting
-                            // group.
-                            resolved_group_id: Some(agent_group),
-                            actor_agent_id: Some(resolved.agent_id),
-                            // The ONLY place a
-                            // `verified` release can enter: the token's
-                            // software claims, after its signature, issuer
-                            // and expiry verified above.
-                            agent_impl: crate::services::agent_impl::request_carriers()
-                                .with_verified_token(resolved.software),
-                            admission_hold: None,
-                        });
-                    }
-                    // Bearer was supplied but verifies against nothing
-                    // we recognise. Per RFC 6750 §3.1 this is `invalid_token`.
-                    return Err(AuthError::InvalidJwt(
-                        "Bearer token is not a recognised credential (not an API key, not a valid gateway JWT)".into(),
-                    ));
-                }
+                return workload_token_context(
+                    db,
+                    tenant_id,
+                    auth_header,
+                    caller,
+                    certificate,
+                    resolved_group_id.as_deref(),
+                )
+                .await;
             }
         }
     }
 
+    // 4. A client certificate and no other credential: the certificate
+    // authenticates its agent.
+    if api_key_value.is_none()
+        && let Some(certificate) = verified_certificate(caller, headers, tenant_id).await?
+    {
+        return certificate_context(
+            db,
+            tenant_id,
+            caller,
+            certificate,
+            resolved_group_id.as_deref(),
+        )
+        .await;
+    }
     // 5. Anonymous: a request that carries no credential, on a route that
     // lets one in. A request that presented an API key which is not a
     // credential of it (unknown, revoked, or the key of an agent identity
@@ -625,10 +1259,1026 @@ pub async fn authenticate_request(
     })
 }
 
+/// The request carries a workload token (an agent's own token, verified
+/// against an identity provider of the tenant), maybe on a request with a
+/// verified client certificate.
+async fn workload_token_context(
+    db: &PgPool,
+    tenant_id: &str,
+    token: &str,
+    caller: &crate::routes::request::Caller,
+    certificate: Option<(
+        crate::mtls::svid::SvidIdentity,
+        crate::mtls::CertificateSource,
+    )>,
+    requested_group: Option<&str>,
+) -> Result<AuthContext, AuthError> {
+    use crate::models::auth::PresentedForm;
+    use crate::services::workload_identity::{Outcome, Purpose};
+    let client_ip = caller.ip();
+    let workload = crate::services::workload_identity::verify_for_use(
+        db,
+        caller.pop().bundles(),
+        tenant_id,
+        token,
+        Purpose::Governed,
+        client_ip.as_deref(),
+    )
+    .await;
+    // A verified token of an agent that does not stand: no credential (the
+    // 401 below, as for a token of no agent), and a record of the refusal.
+    if let Outcome::FallenAgent { agent_id } = &workload {
+        crate::services::refused_agent_credential::record(
+            crate::services::refused_agent_credential::Refused {
+                credential: crate::services::refused_agent_credential::Credential::WorkloadToken,
+                why: crate::services::refused_agent_credential::Why::AgentDoesNotStand,
+                tenant_id: tenant_id.to_string(),
+                agent_id: agent_id.clone(),
+                api_key_id: None,
+                api_key_name: None,
+                group_id: None,
+                client_ip: client_ip.clone(),
+            },
+        );
+    }
+    let resolved = match workload {
+        Outcome::Agent { agent, .. } => agent,
+        Outcome::ExchangeOnly => {
+            return Err(AuthError::InvalidJwt(
+                crate::services::workload_identity::EXCHANGE_ONLY_DESCRIPTION.into(),
+            ));
+        }
+        Outcome::BoundToOtherIssuer => {
+            return Err(invalid_token(
+                "bound_token_from_other_issuer",
+                "the token is bound by its issuer to a key or a certificate (cnf); only a \
+                 Brutor token is accepted bound",
+            ));
+        }
+        Outcome::Unavailable => {
+            return Err(AuthError::Unavailable(
+                "the workload token could not be verified".into(),
+            ));
+        }
+        // A JWT-SVID of a provider with trust bundle sources: refused for a
+        // reason the answer names, or the bundles' outage (fail closed,
+        // `Retry-After`).
+        Outcome::Refused(reason) => {
+            return Err(invalid_token(reason, "the workload token is refused"));
+        }
+        Outcome::TrustBundleUnavailable => return Err(AuthError::TrustBundleUnavailable),
+        // Bearer was supplied but verifies against nothing we recognise.
+        // Per RFC 6750 §3.1 this is `invalid_token`.
+        Outcome::FallenAgent { .. } | Outcome::ClaimsMismatch { .. } | Outcome::NotVerifiable => {
+            return Err(AuthError::InvalidJwt(
+                "Bearer token is not a recognised credential (not an API key, not a valid gateway JWT)"
+                    .into(),
+            ));
+        }
+    };
+    // Bearer on mTLS: the token's agent must be the certificate's.
+    let (certificate_source, certificate_identity) = match certificate {
+        Some((identity, source)) => {
+            let (cert_agent, _) =
+                certificate_agent(db, tenant_id, &identity, client_ip.as_deref()).await?;
+            if cert_agent.agent_id != resolved.agent_id {
+                return Err(token_subject_not_certificate());
+            }
+            (Some(source), Some(std::sync::Arc::new(identity)))
+        }
+        None => (None, None),
+    };
+    // The ONE resource group the agent acts in (`agent_acting_group`): the
+    // member group it names, else its only one. A failed lookup, an agent in
+    // no group or in several that named none, and a named group it is not a
+    // member of refuse the request: none may re-scope the agent.
+    let agent_group =
+        match agent_acting_group(db, tenant_id, &resolved.agent_id, requested_group).await {
+            Ok(group) => group,
+            Err(AuthError::AgentNotBound) => {
+                // Refusals are evidence: recorded as a fallen agent's token is,
+                // bounded per agent.
+                crate::services::refused_agent_credential::record(
+                    crate::services::refused_agent_credential::Refused {
+                        credential:
+                            crate::services::refused_agent_credential::Credential::WorkloadToken,
+                        why: crate::services::refused_agent_credential::Why::AgentNotBound,
+                        tenant_id: tenant_id.to_string(),
+                        agent_id: resolved.agent_id.clone(),
+                        api_key_id: None,
+                        api_key_name: None,
+                        group_id: None,
+                        client_ip: client_ip.clone(),
+                    },
+                );
+                return Err(AuthError::AgentNotBound);
+            }
+            Err(refusal) => return Err(refusal),
+        };
+    // A subject too long to be named in the evidence is no credential.
+    let Some(credential) =
+        Credential::workload_token(&resolved.idp_server_id, &resolved.idp_subject)
+    else {
+        return Err(AuthError::InvalidJwt(
+            "the workload token's subject is too long".into(),
+        ));
+    };
+    let (credential, form) = match certificate_source {
+        Some(_) => (credential.with_possession(), PresentedForm::BearerOnMtls),
+        None => (credential, PresentedForm::Bearer),
+    };
+    let credential_detail = crate::models::auth::CredentialDetail {
+        idp_server_id: Some(resolved.idp_server_id.clone()),
+        token_lifetime_s: Some(resolved.token_lifetime_s),
+        key_binding: None,
+        possession: crate::models::auth::Possession {
+            certificate: certificate_source,
+            dpop_jkt: None,
+            certificate_identity,
+        },
+        mcp_access: None,
+    };
+    let auth = AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail,
+        identity_verdict: None,
+        auth_type: AuthType::IdpOauth,
+        tenant_id: tenant_id.to_string(),
+        gateway_user_id: None,
+        gateway_username: None,
+        gateway_tenant_id: Some(tenant_id.to_string()),
+        idp_user_id: Some(resolved.idp_subject.clone()),
+        idp_username: Some(resolved.idp_subject),
+        idp_email: None,
+        api_key_id: None,
+        api_key_name: None,
+        api_key_scope: None,
+        api_key_group_id: None,
+        api_key_is_platform: false,
+        api_key_user_id: None,
+        allowed_skill_ids: None,
+        client_ip,
+        session_key: None,
+        session_token_type: None,
+        // Never the header's value as sent: the acting group.
+        resolved_group_id: Some(agent_group),
+        actor_agent_id: Some(resolved.agent_id),
+        // The ONLY place a `verified` release can enter: the token's software
+        // claims, after its signature, issuer and expiry verified above.
+        agent_impl: crate::services::agent_impl::request_carriers()
+            .with_verified_token(resolved.software),
+        admission_hold: None,
+    };
+    require_binding(&auth, &resolved.name, resolved.credential_binding, form)?;
+    Ok(auth)
+}
+
+/// The request presents a verified client certificate and no other
+/// credential: the certificate authenticates its agent (an X.509-SVID,
+/// `workload_pop`).
+async fn certificate_context(
+    db: &PgPool,
+    tenant_id: &str,
+    caller: &crate::routes::request::Caller,
+    certificate: (
+        crate::mtls::svid::SvidIdentity,
+        crate::mtls::CertificateSource,
+    ),
+    requested_group: Option<&str>,
+) -> Result<AuthContext, AuthError> {
+    let client_ip = caller.ip();
+    let (identity, source) = certificate;
+    let (agent, binding) =
+        certificate_agent(db, tenant_id, &identity, client_ip.as_deref()).await?;
+    let Some(credential) = Credential::x509_svid(&identity.spiffe_id, &identity.leaf_sha256) else {
+        return Err(AuthError::InvalidClientCertificate(
+            CertificateReason::Svid(crate::mtls::CertRefusal::SpiffeId),
+        ));
+    };
+    let agent_group =
+        match agent_acting_group(db, tenant_id, &agent.agent_id, requested_group).await {
+            Ok(group) => group,
+            Err(AuthError::AgentNotBound) => {
+                crate::services::refused_agent_credential::record(
+                    crate::services::refused_agent_credential::Refused {
+                        credential: crate::services::refused_agent_credential::Credential::X509Svid,
+                        why: crate::services::refused_agent_credential::Why::AgentNotBound,
+                        tenant_id: tenant_id.to_string(),
+                        agent_id: agent.agent_id.clone(),
+                        api_key_id: None,
+                        api_key_name: None,
+                        group_id: None,
+                        client_ip: client_ip.clone(),
+                    },
+                );
+                return Err(AuthError::AgentNotBound);
+            }
+            Err(refusal) => return Err(refusal),
+        };
+    let auth = x509_auth_context(
+        tenant_id,
+        credential,
+        (identity, source),
+        agent.agent_id,
+        agent_group,
+        client_ip,
+    );
+    require_binding(
+        &auth,
+        &agent.name,
+        binding,
+        crate::models::auth::PresentedForm::Certificate,
+    )?;
+    Ok(auth)
+}
+
+/// The context of a request authenticated by the verified certificate
+/// `identity` (from `source`) of `agent_id`, acting in `group`: what the
+/// certificate path makes, and what the verify-certificate route judges.
+pub(crate) fn x509_auth_context(
+    tenant_id: &str,
+    credential: Credential,
+    (identity, source): (
+        crate::mtls::svid::SvidIdentity,
+        crate::mtls::CertificateSource,
+    ),
+    agent_id: String,
+    group: String,
+    client_ip: Option<String>,
+) -> AuthContext {
+    let lifetime_s = (identity.not_after - identity.not_before).as_secs();
+    AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail: crate::models::auth::CredentialDetail {
+            idp_server_id: Some(identity.idp_server_id.clone()),
+            token_lifetime_s: Some(lifetime_s),
+            key_binding: None,
+            possession: crate::models::auth::Possession {
+                certificate: Some(source),
+                dpop_jkt: None,
+                certificate_identity: Some(std::sync::Arc::new(identity.clone())),
+            },
+            mcp_access: None,
+        },
+        identity_verdict: None,
+        auth_type: AuthType::X509Svid,
+        tenant_id: tenant_id.to_string(),
+        gateway_user_id: None,
+        gateway_username: None,
+        gateway_tenant_id: Some(tenant_id.to_string()),
+        idp_user_id: Some(identity.spiffe_id.clone()),
+        idp_username: Some(identity.spiffe_id),
+        idp_email: None,
+        api_key_id: None,
+        api_key_name: None,
+        api_key_scope: None,
+        api_key_group_id: None,
+        api_key_is_platform: false,
+        api_key_user_id: None,
+        allowed_skill_ids: None,
+        client_ip,
+        session_key: None,
+        session_token_type: None,
+        resolved_group_id: Some(group),
+        actor_agent_id: Some(agent_id),
+        agent_impl: crate::services::agent_impl::request_carriers(),
+        admission_hold: None,
+    }
+}
+
+/// Why an MCP access token is refused on a route other than its own.
+pub const MCP_TOKEN_ELSEWHERE: &str = "an MCP access token of the gateway's OAuth facade is a \
+     credential only on the MCP or virtual MCP route it was issued for";
+
+/// The governed MCP route a call is on, for [`authenticate_mcp_request`].
+#[derive(Debug, Clone, Copy)]
+pub struct McpRoute<'a> {
+    /// The route, and the virtual server whose delegation the call proved.
+    pub binding: crate::services::mcp_access_token::RouteBinding<'a>,
+    pub keys: &'a crate::services::mcp_access_token::McpTokenKeys,
+    /// The gateway's public URL: the issuer and audience of its tokens.
+    pub public_url: &'a str,
+}
+
+/// Authenticate a call of a governed MCP or virtual MCP route.
+///
+/// The request's credential is judged as on every route
+/// ([`authenticate_request`], a credential required), with one addition: an
+/// access token of the gateway's OAuth facade presented as the only
+/// credential (`Authorization: Bearer`, and nothing else a credential can
+/// be carried in: [`mcp_token_alone`]) is a credential here when, and only
+/// when, all of this holds:
+///
+/// - it verifies: ES256 by the token signing key of its tenant that its
+///   `kid` names (the active key, or a retiring one before its end) and
+///   nothing else, its header exactly the facade's, its `typ` an access
+///   token's, its issuer the facade of the server and identity provider it
+///   names, unexpired (`services::mcp_access_token::verify`);
+/// - it was issued for this tenant and for this route: its audience is this
+///   MCP route (and its server this server), or this virtual MCP route, or
+///   the call is a virtual server's proved delegation to its member and the
+///   audience is that virtual server;
+/// - the stored credential it stands for has not been revoked since it was
+///   issued;
+/// - its subject is federated as exactly one active end user of the tenant
+///   (a federation link, `end_user_idp_links`), and was not issued before
+///   that person's session cutoff where one is registered (the portal's). A
+///   subject linked to nobody is refused (403, `mcp_subject_not_linked`,
+///   telling the person how a link is made: by an administrator, or by
+///   connecting the server once in the Portal).
+///
+/// The context is then that end user's, with credential kind
+/// `mcp_oauth_token`: every grant, default deny, run control and policy of
+/// the route applies to it as to any credential of that person.
+///
+/// A facade token beside any other credential is refused outright, before
+/// either is judged (400 `mcp_token_not_alone`): which of the two the call
+/// is made as, and whose upstream credential it is served with, is never
+/// decided between them.
+pub async fn authenticate_mcp_request(
+    headers: &HeaderMap,
+    tenant_id: &str,
+    db: &PgPool,
+    verifiers: &CredentialVerifiers,
+    caller: &crate::routes::request::Caller,
+    route: &McpRoute<'_>,
+) -> Result<AuthContext, AuthError> {
+    match mcp_token_alone(headers, verifiers, caller, tenant_id)? {
+        Some(token) => {
+            mcp_access_token_context(headers, tenant_id, db, verifiers, caller, route, token).await
+        }
+        None => authenticate_request(headers, tenant_id, db, verifiers, caller, true).await,
+    }
+}
+
+/// What a request carries beside an access (or refresh) token of the OAuth
+/// facade, refused with it ([`AuthError::McpTokenNotAlone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BesideMcpToken {
+    /// `Authorization` (where the facade token is in another header).
+    Authorization,
+    /// A second `Authorization` header (another token, an API key, or the
+    /// same token again).
+    SecondAuthorization,
+    /// `X-API-Key`, whatever it holds.
+    ApiKey,
+    /// `X-Gateway-Authorization`, whatever it holds.
+    GatewaySession,
+    /// The session cookie the gateway reads (where one is registered).
+    SessionCookie,
+    /// A client certificate: of this gateway's mTLS handshake, or one a
+    /// pinned, trusted proxy forwarded.
+    ClientCertificate,
+    /// A `DPoP` proof.
+    DpopProof,
+}
+
+impl BesideMcpToken {
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::Authorization => "an Authorization header",
+            Self::SecondAuthorization => "a second Authorization header",
+            Self::ApiKey => "an API key (X-API-Key)",
+            Self::GatewaySession => "a gateway session (X-Gateway-Authorization)",
+            Self::SessionCookie => "the gateway's session cookie",
+            Self::ClientCertificate => "a client certificate",
+            Self::DpopProof => "a DPoP proof (DPoP)",
+        }
+    }
+
+    /// The sentence of the refusal.
+    pub fn sentence(self) -> String {
+        format!(
+            "an MCP access token of the gateway's OAuth facade is a credential only as the \
+             request's one credential, and this request also carries {}; send the MCP token \
+             alone, or the other credential without it",
+            self.phrase()
+        )
+    }
+}
+
+/// The token in a credential header's value: what follows its scheme
+/// (`Bearer`, `Bearer:` or `DPoP`, in any case), or the whole value.
+pub(crate) fn credential_of(value: &str) -> &str {
+    let value = value.trim();
+    match value.split_once(' ') {
+        Some((scheme, token))
+            if ["bearer", "bearer:", "dpop"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s)) =>
+        {
+            token.trim()
+        }
+        _ => value,
+    }
+}
+
+/// The facade token a request presents as its only credential.
+///
+/// `Ok(Some(token))`: an access or refresh token of the OAuth facade
+/// (`mcp_access_token::says_mcp_token`, the header alone, nothing verified
+/// yet) in the one `Authorization: Bearer` header, and nothing else a
+/// credential is carried in: no other `Authorization` header, no
+/// `X-API-Key`, no `X-Gateway-Authorization`, no session cookie the gateway
+/// reads, no client certificate (direct, or forwarded by a pinned, trusted
+/// proxy, whether or not it would verify), no `DPoP` proof.
+/// `Ok(None)`: the request presents no facade token in any of those places,
+/// or presents one alone in another form than `Authorization: Bearer`
+/// (judged as every route judges it: refused).
+/// `Err(McpTokenNotAlone)`: a facade token anywhere among them beside
+/// anything else among them, whatever either is worth: refused outright.
+pub fn mcp_token_alone<'h>(
+    headers: &'h HeaderMap,
+    verifiers: &CredentialVerifiers,
+    caller: &crate::routes::request::Caller,
+    tenant_id: &str,
+) -> Result<Option<&'h str>, AuthError> {
+    use crate::services::mcp_access_token::says_mcp_token;
+    // Every header a credential is carried in, as (what it is, its token).
+    // A value that is not text is still a credential presented.
+    let mut carried: Vec<(BesideMcpToken, Option<&str>)> = Vec::new();
+    for (i, value) in headers
+        .get_all(axum::http::header::AUTHORIZATION)
+        .iter()
+        .enumerate()
+    {
+        let what = if i == 0 {
+            BesideMcpToken::Authorization
+        } else {
+            BesideMcpToken::SecondAuthorization
+        };
+        carried.push((what, value.to_str().ok().map(credential_of)));
+    }
+    for (name, what) in [
+        (crate::constants::headers::X_API_KEY, BesideMcpToken::ApiKey),
+        ("x-gateway-authorization", BesideMcpToken::GatewaySession),
+    ] {
+        for value in headers.get_all(name) {
+            carried.push((what, value.to_str().ok().map(credential_of)));
+        }
+    }
+    let Some(facade) = carried
+        .iter()
+        .position(|(_, token)| token.is_some_and(says_mcp_token))
+    else {
+        return Ok(None);
+    };
+    if let Some((beside, _)) = carried
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| (i != facade).then_some(c))
+    {
+        return Err(AuthError::McpTokenNotAlone(*beside));
+    }
+    // The credentials that are not headers of their own.
+    if headers.contains_key(crate::services::dpop::DPOP_HEADER) {
+        return Err(AuthError::McpTokenNotAlone(BesideMcpToken::DpopProof));
+    }
+    if verifiers
+        .session_cookie()
+        .is_some_and(|cookie| !matches!(cookie.presented(headers), Presented::None))
+    {
+        return Err(AuthError::McpTokenNotAlone(BesideMcpToken::SessionCookie));
+    }
+    // A certificate the request presents, believed or refused: either way
+    // it is a credential the request carries. A forwarded header that is not
+    // read here (the mode, the listener, the hop) is none.
+    if caller.certificate().is_some()
+        || !matches!(forwarded_certificate(caller, headers, tenant_id), Ok(None))
+    {
+        return Err(AuthError::McpTokenNotAlone(
+            BesideMcpToken::ClientCertificate,
+        ));
+    }
+    // The facade token alone: as the route's credential only in the
+    // `Bearer` scheme of `Authorization`.
+    Ok(headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| says_mcp_token(t)))
+}
+
+/// The person a verified MCP access (or refresh) token of the OAuth facade
+/// speaks for, asked on every use of the token, whatever other credential
+/// the request carries: exactly one active end user linked to the token's
+/// subject at its identity provider (a deleted person has no link), and the
+/// token issued at or after the person's session cutoff where one is
+/// registered (the portal's). Refused otherwise: 403
+/// `mcp_subject_not_linked` (no person, or an inactive one), the cutoff's
+/// refusal (403 `account_inactive`, 401 `session_ended`), 503 when it
+/// cannot be read.
+pub async fn facade_token_person(
+    db: &PgPool,
+    verifiers: &CredentialVerifiers,
+    tenant_id: &str,
+    claims: &crate::services::mcp_access_token::McpTokenClaims,
+) -> Result<crate::services::mcp_access_token::FederatedUser, AuthError> {
+    use crate::services::mcp_access_token::{self as mat, Federation};
+    let user = match mat::federated_user(db, tenant_id, &claims.idp_id, &claims.sub).await {
+        Ok(Federation::User(user)) => user,
+        Ok(Federation::Unmapped) => {
+            return Err(AuthError::McpSubjectNotLinked(
+                "this sign-in of the identity provider is not linked to an account of this \
+                 gateway. An administrator links it to your account in the Admin Console (End \
+                 Users, MCP client sign-ins); where the gateway has a Portal, you can instead \
+                 sign in there once and connect this MCP server (Data Access, Connect & \
+                 Authorize) with the same identity provider account. This client's token is \
+                 accepted from then on"
+                    .into(),
+            ));
+        }
+        Ok(Federation::Ambiguous) => {
+            return Err(AuthError::McpSubjectNotLinked(
+                "this sign-in of the identity provider is linked to more than one account; \
+                 an administrator removes the wrong link"
+                    .into(),
+            ));
+        }
+        Err(e) => {
+            return Err(AuthError::Unavailable(format!(
+                "the federated end user: {e}"
+            )));
+        }
+    };
+    // The person's session cutoff, where something ends a person's sessions
+    // (the portal): a token issued before it is ended with them.
+    verifiers
+        .person_credential_stands(db, user.id, claims.iat)
+        .await?;
+    Ok(user)
+}
+
+async fn mcp_access_token_context(
+    headers: &HeaderMap,
+    tenant_id: &str,
+    db: &PgPool,
+    verifiers: &CredentialVerifiers,
+    caller: &crate::routes::request::Caller,
+    route: &McpRoute<'_>,
+    token: &str,
+) -> Result<AuthContext, AuthError> {
+    use crate::services::mcp_access_token::{self as mat, Invalid, Use};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AuthError::Internal("system clock is before the UNIX epoch".into()))?
+        .as_secs() as i64;
+    let claims = mat::verify(
+        route.keys,
+        route.public_url,
+        tenant_id,
+        token,
+        Use::Access,
+        now,
+    )
+    .await
+    .map_err(|e| match e {
+        Invalid::Expired => AuthError::ExpiredJwt,
+        Invalid::Unavailable => AuthError::Unavailable(format!("MCP access token: {e}")),
+        other => AuthError::InvalidJwt(format!("MCP access token: {other}")),
+    })?;
+    if !route.binding.admits(route.public_url, &claims) {
+        return Err(AuthError::InvalidJwt(
+            "the MCP access token was not issued for this route".into(),
+        ));
+    }
+    match mat::credential_stands(db, &claims).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(AuthError::InvalidJwt(
+                "the MCP access token's credential was revoked".into(),
+            ));
+        }
+        Err(e) => {
+            return Err(AuthError::Unavailable(format!(
+                "the stored credential: {e}"
+            )));
+        }
+    }
+    let user = Box::pin(facade_token_person(db, verifiers, tenant_id, &claims)).await?;
+    let Some(credential) = Credential::mcp_oauth_token(&claims.idp_id, &claims.sub) else {
+        return Err(AuthError::InvalidJwt(
+            "the MCP access token's subject is too long".into(),
+        ));
+    };
+    let credential_detail = crate::models::auth::CredentialDetail {
+        idp_server_id: Some(claims.idp_id.clone()),
+        token_lifetime_s: claims.exp.map(|exp| exp - claims.iat),
+        key_binding: None,
+        possession: Default::default(),
+        mcp_access: Some(claims.clone()),
+    };
+    Ok(AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail,
+        identity_verdict: None,
+        auth_type: AuthType::McpOAuth,
+        tenant_id: tenant_id.to_string(),
+        gateway_user_id: Some(user.id.to_string()),
+        gateway_username: Some(user.username),
+        gateway_tenant_id: Some(tenant_id.to_string()),
+        idp_user_id: Some(claims.sub.clone()),
+        idp_username: claims.username.clone(),
+        idp_email: claims.email.clone().or(user.email),
+        api_key_id: None,
+        api_key_name: None,
+        api_key_scope: None,
+        api_key_group_id: None,
+        api_key_is_platform: false,
+        api_key_user_id: None,
+        allowed_skill_ids: None,
+        client_ip: caller.ip(),
+        session_key: None,
+        session_token_type: None,
+        resolved_group_id: active_group_from_headers(headers),
+        actor_agent_id: None,
+        agent_impl: crate::services::agent_impl::request_carriers(),
+        admission_hold: None,
+    })
+}
+
+/// The request carries a Brutor token: verify it as one (never as anything
+/// else) and make the context of it. Any failure is 401 `invalid_token`,
+/// except `X-Resource-Group` naming a group other than the token's (403
+/// `resource_group_not_member`: the token's group is authoritative), a proof
+/// refused (`invalid_dpop_proof` / `use_dpop_nonce`) and a store that cannot
+/// be read (503).
+///
+/// Verified: the signature by a current key of the request's tenant, the
+/// issuer and audience (the gateway's public URL for this request), the
+/// times, the tenant (`services::token_service::verify_brutor_token`); then
+/// here, on every use: the scheme against the token's binding (a bound
+/// token only with the `DPoP` scheme, an unbound one never with it), the
+/// DPoP proof of a bound token (never cached), that the agent still stands
+/// (through the verified-token cache, so a disabled agent is refused at the
+/// next invalidation), that it is still a member of the token's group, an
+/// active group of the tenant, and that its credential binding admits the
+/// form.
+async fn brutor_token_context(
+    db: &PgPool,
+    tenant_id: &str,
+    (scheme, token): (Scheme, &str),
+    headers: &HeaderMap,
+    caller: &crate::routes::request::Caller,
+    certificate: Option<(
+        crate::mtls::svid::SvidIdentity,
+        crate::mtls::CertificateSource,
+    )>,
+    requested_group: Option<&str>,
+) -> Result<AuthContext, AuthError> {
+    use crate::models::auth::PresentedForm;
+    use crate::services::verified_token_cache::{self as cache, AgentStanding, Principal};
+    use crate::services::workload_identity::Purpose;
+    let client_ip = caller.ip();
+    let invalid =
+        |why: &str| AuthError::InvalidJwt(format!("the Brutor token is not valid: {why}"));
+    let (verified, standing) = match cache::get(tenant_id, token, Purpose::Governed) {
+        Some(Principal::Brutor { token, agent }) => (token, agent),
+        _ => {
+            let ticket = cache::ticket(tenant_id);
+            let Some(public_url) = crate::services::refused_agent_credential::request_public_url()
+            else {
+                return Err(invalid("no public URL is known for this request"));
+            };
+            let verified = match crate::services::token_service::verify_brutor_token(
+                db,
+                tenant_id,
+                &public_url,
+                token,
+            )
+            .await
+            {
+                Ok(Some(verified)) => verified,
+                Ok(None) => return Err(invalid("it did not verify")),
+                Err(e) => {
+                    tracing::error!(error = %e, "Brutor token: signing keys unreadable; refusing");
+                    return Err(AuthError::Unavailable(
+                        "the Brutor token could not be verified".into(),
+                    ));
+                }
+            };
+            if verified.tenant_id != tenant_id {
+                return Err(invalid("it is another tenant's"));
+            }
+            // The agent still stands, judged as on the workload path.
+            type Row = (Option<bool>, Option<i64>, String, String);
+            let stands: Option<Row> = sqlx::query_as(BRUTOR_TOKEN_AGENT_SQL)
+                .bind(tenant_id)
+                .bind(&verified.agent_id)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Brutor token: agent identity unreadable; refusing");
+                    AuthError::Unavailable("the Brutor token's agent could not be read".into())
+                })?;
+            let (identity_expires_at, name, binding) = match stands {
+                Some((Some(true), identity_expires_at, name, binding)) => {
+                    (identity_expires_at, name, binding)
+                }
+                Some(_) => {
+                    crate::services::refused_agent_credential::record(
+                        crate::services::refused_agent_credential::Refused {
+                            credential:
+                                crate::services::refused_agent_credential::Credential::BrutorToken,
+                            why: crate::services::refused_agent_credential::Why::AgentDoesNotStand,
+                            tenant_id: tenant_id.to_string(),
+                            agent_id: verified.agent_id.clone(),
+                            api_key_id: None,
+                            api_key_name: None,
+                            group_id: Some(verified.acting_group_id.clone()),
+                            client_ip: client_ip.clone(),
+                        },
+                    );
+                    return Err(invalid("its agent does not stand"));
+                }
+                None => return Err(invalid("it names no agent of this tenant")),
+            };
+            let Some(credential_binding) = crate::models::auth::CredentialBinding::parse(&binding)
+            else {
+                tracing::error!(
+                    agent_id = %verified.agent_id,
+                    "Brutor token refused: the agent identity's credential_binding cannot be read"
+                );
+                return Err(invalid("its agent's credential binding cannot be read"));
+            };
+            let standing = AgentStanding {
+                name,
+                credential_binding,
+            };
+            cache::insert(
+                &ticket,
+                token,
+                Purpose::Governed,
+                // Kept no longer than the token, nor than the agent identity.
+                identity_expires_at
+                    .map_or(verified.expires_at, |until| verified.expires_at.min(until)),
+                Principal::Brutor {
+                    token: verified.clone(),
+                    agent: standing.clone(),
+                },
+            );
+            (verified, standing)
+        }
+    };
+    // The scheme against the token's binding: never a downgrade.
+    let proof = match (scheme, verified.cnf_jkt.as_deref()) {
+        (Scheme::Bearer, Some(_)) => return Err(dpop_bound_token_as_bearer()),
+        (Scheme::Dpop, None) => return Err(token_not_dpop_bound()),
+        (Scheme::Bearer, None) => None,
+        (Scheme::Dpop, Some(cnf_jkt)) => {
+            let bound = crate::services::dpop::BoundToken {
+                access_token: token,
+                cnf_jkt,
+            };
+            // The proof, on every request (never cached); or, on a member
+            // server's route behind a virtual MCP server, the virtual
+            // route's record of the proof it verified, in its place
+            // (`services::carried_possession`). The client's own proof is
+            // bound to the virtual route and never forwarded.
+            let checked = if headers.contains_key(crate::services::carried_possession::HEADER) {
+                caller
+                    .pop()
+                    .verify_carried_possession(
+                        headers,
+                        &crate::services::dpop::CarriedRequest {
+                            path: caller.path(),
+                            method: caller.method().as_str(),
+                            tenant_id,
+                            bound,
+                            agent_id: &verified.agent_id,
+                        },
+                        db,
+                    )
+                    .await
+                    .map_err(|failure| match failure {
+                        crate::services::dpop::CarriedFailure::Proof(failure) => {
+                            AuthError::from_proof_failure(failure)
+                        }
+                        crate::services::dpop::CarriedFailure::MembershipUnavailable => {
+                            AuthError::Unavailable(
+                                "the members of the virtual server a carried possession names \
+                                 cannot be read"
+                                    .into(),
+                            )
+                        }
+                    })
+            } else {
+                let request = crate::services::dpop::ProofRequest {
+                    tenant_id,
+                    method: caller.method().as_str(),
+                    path: caller.path(),
+                    htu_base: caller.pop().htu_base(caller.listener()),
+                    audience: crate::services::dpop_nonce::NonceAudience::Resource,
+                    bound: Some(bound),
+                };
+                caller
+                    .pop()
+                    .verify_proof(headers, &request)
+                    .await
+                    .map(|proof| proof.jkt)
+                    .map_err(AuthError::from_proof_failure)
+            };
+            match checked {
+                Ok(jkt) => Some(jkt),
+                Err(refusal) => {
+                    // A replay of a token that verified: someone holds a
+                    // captured request (a proof, or a record of the
+                    // gateway's own loopback).
+                    if matches!(
+                        refusal,
+                        AuthError::InvalidDpopProof(
+                            crate::services::dpop::ProofRefusal::Replayed
+                                | crate::services::dpop::ProofRefusal::Carried(
+                                    crate::services::carried_possession::Refusal::Replayed
+                                )
+                        )
+                    ) {
+                        crate::services::refused_agent_credential::record(
+                            crate::services::refused_agent_credential::Refused {
+                                credential: crate::services::refused_agent_credential::Credential::BrutorToken,
+                                why: crate::services::refused_agent_credential::Why::DpopReplayed,
+                                tenant_id: tenant_id.to_string(),
+                                agent_id: verified.agent_id.clone(),
+                                api_key_id: None,
+                                api_key_name: None,
+                                group_id: Some(verified.acting_group_id.clone()),
+                                client_ip: client_ip.clone(),
+                            },
+                        );
+                    }
+                    return Err(refusal);
+                }
+            }
+        }
+    };
+    // Bearer on mTLS: the token's agent must be the certificate's.
+    let (certificate_source, certificate_identity) = match certificate {
+        Some((identity, source)) => {
+            let (cert_agent, _) =
+                certificate_agent(db, tenant_id, &identity, client_ip.as_deref()).await?;
+            if cert_agent.agent_id != verified.agent_id {
+                return Err(token_subject_not_certificate());
+            }
+            (Some(source), Some(std::sync::Arc::new(identity)))
+        }
+        None => (None, None),
+    };
+    // The token's group is the acting group; a header naming another one is
+    // refused, never followed.
+    if requested_group.is_some_and(|named| named != verified.acting_group_id) {
+        return Err(AuthError::GroupNotMember);
+    }
+    // Still a member of it, in an active group of the tenant: re-checked on
+    // every use.
+    let acting_group = match agent_acting_group(
+        db,
+        tenant_id,
+        &verified.agent_id,
+        Some(&verified.acting_group_id),
+    )
+    .await
+    {
+        Ok(group) => group,
+        Err(AuthError::Internal(e)) => return Err(AuthError::Unavailable(e)),
+        Err(_) => return Err(invalid("its agent is no longer a member of its group")),
+    };
+    let Some(credential) = Credential::brutor_token(verified.credential_ref()) else {
+        return Err(invalid("its reference is too long"));
+    };
+    let dpop_jkt = proof;
+    let (credential, form) = match (&certificate_source, &dpop_jkt) {
+        (Some(_), _) => (credential.with_possession(), PresentedForm::BearerOnMtls),
+        (None, Some(_)) => (credential.with_possession(), PresentedForm::Dpop),
+        (None, None) => (credential, PresentedForm::Bearer),
+    };
+    let auth = AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail: crate::models::auth::CredentialDetail {
+            idp_server_id: Some(verified.idp_server_id.clone()),
+            token_lifetime_s: Some(verified.lifetime_s()),
+            key_binding: None,
+            possession: crate::models::auth::Possession {
+                certificate: certificate_source,
+                dpop_jkt,
+                certificate_identity,
+            },
+            mcp_access: None,
+        },
+        identity_verdict: None,
+        auth_type: AuthType::BrutorToken,
+        tenant_id: tenant_id.to_string(),
+        gateway_user_id: None,
+        gateway_username: None,
+        gateway_tenant_id: Some(tenant_id.to_string()),
+        idp_user_id: None,
+        idp_username: None,
+        idp_email: None,
+        api_key_id: None,
+        api_key_name: None,
+        api_key_scope: None,
+        api_key_group_id: None,
+        api_key_is_platform: false,
+        api_key_user_id: None,
+        allowed_skill_ids: None,
+        client_ip,
+        session_key: None,
+        session_token_type: None,
+        resolved_group_id: Some(acting_group),
+        actor_agent_id: Some(verified.agent_id),
+        agent_impl: crate::services::agent_impl::request_carriers(),
+        admission_hold: None,
+    };
+    require_binding(&auth, &standing.name, standing.credential_binding, form)?;
+    Ok(auth)
+}
+
+/// The agent of a Brutor token: whether it stands, its `expires_at` (epoch
+/// s), its name and its credential binding.
+pub const BRUTOR_TOKEN_AGENT_SQL: &str = "SELECT (enabled = true AND status = 'active' AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > now())), \
+            CAST(FLOOR(EXTRACT(EPOCH FROM expires_at)) AS bigint), \
+            name, credential_binding \
+       FROM agent_identities WHERE tenant_id = $1 AND id = $2";
 /// The request carries a gateway session token of a registered type: hold
 /// it to the request's tenant and to its type's verifier, and make the
 /// context of it. Every refusal here is final: a token that is ours and
 /// does not stand is not retried as some other kind of credential.
+/// Whether `path` is a route whose `Authorization` header is the upstream
+/// MCP server's own token, not a credential of the gateway.
+fn authorization_is_the_upstreams(path: &str) -> bool {
+    use crate::constants::proxy;
+    crate::services::refused_agent_credential::route_of(path)
+        .is_some_and(|route| matches!(route.proxy_type, proxy::MCP | proxy::VIRTUAL_MCP))
+}
+
+/// The refusal of a session cookie whose session does not verify: `401
+/// session_ended`, and the answer drops the cookie.
+fn cookie_ended(cookie: &SessionCookie, why: String) -> AuthError {
+    crate::services::dpop::note_cookie_refusal(crate::services::dpop::CookieRefusal::Ended(
+        cookie.clearing(),
+    ));
+    AuthError::SessionCookieEnded(why)
+}
+
+/// `e`, the refusal of the cookie's session: a 401 ends the cookie
+/// ([`cookie_ended`]); anything else (an outage, a tenant mismatch) is
+/// answered as it is and keeps the cookie.
+fn cookie_refusal(cookie: &SessionCookie, e: AuthError) -> AuthError {
+    if e.status_code() == axum::http::StatusCode::UNAUTHORIZED {
+        cookie_ended(cookie, e.to_string())
+    } else {
+        e
+    }
+}
+
+/// The request authenticated by the session in its cookie: a session
+/// token of the cookie's type only, its write held to the Origin and CSRF
+/// rule, then the session checks every bearer session gets.
+async fn cookie_session(
+    cookie: &SessionCookie,
+    token: &str,
+    (tenant_id, db, verifiers): (&str, &PgPool, &CredentialVerifiers),
+    caller: &crate::routes::request::Caller,
+    headers: &HeaderMap,
+    (client_ip, resolved_group_id): (Option<String>, Option<String>),
+) -> Result<AuthContext, AuthError> {
+    let claims = match decode_gateway_jwt_reloading(token, verifiers).await {
+        Ok(claims) => claims,
+        Err(GatewayJwtError::NotACredentialHere(e) | GatewayJwtError::NotAGatewayJwt(e)) => {
+            return Err(cookie_refusal(cookie, e));
+        }
+    };
+    if claims.typ.as_deref() != Some(cookie.token_type()) {
+        return Err(cookie_ended(
+            cookie,
+            "the session cookie carries a token that is not a session of its type".into(),
+        ));
+    }
+    if !cookie.write_allowed(caller.method(), headers, claims.jti.as_deref()) {
+        crate::services::dpop::note_cookie_refusal(crate::services::dpop::CookieRefusal::Csrf);
+        return Err(AuthError::CsrfFailed);
+    }
+    gateway_session(
+        claims,
+        tenant_id,
+        db,
+        verifiers,
+        client_ip,
+        resolved_group_id,
+    )
+    .await
+    .map_err(|e| cookie_refusal(cookie, e))
+}
+
 async fn gateway_session(
     claims: GatewayJwtClaims,
     tenant_id: &str,
@@ -642,6 +2292,15 @@ async fn gateway_session(
     // The registry. An error is the refusal: there is no
     // path from here to a context except through `Ok`.
     let VerifiedCredential { token_type } = verifiers.verify(db, &claims).await?;
+    // A session whose token names no tenant (an Enterprise system
+    // administrator's) acting on the tenant the request names: only where
+    // its kind may act across tenants, and recorded. Any other session is
+    // bound to the tenant its token names.
+    if claims.tenant_id.is_none() && !tenant_id.is_empty() && tenant_id != "n/a" {
+        verifiers
+            .act_for_tenant(db, &claims, tenant_id, client_ip.as_deref())
+            .await?;
+    }
     // A session type with no credential kind is no credential.
     let credential =
         session_credential(token_type, claims.user_id.as_deref()).ok_or_else(|| {
@@ -681,19 +2340,15 @@ async fn gateway_session(
     })
 }
 
-/// The credential a verified gateway session token of `token_type` is: a
-/// first-party service token (`gateway`, signed with the installation's
-/// secret, which no tenant holds) is the platform's own; an administrator's
-/// or a portal user's session is a person's. `None` for a type with no
-/// mapping: such a token is no credential. No catch-all: a newly registered
-/// type is refused until it is mapped here (the class-level test lists every
-/// registered type).
+/// The credential a verified gateway session token of `token_type` is: an
+/// administrator's or a portal user's session is a person's. `None` for a
+/// type with no mapping: such a token is no credential. No catch-all: a
+/// newly registered type is refused until it is mapped here (the class-level
+/// test lists every registered type), and no session token is ever the
+/// platform's own service credential (that is the platform service key).
 pub fn session_credential(token_type: &str, user_id: Option<&str>) -> Option<Credential> {
-    use crate::services::credential_verifier::{
-        TOKEN_TYPE_ADMIN, TOKEN_TYPE_GATEWAY, TOKEN_TYPE_PORTAL,
-    };
+    use crate::services::credential_verifier::{TOKEN_TYPE_ADMIN, TOKEN_TYPE_PORTAL};
     match token_type {
-        TOKEN_TYPE_GATEWAY => Some(Credential::gateway_token()),
         TOKEN_TYPE_ADMIN | TOKEN_TYPE_PORTAL => {
             Some(Credential::human_session(Some(token_type), user_id))
         }
@@ -853,15 +2508,18 @@ pub async fn verify_admin_session_in(
     claims: &GatewayJwtClaims,
 ) -> Result<(), AuthError> {
     let sql = format!("SELECT is_active AND expires_at > NOW() FROM {table} WHERE id = $1");
-    verify_admin_session_by(db, table, &sql, claims).await
+    verify_admin_session_by(db, table, &sql, claims, None).await
 }
 
 /// [`verify_admin_session_in`] for a tenant administrator: the session must
-/// be live AND its administrator must not owe a password change. An
+/// be live, be a session OF THE TENANT THE TOKEN NAMES, AND its
+/// administrator must not owe a password change. An
 /// administrator whose password was generated for it
 /// (`tenant_admins.password_change_required`) may only change it, on the
 /// control plane; the gateway admits nothing until then, or it would be the
-/// way around that rule.
+/// way around that rule. A tenant administrator's token that names no
+/// tenant, or another tenant than its session's, is refused: the token's
+/// tenant is the one the gateway binds the request to.
 pub async fn verify_tenant_admin_session(
     db: &PgPool,
     claims: &GatewayJwtClaims,
@@ -870,17 +2528,24 @@ pub async fn verify_tenant_admin_session(
                        AND NOT a.password_change_required \
                        FROM tenant_admin_sessions s \
                        JOIN tenant_admins a ON a.id = s.admin_id AND a.tenant_id = s.tenant_id \
-                       WHERE s.id = $1";
-    verify_admin_session_by(db, "tenant_admin_sessions", SQL, claims).await
+                       WHERE s.id = $1 AND s.tenant_id = $2";
+    let Some(tenant) = claims.tenant_id.as_deref().filter(|t| !t.is_empty()) else {
+        return Err(AuthError::InvalidJwt(
+            "a tenant administrator's token names no tenant".into(),
+        ));
+    };
+    verify_admin_session_by(db, "tenant_admin_sessions", SQL, claims, Some(tenant)).await
 }
 
 /// The session answer for `claims`' `jti`, from `sql` (one boolean column,
-/// `$1` the session id), cached under `table`. Missing row = not active.
+/// `$1` the session id, `$2` the tenant when `tenant` is given), cached
+/// under `table` (and the tenant). Missing row = not active.
 async fn verify_admin_session_by(
     db: &PgPool,
     table: &'static str,
     sql: &str,
     claims: &GatewayJwtClaims,
+    tenant: Option<&str>,
 ) -> Result<(), AuthError> {
     let Some(jti) = claims.jti.as_deref().filter(|j| !j.is_empty()) else {
         return Err(AuthError::InvalidJwt(
@@ -888,12 +2553,19 @@ async fn verify_admin_session_by(
         ));
     };
 
-    let cache_key = format!("{table}:{jti}");
+    let cache_key = match tenant {
+        Some(tenant) => format!("{table}:{tenant}:{jti}"),
+        None => format!("{table}:{jti}"),
+    };
     let active = match admin_session_cache().get(&cache_key) {
         Some(active) => active,
         None => {
-            let row: Option<(bool,)> = sqlx::query_as(sql)
-                .bind(jti)
+            // `sql` is built from constants only; every value is bound.
+            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(jti);
+            if let Some(tenant) = tenant {
+                query = query.bind(tenant);
+            }
+            let row: Option<(bool,)> = query
                 .fetch_optional(db)
                 .await
                 .map_err(|e| AuthError::Internal(format!("admin session lookup failed: {e}")))?;
@@ -915,8 +2587,8 @@ async fn verify_admin_session_by(
 /// Refuse a request that was not authenticated with a session token of
 /// `token_type`.
 ///
-/// Tokens of every registered type are signed with the same `JWT_SECRET`
-/// and pass [`authenticate_request`] as [`AuthType::GatewayJwt`]. A route
+/// Tokens of every registered type pass [`authenticate_request`] as
+/// [`AuthType::GatewayJwt`]. A route
 /// that acts for one kind of principal must ask for that kind: the portal
 /// identifies the end user by the token's `user_id`, so an admin token
 /// whose id happens to be numeric would act as that end user, and a
@@ -939,7 +2611,6 @@ pub fn require_token_type(ctx: &AuthContext, token_type: &str) -> Result<(), Aut
 /// [`authenticate_request`] has already accepted the token.
 pub fn gateway_claims_from_headers(
     headers: &HeaderMap,
-    jwt_secret: &str,
     verifiers: &CredentialVerifiers,
 ) -> Option<GatewayJwtClaims> {
     let from_gateway_header = headers
@@ -957,7 +2628,7 @@ pub fn gateway_claims_from_headers(
         .filter(|v| !v.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX));
     from_gateway_header
         .or(from_authorization)
-        .and_then(|token| decode_gateway_jwt(token, jwt_secret, verifiers).ok())
+        .and_then(|token| decode_gateway_jwt(token, verifiers).ok())
 }
 
 /// Why a token is not a gateway session token.
@@ -973,26 +2644,43 @@ pub(crate) enum GatewayJwtError {
     NotACredentialHere(AuthError),
 }
 
-/// Decode and validate a Gateway JWT, **enforcing expiry**.
-///
-/// SECURITY: every gateway JWT the control plane issues carries an `exp`
-/// claim (see `app/core/end_user/services/authentication.py` and
-/// `unified_auth_service.py`). We reject a token whose `exp` is in the past
-/// (beyond [`JWT_EXP_LEEWAY_SECS`] of clock skew) and a token that omits
-/// `exp` entirely — otherwise a leaked or revoked-by-expiry token would
-/// authenticate forever. Expiry is enforced manually here rather than via
-/// `jsonwebtoken`'s `validate_exp` so the policy (leeway, a distinct
-/// [`AuthError::ExpiredJwt`], and the missing-`exp` rejection) is explicit.
+/// Decode and verify a session token (an administrator's or a Portal
+/// user's) with the session issuer keys (`services::session_issuer_keys`:
+/// the asymmetric key its header names, its issuer, audience, times, type)
+/// and the token-type registry. A token that is no session token at all
+/// (another kind of JWT) is [`GatewayJwtError::NotAGatewayJwt`]: the request
+/// may carry another credential. A session token of this installation that
+/// does not verify is final ([`GatewayJwtError::NotACredentialHere`]),
+/// except an expired one, answered [`AuthError::ExpiredJwt`] so a client
+/// knows to sign in again.
 pub(crate) fn decode_gateway_jwt(
     token: &str,
-    secret: &str,
     verifiers: &CredentialVerifiers,
 ) -> Result<GatewayJwtClaims, GatewayJwtError> {
-    let claims =
-        decode_signed_session_claims(token, secret).map_err(GatewayJwtError::NotAGatewayJwt)?;
-    // The token-type registry: a `typ` nobody registered,
-    // and a token with none, is not a credential. Asked before expiry, as
-    // the fixed list it replaces was.
+    let now = brutor_time::UtcDateTime::now().unix_seconds();
+    let claims = match verifiers.session_keys().verify(token, now) {
+        Ok(claims) => claims,
+        Err(crate::services::session_issuer_keys::SessionTokenRefusal::Expired) => {
+            return Err(GatewayJwtError::NotAGatewayJwt(AuthError::ExpiredJwt));
+        }
+        Err(refusal) => {
+            let error =
+                AuthError::InvalidToken(format!("{}: {}", refusal.code(), refusal.sentence()));
+            return Err(if refusal.is_session_token() {
+                GatewayJwtError::NotACredentialHere(error)
+            } else {
+                GatewayJwtError::NotAGatewayJwt(error)
+            });
+        }
+    };
+    let claims: GatewayJwtClaims = serde_json::from_value(serde_json::Value::Object(claims))
+        .map_err(|_| {
+            GatewayJwtError::NotACredentialHere(AuthError::InvalidJwt(
+                "session_token_malformed: the session token's claims cannot be read".into(),
+            ))
+        })?;
+    // The token-type registry: a type this installation has no verifier
+    // for is not a credential here.
     verifiers
         .token_type_of(&claims)
         .map_err(GatewayJwtError::NotACredentialHere)?;
@@ -1000,31 +2688,24 @@ pub(crate) fn decode_gateway_jwt(
     Ok(claims)
 }
 
-/// The claims of a token signed with `secret` that is not a pre-session
-/// token. Its type and expiry are not checked here.
-fn decode_signed_session_claims(token: &str, secret: &str) -> Result<GatewayJwtClaims, AuthError> {
-    let key = DecodingKey::from_secret(secret.as_bytes());
-    let mut validation = Validation::default();
-    validation.set_required_spec_claims::<&str>(&[]);
-    validation.validate_exp = false; // enforced manually below
-
-    let data = decode::<GatewayJwtClaims>(token, &key, &validation)
-        .map_err(|e| AuthError::InvalidJwt(e.to_string()))?;
-    let claims = data.claims;
-
-    // SECURITY: one `JWT_SECRET` also signs the admin and portal 2FA
-    // *challenge* tokens (minted after the password, before the second
-    // factor) and the control plane's service tokens. Those carry a `type`
-    // claim; a session token never does. Refuse anything with `type`, so a
-    // challenge token can never drive the proxy. (Whether its `typ` is one
-    // this installation accepts is the registry's question, asked by
-    // `decode_gateway_jwt`.)
-    if let Some(kind) = claims.token_type.as_deref() {
-        return Err(AuthError::InvalidJwt(format!(
-            "a '{kind}' token is not a gateway session credential"
-        )));
+/// [`decode_gateway_jwt`], with one forced reload of the issuer keys when
+/// the token names a key the gateway does not know yet (a rotation another
+/// replica saw first), single flight and rate-limited
+/// (`SessionIssuerKeys::reload_for_unknown_kid`).
+pub(crate) async fn decode_gateway_jwt_reloading(
+    token: &str,
+    verifiers: &CredentialVerifiers,
+) -> Result<GatewayJwtClaims, GatewayJwtError> {
+    let first = decode_gateway_jwt(token, verifiers);
+    let unknown_kid = matches!(
+        &first,
+        Err(GatewayJwtError::NotACredentialHere(AuthError::InvalidToken(why)))
+            if why.starts_with(crate::services::session_issuer_keys::SessionTokenRefusal::KidUnknown.code())
+    );
+    if unknown_kid && verifiers.session_keys().reload_for_unknown_kid().await {
+        return decode_gateway_jwt(token, verifiers);
     }
-    Ok(claims)
+    first
 }
 
 fn check_not_expired(claims: &GatewayJwtClaims) -> Result<(), AuthError> {
@@ -1057,8 +2738,11 @@ fn check_not_expired(claims: &GatewayJwtClaims) -> Result<(), AuthError> {
 /// (the claim), splitting one request across two tenants. We require the
 /// two to agree whenever both are known.
 ///
-/// A claim of `None` is allowed to act for the requested tenant: system-admin
-/// tokens carry no `tenant_id`, and cross-tenant admin access is intentional.
+/// A claim of `None` passes here: a system administrator's token carries no
+/// `tenant_id`. Whether such a session may act on the requested tenant is
+/// its verifier's decision ([`CredentialVerifiers::act_for_tenant`], asked
+/// in `gateway_session`): only an Enterprise system administrator may, and
+/// each act is recorded; every other kind of session is refused.
 /// A non-real request tenant (`""`/`"n/a"` — e.g. no header and nothing else
 /// resolved) leaves the claim authoritative; there is nothing to contradict.
 fn check_jwt_tenant_matches(
@@ -1101,6 +2785,11 @@ pub enum AuthError {
     InvalidJwt(String),
     #[error("Authentication token has expired")]
     ExpiredJwt,
+    /// A token refused for a coded reason (`<reason>: <sentence>`, the
+    /// reason first, as RFC 6750's `error_description` states it): 401
+    /// `invalid_token`.
+    #[error("{0}")]
+    InvalidToken(String),
     /// A session token of a type other than the one the route serves
     /// ([`require_token_type`]). Carries the type that was required.
     #[error("Invalid JWT: a {0} session token is required")]
@@ -1112,11 +2801,45 @@ pub enum AuthError {
     /// an administrator's cutoff).
     #[error("Invalid JWT: {0}")]
     SessionEnded(String),
+    /// The session in the request's session cookie does not verify
+    /// (expired, revoked, ended, not a session of the cookie's type,
+    /// garbage): 401 `session_ended`, and the answer drops the cookie.
+    #[error("session_ended: {0}")]
+    SessionCookieEnded(String),
+    /// A write authenticated by the session cookie without the session's
+    /// CSRF token, or from an origin that is not listed: 403.
+    #[error(
+        "csrf_failed: {}",
+        crate::services::session_cookie::CSRF_FAILED_SENTENCE
+    )]
+    CsrfFailed,
     #[error("Token is not valid for the requested tenant")]
     TenantMismatch,
+    /// A session (or a person's credential) whose person is deactivated:
+    /// 403 `account_inactive`, on every surface the credential reaches.
+    #[error("User account is inactive")]
+    AccountInactive,
+    /// A valid MCP access token whose subject is linked to no single end
+    /// user of the tenant (`services::federation_link`): no person's grants
+    /// could govern the call. The person links it by connecting the server
+    /// once in the Portal.
+    #[error("mcp_subject_not_linked: {0}")]
+    McpSubjectNotLinked(String),
+    /// An access or refresh token of the OAuth facade presented beside
+    /// another credential ([`mcp_token_alone`]): 400 `invalid_request` (RFC
+    /// 6750 §3.1, a request that uses more than one method to present its
+    /// credential), refused before either is judged.
+    #[error("mcp_token_not_alone: {}", .0.sentence())]
+    McpTokenNotAlone(BesideMcpToken),
     /// A valid key that no resource group governs.
     #[error("{0}")]
     UnboundKey(String),
+    /// A network-bound key used from outside its allowed networks (or by a
+    /// client whose address is unknown). Carries the key's name.
+    #[error(
+        "API_KEY_NETWORK_NOT_ALLOWED: API key '{0}' may be used only from its allowed networks"
+    )]
+    KeyNetworkNotAllowed(String),
     /// A workload agent named, in `X-Resource-Group`, a resource group it
     /// is not a member of.
     #[error(
@@ -1138,6 +2861,12 @@ pub enum AuthError {
     /// surface's envelope states it. The message starts with the code.
     #[error("{0}")]
     CredentialAssuranceInsufficient(Box<crate::services::identity_policy::CredentialRequirement>),
+    /// The identity policy refuses API keys used from the call's network
+    /// (its refused network classes, in enforce mode): the refusal every
+    /// surface's envelope states, its `network_requirement` member with it.
+    /// The message starts with the code.
+    #[error("{}", .0.message())]
+    NetworkPolicyRefused(Box<crate::services::refusal_envelope::Refusal<'static>>),
     #[error("Internal auth error: {0}")]
     Internal(String),
 
@@ -1145,6 +2874,160 @@ pub enum AuthError {
     /// "your credential is bad".
     #[error("Authentication is temporarily unavailable: {0}")]
     Unavailable(String),
+
+    /// The client certificate the request presents is refused (directly, or
+    /// forwarded by a pinned proxy): 401, with the reason.
+    #[error("invalid_client_certificate: {}: {}", .0.code(), .0.sentence())]
+    InvalidClientCertificate(CertificateReason),
+    /// The DPoP proof is refused (RFC 9449 `invalid_dpop_proof`): 401.
+    #[error("invalid_dpop_proof: {}: {}", .0.code(), .0.sentence())]
+    InvalidDpopProof(crate::services::dpop::ProofRefusal),
+    /// The DPoP proof carries no valid server nonce (RFC 9449 §9
+    /// `use_dpop_nonce`): 401, with a fresh nonce. Part of the protocol, not
+    /// a refusal of the caller: never recorded as a refused credential.
+    #[error("use_dpop_nonce: {}: {}", .0.code(), .0.sentence())]
+    UseDpopNonce(crate::services::dpop_nonce::NonceRefusal),
+    /// The agent's credential binding does not admit the form presented.
+    #[error("CREDENTIAL_BINDING_REQUIRED: {}", .0.sentence())]
+    CredentialBindingRequired(Box<crate::models::auth::BindingRefusal>),
+    /// The DPoP replay cache cannot answer (fail closed).
+    #[error(
+        "DPOP_REPLAY_CACHE_UNAVAILABLE: the DPoP replay cache cannot be asked whether the proof \
+         was used before; try again"
+    )]
+    DpopReplayCacheUnavailable,
+    /// No DPoP nonce key can be derived (fail closed).
+    #[error("DPOP_NONCE_KEY_UNAVAILABLE: no DPoP nonce key is available; try again")]
+    DpopNonceKeyUnavailable,
+    /// The trust bundle of the certificate's trust domain is not loaded, or
+    /// is stale past its grace (fail closed).
+    #[error(
+        "TRUST_BUNDLE_UNAVAILABLE: the trust bundle of the certificate's trust domain is not \
+         available; try again"
+    )]
+    TrustBundleUnavailable,
+    /// A certificate's revocation status that must be known is not (fail
+    /// closed).
+    #[error(
+        "CERTIFICATE_STATUS_UNAVAILABLE: the revocation status of the client certificate cannot \
+         be established; try again"
+    )]
+    CertificateStatusUnavailable,
+    /// A forwarded client certificate arrived while the forwarded-certificate
+    /// self-test has not proven the proxy hop (fail closed).
+    #[error(
+        "FORWARDED_CERTIFICATE_UNAVAILABLE: forwarded client certificates are not honoured until \
+         the terminating proxy is proven to remove a client's forwarded header; try again"
+    )]
+    ForwardedCertificateUnavailable,
+}
+
+/// Why a client certificate is refused (`invalid_client_certificate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateReason {
+    /// The X.509-SVID profile, the trust domain, the chain or the times.
+    Svid(crate::mtls::CertRefusal),
+    /// The forwarded header could not be read as one certificate chain.
+    Forwarded(crate::services::trusted_proxies::ForwardedRefusal),
+    /// The certificate names no agent identity of the tenant that stands.
+    AgentUnknown,
+    /// The agent pins claims, which a certificate cannot carry.
+    AgentRequiresClaims,
+    /// A virtual MCP server's carried possession of a certificate (method
+    /// `mtls`) is refused, for the check named.
+    Carried(crate::services::carried_possession::Refusal),
+}
+
+impl CertificateReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Svid(refusal) => refusal.code(),
+            Self::Forwarded(refusal) => refusal.code(),
+            Self::AgentUnknown => "certificate_agent_unknown",
+            Self::AgentRequiresClaims => "certificate_agent_requires_claims",
+            Self::Carried(_) => "certificate_carried_possession",
+        }
+    }
+
+    pub fn sentence(self) -> &'static str {
+        if let Self::Carried(refusal) = self {
+            return refusal.check();
+        }
+        match self.code() {
+            "certificate_chain_too_long" => {
+                "the client certificate chain is longer or larger than the gateway accepts"
+            }
+            "certificate_malformed" => "the client certificate is not an X.509 v3 certificate",
+            "certificate_profile" => {
+                "the client certificate is not an X.509-SVID leaf (a CA, or without digitalSignature)"
+            }
+            "certificate_san" => "the client certificate must carry exactly one URI SAN",
+            "certificate_spiffe_id" => {
+                "the client certificate's URI SAN is not a SPIFFE ID of a workload"
+            }
+            "certificate_lifetime" => {
+                "the client certificate lives longer than the identity provider allows"
+            }
+            "certificate_trust_domain_unknown" => {
+                "no identity provider of this tenant trusts the certificate's trust domain"
+            }
+            "certificate_trust_domain_distrusted" => {
+                "an administrator distrusted the certificate's trust domain; its certificates are refused"
+            }
+            "certificate_chain_untrusted" => {
+                "the client certificate does not chain to an authority of its trust domain's bundle"
+            }
+            "certificate_validity" => "the client certificate is expired or not yet valid",
+            "certificate_denied" => "an administrator denied this client certificate",
+            "certificate_revoked" => "the client certificate or its issuer is revoked",
+            "certificate_revocation_unpublished" => {
+                "the trust domain requires a revocation source and the certificate names none"
+            }
+            "certificate_revocation_unsupported" => {
+                "the certificate names only revocation sources the gateway does not support"
+            }
+            "certificate_agent_unknown" => {
+                "the certificate names no agent identity of this tenant that stands"
+            }
+            "certificate_agent_requires_claims" => {
+                "the agent identity pins claims, which a certificate cannot carry"
+            }
+            "forwarded_certificate_malformed" => {
+                "the forwarded client certificate header cannot be read as a certificate chain"
+            }
+            "forwarded_certificate_ambiguous" => {
+                "the forwarded client certificate header names more than one certificate or key"
+            }
+            "forwarded_certificate_inconsistent" => {
+                "the forwarded client certificate header contradicts itself"
+            }
+            _ => "the client certificate is refused",
+        }
+    }
+}
+
+impl AuthError {
+    /// The answer to a certificate refused by the per-tenant verification.
+    pub fn from_certificate_refusal(refusal: crate::mtls::CertRefusal) -> Self {
+        match refusal {
+            crate::mtls::CertRefusal::TrustBundleUnavailable => Self::TrustBundleUnavailable,
+            crate::mtls::CertRefusal::CertificateStatusUnavailable => {
+                Self::CertificateStatusUnavailable
+            }
+            other => Self::InvalidClientCertificate(CertificateReason::Svid(other)),
+        }
+    }
+
+    /// The answer to a DPoP proof that did not pass.
+    pub fn from_proof_failure(failure: crate::services::dpop::ProofFailure) -> Self {
+        use crate::services::dpop::ProofFailure;
+        match failure {
+            ProofFailure::Refused(why) => Self::InvalidDpopProof(why),
+            ProofFailure::Nonce(why) => Self::UseDpopNonce(why),
+            ProofFailure::ReplayCacheUnavailable => Self::DpopReplayCacheUnavailable,
+            ProofFailure::NonceKeyUnavailable => Self::DpopNonceKeyUnavailable,
+        }
+    }
 }
 
 impl AuthError {
@@ -1152,17 +3035,32 @@ impl AuthError {
         match self {
             AuthError::Unauthenticated => axum::http::StatusCode::UNAUTHORIZED,
             AuthError::InvalidApiKey(_) => axum::http::StatusCode::UNAUTHORIZED,
-            AuthError::InvalidJwt(_) => axum::http::StatusCode::UNAUTHORIZED,
+            AuthError::InvalidJwt(_) | AuthError::InvalidToken(_) => {
+                axum::http::StatusCode::UNAUTHORIZED
+            }
             AuthError::ExpiredJwt => axum::http::StatusCode::UNAUTHORIZED,
             AuthError::NotASessionOfType(_)
             | AuthError::SessionRevoked(_)
-            | AuthError::SessionEnded(_) => axum::http::StatusCode::UNAUTHORIZED,
+            | AuthError::SessionEnded(_)
+            | AuthError::SessionCookieEnded(_) => axum::http::StatusCode::UNAUTHORIZED,
+            // A valid session, used by a page that is not the Portal's.
+            AuthError::CsrfFailed => axum::http::StatusCode::FORBIDDEN,
             // Valid credential, but presented against the wrong tenant — an
             // authorization (isolation) failure, not an authentication one.
             AuthError::TenantMismatch => axum::http::StatusCode::FORBIDDEN,
+            // A genuine session of a person who was deactivated.
+            AuthError::AccountInactive => axum::http::StatusCode::FORBIDDEN,
+            // A valid token that names no person of the tenant: refused as
+            // an authorization failure, so a client does not authorize again
+            // in a loop for a token that would map to nobody again.
+            AuthError::McpSubjectNotLinked(_) => axum::http::StatusCode::FORBIDDEN,
+            // A request that presents its credential more than one way.
+            AuthError::McpTokenNotAlone(_) => axum::http::StatusCode::BAD_REQUEST,
             // A valid credential that no group governs: an authorization
             // refusal, not an authentication one.
             AuthError::UnboundKey(_) => axum::http::StatusCode::FORBIDDEN,
+            // A valid key, used from a network it is not allowed on.
+            AuthError::KeyNetworkNotAllowed(_) => axum::http::StatusCode::FORBIDDEN,
             // A valid agent, acting where it has no membership.
             AuthError::GroupNotMember => axum::http::StatusCode::FORBIDDEN,
             // A valid agent that no group governs, or that did not say which
@@ -1172,8 +3070,23 @@ impl AuthError {
             }
             // A valid credential below what the call's policy requires.
             AuthError::CredentialAssuranceInsufficient(_) => axum::http::StatusCode::FORBIDDEN,
+            // A valid key, used from a network its policy refuses.
+            AuthError::NetworkPolicyRefused(_) => axum::http::StatusCode::FORBIDDEN,
             AuthError::Internal(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             AuthError::Unavailable(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            AuthError::InvalidClientCertificate(_)
+            | AuthError::InvalidDpopProof(_)
+            | AuthError::UseDpopNonce(_) => axum::http::StatusCode::UNAUTHORIZED,
+            // A valid credential of an agent whose binding requires another
+            // form: an authorization refusal.
+            AuthError::CredentialBindingRequired(_) => axum::http::StatusCode::FORBIDDEN,
+            AuthError::DpopReplayCacheUnavailable
+            | AuthError::DpopNonceKeyUnavailable
+            | AuthError::TrustBundleUnavailable
+            | AuthError::CertificateStatusUnavailable
+            | AuthError::ForwardedCertificateUnavailable => {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 }
@@ -1204,6 +3117,10 @@ mod tests {
     /// A registry with every type the platform issues: Community's, and
     /// `portal` (verifier irrelevant: decoding asks only whether the type
     /// is registered).
+    fn types_of_every_session() -> Vec<&'static str> {
+        every_type().token_types()
+    }
+
     fn every_type() -> CredentialVerifiers {
         let mut registry = community();
         registry
@@ -1215,32 +3132,100 @@ mod tests {
     /// `decode_gateway_jwt` against [`every_type`], as the error a caller
     /// sees.
     fn decode(token: &str, secret: &str) -> Result<GatewayJwtClaims, AuthError> {
-        decode_with(token, secret, &every_type())
+        decode_with(token, secret, every_type())
     }
 
+    /// [`every_type`], verifying sessions with `secret`.
+    fn keyed(secret: &str) -> CredentialVerifiers {
+        every_type().with_session_keys(session_keys_of(secret))
+    }
+
+    /// `decode_gateway_jwt` with `verifiers` verifying sessions with
+    /// `secret`.
     fn decode_with(
         token: &str,
         secret: &str,
-        verifiers: &CredentialVerifiers,
+        verifiers: CredentialVerifiers,
     ) -> Result<GatewayJwtClaims, AuthError> {
-        decode_gateway_jwt(token, secret, verifiers).map_err(|e| match e {
+        let verifiers = verifiers.with_session_keys(session_keys_of(secret));
+        decode_gateway_jwt(token, &verifiers).map_err(|e| match e {
             GatewayJwtError::NotAGatewayJwt(e) | GatewayJwtError::NotACredentialHere(e) => e,
         })
     }
 
-    /// Helper: encode a GatewayJwtClaims into a signed JWT string.
-    fn make_jwt(claims: &GatewayJwtClaims, secret: &str) -> String {
-        encode(
-            &Header::default(),
-            claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .expect("failed to encode JWT")
+    /// The session issuer keys a test names `label`: one key of each issuer,
+    /// generated for the run (no private key is committed). Another label is
+    /// another key: a token of one label does not verify under another.
+    fn test_keys(
+        label: &str,
+    ) -> std::sync::Arc<(
+        crate::services::session_issuer_keys::test_keys::TestIssuerKey,
+        crate::services::session_issuer_keys::test_keys::TestIssuerKey,
+    )> {
+        use crate::services::session_issuer_keys::{KeyStatus, SessionIssuer, test_keys::es256};
+        type Pair = std::sync::Arc<(
+            crate::services::session_issuer_keys::test_keys::TestIssuerKey,
+            crate::services::session_issuer_keys::test_keys::TestIssuerKey,
+        )>;
+        static KEYS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Pair>>,
+        > = std::sync::OnceLock::new();
+        KEYS.get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .entry(label.to_string())
+            .or_insert_with(|| {
+                std::sync::Arc::new((
+                    es256(SessionIssuer::ControlPlane, KeyStatus::Active, None),
+                    es256(SessionIssuer::Portal, KeyStatus::Active, None),
+                ))
+            })
+            .clone()
+    }
+
+    /// The issuer keys of `label`, as a gateway holds them.
+    fn session_keys_of(label: &str) -> crate::services::session_issuer_keys::SessionIssuerKeys {
+        let pair = test_keys(label);
+        crate::services::session_issuer_keys::SessionIssuerKeys::from_keys(vec![
+            pair.0.public.clone(),
+            pair.1.public.clone(),
+        ])
+    }
+
+    /// Helper: a session token of `claims`, signed with the key of the
+    /// issuer its `typ` names (the control plane's for any other) of
+    /// `label`, with the issuer, the audience, and an `iat` and `jti` when
+    /// the claims have none.
+    fn make_jwt(claims: &GatewayJwtClaims, label: &str) -> String {
+        use crate::services::session_issuer_keys::{CORE_GATEWAY_AUDIENCE, SessionIssuer};
+        let pair = test_keys(label);
+        let key = match claims.typ.as_deref() {
+            Some("portal") => &pair.1,
+            _ => &pair.0,
+        };
+        let issuer: SessionIssuer = key.public.issuer;
+        let mut body = serde_json::to_value(claims).expect("claims");
+        let object = body.as_object_mut().expect("an object");
+        object.insert("iss".into(), issuer.iss().into());
+        object.insert("aud".into(), serde_json::json!([CORE_GATEWAY_AUDIENCE]));
+        if claims.iat.is_none() {
+            object.insert(
+                "iat".into(),
+                brutor_time::UtcDateTime::now().unix_seconds().into(),
+            );
+        }
+        if claims.jti.is_none() {
+            object.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
+        }
+        let mut header = Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(key.public.kid.clone());
+        header.typ = Some(issuer.header_typ().to_owned());
+        encode(&header, &body, &key.encoding).expect("failed to encode JWT")
     }
 
     fn full_claims() -> GatewayJwtClaims {
         GatewayJwtClaims {
-            typ: Some("gateway".into()),
+            typ: Some("admin".into()),
             token_type: None,
             user_id: Some("user-123".into()),
             tenant_id: Some("tenant-abc".into()),
@@ -1249,10 +3234,209 @@ mod tests {
             user_type: Some("admin".into()),
             permissions: Some(vec!["read".into(), "write".into()]),
             admin_type: Some("super".into()),
-            exp: Some(9_999_999_999),
-            iat: Some(1_700_000_000),
+            // A session as an issuer mints it: an hour from now (an
+            // issuer's sessions live at most eight hours or a day).
+            exp: Some(brutor_time::UtcDateTime::now().unix_seconds() as u64 + 3600),
+            iat: None,
             jti: Some("jwt-id-1".into()),
         }
+    }
+
+    /// A Brutor token is verified against the gateway's public URL for the
+    /// request, which only a request scope knows. Outside one, no Brutor
+    /// token verifies (401), and it never falls through to another kind of
+    /// credential.
+    #[tokio::test]
+    async fn a_brutor_token_outside_a_request_scope_is_refused() {
+        use base64::Engine as _;
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+        let token = format!(
+            "{}.{}.c2ln",
+            b64(r#"{"alg":"ES256","typ":"brutor-at+jwt","kid":"k"}"#),
+            b64(r#"{"sub":"agent-1","tid":"t","rg":"rg-1"}"#)
+        );
+        assert!(crate::services::refused_agent_credential::request_public_url().is_none());
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("a lazy pool");
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let refused = authenticate_request(
+            &headers,
+            "t",
+            &db,
+            &community().with_session_keys(session_keys_of("secret")),
+            &crate::routes::request::Caller::detached(
+                None,
+                axum::http::Method::POST,
+                "/",
+                std::sync::Arc::new(crate::services::dpop::PopServices::new(
+                    "http://localhost:8100",
+                )),
+            ),
+            false,
+        )
+        .await
+        .expect_err("no Brutor token verifies outside a request scope");
+        assert!(matches!(refused, AuthError::InvalidJwt(_)), "{refused:?}");
+        assert_eq!(refused.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A token of the facade's shape (its header alone is read).
+    fn facade_shaped() -> String {
+        use base64::Engine as _;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "alg": "ES256",
+                "typ": crate::services::mcp_access_token::ACCESS_TYP,
+                "kid": "k1",
+            })
+            .to_string(),
+        );
+        format!("{header}.e30.c2ln")
+    }
+
+    fn detached() -> crate::routes::request::Caller {
+        crate::routes::request::Caller::detached(
+            None,
+            axum::http::Method::POST,
+            "/v1/proxy/mcp/s",
+            std::sync::Arc::new(crate::services::dpop::PopServices::new(
+                "http://localhost:8100",
+            )),
+        )
+    }
+
+    fn headers(pairs: &[(&'static str, String)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    /// The facade token alone, in `Authorization: Bearer`, is the request's
+    /// credential; beside anything else a credential is carried in it is
+    /// refused, 400 `mcp_token_not_alone`, naming the other; a request with
+    /// no facade token is not this function's.
+    #[test]
+    fn a_facade_token_is_a_credential_only_alone() {
+        use BesideMcpToken::*;
+        let t = facade_shaped();
+        let v = community();
+        let c = detached();
+        let alone = headers(&[("authorization", format!("Bearer {t}"))]);
+        assert_eq!(
+            mcp_token_alone(&alone, &v, &c, "t").unwrap(),
+            Some(t.as_str())
+        );
+        for (what, h) in [
+            ("no credential", headers(&[])),
+            (
+                "an API key",
+                headers(&[("x-api-key", "sk_brutor_api_x".into())]),
+            ),
+            (
+                "another bearer",
+                headers(&[("authorization", "Bearer eyJ.e30.x".into())]),
+            ),
+            // Alone in another form: judged as every route judges it.
+            (
+                "the DPoP scheme",
+                headers(&[("authorization", format!("DPoP {t}"))]),
+            ),
+            (
+                "lower-case bearer",
+                headers(&[("authorization", format!("bearer {t}"))]),
+            ),
+            (
+                "as the session",
+                headers(&[("x-gateway-authorization", format!("Bearer {t}"))]),
+            ),
+            ("as the API key", headers(&[("x-api-key", t.clone())])),
+        ] {
+            assert_eq!(mcp_token_alone(&h, &v, &c, "t").unwrap(), None, "{what}");
+        }
+        let bearer = || ("authorization", format!("Bearer {t}"));
+        for (h, beside) in [
+            (headers(&[bearer(), ("x-api-key", "k".into())]), ApiKey),
+            (headers(&[bearer(), ("x-api-key", String::new())]), ApiKey),
+            (
+                headers(&[bearer(), ("authorization", "Bearer sk_brutor_api_k".into())]),
+                SecondAuthorization,
+            ),
+            (headers(&[bearer(), bearer()]), SecondAuthorization),
+            (
+                headers(&[bearer(), ("x-gateway-authorization", "Bearer s".into())]),
+                GatewaySession,
+            ),
+            (headers(&[bearer(), ("dpop", "p".into())]), DpopProof),
+            (
+                headers(&[("authorization", format!("DPoP {t}")), ("dpop", "p".into())]),
+                DpopProof,
+            ),
+            (
+                headers(&[
+                    ("authorization", "Bearer sk_brutor_api_k".into()),
+                    ("x-api-key", t.clone()),
+                ]),
+                Authorization,
+            ),
+            (
+                headers(&[
+                    ("x-api-key", "k".into()),
+                    ("x-gateway-authorization", format!("Bearer {t}")),
+                ]),
+                ApiKey,
+            ),
+            (
+                headers(&[
+                    ("authorization", format!("Bearer: {t}")),
+                    ("x-api-key", "k".into()),
+                ]),
+                ApiKey,
+            ),
+        ] {
+            let refused = mcp_token_alone(&h, &v, &c, "t").expect_err("refused");
+            assert!(
+                matches!(refused, AuthError::McpTokenNotAlone(b) if b == beside),
+                "{h:?}: {refused:?}"
+            );
+            assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST);
+            assert!(
+                refused.to_string().starts_with("mcp_token_not_alone: "),
+                "{refused}"
+            );
+        }
+    }
+
+    /// An `invalid_token` refusal with a reason states the reason first, as
+    /// every other coded refusal does (`invalid_dpop_proof: …`): the RFC 6750
+    /// `error_description` a client reads starts with the code.
+    #[test]
+    fn a_coded_invalid_token_refusal_starts_with_its_reason() {
+        let refusal = token_not_dpop_bound();
+        assert!(
+            refusal.to_string().starts_with("token_not_dpop_bound: "),
+            "{refusal}"
+        );
+        assert_eq!(refusal.status_code(), StatusCode::UNAUTHORIZED);
+        let session =
+            decode_with("a.b.c", "secret", every_type()).expect_err("not a session token");
+        assert!(
+            session.to_string().starts_with("session_token_"),
+            "{session}"
+        );
+        let keyed = decode_with(
+            &make_jwt(&full_claims(), "another-label"),
+            "secret",
+            every_type(),
+        )
+        .expect_err("signed with a key of another label");
+        assert!(
+            keyed.to_string().starts_with("session_token_kid_unknown: "),
+            "{keyed}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1276,8 +3460,8 @@ mod tests {
             Some(vec!["read".into(), "write".into()])
         );
         assert_eq!(decoded.admin_type.as_deref(), Some("super"));
-        assert_eq!(decoded.exp, Some(9_999_999_999));
-        assert_eq!(decoded.iat, Some(1_700_000_000));
+        assert_eq!(decoded.exp, claims.exp);
+        assert!(decoded.iat.is_some());
         assert_eq!(decoded.jti.as_deref(), Some("jwt-id-1"));
     }
 
@@ -1285,7 +3469,7 @@ mod tests {
     fn test_decode_gateway_jwt_minimal_fields() {
         let secret = "minimal-secret";
         let claims = GatewayJwtClaims {
-            typ: Some("gateway".into()),
+            typ: Some("admin".into()),
             token_type: None,
             user_id: None,
             tenant_id: Some("tenant-only".into()),
@@ -1316,8 +3500,10 @@ mod tests {
         let result = decode(&token, "wrong-secret");
         assert!(result.is_err());
         match result.unwrap_err() {
-            AuthError::InvalidJwt(msg) => assert!(!msg.is_empty()),
-            other => panic!("expected InvalidJwt, got {other:?}"),
+            AuthError::InvalidToken(msg) => {
+                assert!(msg.starts_with("session_token_kid_unknown: "), "{msg}")
+            }
+            other => panic!("expected InvalidToken, got {other:?}"),
         }
     }
 
@@ -1326,8 +3512,10 @@ mod tests {
         let result = decode("not.a.jwt.at.all", "any-secret");
         assert!(result.is_err());
         match result.unwrap_err() {
-            AuthError::InvalidJwt(_) => {}
-            other => panic!("expected InvalidJwt, got {other:?}"),
+            AuthError::InvalidToken(msg) => {
+                assert!(msg.starts_with("session_token_malformed: "), "{msg}")
+            }
+            other => panic!("expected InvalidToken, got {other:?}"),
         }
     }
 
@@ -1424,7 +3612,7 @@ mod tests {
         // exp is present and unexpired.
         let secret = "empty-claims-secret";
         let claims = GatewayJwtClaims {
-            typ: Some("gateway".into()),
+            typ: Some("admin".into()),
             token_type: None,
             user_id: None,
             tenant_id: None,
@@ -1456,7 +3644,7 @@ mod tests {
 
     fn claims_with_exp(exp: Option<u64>) -> GatewayJwtClaims {
         GatewayJwtClaims {
-            typ: Some("gateway".into()),
+            typ: Some("admin".into()),
             token_type: None,
             user_id: Some("user-exp".into()),
             tenant_id: Some("tenant-1".into()),
@@ -1466,7 +3654,7 @@ mod tests {
             permissions: None,
             admin_type: None,
             exp,
-            iat: Some(0),
+            iat: None,
             jti: None,
         }
     }
@@ -1518,8 +3706,11 @@ mod tests {
         let secret = "exp-test-secret";
         let token = make_jwt(&claims_with_exp(None), secret);
         match decode(&token, secret) {
-            Err(AuthError::InvalidJwt(msg)) => assert!(msg.contains("exp")),
-            other => panic!("expected InvalidJwt about exp, got {other:?}"),
+            Err(AuthError::InvalidToken(msg)) => {
+                assert!(msg.starts_with("session_token_malformed: "), "{msg}");
+                assert!(msg.contains("exp"), "{msg}")
+            }
+            other => panic!("expected InvalidToken about exp, got {other:?}"),
         }
     }
 
@@ -1548,12 +3739,17 @@ mod tests {
                 secret,
             );
             match decode(&token, secret) {
-                Err(AuthError::InvalidJwt(msg)) => assert!(msg.contains(kind), "{msg}"),
+                Err(AuthError::InvalidToken(msg)) => {
+                    assert!(
+                        msg.starts_with("session_token_pre_session"),
+                        "{kind}: {msg}"
+                    )
+                }
                 other => panic!("challenge token '{kind}' must be refused, got {other:?}"),
             }
             // And it is refused for being a pre-session token, whatever
             // session type it also claims: a `typ` does not make it one.
-            for typ in ["portal", "admin", "gateway"] {
+            for typ in ["portal", "admin"] {
                 let token = make_jwt(
                     &GatewayJwtClaims {
                         typ: Some(typ.into()),
@@ -1567,8 +3763,11 @@ mod tests {
                 );
                 assert!(
                     matches!(
-                        decode_gateway_jwt(&token, secret, &every_type()),
-                        Err(GatewayJwtError::NotAGatewayJwt(AuthError::InvalidJwt(_)))
+                        decode_gateway_jwt(
+                            &token,
+                            &every_type().with_session_keys(session_keys_of(secret))
+                        ),
+                        Err(GatewayJwtError::NotAGatewayJwt(AuthError::InvalidToken(_)))
                     ),
                     "a '{kind}' token that says typ={typ} must be refused"
                 );
@@ -1587,20 +3786,21 @@ mod tests {
     #[test]
     fn a_registered_type_decodes_and_the_rest_are_refused() {
         let secret = "shared-secret";
-        let registry = every_type();
-        assert_eq!(registry.token_types(), vec!["admin", "gateway", "portal"]);
+        let registry = keyed(secret);
+        assert_eq!(registry.token_types(), vec!["admin", "portal"]);
         for typ in registry.token_types() {
             let token = make_jwt(&typed(Some(typ)), secret);
             assert!(decode(&token, secret).is_ok(), "typ={typ}");
         }
-        for typ in ["registry", "service", "refresh", ""] {
+        // `gateway` named a service token nobody issued: no credential.
+        for typ in ["gateway", "registry", "service", "refresh", ""] {
             let token = make_jwt(&typed(Some(typ)), secret);
             assert!(
                 matches!(
-                    decode_gateway_jwt(&token, secret, &registry),
-                    Err(GatewayJwtError::NotACredentialHere(AuthError::InvalidJwt(
-                        _
-                    )))
+                    decode_gateway_jwt(&token, &registry),
+                    Err(GatewayJwtError::NotACredentialHere(
+                        AuthError::InvalidToken(_)
+                    ))
                 ),
                 "typ={typ:?} must be refused"
             );
@@ -1613,19 +3813,17 @@ mod tests {
         let secret = "shared-secret";
         let token = make_jwt(&typed(Some("portal")), secret);
         assert!(decode(&token, secret).is_ok(), "with the portal registered");
-        match decode_gateway_jwt(&token, secret, &community()) {
+        match decode_gateway_jwt(
+            &token,
+            &community().with_session_keys(session_keys_of(secret)),
+        ) {
             Err(GatewayJwtError::NotACredentialHere(AuthError::InvalidJwt(msg))) => {
                 assert!(msg.contains("portal"), "{msg}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-        for typ in ["admin", "gateway"] {
-            let token = make_jwt(&typed(Some(typ)), secret);
-            assert!(
-                decode_with(&token, secret, &community()).is_ok(),
-                "typ={typ}"
-            );
-        }
+        let token = make_jwt(&typed(Some("admin")), secret);
+        assert!(decode_with(&token, secret, community()).is_ok());
     }
 
     #[test]
@@ -1639,10 +3837,10 @@ mod tests {
         let token = make_jwt(&typed(None), secret);
         for registry in [community(), every_type()] {
             assert!(matches!(
-                decode_gateway_jwt(&token, secret, &registry),
-                Err(GatewayJwtError::NotACredentialHere(AuthError::InvalidJwt(
-                    _
-                )))
+                decode_gateway_jwt(&token, &registry.with_session_keys(session_keys_of(secret))),
+                Err(GatewayJwtError::NotACredentialHere(
+                    AuthError::InvalidToken(_)
+                ))
             ));
         }
         // Typeless and unknown-type shapes, signed with the gateway's secret.
@@ -1662,10 +3860,11 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_token_of_an_unregistered_type_is_still_not_a_credential_here() {
-        // The type is asked before the expiry, as the fixed list was: the
-        // answer for a portal token on a Community assembly does not
-        // depend on its age.
+    fn an_expired_token_is_answered_expired_before_its_type_is_asked() {
+        // The order of the session checks: the expiry (with the leeway)
+        // before the registered type. An expired session is told to sign in
+        // again, whether or not this assembly registers its type; it never
+        // verifies either way.
         let secret = "s";
         let expired = GatewayJwtClaims {
             exp: Some(1),
@@ -1673,11 +3872,17 @@ mod tests {
         };
         let token = make_jwt(&expired, secret);
         assert!(matches!(
-            decode_gateway_jwt(&token, secret, &community()),
-            Err(GatewayJwtError::NotACredentialHere(_))
+            decode_gateway_jwt(
+                &token,
+                &community().with_session_keys(session_keys_of(secret))
+            ),
+            Err(GatewayJwtError::NotAGatewayJwt(AuthError::ExpiredJwt))
         ));
         assert!(matches!(
-            decode_gateway_jwt(&token, secret, &every_type()),
+            decode_gateway_jwt(
+                &token,
+                &every_type().with_session_keys(session_keys_of(secret))
+            ),
             Err(GatewayJwtError::NotAGatewayJwt(AuthError::ExpiredJwt))
         ));
     }
@@ -1738,7 +3943,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("authorization", format!("Bearer {token}").parse().unwrap());
         assert_eq!(
-            gateway_claims_from_headers(&h, secret, &every_type()).and_then(|c| c.user_id),
+            gateway_claims_from_headers(&h, &keyed(secret)).and_then(|c| c.user_id),
             Some("user-exp".to_string())
         );
         let mut h = HeaderMap::new();
@@ -1746,14 +3951,14 @@ mod tests {
             "x-gateway-authorization",
             format!("Bearer {token}").parse().unwrap(),
         );
-        assert!(gateway_claims_from_headers(&h, secret, &every_type()).is_some());
+        assert!(gateway_claims_from_headers(&h, &keyed(secret)).is_some());
         let mut h = HeaderMap::new();
         h.insert(
             "authorization",
             "Bearer sk_brutor_api_not_a_jwt".parse().unwrap(),
         );
-        assert!(gateway_claims_from_headers(&h, secret, &every_type()).is_none());
-        assert!(gateway_claims_from_headers(&h, "other", &every_type()).is_none());
+        assert!(gateway_claims_from_headers(&h, &keyed(secret)).is_none());
+        assert!(gateway_claims_from_headers(&h, &keyed("other")).is_none());
     }
 
     #[test]
@@ -1761,8 +3966,10 @@ mod tests {
         let result = decode("", "any-secret");
         assert!(result.is_err());
         match result.unwrap_err() {
-            AuthError::InvalidJwt(_) => {}
-            other => panic!("expected InvalidJwt, got {other:?}"),
+            AuthError::InvalidToken(msg) => {
+                assert!(msg.starts_with("session_token_malformed: "), "{msg}")
+            }
+            other => panic!("expected InvalidToken, got {other:?}"),
         }
     }
 
@@ -1770,7 +3977,7 @@ mod tests {
     fn test_decode_gateway_jwt_with_permissions_list() {
         let secret = "perm-test";
         let claims = GatewayJwtClaims {
-            typ: Some("gateway".into()),
+            typ: Some("admin".into()),
             token_type: None,
             user_id: Some("u1".into()),
             tenant_id: Some("t1".into()),
@@ -1818,7 +4025,7 @@ mod tests {
         use crate::models::auth::CredentialKind;
         let mut types = every_type().token_types();
         types.sort_unstable();
-        assert_eq!(types, vec!["admin", "gateway", "portal"]);
+        assert_eq!(types, vec!["admin", "portal"]);
         for typ in types {
             let credential = session_credential(typ, Some("7"))
                 .unwrap_or_else(|| panic!("session token type {typ:?} has no credential kind"));
@@ -1829,10 +4036,15 @@ mod tests {
                 "{typ}"
             );
         }
-        assert_eq!(
-            session_credential("gateway", Some("7")).unwrap().kind,
-            CredentialKind::PlatformService
-        );
+        // No session token is the platform's own credential.
+        assert!(session_credential("gateway", Some("7")).is_none());
+        for typ in types_of_every_session() {
+            assert_ne!(
+                session_credential(typ, Some("7")).map(|c| c.kind),
+                Some(CredentialKind::PlatformService),
+                "{typ}"
+            );
+        }
         assert_eq!(
             session_credential("admin", Some("12"))
                 .unwrap()

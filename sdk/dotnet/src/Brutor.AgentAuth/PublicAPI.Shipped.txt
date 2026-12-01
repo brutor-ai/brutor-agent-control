@@ -1,0 +1,114 @@
+#nullable enable
+Brutor.AgentAuth.IBrutorAuth
+Brutor.AgentAuth.IBrutorAuth.GetHeadersAsync(System.Net.Http.HttpMethod? method = null, System.Uri? uri = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!
+Brutor.AgentAuth.IBrutorAuth.Invalidate() -> void
+Brutor.AgentAuth.IBrutorAuth.Observe(System.Uri! uri, int statusCode, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string!, System.Collections.Generic.IEnumerable<string!>!>>! headers, byte[]? body = null) -> bool
+Brutor.AgentAuth.Providers.AwsSigningRequest
+Brutor.AgentAuth.Providers.AwsSigningRequest.AwsSigningRequest(string! host, string! signingRegion, System.Collections.Generic.IReadOnlyList<System.Collections.Generic.KeyValuePair<string!, string!>>! headers, string! body, System.DateTimeOffset signedAt) -> void
+Brutor.AgentAuth.Providers.AwsSigningRequest.Body.get -> string!
+Brutor.AgentAuth.Providers.AwsSigningRequest.Headers.get -> System.Collections.Generic.IReadOnlyList<System.Collections.Generic.KeyValuePair<string!, string!>>!
+Brutor.AgentAuth.Providers.AwsSigningRequest.Host.get -> string!
+Brutor.AgentAuth.Providers.AwsSigningRequest.SignedAt.get -> System.DateTimeOffset
+Brutor.AgentAuth.Providers.AwsSigningRequest.SigningRegion.get -> string!
+Brutor.AgentAuth.Providers.IAwsRequestSigner
+Brutor.AgentAuth.Providers.IAwsRequestSigner.SignAsync(Brutor.AgentAuth.Providers.AwsSigningRequest! request, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!
+Brutor.AgentAuth.Providers.ISpiffeWorkloadApi
+Brutor.AgentAuth.Providers.ISpiffeWorkloadApi.FetchJwtSvidAsync(string! endpoint, string! audience, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<string!>!
+Brutor.AgentAuth.Providers.ISpiffeWorkloadApi.WatchX509ContextAsync(string! endpoint, System.Action<Brutor.AgentAuth.Providers.X509SvidUpdate!>! onUpdate, System.Action<string!>! onProblem, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Brutor.AgentAuth.Providers.X509SvidUpdate
+Brutor.AgentAuth.Providers.X509SvidUpdate.Bundle.get -> System.ReadOnlyMemory<byte>
+Brutor.AgentAuth.Providers.X509SvidUpdate.CertificateChain.get -> System.ReadOnlyMemory<byte>
+Brutor.AgentAuth.Providers.X509SvidUpdate.FederatedBundles.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.ReadOnlyMemory<byte>>!
+Brutor.AgentAuth.Providers.X509SvidUpdate.PrivateKey.get -> System.ReadOnlyMemory<byte>
+Brutor.AgentAuth.Providers.X509SvidUpdate.SpiffeId.get -> string!
+Brutor.AgentAuth.Providers.X509SvidUpdate.X509SvidUpdate(string! spiffeId, System.ReadOnlyMemory<byte> certificateChain, System.ReadOnlyMemory<byte> privateKey, System.ReadOnlyMemory<byte> bundle, System.Collections.Generic.IReadOnlyDictionary<string!, System.ReadOnlyMemory<byte>>! federatedBundles) -> void
+Brutor.AgentAuth.WorkloadAuth
+Brutor.AgentAuth.WorkloadAuth.Audience.get -> string!
+Brutor.AgentAuth.WorkloadAuth.AwsRegion.get -> string?
+Brutor.AgentAuth.WorkloadAuth.AwsStsFips.get -> bool
+Brutor.AgentAuth.WorkloadAuth.CreateDpopProofAsync(System.Net.Http.HttpMethod! method, System.Uri! uri, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+Brutor.AgentAuth.WorkloadAuth.CreateHandler() -> System.Net.Http.HttpMessageHandler!
+Brutor.AgentAuth.WorkloadAuth.Dispose() -> void
+Brutor.AgentAuth.WorkloadAuth.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Brutor.AgentAuth.WorkloadAuth.Dpop.get -> bool
+Brutor.AgentAuth.WorkloadAuth.DpopJkt.get -> string?
+Brutor.AgentAuth.WorkloadAuth.Exchange.get -> bool
+Brutor.AgentAuth.WorkloadAuth.ExpiresAt.get -> System.DateTimeOffset
+Brutor.AgentAuth.WorkloadAuth.GatewayCaFile.get -> string?
+Brutor.AgentAuth.WorkloadAuth.GatewaySpiffeId.get -> string?
+Brutor.AgentAuth.WorkloadAuth.GatewayUrl.get -> string?
+Brutor.AgentAuth.WorkloadAuth.GetClientCertificateAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Security.Cryptography.X509Certificates.X509Certificate2!>!
+Brutor.AgentAuth.WorkloadAuth.GetHeadersAsync(System.Net.Http.HttpMethod? method = null, System.Uri? uri = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>!
+Brutor.AgentAuth.WorkloadAuth.GetTokenAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+Brutor.AgentAuth.WorkloadAuth.Invalidate() -> void
+Brutor.AgentAuth.WorkloadAuth.Mtls.get -> bool
+Brutor.AgentAuth.WorkloadAuth.Observe(System.Uri! uri, int statusCode, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string!, System.Collections.Generic.IEnumerable<string!>!>>! headers, byte[]? body = null) -> bool
+Brutor.AgentAuth.WorkloadAuth.PublicUrl.get -> string?
+Brutor.AgentAuth.WorkloadAuth.ResourceGroup.get -> string?
+Brutor.AgentAuth.WorkloadAuth.Source.get -> string!
+Brutor.AgentAuth.WorkloadAuth.TenantId.get -> string?
+Brutor.AgentAuth.WorkloadAuth.Timeout.get -> System.TimeSpan
+Brutor.AgentAuth.WorkloadAuth.WorkloadAuth(Brutor.AgentAuth.WorkloadAuthOptions? options = null) -> void
+Brutor.AgentAuth.WorkloadAuthOptions
+Brutor.AgentAuth.WorkloadAuthOptions.<Clone>$() -> Brutor.AgentAuth.WorkloadAuthOptions!
+Brutor.AgentAuth.WorkloadAuthOptions.Audience.get -> string!
+Brutor.AgentAuth.WorkloadAuthOptions.Audience.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.AwsRegion.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.AwsRegion.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.AwsServerId.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.AwsServerId.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.AwsStsFips.get -> bool?
+Brutor.AgentAuth.WorkloadAuthOptions.AwsStsFips.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.Dpop.get -> bool
+Brutor.AgentAuth.WorkloadAuthOptions.Dpop.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.EntraResource.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.EntraResource.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.Equals(Brutor.AgentAuth.WorkloadAuthOptions? other) -> bool
+Brutor.AgentAuth.WorkloadAuthOptions.Exchange.get -> bool?
+Brutor.AgentAuth.WorkloadAuthOptions.Exchange.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.GatewayCaFile.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.GatewayCaFile.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.GatewaySpiffeId.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.GatewaySpiffeId.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.GatewayUrl.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.GatewayUrl.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.Mtls.get -> bool
+Brutor.AgentAuth.WorkloadAuthOptions.Mtls.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.PublicUrl.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.PublicUrl.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.ResourceGroup.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.ResourceGroup.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.Source.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.Source.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.SpiffeSocket.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.SpiffeSocket.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.TenantId.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.TenantId.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.Timeout.get -> System.TimeSpan?
+Brutor.AgentAuth.WorkloadAuthOptions.Timeout.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.TokenFile.get -> string?
+Brutor.AgentAuth.WorkloadAuthOptions.TokenFile.init -> void
+Brutor.AgentAuth.WorkloadAuthOptions.WorkloadAuthOptions() -> void
+Brutor.AgentAuth.WorkloadSources
+Brutor.AgentAuth.WorkloadTokenException
+Brutor.AgentAuth.WorkloadTokenException.BrutorCode.get -> string?
+Brutor.AgentAuth.WorkloadTokenException.Error.get -> string?
+Brutor.AgentAuth.WorkloadTokenException.Status.get -> int?
+Brutor.AgentAuth.WorkloadTokenException.WorkloadTokenException() -> void
+Brutor.AgentAuth.WorkloadTokenException.WorkloadTokenException(string! message) -> void
+Brutor.AgentAuth.WorkloadTokenException.WorkloadTokenException(string! message, System.Exception! innerException) -> void
+Brutor.AgentAuth.WorkloadTokenException.WorkloadTokenException(string! message, string? brutorCode, string? error, int? status) -> void
+const Brutor.AgentAuth.WorkloadSources.Aws = "aws" -> string!
+const Brutor.AgentAuth.WorkloadSources.Entra = "entra" -> string!
+const Brutor.AgentAuth.WorkloadSources.File = "file" -> string!
+const Brutor.AgentAuth.WorkloadSources.Gcp = "gcp" -> string!
+const Brutor.AgentAuth.WorkloadSources.GitHubActions = "github_actions" -> string!
+const Brutor.AgentAuth.WorkloadSources.Spiffe = "spiffe" -> string!
+override Brutor.AgentAuth.Providers.X509SvidUpdate.ToString() -> string!
+override Brutor.AgentAuth.WorkloadAuth.ToString() -> string!
+override Brutor.AgentAuth.WorkloadAuthOptions.Equals(object? obj) -> bool
+override Brutor.AgentAuth.WorkloadAuthOptions.GetHashCode() -> int
+override Brutor.AgentAuth.WorkloadAuthOptions.ToString() -> string!
+static Brutor.AgentAuth.WorkloadAuth.GetSharedTokenAsync(Brutor.AgentAuth.WorkloadAuthOptions! options, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+static Brutor.AgentAuth.WorkloadAuthOptions.operator !=(Brutor.AgentAuth.WorkloadAuthOptions? left, Brutor.AgentAuth.WorkloadAuthOptions? right) -> bool
+static Brutor.AgentAuth.WorkloadAuthOptions.operator ==(Brutor.AgentAuth.WorkloadAuthOptions? left, Brutor.AgentAuth.WorkloadAuthOptions? right) -> bool

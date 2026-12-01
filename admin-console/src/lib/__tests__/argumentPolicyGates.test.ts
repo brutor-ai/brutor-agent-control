@@ -24,6 +24,7 @@ const policy = (over: Partial<ArgumentPolicy> = {}): ArgumentPolicy => ({
     rules: [],
     enabled: true,
     severity: 'deny',
+    revision: 1,
     group_ids: [],
     ...over,
 });

@@ -61,6 +61,8 @@ fn policy(limits: AnalysisLimits) -> ArgumentPolicy {
         ],
         enabled: true,
         severity: Severity::Deny,
+        revision: 1,
+        during_skill: None,
     }
 }
 

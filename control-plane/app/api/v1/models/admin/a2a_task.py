@@ -11,10 +11,11 @@ These models are read-only — the admin surface doesn't mutate tasks.
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 
 
-class A2aTaskListItem(BaseModel):
+class A2aTaskListItem(BrutorModel):
     """Compact row for the list view — drops the JSONB task body."""
 
     id: str
@@ -27,14 +28,14 @@ class A2aTaskListItem(BaseModel):
     updated_at: str
 
 
-class A2aTaskListResponse(BaseModel):
+class A2aTaskListResponse(BrutorModel):
     tasks: List[A2aTaskListItem]
     total: int
     limit: int
     offset: int
 
 
-class A2aTaskDetailResponse(BaseModel):
+class A2aTaskDetailResponse(BrutorModel):
     """Full row including the verbatim v1.0 Task JSON."""
 
     id: str
@@ -50,7 +51,7 @@ class A2aTaskDetailResponse(BaseModel):
     updated_at: str
 
 
-class A2aPushNotificationConfigListItem(BaseModel):
+class A2aPushNotificationConfigListItem(BrutorModel):
     """Compact row for push notification configs attached to a task."""
 
     id: str
@@ -60,6 +61,6 @@ class A2aPushNotificationConfigListItem(BaseModel):
     created_at: str
 
 
-class A2aPushNotificationConfigListResponse(BaseModel):
+class A2aPushNotificationConfigListResponse(BrutorModel):
     configs: List[A2aPushNotificationConfigListItem]
     total: int

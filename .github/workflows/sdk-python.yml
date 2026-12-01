@@ -1,0 +1,151 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The Python agent authentication SDK (sdk/python/brutor-agent-auth): ruff,
+# the format check, strict types, the tests on every supported Python (they
+# read the gateway's shared token exchange and DPoP proof cases, so a change to
+# either file runs them too; the mTLS tests make real TLS handshakes on
+# loopback with test-minted certificates), the sdist and wheel built twice by the release build and
+# compared byte for byte, the wheel's sha256 held to the sample agent's pin
+# (deploy/compose/spire/sample-agent/sdk.txt), the archives checked, and the
+# licences of everything the extras install. Tools are pinned in requirements-dev.txt.
+# No repository secret. Nothing is published here: sdk-python-publish.yml
+# publishes from a release tag.
+
+name: SDK (Python)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sdk/python/**"
+      - "core-gateway/tests/fixtures/token_exchange_cases.json"
+      - "core-gateway/tests/fixtures/dpop_proof_cases.json"
+      - "deploy/compose/spire/sample-agent/sdk.txt"
+      - ".github/workflows/sdk-python.yml"
+  pull_request:
+    paths:
+      - "sdk/python/**"
+      - "core-gateway/tests/fixtures/token_exchange_cases.json"
+      - "core-gateway/tests/fixtures/dpop_proof_cases.json"
+      - "deploy/compose/spire/sample-agent/sdk.txt"
+      - ".github/workflows/sdk-python.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: sdk/python/brutor-agent-auth
+
+jobs:
+  lint:
+    timeout-minutes: 10
+    name: SDK lint and types
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      # Every extra, so py-spiffe's and cryptography's own types are checked against the SDK's use
+      # of them (httpx and requests, for the adapters, come from requirements-dev.txt).
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt -e '.[spiffe,aws,pop]'
+      - name: ruff check
+        run: ruff check .
+      - name: ruff format --check
+        run: ruff format --check .
+      - name: mypy --strict
+        run: mypy --strict src scripts
+      # The docs read env_registry.json; it is generated from the SDK's registry.
+      - name: env_registry.json equals the registry
+        run: python scripts/env_registry.py --check
+
+  test:
+    timeout-minutes: 15
+    name: SDK tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # botocore is real (the signed requests are compared with the shared cases),
+      # cryptography is real (the DPoP proofs, the test certificates); py-spiffe is
+      # replaced by a fake at its import boundary.
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt -e '.[aws,pop]'
+      - name: pytest (coverage reported)
+        run: python -m pytest
+
+  build:
+    timeout-minutes: 10
+    name: SDK build and licences
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      # The release build: the committed tree, the build tools of
+      # build-requirements.txt (by hash), no build isolation, a fixed timestamp.
+      - name: Install the build tools (pinned by hash)
+        run: python -m pip install --require-hashes -r build-requirements.txt
+      - name: Build the sdist and the wheel twice; the archives are byte-identical
+        run: |
+          python scripts/build_release.py --outdir dist
+          (umask 077 && cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/sdk/python/brutor-agent-auth/scripts/build_release.py" --outdir "$RUNNER_TEMP/again")
+          for archive in dist/*; do cmp "$archive" "$RUNNER_TEMP/again/$(basename "$archive")"; done
+          find dist -mindepth 1 -maxdepth 1 | wc -l | grep -qx 2
+      - name: The sample agent pins this wheel (deploy/compose/spire/sample-agent/sdk.txt)
+        run: |
+          digest=$(sha256sum dist/*.whl | cut -d' ' -f1)
+          if ! grep -q -- "--hash=sha256:${digest}" "$GITHUB_WORKSPACE/deploy/compose/spire/sample-agent/sdk.txt"; then
+            echo "::error::the release wheel's sha256 is ${digest}; deploy/compose/spire/sample-agent/sdk.txt pins another"
+            exit 1
+          fi
+      - name: Install the tools
+        run: python -m pip install -r requirements-dev.txt
+      - name: twine check
+        run: twine check --strict dist/*
+      # The namespace stays open (no brutor/__init__.py), the package is typed,
+      # and both archives carry LICENSE and NOTICE.
+      - name: What the archives hold
+        run: |
+          python - <<'EOF'
+          import glob, tarfile, zipfile
+          wheel = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          assert "brutor/__init__.py" not in wheel, wheel
+          assert "brutor/auth/__init__.py" in wheel and "brutor/auth/py.typed" in wheel, wheel
+          assert any(n.endswith("licenses/LICENSE") for n in wheel), wheel
+          assert any(n.endswith("licenses/NOTICE") for n in wheel), wheel
+          sdist = tarfile.open(glob.glob("dist/*.tar.gz")[0]).getnames()
+          for name in ("LICENSE", "NOTICE", "CHANGELOG.md", "pyproject.toml", "src/brutor/auth/__init__.py"):
+              assert any(n.endswith("/" + name) for n in sdist), (name, sdist)
+          assert not any("/tests/" in n for n in sdist), sdist
+          print("\n".join(wheel))
+          EOF
+      # The wheel with every extra in a clean environment, then every
+      # distribution that pulled in: Apache-2.0, MIT or BSD.
+      - name: Licences of the resolved extras
+        run: |
+          python -m venv "$RUNNER_TEMP/licences"
+          wheel=$(ls dist/*.whl)
+          "$RUNNER_TEMP/licences/bin/pip" install "${wheel}[spiffe,aws,pop]" packaging==26.3
+          "$RUNNER_TEMP/licences/bin/python" scripts/check_licences.py

@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Surface entry point — the function each route calls to enforce
-//! argument policies. Returns the first violation across all
-//! applicable policies for the given (tenant, group, surface,
-//! target_tool, arguments).
+//! argument policies. Every applicable policy for the given (tenant,
+//! group, surface, target_tool, arguments) is judged, every rule of each,
+//! and the [`Judgement`] reports every violation; the strictest effect
+//! decides (`deny` over `approval_required` over `warn`), so no policy or
+//! rule masks a stricter one by sorting first.
 
 use serde_json::Value;
 use sqlx::PgPool;
 
 use super::cache::ArgumentPolicyCache;
-use super::evaluator::{Violation, evaluate};
+use super::evaluator::{Violation, evaluate_all, strictest};
 use super::policy::Surface;
 
 /// The refusal when argument policies exist but cannot be applied
@@ -18,6 +20,7 @@ use super::policy::Surface;
 fn unenforceable(target_tool: &str, why: &str) -> Violation {
     Violation {
         policy_id: "argument_policy_unavailable".to_string(),
+        policy_revision: None,
         policy_name: "argument policy unavailable".to_string(),
         tool: target_tool.to_string(),
         argument_key: "*".to_string(),
@@ -30,6 +33,136 @@ fn unenforceable(target_tool: &str, why: &str) -> Violation {
         threshold: None,
         facts: Default::default(),
     }
+}
+
+/// Every argument-policy violation of one call, in judging order (policy
+/// name, then rule order).
+///
+/// The decisive violation is the strictest (`deny` over
+/// `approval_required` over `warn`; of equal ones the first): what the
+/// surface acts on. The others are reported beside it, the warnings
+/// always, so a `warn` that sorts first neither masks a stricter policy
+/// nor is lost under it.
+#[derive(Debug, Clone, Default)]
+pub struct Judgement {
+    violations: Vec<Violation>,
+    judged: Vec<JudgingPolicy>,
+}
+
+/// A policy that judged a call: its id, the revision it judged at, and
+/// the strictest effect it found (`None`: it found nothing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgingPolicy {
+    pub id: String,
+    pub revision: i32,
+    pub found: Option<super::policy::Severity>,
+}
+
+impl JudgingPolicy {
+    /// Record a violation the policy found: the strictest stays.
+    fn found(&mut self, severity: super::policy::Severity) {
+        if self.found.is_none_or(|f| severity.rank() > f.rank()) {
+            self.found = Some(severity);
+        }
+    }
+}
+
+impl Judgement {
+    /// Every policy that judged the call, whatever it found, in judging
+    /// order: each applicable policy once.
+    pub fn judged(&self) -> &[JudgingPolicy] {
+        &self.judged
+    }
+
+    /// Every violation, in judging order.
+    pub fn violations(&self) -> &[Violation] {
+        &self.violations
+    }
+
+    /// No policy tripped.
+    pub fn is_clear(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// The strictest violation; of equally strict ones, the first.
+    pub fn decisive(&self) -> Option<&Violation> {
+        let mut decisive: Option<&Violation> = None;
+        for v in &self.violations {
+            if decisive.is_none_or(|d| v.severity.rank() > d.severity.rank()) {
+                decisive = Some(v);
+            }
+        }
+        decisive
+    }
+
+    /// The `warn` violations, in judging order.
+    pub fn warnings(&self) -> impl Iterator<Item = &Violation> {
+        self.violations
+            .iter()
+            .filter(|v| v.severity == super::policy::Severity::Warn)
+    }
+
+    /// What a surface acts on: the decisive violation when it is stricter
+    /// than a warning, every `warn` violation, in judging order (the
+    /// warnings are reported whatever decides), and every policy that
+    /// judged the call.
+    pub fn into_effect(self) -> Effect {
+        let (warnings, stricter): (Vec<Violation>, Vec<Violation>) = self
+            .violations
+            .into_iter()
+            .partition(|v| v.severity == super::policy::Severity::Warn);
+        Effect {
+            decisive: strictest(stricter),
+            warnings,
+            judged: self.judged,
+        }
+    }
+
+    /// The violations of another judgement of the same call (another tool
+    /// call of one model answer), after these.
+    pub fn extend(&mut self, other: Judgement) {
+        self.violations.extend(other.violations);
+        for p in other.judged {
+            match self
+                .judged
+                .iter_mut()
+                .find(|j| j.id == p.id && j.revision == p.revision)
+            {
+                Some(j) => {
+                    if let Some(f) = p.found {
+                        j.found(f);
+                    }
+                }
+                None => self.judged.push(p),
+            }
+        }
+    }
+
+    /// A violation of the policy judged last.
+    fn record(&mut self, v: Violation) {
+        if let Some(j) = self.judged.last_mut() {
+            j.found(v.severity);
+        }
+        self.violations.push(v);
+    }
+
+    fn refused(v: Violation) -> Self {
+        Judgement {
+            violations: vec![v],
+            judged: Vec::new(),
+        }
+    }
+}
+
+/// What a surface acts on ([`Judgement::into_effect`]).
+#[derive(Debug, Clone)]
+pub struct Effect {
+    /// The decisive violation, when it is stricter than a warning.
+    pub decisive: Option<Violation>,
+    /// Every `warn` violation, in judging order.
+    pub warnings: Vec<Violation>,
+    /// Every policy that judged the call.
+    pub judged: Vec<JudgingPolicy>,
 }
 
 /// The arguments a policy judges.
@@ -93,56 +226,101 @@ pub async fn enforce(
     surface: Surface,
     target_tool: &str,
     arguments: &Value,
-) -> Option<Violation> {
+) -> Judgement {
     enforce_view(
         cache,
         db,
-        tenant_id,
-        group_id,
-        surface,
-        target_tool,
-        &Arguments::Whole(arguments),
+        &ScopedCall {
+            tenant_id,
+            group_id,
+            surface,
+            target_tool,
+            // A surface judged here names no MCP server.
+            server_id: None,
+            arguments: &Arguments::Whole(arguments),
+            // Outside the action gate the scopes are unknown: every policy
+            // applies.
+            scopes: None,
+        },
     )
     .await
 }
 
 /// What `policy` analyzes of one value: the whole of it for
 /// `argument_key: "*"`, the named member of an object, the value itself
-/// when it is not an object. `None` when the object has no such member.
-fn target_of<'a>(policy: &super::policy::ArgumentPolicy, value: &'a Value) -> Option<&'a Value> {
+/// when it is not an object. Empty when the object has no such member.
+///
+/// The named member in any letter case (`strict_json::fold_key`): Go's
+/// `encoding/json` and `System.Text.Json` with web defaults bind `"Query"`
+/// to `query`, so a policy on `query` analyzes it rather than skipping the
+/// call. More than one spelling is more than one value, judged like the
+/// parts of an argument (`analyze_parts`: undecidable where they differ).
+fn target_of<'a>(policy: &super::policy::ArgumentPolicy, value: &'a Value) -> Vec<&'a Value> {
     if policy.argument_key == "*" {
-        return Some(value);
+        return vec![value];
     }
     match value.as_object() {
-        Some(obj) => obj.get(&policy.argument_key),
-        None => Some(value),
+        Some(obj) => {
+            let folded = crate::services::strict_json::fold_key(&policy.argument_key);
+            obj.iter()
+                .filter(|(k, _)| {
+                    *k == &policy.argument_key
+                        || crate::services::strict_json::fold_key(k) == folded
+                })
+                .map(|(_, v)| v)
+                .collect()
+        }
+        None => vec![value],
     }
 }
 
 /// Run every argument policy bound to the given resource group on
-/// the given (surface, target_tool, arguments) tuple. Returns the
-/// first violation, or None if everything passed.
+/// the given (surface, target_tool, arguments) tuple: every applicable
+/// policy, every rule of each, whatever tripped before it. The
+/// [`Judgement`] reports each violation; its decisive one is the strictest.
 ///
 /// Arguments are passed as a JSON object — each policy's
 /// `argument_key` looks up its target inside that object.
 /// Policies that name a missing key are skipped (a missing arg
 /// can't violate a rule that asks "is this SQL a write").
 ///
-/// Cheap on the hot path: cache lookup is O(1) once warm, analyzers
-/// run only on the args they target, and the evaluator short-circuits
-/// at the first match.
+/// Cheap on the hot path: cache lookup is O(1) once warm and analyzers
+/// run only on the args they target. Nothing short-circuits: a policy that
+/// sorts after a tripped one may be the stricter.
+/// A call [`enforce_view`] judges: what it names, and its skill scopes (a
+/// policy with `during_skill` applies only while a scope names its skill).
+#[derive(Clone, Copy)]
+pub struct ScopedCall<'a> {
+    pub tenant_id: &'a str,
+    pub group_id: &'a str,
+    pub surface: Surface,
+    pub target_tool: &'a str,
+    /// The MCP server whose tool `target_tool` is, on `mcp_input`: a policy
+    /// there names its server, and judges that server's calls only.
+    pub server_id: Option<&'a str>,
+    pub arguments: &'a Arguments<'a>,
+    /// The call's skill scopes (the action gate's). `None`: unknown, and
+    /// every policy applies (stricter, never looser).
+    pub scopes: Option<&'a [crate::services::run_policy::scoped::ScopeActivation]>,
+}
+
 pub async fn enforce_view(
     cache: &ArgumentPolicyCache,
     db: &PgPool,
-    tenant_id: &str,
-    group_id: &str,
-    surface: Surface,
-    target_tool: &str,
-    arguments: &Arguments<'_>,
-) -> Option<Violation> {
+    call: &ScopedCall<'_>,
+) -> Judgement {
+    let ScopedCall {
+        tenant_id,
+        group_id,
+        surface,
+        target_tool,
+        server_id,
+        arguments,
+        scopes,
+    } = *call;
     let policies = match cache.get_for_group(tenant_id, group_id, surface, db).await {
         Ok(p) if !p.is_empty() => p,
-        Ok(_) => return None,
+        Ok(_) => return Judgement::default(),
         Err(e) => {
             tracing::error!(
                 tenant_id,
@@ -151,17 +329,47 @@ pub async fn enforce_view(
                 error = %e,
                 "argument-policy cache load failed — refusing (fail closed)"
             );
-            return Some(unenforceable(
+            return Judgement::refused(unenforceable(
                 target_tool,
                 "argument policies could not be loaded, so the call cannot be checked",
             ));
         }
     };
 
+    let mut judgement = Judgement::default();
     for policy in &policies {
         // A disabled policy refuses nothing, whatever is wrong with it;
         // `evaluate` skips it too.
-        if !policy.enabled || !policy.matches_target(target_tool) {
+        if !policy.enabled
+            || !policy.matches_call(server_id, target_tool)
+            || !policy.applies_under(scopes)
+        {
+            continue;
+        }
+        // Every enabled policy on the call's target judges it, whatever it
+        // finds (a named argument the call does not have passes it).
+        judgement.judged.push(JudgingPolicy {
+            id: policy.id.clone(),
+            revision: policy.revision,
+            found: None,
+        });
+        // A policy whose target names no server cannot say which server's
+        // tool it judges: it is not a passed one, on any server.
+        if let Some(problem) = policy.target_unreadable() {
+            tracing::error!(
+                policy_id = %policy.id,
+                problem,
+                "argument policy target names no server — refusing (should have been rejected at admin write)"
+            );
+            let mut v = unenforceable(
+                target_tool,
+                "an argument policy on this tool names no MCP server, so the call cannot be checked",
+            );
+            v.policy_id = policy.id.clone();
+            v.policy_revision = Some(policy.revision);
+            v.policy_name = policy.name.clone();
+            v.analyzer = policy.analyzer.clone();
+            judgement.record(v);
             continue;
         }
         let kind = match policy.kind() {
@@ -178,9 +386,11 @@ pub async fn enforce_view(
                     "an argument policy uses an analyzer this gateway does not support",
                 );
                 v.policy_id = policy.id.clone();
+                v.policy_revision = Some(policy.revision);
                 v.policy_name = policy.name.clone();
                 v.analyzer = policy.analyzer.clone();
-                return Some(v);
+                judgement.record(v);
+                continue;
             }
         };
 
@@ -199,13 +409,16 @@ pub async fn enforce_view(
         // Arguments in parts are judged as one set of fields: every part's
         // target, merged (`analyze_parts`).
         let targets: Vec<&Value> = match arguments {
-            Arguments::Whole(value) => match target_of(policy, value) {
-                Some(v) => vec![v],
-                None => continue,
-            },
+            Arguments::Whole(value) => {
+                let targets = target_of(policy, value);
+                if targets.is_empty() {
+                    continue;
+                }
+                targets
+            }
             Arguments::Parts(parts) => {
                 let targets: Vec<&Value> =
-                    parts.iter().filter_map(|p| target_of(policy, p)).collect();
+                    parts.iter().flat_map(|p| target_of(policy, p)).collect();
                 if targets.is_empty() && policy.argument_key != "*" {
                     continue;
                 }
@@ -215,39 +428,40 @@ pub async fn enforce_view(
         // The limits were checked when the policy was loaded. A policy that
         // reached here another way with limits this gateway does not accept
         // is not one it can apply.
-        if kind == super::ArgKind::Json {
-            if let Err(invalid) =
+        if kind == super::ArgKind::Json
+            && let Err(invalid) =
                 super::AnalysisLimits::from_config(policy.analyzer_config.as_ref())
-            {
-                tracing::error!(
-                    policy_id = %policy.id,
-                    key = invalid.key,
-                    "argument policy states an analysis limit this gateway does not accept — refusing"
-                );
-                let mut v = unenforceable(
-                    target_tool,
-                    "an argument policy states an analysis limit this gateway does not accept",
-                );
-                v.policy_id = policy.id.clone();
-                v.policy_name = policy.name.clone();
-                v.analyzer = policy.analyzer.clone();
-                return Some(v);
-            }
+        {
+            tracing::error!(
+                policy_id = %policy.id,
+                key = invalid.key,
+                "argument policy states an analysis limit this gateway does not accept — refusing"
+            );
+            let mut v = unenforceable(
+                target_tool,
+                "an argument policy states an analysis limit this gateway does not accept",
+            );
+            v.policy_id = policy.id.clone();
+            v.policy_revision = Some(policy.revision);
+            v.policy_name = policy.name.clone();
+            v.analyzer = policy.analyzer.clone();
+            judgement.record(v);
+            continue;
         }
         let facts = match arguments {
-            Arguments::Whole(_) => {
+            Arguments::Whole(_) if targets.len() == 1 => {
                 super::analyze(targets[0], kind, policy.analyzer_config.as_ref())
             }
-            Arguments::Parts(_) => {
+            Arguments::Whole(_) | Arguments::Parts(_) => {
                 super::analyze_parts(&targets, kind, policy.analyzer_config.as_ref())
             }
         };
 
-        if let Some(v) = evaluate(policy, target_tool, &facts) {
-            return Some(v);
+        for v in evaluate_all(policy, target_tool, &facts) {
+            judgement.record(v);
         }
     }
-    None
+    judgement
 }
 
 #[cfg(test)]
@@ -266,11 +480,7 @@ mod tests {
         surface: Surface,
     ) -> ArgumentPolicyCache {
         let c = ArgumentPolicyCache::new(300);
-        let surface_s = match surface {
-            Surface::LlmOutputToolCalls => "llm_output_tool_calls",
-            Surface::McpInput => "mcp_input",
-            Surface::SkillInput => "skill_input",
-        };
+        let surface_s = surface.as_str();
         let key = format!("{tenant}:{group}:{surface_s}");
         // Reach in via cache.inner; only legal because we're in
         // the same crate as `cache.rs` — production code uses
@@ -297,6 +507,8 @@ mod tests {
             rules: vec![rule],
             enabled: true,
             severity: Severity::Deny,
+            revision: 1,
+            during_skill: None,
         }
     }
 
@@ -323,7 +535,9 @@ mod tests {
             "anything",
             &json!({}),
         )
-        .await;
+        .await
+        .decisive()
+        .cloned();
         assert!(v.is_none());
     }
 
@@ -365,6 +579,8 @@ mod tests {
                     &json!({"amount": 1}),
                 )
                 .await
+                .decisive()
+                .cloned()
             }
         };
         // Enabled: refused, the premise.
@@ -394,6 +610,8 @@ mod tests {
             &json!({"amount": 1}),
         )
         .await
+        .decisive()
+        .cloned()
         .expect("a policy load that failed must refuse the call");
         assert_eq!(v.rule, "policy_unavailable");
         assert_eq!(v.policy_id, "argument_policy_unavailable");
@@ -431,7 +649,9 @@ mod tests {
             "tool",
             &json!({"other_key": "DELETE FROM users WHERE 1"}),
         )
-        .await;
+        .await
+        .decisive()
+        .cloned();
         assert!(v.is_none(), "policy's argument_key absent → skip, not deny");
     }
 
@@ -462,10 +682,56 @@ mod tests {
             "postgres_query",
             &json!({"query": "DELETE FROM orders WHERE id = 1"}),
         )
-        .await;
+        .await
+        .decisive()
+        .cloned();
         assert!(v.is_some());
         assert_eq!(v.as_ref().unwrap().rule, "writes");
         assert_eq!(v.unwrap().message, "no writes");
+    }
+
+    /// R2-rv3-1. A case-insensitive upstream (Go `encoding/json`) reads
+    /// `"Query"` (or `"querſ"`... any case-fold variant) as `query`: the
+    /// policy on `query` analyzes it, never skips it.
+    #[tokio::test]
+    async fn a_named_argument_in_another_case_is_analyzed_not_skipped() {
+        let p = pol(
+            "*",
+            "sql",
+            "query",
+            Rule {
+                deny_if: Some("writes".into()),
+                allow_only_if: None,
+                values: None,
+                field: None,
+                value: None,
+                severity: None,
+                message: Some("no writes".into()),
+            },
+        );
+        let c = cache_with(vec![p], "t", "g", Surface::LlmOutputToolCalls);
+        let pool = PgPool::connect_lazy("postgres://nobody@localhost/nope").unwrap();
+        for arguments in [
+            json!({"Query": "DELETE FROM orders WHERE id = 1"}),
+            json!({"QUERY": "DELETE FROM orders WHERE id = 1"}),
+            // Both spellings (a surface whose reader did not refuse them):
+            // the reader's choice, so neither is the one value.
+            json!({"query": "SELECT 1", "Query": "DELETE FROM orders WHERE id = 1"}),
+        ] {
+            let v = enforce(
+                &c,
+                &pool,
+                "t",
+                "g",
+                Surface::LlmOutputToolCalls,
+                "postgres_query",
+                &arguments,
+            )
+            .await
+            .decisive()
+            .cloned();
+            assert!(v.is_some(), "{arguments}");
+        }
     }
 
     #[tokio::test]
@@ -495,7 +761,9 @@ mod tests {
             "postgres_query",
             &json!({"query": "SELECT * FROM products WHERE active = true"}),
         )
-        .await;
+        .await
+        .decisive()
+        .cloned();
         assert!(v.is_none());
     }
 
@@ -527,7 +795,9 @@ mod tests {
             "different_tool",
             &json!({"query": "DELETE FROM x"}),
         )
-        .await;
+        .await
+        .decisive()
+        .cloned();
         assert!(v.is_none(), "policy targeting different tool must not fire");
     }
 
@@ -549,6 +819,8 @@ mod tests {
         p.id = id.into();
         p.name = id.into();
         p.surface = Surface::McpInput;
+        // An `mcp_input` policy names its server.
+        p.target = format!("srv/{}", p.target);
         p.analyzer_config = config;
         p
     }
@@ -562,10 +834,10 @@ mod tests {
         serde_json::Value::Object(map)
     }
 
-    async fn judged(
+    async fn judgement_of(
         policies: Vec<ArgumentPolicy>,
         arguments: serde_json::Value,
-    ) -> Option<Violation> {
+    ) -> Judgement {
         let c = ArgumentPolicyCache::new(300);
         c.inner_write_for_test().await.insert(
             "t:g:mcp_input".into(),
@@ -582,6 +854,13 @@ mod tests {
             &arguments,
         )
         .await
+    }
+
+    async fn judged(
+        policies: Vec<ArgumentPolicy>,
+        arguments: serde_json::Value,
+    ) -> Option<Violation> {
+        judgement_of(policies, arguments).await.decisive().cloned()
     }
 
     /// A policy that states a larger `max_leaves` judges an argument the
@@ -698,18 +977,38 @@ mod tests {
         enforce_view(
             &c,
             &pool,
-            "t",
-            "g",
-            Surface::SkillInput,
-            "transfer_funds",
-            &arguments,
+            &ScopedCall {
+                tenant_id: "t",
+                group_id: "g",
+                surface: Surface::SkillInput,
+                target_tool: "transfer_funds",
+                server_id: None,
+                arguments: &arguments,
+                scopes: None,
+            },
         )
         .await
+        .decisive()
+        .cloned()
+    }
+
+    /// The policies a judgement reports, in order.
+    type Judged = Vec<String>;
+    fn judged_names(j: &Judgement) -> Judged {
+        j.violations().iter().map(|v| v.policy_id.clone()).collect()
+    }
+    fn decisive_of(j: Judgement) -> Option<Violation> {
+        j.decisive().cloned()
+    }
+    fn assert_judged(named: &Judged, expected: &[&str]) {
+        assert_eq!(named, expected, "every violation is reported");
     }
 
     fn guarded_band() -> ArgumentPolicy {
         let mut p = threshold("band", None);
         p.surface = Surface::SkillInput;
+        // A skill's policy names the skill alone.
+        p.target = "transfer_funds".into();
         p.rules = vec![
             Rule {
                 allow_only_if: Some("field_present".into()),
@@ -799,6 +1098,8 @@ mod tests {
         ] {
             let mut p = threshold("p", None);
             p.surface = Surface::SkillInput;
+            // A skill's policy names the skill alone.
+            p.target = "transfer_funds".into();
             p.rules = vec![rule(kind, predicate, "amount", value)];
             // One part: decided, and it does not trip.
             assert!(
@@ -818,6 +1119,8 @@ mod tests {
         // A path only one part gives is compared, beside an ambiguous one.
         let mut p = threshold("p", None);
         p.surface = Surface::SkillInput;
+        // A skill's policy names the skill alone.
+        p.target = "transfer_funds".into();
         p.rules = vec![rule("deny_if", "field_eq", "currency", json!("RUB"))];
         assert!(
             judged_view(vec![p], Arguments::Parts(vec![&a, &b]))
@@ -845,6 +1148,8 @@ mod tests {
         let (a, b, amount) = (part(0, 300), part(300, 300), json!({"amount": 5}));
         let mut p = threshold("p", None);
         p.surface = Surface::SkillInput;
+        // A skill's policy names the skill alone.
+        p.target = "transfer_funds".into();
         // 300 + 1 leaves fit the default limit; 300 + 300 + 1 do not.
         assert!(
             judged_view(vec![p.clone()], Arguments::Parts(vec![&a, &amount]))
@@ -883,6 +1188,8 @@ mod tests {
             },
         );
         p.surface = Surface::SkillInput;
+        // A skill's policy names the skill alone.
+        p.target = "transfer_funds".into();
         let (read, write, other) = (
             json!({"query": "SELECT 1"}),
             json!({"query": "DELETE FROM t"}),
@@ -901,6 +1208,159 @@ mod tests {
             Some("writes"),
             "two parts offering the query: undecidable"
         );
+    }
+
+    /// A stored `mcp_input` policy that names no server refuses the call,
+    /// whatever its rules find: it cannot say which server's tool it judges.
+    #[tokio::test]
+    async fn an_mcp_input_policy_that_names_no_server_refuses_the_call() {
+        let mut bare = threshold("bare", None);
+        bare.target = "transfer_funds".into();
+        let v = judged(vec![bare], json!({"amount": 1}))
+            .await
+            .expect("an unreadable target must refuse");
+        assert_eq!(v.policy_id, "bare");
+        assert!(matches!(v.severity, Severity::Deny));
+        // Qualified, the same policy passes the same arguments.
+        assert!(
+            judged(vec![threshold("ok", None)], json!({"amount": 1}))
+                .await
+                .is_none()
+        );
+    }
+
+    // ---- several policies on one call -------------------------------------
+
+    /// A threshold policy named `name` on `amount`, of `severity`.
+    fn over(name: &str, value: i64, severity: Severity) -> ArgumentPolicy {
+        let mut p = threshold(name, None);
+        p.rules = vec![Rule {
+            severity: Some(severity),
+            message: Some(format!("{name} over {value}")),
+            ..rule("deny_if", "field_gt", "amount", json!(value))
+        }];
+        p
+    }
+
+    /// The decisive violation of a judgement, and the policies it names in
+    /// the order they were judged.
+    async fn combined(policies: Vec<ArgumentPolicy>, amount: i64) -> (Option<Violation>, Judged) {
+        let j = judgement_of(policies, json!({"amount": amount})).await;
+        let named = judged_names(&j);
+        (decisive_of(j), named)
+    }
+
+    /// A `warn` whose name sorts before a `deny` does not mask the deny.
+    #[tokio::test]
+    async fn a_warn_that_sorts_first_does_not_mask_a_deny() {
+        let (v, named) = combined(
+            vec![
+                over("a-warn", 0, Severity::Warn),
+                over("z-deny", 10_000, Severity::Deny),
+            ],
+            50_000,
+        )
+        .await;
+        let v = v.expect("a violation");
+        assert_eq!(v.severity, Severity::Deny, "the strictest effect decides");
+        assert_eq!(v.policy_id, "z-deny");
+        assert_judged(&named, &["a-warn", "z-deny"]);
+    }
+
+    /// A `warn` whose name sorts before a hold does not mask the hold.
+    #[tokio::test]
+    async fn a_warn_that_sorts_first_does_not_mask_a_hold() {
+        let (v, named) = combined(
+            vec![
+                over("a-warn", 0, Severity::Warn),
+                over("m-hold", 1_000, Severity::ApprovalRequired),
+            ],
+            5_000,
+        )
+        .await;
+        let v = v.expect("a violation");
+        assert_eq!(v.severity, Severity::ApprovalRequired);
+        assert_eq!(v.policy_id, "m-hold");
+        assert_judged(&named, &["a-warn", "m-hold"]);
+    }
+
+    /// A hold whose name sorts before a `deny` does not mask the deny, and
+    /// every violation is reported: the warning, the hold and the deny.
+    #[tokio::test]
+    async fn a_hold_that_sorts_first_does_not_mask_a_deny() {
+        let (v, named) = combined(
+            vec![
+                over("a-warn", 0, Severity::Warn),
+                over("b-hold", 1_000, Severity::ApprovalRequired),
+                over("z-deny", 10_000, Severity::Deny),
+            ],
+            50_000,
+        )
+        .await;
+        let v = v.expect("a violation");
+        assert_eq!(v.severity, Severity::Deny);
+        assert_eq!(v.policy_id, "z-deny");
+        assert_judged(&named, &["a-warn", "b-hold", "z-deny"]);
+    }
+
+    /// Of equally strict violations the first in name order is the one
+    /// named; a policy that does not trip is not reported.
+    #[tokio::test]
+    async fn of_equal_effects_the_first_by_name_decides() {
+        let (v, named) = combined(
+            vec![
+                over("a-deny", 10_000, Severity::Deny),
+                over("b-quiet", 100_000, Severity::Deny),
+                over("c-deny", 20_000, Severity::Deny),
+            ],
+            50_000,
+        )
+        .await;
+        assert_eq!(v.expect("a violation").policy_id, "a-deny");
+        assert_judged(&named, &["a-deny", "c-deny"]);
+    }
+
+    /// Inside one policy a looser rule placed above a stricter one does not
+    /// mask it either: `> 1000 → warn` above `> 10000 → deny` refuses 50,000.
+    #[tokio::test]
+    async fn a_looser_rule_above_a_stricter_one_does_not_mask_it() {
+        let mut p = threshold("band", None);
+        p.rules = vec![
+            Rule {
+                severity: Some(Severity::Warn),
+                ..rule("deny_if", "field_gt", "amount", json!(1000))
+            },
+            Rule {
+                severity: Some(Severity::ApprovalRequired),
+                ..rule("deny_if", "field_gt", "amount", json!(5000))
+            },
+            Rule {
+                severity: Some(Severity::Deny),
+                ..rule("deny_if", "field_gt", "amount", json!(10_000))
+            },
+        ];
+        for (amount, effect) in [
+            (50_000, Some(Severity::Deny)),
+            (8_000, Some(Severity::ApprovalRequired)),
+            (2_000, Some(Severity::Warn)),
+            (500, None),
+        ] {
+            let (v, _) = combined(vec![p.clone()], amount).await;
+            assert_eq!(v.map(|v| v.severity), effect, "amount {amount}");
+        }
+    }
+
+    /// A policy this gateway cannot apply refuses the call even when a
+    /// `warn` sorts before it.
+    #[tokio::test]
+    async fn an_unenforceable_policy_after_a_warn_still_refuses() {
+        let mut unknown = over("z-unknown", 10_000, Severity::Warn);
+        unknown.analyzer = "analyzer-from-a-newer-build".into();
+        let (v, _) = combined(vec![over("a-warn", 0, Severity::Warn), unknown], 50).await;
+        let v = v.expect("a violation");
+        assert_eq!(v.severity, Severity::Deny);
+        assert_eq!(v.policy_id, "z-unknown");
+        assert_eq!(v.rule, "policy_unavailable");
     }
 
     /// What is a Message and what is an opaque body.

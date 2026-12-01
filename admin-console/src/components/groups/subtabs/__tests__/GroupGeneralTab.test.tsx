@@ -47,6 +47,7 @@ vi.mock('../MoveGroupModal', () => ({
 }));
 
 import GroupGeneralTab from '../GroupGeneralTab';
+import { pagedFleet } from '../../../../test/aiSystemFleet';
 import { GroupType, SystemKind, ResourceGroup } from '../../../../lib/groupTypes';
 
 function group(overrides: Partial<ResourceGroup> = {}): ResourceGroup {
@@ -319,6 +320,15 @@ describe('GroupGeneralTab — estate rollup exclusion', () => {
 // AI System ids for systems that may call this one as a shared service. There
 // is no `intended_clients` key (no alias), so a save must never send it.
 describe('GroupGeneralTab — intended clients', () => {
+    it('resolves a client system past the first page of AI Systems to its name', async () => {
+        mockFetchAISystems.mockImplementation(pagedFleet(650));
+        renderTab(group({ intended_client_systems: ['sys-649'] }));
+        fireEvent.click(screen.getByTestId('general-subtab-ownership'));
+        await waitFor(() =>
+            expect(screen.getByTestId('intended-client-systems-value')).toHaveTextContent('System 649'),
+        );
+    });
+
     it('reads back labels and resolves client system ids to names', async () => {
         renderTab();
         fireEvent.click(screen.getByTestId('general-subtab-ownership'));
@@ -406,3 +416,6 @@ describe('GroupGeneralTab — enforce accepted callers', () => {
         expect(savedPayload()).not.toHaveProperty('enforce_accepted_callers');
     });
 });
+
+// The run history and the trust toggles read the session; this file is about something else.
+vi.mock('../RunTimeoutsSection', () => ({ default: () => null }));

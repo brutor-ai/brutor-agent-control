@@ -356,18 +356,6 @@ def get_models():
                 "supports_system_messages": True,
                 "max_output_tokens": 128000,
             },
-            # gpt-5.x is a native-reasoning family — OpenAI rejects
-            # `temperature` / `top_p` / `presence_penalty` /
-            # `frequency_penalty` on every call. The Rust adapter
-            # strips them at runtime (see
-            # `services/llm_adapter/openai.rs::transform_request`)
-            # but logs a WARN per call when they slip through. Listing
-            # them here means the proxy strips them BEFORE the
-            # adapter, silences the per-request warning, and matches
-            # the convention used by the other gpt-5.2 variants
-            # (gpt-5.2-pro / -codex / etc.) further down this file.
-            "additional_drop_params": ["temperature", "top_p", "presence_penalty",
-                                       "frequency_penalty"],
             "tags": ["function-calling", "vision", "reasoning", "flagship",
                      "long-context", "ultra-large"],
         },

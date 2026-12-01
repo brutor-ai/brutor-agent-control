@@ -218,7 +218,7 @@ impl World {
 }
 
 fn token_of(sub: &str, expires_in: i64) -> String {
-    let exp = (common::db_now().timestamp() + expires_in) as usize;
+    let exp = (common::db_now().unix_seconds() + expires_in) as usize;
     wl::mint_token(ISSUER, sub, KID, exp)
 }
 
@@ -319,11 +319,12 @@ type Row = (
 
 async fn row(pool: &PgPool, filter: &str) -> Row {
     for _ in 0..160 {
-        if let Some(r) = sqlx::query_as(&format!(
+        // The test's own SQL text.
+        if let Some(r) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT http_status_code, proxy_subtype, resource_group_id, actor_agent_id, api_key_id \
                FROM proxy_logs WHERE tenant_id = $1 AND {filter} \
               ORDER BY timestamp DESC LIMIT 1"
-        ))
+        )))
         .bind(T)
         .fetch_optional(pool)
         .await
@@ -523,7 +524,8 @@ async fn an_agent_identity_past_its_expiry_is_refused(pool: PgPool, route: Route
                 ),
                 None => "UPDATE agent_identities SET expires_at = NULL WHERE id = $1".to_string(),
             };
-            sqlx::query(&sql)
+            // The test's own SQL text.
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(AGENT)
                 .execute(&pool)
                 .await

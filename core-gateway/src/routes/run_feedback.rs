@@ -26,7 +26,8 @@
 //! ## Why this writes to a table and not straight to the column
 //!
 //! A run does not exist in `ai_system_runs` until it is *finalized*, and
-//! portal chats are finalized by the idle sweeper — 120 seconds after the last
+//! portal chats are finalized by the idle sweeper — after their AI System's
+//! idle window (24 hours unless the system shortens it) since the last
 //! call. Users click thumbs in about two seconds. Writing directly to the
 //! column would therefore miss the row for essentially every real rating and
 //! answer `404` to a user who did nothing wrong.
@@ -58,9 +59,10 @@
 //! number that looks like a measurement without being one. Thumbs stay
 //! countable ("14 up, 3 down of 402 runs"), which is the honest shape.
 
+use crate::services::json_body::JsonBody;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -73,6 +75,7 @@ use std::sync::Arc;
 
 use crate::middleware::tenant::TenantContext;
 use crate::services::AppState;
+use crate::services::url_params::Path;
 
 type SharedState = Arc<AppState>;
 
@@ -110,19 +113,18 @@ pub fn is_valid_score(score: i32) -> bool {
 /// POST /v1/runs/{run_id}/feedback
 async fn submit_feedback(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(run_id): Path<String>,
-    Json(body): Json<FeedbackRequest>,
+    JsonBody(body): JsonBody<FeedbackRequest>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, user_id, _username) =
-        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, client_ip)
+        match crate::routes::request::extract_portal_user(&state, &headers, &tenant, &client_addr)
             .await
         {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return r.into(),
         };
 
     if !is_valid_score(body.score) {
@@ -138,16 +140,16 @@ async fn submit_feedback(
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
-    if let Some(c) = comment {
-        if c.chars().count() > MAX_COMMENT_CHARS {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({
-                    "error": format!("comment must be at most {MAX_COMMENT_CHARS} characters"),
-                })),
-            )
-                .into_response();
-        }
+    if let Some(c) = comment
+        && c.chars().count() > MAX_COMMENT_CHARS
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!("comment must be at most {MAX_COMMENT_CHARS} characters"),
+            })),
+        )
+            .into_response();
     }
 
     // Ownership. Both halves matter: the tenant check alone would let any

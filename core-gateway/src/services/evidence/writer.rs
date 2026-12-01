@@ -24,6 +24,7 @@
 use crate::models::db::ProxyLogInsert;
 use crate::services::evidence::mint::{self, MintOptions, SaltedDigests};
 use crate::services::evidence::{attribution, key, metrics, planned, store};
+use brutor_time::SignedDurationExt as _;
 use sqlx::PgPool;
 use std::collections::HashMap;
 
@@ -210,10 +211,10 @@ pub async fn mint_and_store(
         metrics::gap_reason::SEAL_FAILED,
         (minted.len() - ids.len()) as u64,
     );
-    let now = chrono::Utc::now();
+    let now = brutor_time::UtcDateTime::now();
     for (row_index, record_id) in ids {
         if let Some(log) = batch.get_mut(row_index) {
-            let lag = (now - log.timestamp).num_milliseconds() as f64 / 1000.0;
+            let lag = (now - log.timestamp).as_millis_i64() as f64 / 1000.0;
             metrics::record_lag(mint::surface_of(log).unwrap_or("other"), lag);
             log.record_id = Some(record_id);
         }

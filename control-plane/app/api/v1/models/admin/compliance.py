@@ -34,7 +34,8 @@ from __future__ import annotations
 
 from typing import List, Optional, Set
 
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
 
 from app.database.models.compliance_framework import registry_tag_keys
 
@@ -55,7 +56,7 @@ EU_AI_ACT_RISK_TIERS: Set[str] = {
 }
 
 
-class ComplianceProfile(BaseModel):
+class ComplianceProfile(BrutorModel):
     """Per-tenant compliance regime declaration.
 
     Stored at `tenants.compliance_profile` (JSONB). An empty
@@ -101,7 +102,7 @@ class ComplianceProfile(BaseModel):
         return out
 
 
-class ResourceGroupComplianceFields(BaseModel):
+class ResourceGroupComplianceFields(BrutorModel):
     """PATCH-shape for the RG compliance fields.
 
     Both fields are explicitly Optional because the admin UI
@@ -142,7 +143,7 @@ class ResourceGroupComplianceFields(BaseModel):
         return v_clean
 
 
-class ComplianceTagsResponse(BaseModel):
+class ComplianceTagsResponse(BrutorModel):
     """Read-side shape for the per-row compliance_tags array.
 
     The runtime stamps interned tags (e.g. `gdpr_art_30`,

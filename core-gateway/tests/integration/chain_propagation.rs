@@ -37,8 +37,7 @@ use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTempla
 use crate::common;
 
 use brutor_gateway_core::services::call_chain::{
-    CallChain, HEADER_DEPTH, HEADER_PARENT, HEADER_ROOT, HEADER_SIG, derive_tenant_key,
-    parse_or_mint,
+    CallChain, HEADER_DEPTH, HEADER_PARENT, HEADER_ROOT, HEADER_SIG,
 };
 
 // ---------------------------------------------------------------------------
@@ -115,16 +114,26 @@ async fn body_to_json(body: Body) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-fn mint_inbound_chain(tenant_key: &[u8]) -> (Vec<(&'static str, String)>, CallChain) {
-    // Use parse_or_mint with no inbound headers to mint a fresh chain
-    // for the "client started a chain" scenario.
-    let (chain, _current, _continuity) = parse_or_mint(|_n| None::<String>, tenant_key);
-    let headers = chain.to_header_pairs(tenant_key);
+/// A chain the gateway issued for the caller of `api_key` (a chain verifies
+/// only for the principal it was issued for).
+fn mint_inbound_chain(
+    tenant_key: &brutor_gateway_core::services::encryption::keyring::DerivedKey,
+    api_key: &str,
+) -> (Vec<(&'static str, String)>, CallChain) {
+    // A fresh root for the "client started a chain" scenario.
+    let chain =
+        brutor_gateway_core::services::run_identity::RunResolution::root_for_tests("tenant-chain")
+            .chain;
+    let headers =
+        common::chain_headers_for(&chain, tenant_key, &common::seeded_key_principal(api_key));
     (headers, chain)
 }
 
-fn tenant_key_for(state: &brutor_gateway_core::services::SharedState) -> Vec<u8> {
-    derive_tenant_key(state.config.encryption_key.as_bytes(), "tenant-chain")
+fn tenant_key_for(
+    state: &brutor_gateway_core::services::SharedState,
+) -> brutor_gateway_core::services::encryption::keyring::DerivedKey {
+    brutor_gateway_core::services::run_identity::chain_signing_key(state, "tenant-chain")
+        .expect("a call-chain key")
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +209,7 @@ async fn verifies_and_extends_inbound_chain(pool: PgPool) {
     let api_key = seed(&pool, &mock.uri(), 9102).await;
     let state = common::build_test_state(pool.clone());
     let tk = tenant_key_for(&state);
-    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk);
+    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk, &api_key);
 
     let app = common::build_mcp_proxy_app(state);
     let mut req = common::build_post_request(
@@ -252,7 +261,7 @@ async fn tampered_signature_is_treated_as_sig_failed(pool: PgPool) {
     let api_key = seed(&pool, &mock.uri(), 9103).await;
     let state = common::build_test_state(pool.clone());
     let tk = tenant_key_for(&state);
-    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk);
+    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk, &api_key);
 
     let app = common::build_mcp_proxy_app(state);
     let mut req = common::build_post_request(
@@ -310,7 +319,7 @@ async fn missing_signature_is_treated_as_client_dropped(pool: PgPool) {
     let api_key = seed(&pool, &mock.uri(), 9104).await;
     let state = common::build_test_state(pool.clone());
     let tk = tenant_key_for(&state);
-    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk);
+    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk, &api_key);
 
     let app = common::build_mcp_proxy_app(state);
     let mut req = common::build_post_request(
@@ -352,7 +361,7 @@ async fn missing_signature_is_treated_as_client_dropped(pool: PgPool) {
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn depth_overflow_aborts_with_error_status(pool: PgPool) {
     // Construct an inbound chain at the absolute hard cap. The mcp.rs
-    // route's parse_or_mint extends by one — which trips the
+    // route's run resolution extends by one — which trips the
     // overflow check rather than emitting a chain at the forbidden
     // depth.
     let capture = CapturedHeaders::default();
@@ -372,17 +381,19 @@ async fn depth_overflow_aborts_with_error_status(pool: PgPool) {
     // gateway exposes — that way the test stays valid if the cap is
     // later relaxed.
     let cap = brutor_gateway_core::services::call_chain::ABSOLUTE_MAX_DEPTH;
-    let (mut chain, _current, _continuity) = parse_or_mint(|_| None::<String>, &tk);
+    let mut chain =
+        brutor_gateway_core::services::run_identity::RunResolution::root_for_tests("tenant-chain")
+            .chain;
     // Iteratively extend to cap via fork_child — the same primitive
     // the producer side uses. After this loop the chain sits at
-    // ABSOLUTE_MAX_DEPTH; the gateway's parse_or_mint will fail to
+    // ABSOLUTE_MAX_DEPTH; the gateway will fail to
     // extend it one more hop and the route handler must abort.
     while chain.depth < cap {
         chain = chain
             .fork_child(ulid::Ulid::new())
             .expect("extension below the cap must succeed");
     }
-    let headers = chain.to_header_pairs(&tk);
+    let headers = common::chain_headers_for(&chain, &tk, &common::seeded_key_principal(&api_key));
 
     let app = common::build_mcp_proxy_app(state);
     let mut req = common::build_post_request(
@@ -409,5 +420,113 @@ async fn depth_overflow_aborts_with_error_status(pool: PgPool) {
     assert!(
         snapshot.is_empty(),
         "depth-overflow must short-circuit before the upstream send; got {snapshot:?}"
+    );
+}
+
+/// The chain an MCP server receives is issued for nobody: replayed to the
+/// gateway — by the caller whose call it rode on, or by another principal —
+/// it is a spoofed chain (`sig_failed`): a fresh root at depth 0, never the
+/// run it names, and never one level deeper in it.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_mcp_servers_copy_of_the_chain_is_trusted_from_no_one(pool: PgPool) {
+    let capture = CapturedHeaders::default();
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(CaptureResponder {
+            capture: capture.clone(),
+            body: json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}),
+        })
+        .mount(&mock)
+        .await;
+
+    let api_key = seed(&pool, &mock.uri(), 9106).await;
+    let other_key =
+        common::seed_api_key(&pool, "tenant-chain", "rg-chain", Some(9106), "chain-other").await;
+    let state = common::build_test_state(pool.clone());
+    let tk = tenant_key_for(&state);
+    let (inbound_headers, inbound_chain) = mint_inbound_chain(&tk, &api_key);
+
+    let call = |key: &str, chain: &[(String, String)]| {
+        let mut req = common::build_post_request(
+            "/v1/proxy/mcp/ms-chain",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            Some(key),
+            Some("tenant-chain"),
+        );
+        for (k, v) in chain {
+            if k.starts_with("x-brutor-delegation-") {
+                req.headers_mut().insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).expect("name"),
+                    axum::http::HeaderValue::from_str(v).expect("hv"),
+                );
+            }
+        }
+        req
+    };
+    let app = common::build_mcp_proxy_app(state);
+    let inbound: Vec<(String, String)> = inbound_headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    let response = app
+        .clone()
+        .oneshot(call(&api_key, &inbound))
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::OK);
+    // What the MCP server received: the caller's run, one level deeper.
+    let received = capture.last().expect("upstream reached");
+    assert_eq!(
+        CapturedHeaders::header(&received, HEADER_ROOT),
+        Some(inbound_chain.root_task_id.to_string())
+    );
+    assert_eq!(
+        CapturedHeaders::header(&received, HEADER_DEPTH).as_deref(),
+        Some("1")
+    );
+    let sig = CapturedHeaders::header(&received, HEADER_SIG).expect("signed");
+    assert!(sig.starts_with("v4."), "{sig}");
+
+    for (who, key) in [("the caller", &api_key), ("another principal", &other_key)] {
+        let response = app
+            .clone()
+            .oneshot(call(key, &received))
+            .await
+            .expect("router call");
+        assert_eq!(response.status(), StatusCode::OK, "{who}");
+        let next = capture.last().expect("upstream reached");
+        assert_ne!(
+            CapturedHeaders::header(&next, HEADER_ROOT),
+            Some(inbound_chain.root_task_id.to_string()),
+            "{who}: the MCP server's copy joined the run"
+        );
+        assert_eq!(
+            CapturedHeaders::header(&next, HEADER_DEPTH).as_deref(),
+            Some("0"),
+            "{who}"
+        );
+    }
+    // Each replay's row says so.
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        seen = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT trace_continuity FROM proxy_logs WHERE tenant_id = 'tenant-chain' \
+              ORDER BY timestamp",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("proxy_logs");
+        if seen.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        seen,
+        vec![
+            Some("verified".to_owned()),
+            Some("sig_failed".to_owned()),
+            Some("sig_failed".to_owned())
+        ]
     );
 }

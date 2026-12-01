@@ -93,11 +93,12 @@
 //!     │                              │  ──> upstream MCP server      │
 //! ```
 
+use crate::services::err_response::ErrResponse;
 use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -105,9 +106,10 @@ use serde_json::{Value, json};
 
 use crate::middleware::tenant::TenantContext;
 use crate::models::db::{IdpServer, McpServer, OAuthAppClient};
-use crate::services::oauth_token_manager::OAuthTokenManager;
-use crate::services::proxy_logger;
-use crate::services::{SharedState, auth};
+use crate::services::oauth_token_manager::{OAuthError, OAuthTokenManager};
+use crate::services::proxy_logger::{self, CredentialGrant};
+use crate::services::url_params::{Path, Query};
+use crate::services::{SharedState, auth, facade_grants, mcp_access_token};
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -161,35 +163,40 @@ pub(crate) async fn oauth_protected_resource(
 ) -> Response {
     let tenant_id = match extract_tenant_id(&state, tenant, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
-    // Load MCP server
-    let mcp_server = match load_mcp_server(&state, &mcp_server_id, &tenant_id).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
+    match protected_resource_metadata(&state, &tenant_id, &mcp_server_id, &idp_server_id).await {
+        Ok(doc) => Json(doc).into_response(),
+        Err(resp) => resp.into(),
+    }
+}
 
-    // Load IdP
-    let idp = match load_idp(&state, &idp_server_id, &tenant_id).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
-    // Build gateway base URL from the request
-    let gateway_base = gateway_base(&state);
-
-    // Build discovery response with rewritten URLs
-    let response = json!({
-        "resource": mcp_server.base_url,
+/// The protected-resource metadata (RFC 9728) of MCP server `mcp_server_id`
+/// whose authorization server is the facade of the pair with `idp_server_id`:
+/// what `/.well-known/oauth-protected-resource` of the facade answers, and
+/// what the server's own governed route answers at its well-known path, so a
+/// client never leaves the gateway's token custody. `Err` is the refusal
+/// (an unknown server or identity provider of the tenant).
+pub async fn protected_resource_metadata(
+    state: &SharedState,
+    tenant_id: &str,
+    mcp_server_id: &str,
+    idp_server_id: &str,
+) -> Result<Value, ErrResponse> {
+    load_mcp_server(state, mcp_server_id, tenant_id).await?;
+    let idp = load_idp(state, idp_server_id, tenant_id).await?;
+    let gateway_base = gateway_base(state);
+    Ok(json!({
+        // The governed route, never the upstream: a token is issued for the
+        // route the client calls (RFC 8707), and the upstream is not one.
+        "resource": mcp_access_token::resource(&state.config.public_url, "mcp", mcp_server_id),
         "authorization_servers": [
             format!("{gateway_base}/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}")
         ],
         "bearer_methods_supported": ["header"],
         "scopes_supported": idp.scopes_supported.clone().unwrap_or(json!(["openid", "profile", "email"])),
-    });
-
-    Json(response).into_response()
+    }))
 }
 
 #[utoipa::path(
@@ -214,17 +221,17 @@ pub(crate) async fn openid_configuration(
 ) -> Response {
     let tenant_id = match extract_tenant_id(&state, tenant, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let _mcp_server = match load_mcp_server(&state, &mcp_server_id, &tenant_id).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let idp = match load_idp(&state, &idp_server_id, &tenant_id).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let gateway_base = gateway_base(&state);
@@ -244,23 +251,14 @@ pub(crate) async fn openid_configuration(
         Value::String(format!("{gateway_issuer}/token")),
     );
 
-    // RFC 9207 / SEP-2468: we rewrite `issuer` to
-    // the gateway facade, but `authorization_endpoint` still points at
-    // the real IdP, whose authorization responses carry the IdP's own
-    // `iss`. A client validating RFC 9207 against our advertised
-    // issuer would therefore hard-fail. Until the authorize endpoint
-    // is proxied too (future work), we must not advertise support:
-    // strip the flag so spec-compliant clients don't enforce a check
-    // that cannot succeed against this facade.
-    config.insert(
-        "authorization_response_iss_parameter_supported".into(),
-        Value::Bool(false),
-    );
+    // What the IdP's own document says of its authorization responses is not
+    // this server's: the facade answers them.
+    config.remove("authorization_response_iss_parameter_supported");
 
-    // Authorize now runs through the gateway (the CIMD bridge):
-    // registered clients are 302-passed straight to the IdP (behavior
-    // unchanged); CIMD URL client ids are bridged. Only advertise it
-    // when the IdP actually has an authorize endpoint to land on.
+    // Authorize runs through the gateway: every client is bridged, so every
+    // authorization response is sent by the facade's callback, which has
+    // checked the IdP's `iss` and names the facade in its own. Only
+    // advertised when the IdP has an authorize endpoint to land on.
     if idp
         .authorization_endpoint
         .as_deref()
@@ -269,6 +267,10 @@ pub(crate) async fn openid_configuration(
         config.insert(
             "authorization_endpoint".into(),
             Value::String(format!("{gateway_issuer}/authorize")),
+        );
+        config.insert(
+            "authorization_response_iss_parameter_supported".into(),
+            Value::Bool(true),
         );
         // CIMD requires the bridge (URL client ids mean nothing to the
         // IdP) and the bridge requires DCR upstream for its own client.
@@ -281,9 +283,16 @@ pub(crate) async fn openid_configuration(
             ),
         );
     }
-    if let Some(ref jwks) = idp.jwks_uri {
-        config.insert("jwks_uri".into(), Value::String(jwks.clone()));
-    }
+    // The keys this issuer's tokens are signed with: the tenant's token
+    // signing keys (its JWK Set), never the identity provider's, whose
+    // tokens never reach the client.
+    config.insert(
+        "jwks_uri".into(),
+        Value::String(format!(
+            "{gateway_base}{}{tenant_id}",
+            crate::services::token_service::jwks::PATH_PREFIX
+        )),
+    );
     if let Some(ref userinfo) = idp.userinfo_endpoint {
         config.insert("userinfo_endpoint".into(), Value::String(userinfo.clone()));
     }
@@ -292,9 +301,11 @@ pub(crate) async fn openid_configuration(
     config
         .entry("response_types_supported".to_string())
         .or_insert(json!(["code"]));
-    config
-        .entry("grant_types_supported".to_string())
-        .or_insert(json!(["authorization_code", "refresh_token"]));
+    // What this token endpoint grants, never what the IdP behind it offers.
+    config.insert(
+        "grant_types_supported".to_string(),
+        json!(["authorization_code", "refresh_token"]),
+    );
     config
         .entry("token_endpoint_auth_methods_supported".to_string())
         .or_insert(json!(["client_secret_post", "none"]));
@@ -308,8 +319,14 @@ pub(crate) async fn openid_configuration(
             .or_insert(scopes.clone());
     }
 
-    // Include registration endpoint (rewritten through gateway) if IdP supports DCR
-    if let Some(ref _reg_ep) = idp.registration_endpoint {
+    // The registration endpoint (the facade's relay), when the IdP has one
+    // and the operator opened registration for it.
+    if idp
+        .registration_endpoint
+        .as_deref()
+        .is_some_and(|e| !e.is_empty())
+        && registration_mode(&idp) != RegistrationMode::Disabled
+    {
         config.insert(
             "registration_endpoint".into(),
             Value::String(format!("{gateway_issuer}/register")),
@@ -338,7 +355,7 @@ pub(crate) async fn openid_configuration(
 )]
 pub(crate) async fn token_exchange(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path((mcp_server_id, idp_server_id)): Path<(String, String)>,
@@ -358,269 +375,217 @@ pub(crate) async fn token_exchange(
 
     let tenant_id = match extract_tenant_id(&state, tenant, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
-
-    // Authenticate request (optional for token exchange: OAuth clients
-    // present no gateway credential). A lookup that FAILED is not "no
-    // credential": the token would be stored without its gateway user.
-    let auth_ctx = match auth::authenticate_request(
-        &headers,
-        &tenant_id,
-        &state.config.jwt_secret,
-        &state.db,
-        &state.credential_verifiers,
-        client_addr.ip(),
-        false,
+    // A credential exchange from here on, whatever becomes of the request:
+    // classified as a token request until its grant is read, then by the
+    // grant. Dropped before the exchange wrote its row, the guard writes it
+    // as interrupted with that subtype (`proxy_logger::ExchangeInFlight`).
+    let mut in_flight = proxy_logger::ExchangeInFlight::begin(
+        &state,
+        CredentialGrant::TokenRequest,
+        crate::models::auth::AuthContext {
+            client_ip: client_addr.ip(),
+            ..anonymous_auth(&tenant_id)
+        },
+        format!("/{mcp_server_id}/{idp_server_id}/token"),
+        correlation_id.clone(),
     )
-    .await
-    {
-        Ok(ctx) => Some(ctx),
-        Err(auth::AuthError::Internal(e) | auth::AuthError::Unavailable(e)) => {
-            tracing::error!(error = %e, "oauth token exchange: authentication lookup failed");
-            return db_unavailable();
+    .for_server(&mcp_server_id, &idp_server_id);
+    // Every way the request ends below (each return included) completes the
+    // exchange; only a dropped request leaves the guard armed.
+    let response = async {
+        // Authenticate request (optional for token exchange: OAuth clients
+        // present no gateway credential). A lookup that FAILED is not "no
+        // credential": the token would be stored without its gateway user.
+        let auth_ctx = match auth::authenticate_request(
+            &headers,
+            &tenant_id,
+            &state.db,
+            &state.credential_verifiers,
+            &client_addr,
+            false,
+        )
+        .await
+        {
+            Ok(ctx) => Some(ctx),
+            Err(auth::AuthError::Internal(e) | auth::AuthError::Unavailable(e)) => {
+                tracing::error!(error = %e, "oauth token exchange: authentication lookup failed");
+                return db_unavailable();
+            }
+            Err(_) => None,
+        };
+        if let Some(ctx) = &auth_ctx {
+            in_flight.set_caller(ctx.clone());
         }
-        Err(_) => None,
-    };
 
-    let gateway_user_id = auth_ctx.as_ref().and_then(|a| a.gateway_user_id.clone());
+        let gateway_user_id = auth_ctx.as_ref().and_then(|a| a.gateway_user_id.clone());
 
-    // Parse form body
-    let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
-        Ok(b) => b,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
-    };
+        // Parse form body
+        let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+            Ok(b) => b,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
 
-    let form: std::collections::HashMap<String, String> =
-        serde_urlencoded::from_bytes(&body_bytes).unwrap_or_default();
+        let form: std::collections::HashMap<String, String> =
+            serde_urlencoded::from_bytes(&body_bytes).unwrap_or_default();
 
-    let grant_type = form.get("grant_type").map(|s| s.as_str()).unwrap_or("");
-
-    // -----------------------------------------------------------------------
-    // Route based on grant_type
-    // -----------------------------------------------------------------------
-    match grant_type {
-        "authorization_code" => {
-            handle_authorization_code(
-                &state,
-                &tenant_id,
-                &mcp_server_id,
-                &idp_server_id,
-                &form,
-                gateway_user_id,
-                auth_ctx,
-                &correlation_id,
-                start,
-            )
-            .await
+        let grant_type = form.get("grant_type").map(|s| s.as_str()).unwrap_or("");
+        // The grant is read: the call is classified by it, its intent included
+        // (the row of the call as interrupted if the gateway stops now).
+        if let Some(grant) = CredentialGrant::from_grant_type(grant_type) {
+            in_flight.classify(grant);
+            crate::services::audit_admission::classify_call(grant.subtype());
         }
-        "refresh_token" => {
-            handle_refresh_token(
-                &state,
-                &tenant_id,
-                &mcp_server_id,
-                &idp_server_id,
-                &form,
-                auth_ctx,
-                &correlation_id,
-                start,
-            )
-            .await
-        }
-        other => error_response(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "Unsupported grant_type: {other}. Supported: authorization_code, refresh_token"
+
+        // -----------------------------------------------------------------------
+        // Route based on grant_type
+        // -----------------------------------------------------------------------
+        match grant_type {
+            "authorization_code" => {
+                handle_authorization_code(
+                    &state,
+                    &headers,
+                    &tenant_id,
+                    &mcp_server_id,
+                    &idp_server_id,
+                    &form,
+                    gateway_user_id,
+                    auth_ctx,
+                    &correlation_id,
+                    start,
+                )
+                .await
+            }
+            "refresh_token" => {
+                handle_refresh_token(
+                    &state,
+                    &headers,
+                    &tenant_id,
+                    &mcp_server_id,
+                    &idp_server_id,
+                    &form,
+                    auth_ctx,
+                    &correlation_id,
+                    start,
+                )
+                .await
+            }
+            "client_credentials" => {
+                let (status, error, description) =
+                    crate::services::service_tokens::caller_client_credentials_refusal();
+                token_error(status, error, &description)
+            }
+            other => error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Unsupported grant_type: {other}. Supported: authorization_code, refresh_token"
+                ),
             ),
-        ),
+        }
     }
+    .await;
+    in_flight.finish();
+    response
 }
 
-/// Handle grant_type=authorization_code
-async fn handle_authorization_code(
+/// What an authorization-code exchange produced: the subject and the
+/// upstream tokens, stored (encrypted) for the user. The upstream tokens never
+/// leave the gateway; the caller decides what the client is answered.
+pub(crate) struct Exchanged {
+    pub user_info: crate::services::oauth_token_manager::UserInfo,
+    pub tokens: crate::services::oauth_token_manager::ExtractedTokens,
+}
+
+/// What one authorization-code exchange sends the IdP, and how the client
+/// proved itself.
+pub(crate) struct UpstreamLeg<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) client_id: &'a str,
+    pub(crate) redirect_uri: Option<&'a str>,
+    pub(crate) client_secret_form: Option<&'a str>,
+    pub(crate) code_verifier: Option<&'a str>,
+    pub(crate) client_pkce: bool,
+    /// The client is confidential: `client_secret_form` is the secret it
+    /// authenticated with, which the gateway verifies against the one it
+    /// holds (an OAuth App Client), or the identity provider verifies (a
+    /// client registered there through the facade). Never filled in from
+    /// the stored secret for a caller that presented none.
+    pub(crate) client_confidential: bool,
+    pub(crate) cimd_bridge_secret: Option<Option<String>>,
+}
+
+/// Who an exchange is made for, and its audit context.
+pub(crate) struct ExchangeCaller<'a> {
+    pub(crate) gateway_user_id: Option<&'a str>,
+    pub(crate) auth_ctx: Option<&'a crate::models::auth::AuthContext>,
+    pub(crate) correlation_id: &'a str,
+    pub(crate) start: Instant,
+    /// The exchange is a person connecting the server from the Portal: the
+    /// subject the provider names is linked to them (`services::federation_link`)
+    /// before anything is stored, and a conflicting link refuses the exchange.
+    pub(crate) link_person: bool,
+}
+
+/// Exchange `code` at the IdP for `mcp_server` and `idp`, refuse a subject
+/// that names nobody, store the tokens for the user (`gateway_user_id` when
+/// the exchange was made by a person signed in to the gateway) and discover
+/// the server's capabilities on its first token. `cimd_bridge_secret` is
+/// `Some` for a bridged code (its own client secret, if any); otherwise the
+/// client's secret is resolved as for every registered client.
+/// `client_pkce` says whether the client proved itself with PKCE at the
+/// gateway (a bridged flow always sends the IdP the gateway's own verifier,
+/// which says nothing about whether the client needs its secret). `Err` is
+/// the answer to send; nothing is stored then.
+pub(crate) async fn exchange_and_store(
     state: &SharedState,
     tenant_id: &str,
-    mcp_server_id: &str,
-    idp_server_id: &str,
-    form: &std::collections::HashMap<String, String>,
-    gateway_user_id: Option<String>,
-    auth_ctx: Option<crate::models::auth::AuthContext>,
-    correlation_id: &str,
-    start: Instant,
-) -> Response {
-    let mut code = form.get("code").cloned().unwrap_or_default();
-    let mut client_id = form.get("client_id").cloned().unwrap_or_default();
-    let mut redirect_uri = form.get("redirect_uri").cloned();
-    let client_secret_form = form.get("client_secret").map(|s| s.as_str());
-    let mut code_verifier = form.get("code_verifier").cloned();
-    // CIMD bridge: set when the code is gateway-minted; the
-    // upstream exchange then uses the gateway-owned IdP client.
-    let mut cimd_bridge_secret: Option<String> = None;
-    let mut is_cimd_bridge = false;
-
-    if code.is_empty() || client_id.is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "Missing required parameters: code, client_id",
-        );
-    }
-
-    // Load servers
-    let mcp_server = match load_mcp_server(state, mcp_server_id, tenant_id).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
-    let idp = match load_idp(state, idp_server_id, tenant_id).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
-    // Idempotency check (if Redis available)
-    let idempotency_key = OAuthTokenManager::create_idempotency_key(
-        idp_server_id,
-        &code,
-        mcp_server_id,
-        &client_id,
-        code_verifier.as_deref().or(client_secret_form),
-    );
-
-    if let Some(ref redis) = state.redis {
-        let mut redis_conn = redis.clone();
-        match OAuthTokenManager::check_idempotency(&mut redis_conn, &idempotency_key).await {
-            Ok(Some(cached_result)) => {
-                return Json(cached_result).into_response();
-            }
-            Err(e) => {
-                return error_response(e.status_code(), &e.to_string());
-            }
-            Ok(None) => {}
-        }
-    }
-
-    // CIMD bridge leg 3: a `gwc_…` code was minted by our
-    // callback. Verify the CLIENT's PKCE against the challenge captured
-    // at authorize, then swap in the stored upstream leg (IdP code +
-    // gateway client + gateway verifier) and continue the normal flow.
-    if code.starts_with(crate::services::cimd::GW_CODE_PREFIX) {
-        let Some(redis) = state.redis.clone() else {
-            cleanup_idempotency(state, &idempotency_key).await;
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "CIMD bridging requires Redis",
-            );
-        };
-        let mut redis = redis;
-        let taken: Result<Option<crate::services::cimd::CodeState>, String> =
-            crate::services::cimd::redis_take_json(
-                &mut redis,
-                &format!("{}{code}", crate::services::cimd::CODE_KEY_PREFIX),
-            )
-            .await;
-        match taken {
-            Ok(Some(cs)) => {
-                // A code is redeemed where it was issued: redeemed elsewhere,
-                // the upstream credential would be filed under another
-                // server or another tenant.
-                if cs.bridge.tenant_id != tenant_id
-                    || cs.bridge.mcp_server_id != mcp_server_id
-                    || cs.bridge.idp_server_id != idp_server_id
-                {
-                    cleanup_idempotency(state, &idempotency_key).await;
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "authorization code was not issued for this server",
-                    );
-                }
-                if cs.bridge.cimd_url != client_id {
-                    cleanup_idempotency(state, &idempotency_key).await;
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "client_id does not match the authorization request",
-                    );
-                }
-                // RFC 6749 §4.1.3: a redirect_uri named here must be the one
-                // the authorization request used.
-                if redirect_uri
-                    .as_deref()
-                    .is_some_and(|sent| sent != cs.bridge.client_redirect_uri)
-                {
-                    cleanup_idempotency(state, &idempotency_key).await;
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "redirect_uri does not match the authorization request",
-                    );
-                }
-                let Some(verifier) = code_verifier.as_deref() else {
-                    cleanup_idempotency(state, &idempotency_key).await;
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "code_verifier is required for CIMD clients",
-                    );
-                };
-                if !crate::services::cimd::verify_s256(verifier, &cs.bridge.client_code_challenge) {
-                    cleanup_idempotency(state, &idempotency_key).await;
-                    return error_response(StatusCode::BAD_REQUEST, "PKCE verification failed");
-                }
-                cimd_bridge_secret = match cs.bridge.idp_client_secret_enc.as_deref() {
-                    Some(enc) => match state.encryption.decrypt(enc) {
-                        Ok(secret) => Some(secret),
-                        Err(e) => {
-                            cleanup_idempotency(state, &idempotency_key).await;
-                            return error_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                &format!("CIMD client secret decryption failed: {e}"),
-                            );
-                        }
-                    },
-                    None => None,
-                };
-                code = cs.upstream_code;
-                client_id = cs.bridge.idp_client_id;
-                redirect_uri = Some(cs.bridge.gateway_callback);
-                code_verifier = Some(cs.bridge.gateway_verifier);
-                is_cimd_bridge = true;
-            }
-            Ok(None) => {
-                cleanup_idempotency(state, &idempotency_key).await;
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Unknown, expired, or already-used authorization code",
-                );
-            }
-            Err(e) => {
-                cleanup_idempotency(state, &idempotency_key).await;
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-            }
-        }
-    }
-
+    mcp_server: &McpServer,
+    idp: &IdpServer,
+    leg: UpstreamLeg<'_>,
+    caller: ExchangeCaller<'_>,
+) -> Result<Exchanged, ErrResponse> {
+    let UpstreamLeg {
+        code,
+        client_id,
+        redirect_uri,
+        client_secret_form,
+        code_verifier,
+        client_pkce,
+        client_confidential,
+        cimd_bridge_secret,
+    } = leg;
+    let ExchangeCaller {
+        gateway_user_id,
+        auth_ctx,
+        correlation_id,
+        start,
+        link_person,
+    } = caller;
+    let (mcp_server_id, idp_server_id) = (mcp_server.id.as_str(), idp.id.as_str());
     // Resolve client_secret (CIMD bridge already carries its own)
-    let client_secret = if is_cimd_bridge {
+    let client_secret = if let Some(cimd_bridge_secret) = cimd_bridge_secret {
         // The bridge bound the code to the pair it
         // was started on; whether the tenant configured that pair is a
         // separate question, asked here as for every other client.
-        if let Err(resp) = require_server_idp_pairing(state, tenant_id, &mcp_server, &idp).await {
-            cleanup_idempotency(state, &idempotency_key).await;
-            return resp;
-        }
+        require_server_idp_pairing(state, tenant_id, mcp_server, idp).await?;
         cimd_bridge_secret
     } else {
         match resolve_client_secret(
             state,
             tenant_id,
-            &mcp_server,
-            &idp,
-            &client_id,
+            mcp_server,
+            idp,
+            client_id,
             client_secret_form,
-            code_verifier.is_some(),
+            client_pkce,
+            client_confidential,
         )
         .await
         {
             Ok(secret) => secret,
             Err(resp) => {
-                cleanup_idempotency(state, &idempotency_key).await;
-                return resp;
+                return Err(resp);
             }
         }
     };
@@ -629,21 +594,20 @@ async fn handle_authorization_code(
     let tokens = match state
         .oauth_token_manager
         .exchange_authorization_code(
-            &idp,
-            &code,
-            &client_id,
-            redirect_uri.as_deref(),
+            idp,
+            code,
+            client_id,
+            redirect_uri,
             client_secret.as_deref(),
-            code_verifier.as_deref(),
+            code_verifier,
         )
         .await
     {
         Ok(t) => t,
         Err(e) => {
-            cleanup_idempotency(state, &idempotency_key).await;
-            let log = proxy_logger::build_proxy_log(
+            let mut log = proxy_logger::build_proxy_log(
                 "oauth",
-                auth_ctx.as_ref().unwrap_or(&anonymous_auth(tenant_id)),
+                auth_ctx.unwrap_or(&anonymous_auth(tenant_id)),
                 "POST",
                 &format!("/{mcp_server_id}/{idp_server_id}/token"),
                 None,
@@ -654,105 +618,111 @@ async fn handle_authorization_code(
                 Some(&e.to_string()),
                 correlation_id,
             );
+            proxy_logger::mark_credential_grant(&mut log, CredentialGrant::AuthorizationCode);
             state
                 .background_writer
                 .write_proxy_log(state.db.clone(), log);
 
-            return error_response(e.status_code(), &e.to_string());
+            return Err(error_response(e.status_code(), &e.to_string()).into());
         }
     };
 
-    // Get user info from IdP's userinfo endpoint
-    let user_info = if let Some(ref userinfo_ep) = idp.userinfo_endpoint {
-        tracing::debug!(
-            userinfo_endpoint = %userinfo_ep,
-            idp_name = %idp.name,
-            "Fetching user info from IdP"
-        );
-        match state
+    // The subject is the one the identity provider states: its userinfo
+    // answer to the access token it just issued. Nothing else stands in for
+    // it. A gateway user's own id is no subject at the provider: filing the
+    // credential under it would take over the stored row (and the facade
+    // tokens) of the provider's user who has that subject, and link the
+    // person to a subject they never proved. Without a
+    // subject the provider stated, nothing is stored and nobody is linked.
+    let user_info = match idp.userinfo_endpoint.as_deref().filter(|e| !e.is_empty()) {
+        Some(userinfo_ep) => match state
             .oauth_token_manager
             .get_user_info(&tokens.access_token, userinfo_ep)
             .await
         {
-            Ok(info) => {
-                tracing::debug!(
-                    user_id = %info.user_id,
-                    username = ?info.username,
-                    email = ?info.email,
-                    name = ?info.name,
-                    "User info fetched from IdP"
-                );
-                info
+            Ok(info) if !info.user_id.is_empty() && info.user_id != "unknown" => info,
+            Ok(_) => {
+                return Err(subject_unavailable(
+                    idp,
+                    mcp_server_id,
+                    "the identity provider's userinfo answer names no subject",
+                )
+                .into());
             }
             Err(e) => {
                 tracing::warn!(
                     userinfo_endpoint = %userinfo_ep,
                     error = %e,
-                    "Failed to get user info from IdP — falling back"
+                    "the identity provider's userinfo call failed: no subject, nothing stored"
                 );
-                crate::services::oauth_token_manager::UserInfo {
-                    user_id: gateway_user_id
-                        .clone()
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    username: None,
-                    email: None,
-                    name: None,
-                }
+                return Err(subject_unavailable(
+                    idp,
+                    mcp_server_id,
+                    "the identity provider's userinfo call failed",
+                )
+                .into());
             }
-        }
-    } else {
-        tracing::debug!(idp_name = %idp.name, "No userinfo_endpoint configured for IdP");
-        crate::services::oauth_token_manager::UserInfo {
-            user_id: gateway_user_id
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-            username: None,
-            email: None,
-            name: None,
+        },
+        None => {
+            return Err(subject_unavailable(
+                idp,
+                mcp_server_id,
+                "the identity provider has no userinfo_endpoint",
+            )
+            .into());
         }
     };
-
-    // Refuse to store a credential we cannot attribute.
-    //
-    // When the IdP has no `userinfo_endpoint` (or the call to it fails) and
-    // the exchange carried no gateway user, the subject fell back to the
-    // literal "unknown". Every such user's upstream token was then stored
-    // under the SAME key, the lookup takes the newest row for that key, and
-    // the minted MCP JWT carries `sub = "unknown"` — so any holder of one of
-    // those JWTs used whichever user most recently authorised. That is one
-    // person acting on another's credential at the upstream SaaS, which is
-    // the precise thing per-user OAuth exists to prevent.
-    //
-    // A credential with no owner is not storable. Better to fail the exchange
-    // with an explanation the operator can act on (configure `userinfo`, or
-    // authenticate the exchange) than to file it under a shared name.
-    if user_info.user_id == "unknown" {
-        tracing::error!(
-            idp_name = %idp.name,
-            mcp_server_id,
-            "OAuth exchange produced no stable subject; refusing to store an unattributable token"
-        );
-        cleanup_idempotency(state, &idempotency_key).await;
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "oauth_subject_unavailable: the identity provider returned no subject for this \
-             exchange. Configure a `userinfo_endpoint` on the IdP, or perform the exchange \
-             as an authenticated gateway user, so the stored token can be tied to a person.",
-        );
+    // A person connecting from the Portal: the subject the provider names is
+    // theirs, linked before anything is stored.
+    if link_person && let (Some(person), Some(auth_ctx)) = (gateway_user_id, auth_ctx) {
+        link_person_or_refuse(
+            state,
+            auth_ctx,
+            tenant_id,
+            LinkAttempt {
+                person,
+                idp_server_id,
+                subject: &user_info.user_id,
+                endpoint: &format!("/oauth/{mcp_server_id}/{idp_server_id}/connect"),
+            },
+            correlation_id,
+        )
+        .await?;
     }
+
+    // Whose credential it is: the gateway user who made the exchange, else
+    // the end user the subject is federated as, so the person's credential is
+    // found for them on every route (a virtual server's members included),
+    // whichever client authorized it.
+    let federated = match gateway_user_id {
+        Some(_) => None,
+        None => match mcp_access_token::federated_user(
+            &state.db,
+            tenant_id,
+            idp_server_id,
+            &user_info.user_id,
+        )
+        .await
+        {
+            Ok(mcp_access_token::Federation::User(user)) => Some(user.id.to_string()),
+            Ok(_) => None,
+            Err(e) => return Err(lookup_failed("the federated end user", e).into()),
+        },
+    };
+    let gateway_user_id = gateway_user_id.or(federated.as_deref());
 
     // Store encrypted tokens
     if let Err(e) = state
         .oauth_token_manager
         .store_token(
             &state.db,
-            gateway_user_id.as_deref(),
+            gateway_user_id,
             &user_info.user_id,
             mcp_server_id,
             tenant_id,
             idp_server_id,
             &tokens,
-            Some(&client_id),
+            Some(client_id),
             client_secret.as_deref(),
             // SEP-2352 — bind the stored credential to the issuer it
             // was minted under.
@@ -760,19 +730,18 @@ async fn handle_authorization_code(
         )
         .await
     {
-        cleanup_idempotency(state, &idempotency_key).await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()).into());
     }
 
     // Discover capabilities if not yet discovered
     // For OAuth-protected MCP servers, this is the first time we have a valid access token
-    if !has_capabilities(&mcp_server) {
+    if !has_capabilities(mcp_server) {
         tracing::debug!(
             mcp_server_id,
             mcp_server_name = %mcp_server.name,
             "Discovering capabilities for OAuth MCP server (first token exchange)"
         );
-        match discover_capabilities(state, &mcp_server, &tokens.access_token).await {
+        match discover_capabilities(state, mcp_server, &tokens.access_token).await {
             Ok(discovery) => {
                 if let Err(e) = sqlx::query(
                     "UPDATE mcp_servers SET capabilities = $1, wants_listener = $2, \
@@ -833,34 +802,895 @@ async fn handle_authorization_code(
         }
     }
 
-    // Create MCP JWT
-    let mcp_jwt = match state.oauth_token_manager.create_mcp_jwt(
-        tenant_id,
-        &user_info.user_id,
+    Ok(Exchanged { user_info, tokens })
+}
+
+/// The refusal of an exchange whose subject the identity provider did not
+/// state (`why`): nothing is stored, and the operator is told what to fix.
+fn subject_unavailable(idp: &IdpServer, mcp_server_id: &str, why: &str) -> Response {
+    tracing::error!(
+        idp_name = %idp.name,
         mcp_server_id,
+        "OAuth exchange refused: {why}; an unattributable credential is never stored"
+    );
+    error_response(
+        StatusCode::BAD_REQUEST,
+        &format!(
+            "oauth_subject_unavailable: {why}. The stored token is filed under the subject the \
+             identity provider states in its userinfo answer; configure a working \
+             `userinfo_endpoint` on the IdP."
+        ),
+    )
+}
+
+/// A person's attempt to link a subject: `subject` of `idp_server_id` for
+/// `person` (an end user id), made on `endpoint`.
+struct LinkAttempt<'a> {
+    person: &'a str,
+    idp_server_id: &'a str,
+    subject: &'a str,
+    endpoint: &'a str,
+}
+
+/// Link the subject of `attempt` to its person, audited; `Err` is the
+/// refusal to answer (a conflicting link: 409).
+async fn link_person_or_refuse(
+    state: &SharedState,
+    auth_ctx: &crate::models::auth::AuthContext,
+    tenant_id: &str,
+    attempt: LinkAttempt<'_>,
+    correlation_id: &str,
+) -> Result<(), ErrResponse> {
+    use crate::services::federation_link::{self as fl, AuditEvent, Linked, Refused};
+    let LinkAttempt {
+        person,
         idp_server_id,
-        user_info.username.as_deref(),
-        user_info.email.as_deref(),
-        user_info.name.as_deref(),
+        subject,
+        endpoint,
+    } = attempt;
+    let outcome = match person.parse::<i32>() {
+        Ok(id) => fl::link(&state.db, tenant_id, id, idp_server_id, subject)
+            .await
+            .map_err(|e| lookup_failed("the federation link", e))?,
+        Err(_) => Err(Refused::NoPerson),
+    };
+    match outcome {
+        Ok(Linked::New) => {
+            fl::audit(
+                state,
+                auth_ctx,
+                endpoint,
+                "POST",
+                StatusCode::OK.as_u16(),
+                correlation_id,
+                &AuditEvent::Linked {
+                    idp_server_id,
+                    subject,
+                },
+            );
+            Ok(())
+        }
+        Ok(Linked::Already) => Ok(()),
+        Err(refusal) => {
+            let status = match refusal {
+                Refused::SubjectTaken | Refused::PersonLinkedElsewhere { .. } => {
+                    StatusCode::CONFLICT
+                }
+                Refused::NoPerson => StatusCode::FORBIDDEN,
+                Refused::NoProvider => StatusCode::NOT_FOUND,
+                Refused::SubjectUnstorable => StatusCode::BAD_REQUEST,
+            };
+            tracing::warn!(
+                idp_id = %idp_server_id,
+                reason = refusal.code(),
+                "federation link refused"
+            );
+            fl::audit(
+                state,
+                auth_ctx,
+                endpoint,
+                "POST",
+                status.as_u16(),
+                correlation_id,
+                &AuditEvent::Refused {
+                    idp_server_id,
+                    subject,
+                    refusal: &refusal,
+                },
+            );
+            Err(super::request::coded_refusal(status, refusal.code(), &refusal.message()).into())
+        }
+    }
+}
+
+/// What a person signed in to the gateway sends to connect an MCP server:
+/// the authorization response their browser received from the server's
+/// identity provider, and the PKCE verifier of the request.
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct PersonAuthorization {
+    pub code: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub code_verifier: Option<String>,
+    /// The `iss` of the authorization response, when it had one.
+    #[serde(default)]
+    pub iss: Option<String>,
+}
+
+/// Connect MCP server `mcp_server_id` for the person `auth_ctx` names, with
+/// the identity provider `idp_server_id`: the authorization response is
+/// checked (its issuer must be the provider's, the mix-up defence), the code
+/// is exchanged and the tokens are stored for that person, on the keyring.
+/// The tokens stay in the gateway: the answer is who the provider says the
+/// person is, nothing that is a credential. The gateway uses the stored
+/// token on that person's calls to the server, directly or through a virtual
+/// server (`services::member_credentials`).
+pub async fn connect_for_person(
+    state: &SharedState,
+    auth_ctx: &crate::models::auth::AuthContext,
+    mcp_server_id: &str,
+    idp_server_id: &str,
+    authorization: &PersonAuthorization,
+) -> Result<crate::services::oauth_token_manager::UserInfo, ErrResponse> {
+    let tenant_id = auth_ctx.tenant_id.as_str();
+    let Some(gateway_user_id) = auth_ctx
+        .gateway_user_id
+        .as_deref()
+        .filter(|u| !u.is_empty())
+    else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Connecting an MCP server needs a person signed in",
+        )
+        .into());
+    };
+    if authorization.code.is_empty() || authorization.client_id.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Missing required parameters: code, client_id",
+        )
+        .into());
+    }
+    let mcp_server = load_mcp_server(state, mcp_server_id, tenant_id).await?;
+    let idp = load_idp(state, idp_server_id, tenant_id).await?;
+    if let Err(refusal) = crate::services::oauth_iss::check(
+        authorization.iss.as_deref(),
+        &idp.issuer,
+        crate::services::oauth_iss::advertised(idp.cached_config.as_ref()),
     ) {
-        Ok(jwt) => jwt,
+        tracing::warn!(
+            idp_id = %idp_server_id,
+            mcp_server_id,
+            reason = %refusal,
+            "authorization response refused: its issuer is not the identity provider's"
+        );
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("authorization_response_refused: {refusal}"),
+        )
+        .into());
+    }
+    let correlation_id = uuid::Uuid::new_v4().to_string();
+    // An authorization-code exchange from here on: dropped before it wrote
+    // its row, the guard writes it as interrupted, with the grant's subtype.
+    let in_flight = proxy_logger::ExchangeInFlight::begin(
+        state,
+        CredentialGrant::AuthorizationCode,
+        auth_ctx.clone(),
+        format!("/{mcp_server_id}/{idp_server_id}/token"),
+        correlation_id.clone(),
+    )
+    .for_server(mcp_server_id, idp_server_id);
+    let exchanged = exchange_and_store(
+        state,
+        tenant_id,
+        &mcp_server,
+        &idp,
+        UpstreamLeg {
+            code: &authorization.code,
+            client_id: &authorization.client_id,
+            redirect_uri: Some(&authorization.redirect_uri),
+            client_secret_form: None,
+            code_verifier: authorization.code_verifier.as_deref(),
+            client_pkce: authorization.code_verifier.is_some(),
+            // The gateway itself is the client of a Portal connect, for a
+            // signed-in person: it uses the secret it holds.
+            client_confidential: false,
+            cimd_bridge_secret: None,
+        },
+        ExchangeCaller {
+            gateway_user_id: Some(gateway_user_id),
+            auth_ctx: Some(auth_ctx),
+            correlation_id: &correlation_id,
+            start: Instant::now(),
+            link_person: true,
+        },
+    )
+    .await;
+    in_flight.finish();
+    Ok(exchanged?.user_info)
+}
+
+/// Disconnect MCP server `mcp_server_id` for the person `auth_ctx` names:
+/// every token stored for them for that server is revoked (the stored
+/// material cleared). Answers how many were.
+pub async fn disconnect_for_person(
+    state: &SharedState,
+    auth_ctx: &crate::models::auth::AuthContext,
+    mcp_server_id: &str,
+) -> Result<u64, ErrResponse> {
+    let Some(gateway_user_id) = auth_ctx
+        .gateway_user_id
+        .as_deref()
+        .filter(|u| !u.is_empty())
+    else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Disconnecting an MCP server needs a person signed in",
+        )
+        .into());
+    };
+    sqlx::query(
+        "UPDATE oauth_tokens SET revoked = true, revoked_at = NOW(), \
+         encrypted_access_token = NULL, encrypted_refresh_token = NULL, updated_at = NOW() \
+         WHERE tenant_id = $1 AND gateway_user_id = $2 AND mcp_server_id = $3 AND revoked = false",
+    )
+    .bind(&auth_ctx.tenant_id)
+    .bind(gateway_user_id)
+    .bind(mcp_server_id)
+    .execute(&state.db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| lookup_failed("the stored OAuth tokens", e))
+    .map_err(Into::into)
+}
+
+/// Whether the person `auth_ctx` names holds a live token for each of
+/// `mcp_server_ids` (expired ones with a refresh token count: the gateway
+/// refreshes them on use). For the Portal's "connected" state; reveals no
+/// token.
+pub async fn connected_for_person(
+    state: &SharedState,
+    auth_ctx: &crate::models::auth::AuthContext,
+    mcp_server_ids: &[String],
+) -> Result<std::collections::HashSet<String>, ErrResponse> {
+    let Some(gateway_user_id) = auth_ctx
+        .gateway_user_id
+        .as_deref()
+        .filter(|u| !u.is_empty())
+    else {
+        return Ok(Default::default());
+    };
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT mcp_server_id FROM oauth_tokens \
+         WHERE tenant_id = $1 AND gateway_user_id = $2 AND mcp_server_id = ANY($3) \
+           AND revoked = false AND (expires_at > NOW() OR encrypted_refresh_token IS NOT NULL)",
+    )
+    .bind(&auth_ctx.tenant_id)
+    .bind(gateway_user_id)
+    .bind(mcp_server_ids)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| lookup_failed("the stored OAuth tokens", e))?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// How the client authenticated at the token endpoint (RFC 6749 §2.3.1):
+/// `client_secret_basic` (an `Authorization: Basic` header) or
+/// `client_secret_post` (`client_secret` in the form), never both.
+struct ClientAuthentication {
+    /// The client id the request names: the Basic header's, else the
+    /// form's.
+    client_id: Option<String>,
+    /// The secret it presented, if any.
+    secret: Option<String>,
+}
+
+/// The client authentication of a token request, or the refusal of one
+/// that uses two methods or a malformed header.
+fn client_authentication(
+    headers: &HeaderMap,
+    form: &std::collections::HashMap<String, String>,
+) -> Result<ClientAuthentication, ErrResponse> {
+    use base64::Engine as _;
+    let form_id = form.get("client_id").filter(|c| !c.is_empty()).cloned();
+    let form_secret = form.get("client_secret").filter(|s| !s.is_empty()).cloned();
+    let basic = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Basic ")
+                .or_else(|| v.strip_prefix("basic "))
+        });
+    let Some(basic) = basic else {
+        return Ok(ClientAuthentication {
+            client_id: form_id,
+            secret: form_secret,
+        });
+    };
+    if form_secret.is_some() {
+        return Err(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "The client authenticated with more than one method (an Authorization header and \
+             client_secret): use one.",
+        )
+        .into());
+    }
+    let malformed =
+        || client_refused("The Authorization: Basic header is not a client id and secret.");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(basic.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or_else(malformed)?;
+    let (id, secret) = decoded.split_once(':').ok_or_else(malformed)?;
+    // Both halves are form-urlencoded (RFC 6749 §2.3.1).
+    let decode = |s: &str| -> Result<String, ErrResponse> {
+        let pair: Vec<(String, String)> =
+            serde_urlencoded::from_str(&format!("v={s}")).map_err(|_| malformed())?;
+        Ok(pair.into_iter().next().map(|(_, v)| v).unwrap_or_default())
+    };
+    let (id, secret) = (decode(id)?, decode(secret)?);
+    if id.is_empty() {
+        return Err(malformed().into());
+    }
+    if form_id.as_deref().is_some_and(|f| f != id) {
+        return Err(client_refused(
+            "The client_id of the form is not the one of the Authorization header.",
+        )
+        .into());
+    }
+    Ok(ClientAuthentication {
+        client_id: Some(id),
+        secret: Some(secret).filter(|s| !s.is_empty()),
+    })
+}
+
+/// 401 `invalid_client` (RFC 6749 §5.2), with the Basic challenge.
+fn client_refused(description: &str) -> Response {
+    let mut resp = token_error(StatusCode::UNAUTHORIZED, "invalid_client", description);
+    resp.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Basic realm=\"oauth\""),
+    );
+    resp
+}
+
+/// Whether the client of a bridged flow is confidential: it must then
+/// authenticate at the token endpoint. A CIMD client is public; any other is
+/// confidential when it was so at the authorize step, or is so now (a
+/// facade-registered client with a secret, or an OAuth App Client of type
+/// `confidential`).
+async fn bridged_client_is_confidential(
+    state: &SharedState,
+    bridge: &crate::services::cimd::BridgeState,
+) -> Result<bool, ErrResponse> {
+    if matches!(
+        bridge.client,
+        crate::services::cimd::BridgedClient::Cimd { .. }
+    ) {
+        return Ok(false);
+    }
+    let now = known_client(
+        state,
+        &bridge.tenant_id,
+        &bridge.idp_server_id,
+        &bridge.client_id,
+    )
+    .await?
+    .is_some_and(|k| !k.public);
+    Ok(bridge.client_confidential || now)
+}
+
+/// The store of the facade's grants, or the refusal when there is none.
+fn grant_store(
+    state: &SharedState,
+) -> Result<crate::services::cache::usage_state::store::StoreConn, ErrResponse> {
+    state
+        .redis
+        .clone()
+        .ok_or_else(|| exchange_claim_unavailable("no Redis is configured"))
+        .map_err(Into::into)
+}
+
+fn grant_store_unavailable(e: &facade_grants::Unavailable) -> Response {
+    tracing::error!(error = %e, "oauth: the facade's grant store did not answer");
+    let mut resp = token_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "grant_store_unavailable: the authorization server could not read or record its grants, \
+         so nothing was issued; retry",
+    );
+    resp.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("5"),
+    );
+    resp
+}
+
+/// Revoke what a grant issued: the grant, and the stored credential behind
+/// it, which refuses every access and refresh token issued for it
+/// (`credential_generation`). Best effort beyond the grant: a credential row
+/// that cannot be revoked is logged, and its tokens still need the grant to
+/// refresh.
+async fn revoke_grant(state: &SharedState, grant: &facade_grants::Grant, why: &str) {
+    tracing::warn!(
+        tenant_id = %grant.tenant_id,
+        mcp_server_id = %grant.mcp_server_id,
+        idp_id = %grant.idp_id,
+        client_id = %grant.client_id,
+        "oauth: {why}: the grant and the stored credential are revoked"
+    );
+    if let Ok(mut redis) = grant_store(state)
+        && let Err(e) = facade_grants::revoke(&mut redis, &grant.id).await
+    {
+        tracing::error!(error = %e, "oauth: a grant could not be revoked");
+    }
+    if let Err(e) = state
+        .oauth_token_manager
+        .revoke_token(
+            &state.db,
+            &grant.subject,
+            &grant.mcp_server_id,
+            &grant.tenant_id,
+            &grant.idp_id,
+        )
+        .await
+    {
+        tracing::error!(error = %e, "oauth: a stored credential could not be revoked");
+    }
+}
+
+/// A code presented again, or one that is not redeemable (RFC 6749
+/// §4.1.2): `invalid_grant`, and what its first redemption issued is
+/// revoked.
+async fn refuse_reused_code(state: &SharedState, code: &str) -> Response {
+    let mut redis = match grant_store(state) {
+        Ok(r) => r,
+        Err(resp) => return resp.into(),
+    };
+    match facade_grants::replayed(&mut redis, code).await {
+        Ok(Some(facade_grants::Redemption::Grant(id))) => {
+            match facade_grants::load(&mut redis, &id).await {
+                Ok(Some(grant)) => {
+                    revoke_grant(state, &grant, "an authorization code was reused").await
+                }
+                Ok(None) => {}
+                Err(e) => return grant_store_unavailable(&e),
+            }
+        }
+        Ok(Some(facade_grants::Redemption::Pending)) => {
+            tracing::warn!("oauth: an authorization code was reused while it was being redeemed");
+        }
+        Ok(Some(facade_grants::Redemption::Replayed) | None) => {}
+        Err(e) => return grant_store_unavailable(&e),
+    }
+    token_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        "Unknown, expired, or already-used authorization code. A code works once; the tokens \
+         issued from a code used again are revoked.",
+    )
+}
+
+/// The redemption of `facade_code` failed before anything was issued: the
+/// code is put back for its remaining life, unless it was reused meanwhile.
+async fn release_code(
+    state: &SharedState,
+    facade_code: &str,
+    cs: &crate::services::cimd::CodeState,
+) {
+    let Ok(mut redis) = grant_store(state) else {
+        return;
+    };
+    match facade_grants::abandon_redemption(&mut redis, facade_code).await {
+        Ok(true) => put_back_code(state, facade_code, cs).await,
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "oauth: a code's redemption could not be released"),
+    }
+}
+
+/// Handle grant_type=authorization_code
+async fn handle_authorization_code(
+    state: &SharedState,
+    headers: &HeaderMap,
+    tenant_id: &str,
+    mcp_server_id: &str,
+    idp_server_id: &str,
+    form: &std::collections::HashMap<String, String>,
+    gateway_user_id: Option<String>,
+    auth_ctx: Option<crate::models::auth::AuthContext>,
+    correlation_id: &str,
+    start: Instant,
+) -> Response {
+    let client_auth = match client_authentication(headers, form) {
+        Ok(a) => a,
+        Err(resp) => return resp.into(),
+    };
+    let mut code = form.get("code").cloned().unwrap_or_default();
+    let mut client_id = client_auth.client_id.clone().unwrap_or_default();
+    let mut redirect_uri = form.get("redirect_uri").cloned();
+    let presented_secret = client_auth.secret.clone();
+    let mut code_verifier = form.get("code_verifier").cloned();
+    // CIMD bridge: set when the code is gateway-minted; the
+    // upstream exchange then uses the gateway-owned IdP client.
+    let mut cimd_bridge_secret: Option<String> = None;
+    let mut is_cimd_bridge = false;
+    // The facade's code, and what it stood for: put back when the upstream
+    // exchange fails, so the client that proved its PKCE can retry until the
+    // code's own deadline.
+    let facade_code = code.clone();
+    let redeemed: crate::services::cimd::CodeState;
+    let client_confidential: bool;
+
+    if code.is_empty() || client_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Missing required parameters: code, client_id",
+        );
+    }
+    // Every authorization response passes through the facade, which checks
+    // the IdP's issuer and mints the code the client redeems here. A code
+    // the IdP answered to the client directly was never seen by the
+    // gateway, and is refused before anything is sent upstream.
+    if !code.starts_with(crate::services::cimd::GW_CODE_PREFIX) {
+        return token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "This authorization code was not issued by this authorization server: start the \
+             authorization at its authorization_endpoint.",
+        );
+    }
+
+    // Load servers
+    let mcp_server = match load_mcp_server(state, mcp_server_id, tenant_id).await {
+        Ok(s) => s,
+        Err(resp) => return resp.into(),
+    };
+
+    let idp = match load_idp(state, idp_server_id, tenant_id).await {
+        Ok(s) => s,
+        Err(resp) => return resp.into(),
+    };
+
+    // The exchange is claimed before the code goes anywhere. Without a claim
+    // (no Redis, Redis down or stalled, a record it cannot read) the exchange
+    // is refused: making it could exchange one code twice. A claim that
+    // finds the exchange completed is a code used again.
+    let idempotency_key = OAuthTokenManager::create_idempotency_key(
+        idp_server_id,
+        &code,
+        mcp_server_id,
+        &client_id,
+        code_verifier.as_deref().or(presented_secret.as_deref()),
+    );
+    let Some(mut redis_conn) = state.redis.clone() else {
+        return exchange_claim_unavailable("no Redis is configured");
+    };
+    match OAuthTokenManager::check_idempotency(&mut redis_conn, &idempotency_key).await {
+        Ok(Some(_completed)) => return refuse_reused_code(state, &facade_code).await,
+        Ok(None) => {}
+        Err(OAuthError::ExchangeClaimUnavailable(reason)) => {
+            return exchange_claim_unavailable(&reason);
+        }
         Err(e) => {
+            return error_response(e.status_code(), &e.to_string());
+        }
+    }
+
+    // Bridge leg 3: the `gwc_…` code was minted by the facade's callback.
+    // Verify the CLIENT's PKCE against the challenge captured at authorize,
+    // then swap in the stored upstream leg (IdP code, the client id the IdP
+    // knows, the facade's callback and the gateway's verifier).
+    {
+        let mut redis = redis_conn.clone();
+        let taken: Result<Option<crate::services::cimd::CodeState>, String> =
+            crate::services::cimd::redis_take_json(
+                &mut redis,
+                &format!("{}{code}", crate::services::cimd::CODE_KEY_PREFIX),
+            )
+            .await;
+        let cs = match taken {
+            Ok(Some(cs)) => cs,
+            // Spent, expired or never issued: a code used again revokes
+            // what its first redemption issued.
+            Ok(None) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return refuse_reused_code(state, &facade_code).await;
+            }
+            Err(e) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
+        };
+        // The code's redemption is recorded for as long as a grant it
+        // opens can live, so a later use of it is known as a reuse.
+        let record_ttl = u64::try_from(state.config.oauth_refresh_token_lifetime_secs)
+            .unwrap_or(1)
+            .saturating_add(crate::services::cimd::BRIDGE_TTL_SECS);
+        match facade_grants::begin_redemption(&mut redis, &facade_code, record_ttl).await {
+            Ok(true) => {}
+            Ok(false) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return refuse_reused_code(state, &facade_code).await;
+            }
+            Err(e) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return grant_store_unavailable(&e);
+            }
+        }
+        // A code is redeemed where it was issued: redeemed elsewhere,
+        // the upstream credential would be filed under another
+        // server or another tenant.
+        if cs.bridge.tenant_id != tenant_id
+            || cs.bridge.mcp_server_id != mcp_server_id
+            || cs.bridge.idp_server_id != idp_server_id
+        {
             cleanup_idempotency(state, &idempotency_key).await;
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "authorization code was not issued for this server",
+            );
+        }
+        if cs.bridge.client_id != client_id {
+            cleanup_idempotency(state, &idempotency_key).await;
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "client_id does not match the authorization request",
+            );
+        }
+        // RFC 6749 §4.1.3: a redirect_uri named here must be the one
+        // the authorization request used.
+        if redirect_uri
+            .as_deref()
+            .is_some_and(|sent| sent != cs.bridge.client_redirect_uri)
+        {
+            cleanup_idempotency(state, &idempotency_key).await;
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "redirect_uri does not match the authorization request",
+            );
+        }
+        // RFC 8707 §2.2: the token request names the resource the
+        // authorization was for, or none.
+        if let (Some(sent), Some(authorized)) =
+            (form.get("resource"), cs.bridge.resource.as_deref())
+            && sent.trim_end_matches('/') != authorized
+        {
+            cleanup_idempotency(state, &idempotency_key).await;
+            return invalid_target();
+        }
+        // The client's PKCE (S256, required of every client at the
+        // authorize step) is verified here, against the challenge it sent
+        // the facade; the IdP sees the gateway's own.
+        match (
+            cs.bridge.client_code_challenge.as_deref(),
+            code_verifier.as_deref(),
+        ) {
+            (Some(challenge), Some(verifier)) => {
+                if !crate::services::cimd::verify_s256(verifier, challenge) {
+                    cleanup_idempotency(state, &idempotency_key).await;
+                    return error_response(StatusCode::BAD_REQUEST, "PKCE verification failed");
+                }
+            }
+            (Some(_), None) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "code_verifier is required: the authorization request used PKCE",
+                );
+            }
+            (None, _) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                return token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "The authorization request used no PKCE, which this authorization server \
+                     requires of every client.",
+                );
+            }
+        }
+        // A confidential client authenticates (RFC 6749 §3.2.1): the code
+        // alone is never a bearer. Its secret is verified against the one
+        // the gateway holds for it, or by the identity provider for a
+        // client registered there through the facade.
+        client_confidential = match bridged_client_is_confidential(state, &cs.bridge).await {
+            Ok(c) => c,
+            Err(resp) => {
+                cleanup_idempotency(state, &idempotency_key).await;
+                release_code(state, &facade_code, &cs).await;
+                return resp.into();
+            }
+        };
+        if client_confidential && presented_secret.is_none() {
+            cleanup_idempotency(state, &idempotency_key).await;
+            release_code(state, &facade_code, &cs).await;
+            return client_refused(
+                "This client is confidential: authenticate it (client_secret_basic or \
+                 client_secret_post).",
+            );
+        }
+        if let crate::services::cimd::BridgedClient::Cimd {
+            cimd_client_row,
+            idp_client_secret_enc,
+            ..
+        } = &cs.bridge.client
+        {
+            cimd_bridge_secret = match idp_client_secret_enc.as_deref() {
+                Some(enc) => match state.encryption.decrypt_row(
+                    crate::services::encryption::Row::new(
+                        "oauth_cimd_clients",
+                        "idp_client_secret_encrypted",
+                        cimd_client_row,
+                        Some(&cs.bridge.tenant_id),
+                    ),
+                    enc,
+                ) {
+                    Ok(secret) => Some(secret),
+                    Err(e) => {
+                        cleanup_idempotency(state, &idempotency_key).await;
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("CIMD client secret decryption failed: {e}"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            is_cimd_bridge = true;
+        }
+        redeemed = cs.clone();
+        code = cs.upstream_code;
+        client_id = cs.bridge.idp_client_id;
+        redirect_uri = Some(cs.bridge.gateway_callback);
+        code_verifier = Some(cs.bridge.gateway_verifier);
+    }
+
+    // The one governed route the access token will be a credential on.
+    let requested_resource = form
+        .get("resource")
+        .map(String::as_str)
+        .or(redeemed.bridge.resource.as_deref());
+    let audience = match token_audience(state, tenant_id, mcp_server_id, requested_resource).await {
+        Ok(Some(audience)) => audience,
+        Ok(None) => {
+            cleanup_idempotency(state, &idempotency_key).await;
+            return invalid_target();
+        }
+        Err(resp) => {
+            cleanup_idempotency(state, &idempotency_key).await;
+            release_code(state, &facade_code, &redeemed).await;
+            return resp.into();
         }
     };
 
-    // Build response
+    let exchanged = match exchange_and_store(
+        state,
+        tenant_id,
+        &mcp_server,
+        &idp,
+        UpstreamLeg {
+            code: &code,
+            client_id: &client_id,
+            redirect_uri: redirect_uri.as_deref(),
+            client_secret_form: presented_secret.as_deref(),
+            code_verifier: code_verifier.as_deref(),
+            // The client's own proof at the facade, not the gateway's verifier.
+            client_pkce: redeemed.bridge.client_code_challenge.is_some(),
+            client_confidential,
+            cimd_bridge_secret: is_cimd_bridge.then_some(cimd_bridge_secret),
+        },
+        ExchangeCaller {
+            gateway_user_id: gateway_user_id.as_deref(),
+            auth_ctx: auth_ctx.as_ref(),
+            correlation_id,
+            start,
+            link_person: false,
+        },
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(resp) => {
+            cleanup_idempotency(state, &idempotency_key).await;
+            release_code(state, &facade_code, &redeemed).await;
+            return resp.into();
+        }
+    };
+    let Exchanged {
+        user_info, tokens, ..
+    } = exchanged;
+
+    // The grant this redemption opens: the client, how it proved itself,
+    // the stored credential, and its absolute end.
     let has_refresh = tokens.refresh_token.is_some();
+    let grant = facade_grants::Grant {
+        id: facade_grants::new_id(),
+        client_id: redeemed.bridge.client_id.clone(),
+        client_secret_sha256: presented_secret
+            .as_deref()
+            .filter(|_| client_confidential)
+            .map(facade_grants::digest),
+        tenant_id: tenant_id.to_string(),
+        subject: user_info.user_id.clone(),
+        mcp_server_id: mcp_server_id.to_string(),
+        idp_id: idp_server_id.to_string(),
+        expires_at: brutor_time::UtcDateTime::now().unix_seconds()
+            + state.config.oauth_refresh_token_lifetime_secs,
+    };
+    let refresh_jti = uuid::Uuid::new_v4().to_string();
+
+    // The facade's tokens for the credential just stored.
+    let issued = match issue_tokens(
+        state,
+        &mcp_access_token::Grant {
+            tenant_id,
+            subject: &user_info.user_id,
+            mcp_server_id,
+            idp_id: idp_server_id,
+            audience: &audience,
+            credential_generation: "",
+            client_id: Some(redeemed.bridge.client_id.as_str()),
+            username: user_info.username.as_deref(),
+            email: user_info.email.as_deref(),
+            name: user_info.name.as_deref(),
+            refresh: has_refresh.then_some(mcp_access_token::RefreshGrant {
+                family: &grant.id,
+                jti: &refresh_jti,
+                expires_at: grant.expires_at,
+            }),
+        },
+    )
+    .await
+    {
+        Ok(issued) => issued,
+        Err(resp) => {
+            cleanup_idempotency(state, &idempotency_key).await;
+            return resp.into();
+        }
+    };
+
+    // The grant opens, then the code's redemption completes. A code reused
+    // while this ran is answered nothing, and what it would have issued is
+    // revoked.
+    let mut redis = redis_conn.clone();
+    if let Err(e) = facade_grants::open(&mut redis, &grant, &refresh_jti).await {
+        return grant_store_unavailable(&e);
+    }
+    match facade_grants::complete_redemption(&mut redis, &facade_code, &grant.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            revoke_grant(
+                state,
+                &grant,
+                "an authorization code was reused while it was redeemed",
+            )
+            .await;
+            return token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "The authorization code was used again while it was being redeemed: nothing is \
+                 issued, and the stored credential is revoked.",
+            );
+        }
+        Err(e) => {
+            revoke_grant(state, &grant, "a code's redemption could not be recorded").await;
+            return grant_store_unavailable(&e);
+        }
+    }
+
+    // Build response
     let result = json!({
-        "access_token": mcp_jwt,
+        "access_token": issued.access_token,
         "token_type": "Bearer",
-        "expires_in": state.config.jwt_expires_in,
+        "expires_in": issued.expires_in,
         "scope": tokens.scope.as_deref().unwrap_or(""),
-        // The IdP's refresh token stays server-side like its access token. The
-        // client's handle for the refresh grant is the gateway JWT, which is
-        // what `handle_refresh_token` accepts.
-        "refresh_token": has_refresh.then(|| mcp_jwt.clone()),
+        // The IdP's refresh token stays server-side like its access token.
+        // The client's handle for the refresh grant is the facade's own
+        // refresh token, which only `handle_refresh_token` accepts.
+        "refresh_token": issued.refresh_token,
         "user": {
             "user_id": user_info.user_id,
             "username": user_info.username,
@@ -875,12 +1705,9 @@ async fn handle_authorization_code(
         }
     });
 
-    // Mark idempotency as completed
-    if let Some(ref redis) = state.redis {
-        let mut redis_conn = redis.clone();
-        OAuthTokenManager::mark_exchange_completed(&mut redis_conn, &idempotency_key, &result)
-            .await;
-    }
+    // The exchange is completed: a later claim of it is a reuse. The
+    // record holds no token.
+    OAuthTokenManager::mark_exchange_completed(&mut redis_conn, &idempotency_key).await;
 
     // Background logging
     let mut log = proxy_logger::build_proxy_log(
@@ -896,7 +1723,7 @@ async fn handle_authorization_code(
         None,
         correlation_id,
     );
-    log.oauth_flow_type = Some("authorization_code".into());
+    proxy_logger::mark_credential_grant(&mut log, CredentialGrant::AuthorizationCode);
     log.idp_user_id = Some(user_info.user_id.clone());
     log.idp_user_username = user_info.username.clone();
     log.idp_user_email = user_info.email.clone();
@@ -931,9 +1758,14 @@ async fn handle_authorization_code(
     Json(result).into_response()
 }
 
+fn refresh_refused(description: &str) -> Response {
+    token_error(StatusCode::BAD_REQUEST, "invalid_grant", description)
+}
+
 /// Handle grant_type=refresh_token
 async fn handle_refresh_token(
     state: &SharedState,
+    headers: &HeaderMap,
     tenant_id: &str,
     mcp_server_id: &str,
     idp_server_id: &str,
@@ -942,63 +1774,185 @@ async fn handle_refresh_token(
     correlation_id: &str,
     start: Instant,
 ) -> Response {
-    // The client sends their MCP JWT as the refresh_token
+    // The client sends the facade's refresh token, and nothing else: an
+    // access token, live or expired, is never one.
     let refresh_token = form.get("refresh_token").map(|s| s.as_str()).unwrap_or("");
     if refresh_token.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "Missing required parameter: refresh_token (must be the MCP JWT)",
+            "Missing required parameter: refresh_token",
         );
     }
-
-    // Verify the MCP JWT (allow expired — that's why they're refreshing)
-    let claims = match state
-        .oauth_token_manager
-        .verify_mcp_jwt_allow_expired(refresh_token)
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                &format!("Invalid refresh token: {e}"),
-            );
-        }
+    let client_auth = match client_authentication(headers, form) {
+        Ok(a) => a,
+        Err(resp) => return resp.into(),
     };
 
-    // Validate that the JWT's mcp_server_id matches the URL path
-    if claims.mcp_server_id != mcp_server_id {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "Token mcp_server_id '{}' does not match URL path '{}'",
-                claims.mcp_server_id, mcp_server_id
-            ),
-        );
-    }
+    let claims = match facade_token(
+        state,
+        tenant_id,
+        refresh_token,
+        mcp_access_token::Use::Refresh,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(mcp_access_token::Invalid::Unavailable) => return keys_unavailable(),
+        Err(e) => return refresh_refused(&format!("Invalid refresh token: {e}")),
+    };
 
-    // … and its IdP: the stored credential is looked
-    // up under the JWT's own IdP, and the route is that IdP's.
-    if claims.idp_id != idp_server_id {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "Token was not issued through this identity provider",
-        );
+    // A refresh token is redeemed at the facade that issued it.
+    if claims.mcp_server_id != mcp_server_id || claims.idp_id != idp_server_id {
+        return refresh_refused("The refresh token was not issued by this authorization server");
     }
-
-    // Refresh the stored OAuth token and reissue MCP JWT
-    match state
-        .oauth_token_manager
-        .refresh_and_reissue_jwt(&state.db, &claims)
+    // ... by the client it was issued to (RFC 6749 §6), which names itself.
+    let Some(client_id) = client_auth.client_id.as_deref() else {
+        return client_refused("client_id is required: the refresh token is bound to its client.");
+    };
+    if claims.client_id.as_deref() != Some(client_id) {
+        return refresh_refused("The refresh token was not issued to this client.");
+    }
+    // ... while its grant stands.
+    let mut redis = match grant_store(state) {
+        Ok(r) => r,
+        Err(resp) => return resp.into(),
+    };
+    let family = claims.fam.clone().unwrap_or_default();
+    let grant = match facade_grants::load(&mut redis, &family).await {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return refresh_refused(
+                "The refresh token's grant has ended or was revoked: authorize again.",
+            );
+        }
+        Err(e) => return grant_store_unavailable(&e),
+    };
+    if grant.client_id != client_id
+        || grant.tenant_id != claims.tenant_id
+        || grant.subject != claims.sub
+        || grant.mcp_server_id != claims.mcp_server_id
+        || grant.idp_id != claims.idp_id
+    {
+        return refresh_refused("The refresh token does not belong to its grant.");
+    }
+    // A confidential client proves itself again, with the secret it proved
+    // itself with at the code's redemption.
+    if let Some(stored) = grant.client_secret_sha256.as_deref() {
+        match client_auth.secret.as_deref() {
+            Some(presented) if facade_grants::secret_matches(stored, presented) => {}
+            Some(_) => return client_refused("The client's secret is not valid."),
+            None => {
+                return client_refused(
+                    "This client is confidential: authenticate it (client_secret_basic or \
+                     client_secret_post).",
+                );
+            }
+        }
+    }
+    // Revoked since it was issued (even if authorized again): refused.
+    match mcp_access_token::credential_stands(&state.db, &claims).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return refresh_refused("The refresh token's credential was revoked: authorize again.");
+        }
+        Err(e) => return lookup_failed("the stored credential", e),
+    }
+    // ... and while the person it speaks for stands, asked on every refresh
+    // as on every use of its access tokens (`auth::facade_token_person`): a
+    // grant of a person who was deactivated, deleted or unlinked, or whose
+    // sessions were ended since, ends with them; the grant and the stored
+    // credential are revoked, so standing again does not bring it back.
+    match auth::facade_token_person(&state.db, &state.credential_verifiers, tenant_id, &claims)
         .await
     {
-        Ok((new_jwt, has_refresh)) => {
+        Ok(_) => {}
+        Err(auth::AuthError::Unavailable(e) | auth::AuthError::Internal(e)) => {
+            tracing::error!(error = %e, "oauth: the person of a refresh token could not be read");
+            return db_unavailable();
+        }
+        Err(refused) => {
+            revoke_grant(state, &grant, "the person of the grant no longer stands").await;
+            return refresh_refused(&format!(
+                "The person this grant was issued for no longer stands ({refused}): its grant \
+                 and the stored credential are revoked."
+            ));
+        }
+    }
+    // The resource it was issued for must still be one this facade serves.
+    let audience = match token_audience(state, tenant_id, mcp_server_id, Some(&claims.aud)).await {
+        Ok(Some(audience)) => audience,
+        Ok(None) => return invalid_target(),
+        Err(resp) => return resp.into(),
+    };
+
+    // The refresh token works once: it is swapped for the next one in one
+    // step. One that is not the current one is a reuse (a copy was taken):
+    // the grant and the stored credential are revoked.
+    let next_jti = uuid::Uuid::new_v4().to_string();
+    match facade_grants::rotate(&mut redis, &grant.id, &claims.jti, &next_jti).await {
+        Ok(facade_grants::Rotation::Rotated) => {}
+        Ok(facade_grants::Rotation::Reused) => {
+            revoke_grant(state, &grant, "a rotated refresh token was used again").await;
+            return refresh_refused(
+                "The refresh token was already used: its grant and the stored credential are \
+                 revoked. Authorize again.",
+            );
+        }
+        Ok(facade_grants::Rotation::Gone) => {
+            return refresh_refused(
+                "The refresh token's grant has ended or was revoked: authorize again.",
+            );
+        }
+        Err(e) => return grant_store_unavailable(&e),
+    }
+
+    let refreshed = match state
+        .oauth_token_manager
+        .refresh_for_reissue(&state.db, &claims)
+        .await
+    {
+        Ok(has_refresh) => issue_tokens(
+            state,
+            &mcp_access_token::Grant {
+                tenant_id,
+                subject: &claims.sub,
+                mcp_server_id,
+                idp_id: idp_server_id,
+                audience: &audience,
+                credential_generation: "",
+                client_id: claims.client_id.as_deref(),
+                username: claims.username.as_deref(),
+                email: claims.email.as_deref(),
+                name: claims.name.as_deref(),
+                refresh: Some(mcp_access_token::RefreshGrant {
+                    family: &grant.id,
+                    jti: &next_jti,
+                    expires_at: grant.expires_at,
+                }),
+            },
+        )
+        .await
+        .map(|issued| (issued, has_refresh))
+        .map_err(Ok),
+        Err(e) => Err(Err(e)),
+    };
+    if refreshed.is_err() {
+        // Nothing was issued: the client's refresh token works again.
+        if let Err(e) = facade_grants::unrotate(&mut redis, &grant.id, &next_jti, &claims.jti).await
+        {
+            tracing::warn!(error = %e, "oauth: a refresh token could not be restored after a failed refresh");
+        }
+    }
+    match refreshed {
+        Ok((issued, has_refresh)) => {
             let result = json!({
-                "access_token": new_jwt,
+                "access_token": issued.access_token,
                 "token_type": "Bearer",
-                "expires_in": state.config.jwt_expires_in,
+                "expires_in": issued.expires_in,
+                "refresh_token": issued.refresh_token,
                 "token_info": {
                     "type": "mcp_auth",
-                    "description": "Refreshed MCP JWT",
+                    "description": "Refreshed MCP access token",
                     "oauth_stored": true,
                     "auto_refresh": has_refresh,
                 }
@@ -1018,8 +1972,8 @@ async fn handle_refresh_token(
                 None,
                 correlation_id,
             );
-            log.oauth_flow_type = Some("refresh_token".into());
-            log.idp_user_id = Some(claims.user_id.clone());
+            proxy_logger::mark_credential_grant(&mut log, CredentialGrant::RefreshToken);
+            log.idp_user_id = Some(claims.sub.clone());
             log.idp_user_username = claims.username.clone();
             log.idp_user_email = claims.email.clone();
             log.idp_server_id = Some(idp_server_id.to_string());
@@ -1029,7 +1983,8 @@ async fn handle_refresh_token(
 
             Json(result).into_response()
         }
-        Err(e) => {
+        Err(Ok(refusal)) => refusal.into(),
+        Err(Err(e)) => {
             let mut log = proxy_logger::build_proxy_log(
                 "oauth",
                 auth_ctx.as_ref().unwrap_or(&anonymous_auth(tenant_id)),
@@ -1043,8 +1998,8 @@ async fn handle_refresh_token(
                 Some(&e.to_string()),
                 correlation_id,
             );
-            log.oauth_flow_type = Some("refresh_token".into());
-            log.idp_user_id = Some(claims.user_id.clone());
+            proxy_logger::mark_credential_grant(&mut log, CredentialGrant::RefreshToken);
+            log.idp_user_id = Some(claims.sub.clone());
             log.idp_server_id = Some(idp_server_id.to_string());
             state
                 .background_writer
@@ -1085,7 +2040,7 @@ pub(crate) async fn revoke_token(
 ) -> Response {
     let tenant_id = match extract_tenant_id(&state, tenant, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // Accept MCP JWT from Authorization header or from request body (token field)
@@ -1116,12 +2071,12 @@ pub(crate) async fn revoke_token(
         }
     };
 
-    // Verify MCP JWT (allow expired)
-    let claims = match state
-        .oauth_token_manager
-        .verify_mcp_jwt_allow_expired(&mcp_jwt)
-    {
+    // Either token the facade issued names the credential it stands for
+    // (RFC 7009: the client may revoke with its access or its refresh token).
+    let usage = mcp_access_token::kind_of(&mcp_jwt).unwrap_or(mcp_access_token::Use::Access);
+    let claims = match facade_token(&state, &tenant_id, &mcp_jwt, usage).await {
         Ok(c) => c,
+        Err(mcp_access_token::Invalid::Unavailable) => return keys_unavailable(),
         Err(e) => {
             return error_response(StatusCode::UNAUTHORIZED, &format!("Invalid token: {e}"));
         }
@@ -1145,7 +2100,7 @@ pub(crate) async fn revoke_token(
         .oauth_token_manager
         .revoke_token(
             &state.db,
-            &claims.user_id,
+            &claims.sub,
             &mcp_server_id,
             &tenant_id,
             &claims.idp_id,
@@ -1154,7 +2109,7 @@ pub(crate) async fn revoke_token(
     {
         Ok(true) => {
             tracing::debug!(
-                user_id = %claims.user_id,
+                user_id = %claims.sub,
                 mcp_server_id = %mcp_server_id,
                 "OAuth token revoked"
             );
@@ -1187,47 +2142,84 @@ pub(crate) async fn revoke_token(
 )]
 pub(crate) async fn list_tokens(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
-    Path((mcp_server_id, _idp_server_id)): Path<(String, String)>,
+    Path((mcp_server_id, idp_server_id)): Path<(String, String)>,
 ) -> Response {
     let tenant_id = match extract_tenant_id(&state, tenant, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
-    // The MCP JWT this route issued is a credential for the caller's own token
-    // list. `authenticate_request` refuses it (a JWT with a `type` claim is not
-    // a gateway session), so it is verified here, live and for this tenant.
-    let mcp_claims = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(|bearer| state.oauth_token_manager.verify_mcp_jwt(bearer).ok());
+    // An access token this facade issued is a credential for the caller's own
+    // token list, here at the facade that issued it and nowhere else
+    // (`authenticate_request` refuses it on every route but its own MCP
+    // route), as the request's only credential: beside any other it is
+    // refused (`auth::mcp_token_alone`, 400 `mcp_token_not_alone`). Verified
+    // here: signature, issuer, tenant, expiry, and that the stored credential
+    // it stands for still stands.
+    let bearer = match auth::mcp_token_alone(
+        &headers,
+        &state.credential_verifiers,
+        &client_addr,
+        &tenant_id,
+    ) {
+        Ok(bearer) => bearer,
+        Err(e) => return error_response(e.status_code(), &e.to_string()),
+    };
+    let mcp_claims = match bearer {
+        Some(b) => match facade_token(&state, &tenant_id, b, mcp_access_token::Use::Access).await {
+            Err(mcp_access_token::Invalid::Unavailable) => return keys_unavailable(),
+            Ok(c) if c.mcp_server_id == mcp_server_id && c.idp_id == idp_server_id => {
+                match mcp_access_token::credential_stands(&state.db, &c).await {
+                    // The person it speaks for must stand, on every use.
+                    Ok(true) => match auth::facade_token_person(
+                        &state.db,
+                        &state.credential_verifiers,
+                        &tenant_id,
+                        &c,
+                    )
+                    .await
+                    {
+                        Ok(_) => Some(c),
+                        Err(e) => return error_response(e.status_code(), &e.to_string()),
+                    },
+                    Ok(false) => {
+                        return error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "The token's credential was revoked",
+                        );
+                    }
+                    Err(e) => return lookup_failed("the stored credential", e),
+                }
+            }
+            Ok(_) => {
+                return error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Token was not issued by this authorization server",
+                );
+            }
+            Err(e) => {
+                return error_response(StatusCode::UNAUTHORIZED, &format!("Invalid token: {e}"));
+            }
+        },
+        None => None,
+    };
 
-    // The IdP whose subject the caller is: the JWT's own,
+    // The IdP whose subject the caller is: the token's own,
     // so the same subject string of another IdP — another person —
     // is not listed. A gateway session names a gateway user, not an IdP
     // subject, and lists what is stored under that user.
     let (idp_user_id, listed_idp) = match mcp_claims {
-        Some(claims) if claims.tenant_id == tenant_id => {
-            (Some(claims.user_id), Some(claims.idp_id))
-        }
-        Some(_) => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "Token was not issued for this tenant",
-            );
-        }
+        Some(claims) => (Some(claims.sub), Some(claims.idp_id)),
         None => {
             let mut auth_ctx = match auth::authenticate_request(
                 &headers,
                 &tenant_id,
-                &state.config.jwt_secret,
                 &state.db,
                 &state.credential_verifiers,
-                client_addr.ip(),
+                &client_addr,
                 true, // require auth
             )
             .await
@@ -1283,7 +2275,7 @@ async fn load_mcp_server(
     state: &SharedState,
     id: &str,
     tenant_id: &str,
-) -> Result<McpServer, Response> {
+) -> Result<McpServer, ErrResponse> {
     let server: Option<McpServer> = sqlx::query_as(
         "SELECT * FROM mcp_servers WHERE id = $1 AND tenant_id = $2 AND enabled = true",
     )
@@ -1295,9 +2287,14 @@ async fn load_mcp_server(
 
     let server = server
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "MCP server not found or disabled"))?;
-    // Capability discovery POSTs to base_url; same check as the MCP
-    // proxy's own server resolution.
-    crate::services::outbound_policy::check_mcp_server_url(&server.base_url).map_err(|_| {
+    // Capability discovery POSTs to the base joined with the endpoint path;
+    // that URL is judged, as by the MCP proxy's own server resolution.
+    crate::services::mcp_upstream_url::target(
+        &server.base_url,
+        server.mcp_endpoint_path.as_deref(),
+        None,
+    )
+    .map_err(|_| {
         error_response(
             StatusCode::FORBIDDEN,
             "MCP server destination is refused by the outbound policy",
@@ -1306,7 +2303,11 @@ async fn load_mcp_server(
     Ok(server)
 }
 
-async fn load_idp(state: &SharedState, id: &str, tenant_id: &str) -> Result<IdpServer, Response> {
+async fn load_idp(
+    state: &SharedState,
+    id: &str,
+    tenant_id: &str,
+) -> Result<IdpServer, ErrResponse> {
     let idp: Option<IdpServer> = sqlx::query_as(
         "SELECT * FROM idp_servers WHERE id = $1 AND tenant_id = $2 AND enabled = true \
          AND protocol = 'oidc'",
@@ -1348,7 +2349,7 @@ async fn require_server_idp_pairing(
     tenant_id: &str,
     mcp_server: &McpServer,
     idp: &IdpServer,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     if mcp_server.idp_id.as_deref() == Some(idp.id.as_str()) {
         return Ok(());
     }
@@ -1378,7 +2379,8 @@ async fn require_server_idp_pairing(
     Err(error_response(
         StatusCode::FORBIDDEN,
         "Identity Provider is not configured for this MCP server",
-    ))
+    )
+    .into())
 }
 
 /// Resolve client_secret from form data or database.
@@ -1396,7 +2398,8 @@ async fn resolve_client_secret(
     client_id: &str,
     form_secret: Option<&str>,
     is_pkce: bool,
-) -> Result<Option<String>, Response> {
+    confidential: bool,
+) -> Result<Option<String>, ErrResponse> {
     let (mcp_server_id, idp_server_id) = (mcp_server.id.as_str(), idp.id.as_str());
     let form_secret = form_secret.filter(|secret| !secret.is_empty());
 
@@ -1424,6 +2427,16 @@ async fn resolve_client_secret(
             // proof (a secret in the form, or PKCE for a public client) needs
             // none — but the server and the IdP must still be a configured
             // pair. This returned `Ok` for any enabled IdP of the tenant.
+            // A confidential client registered at the IdP through the
+            // facade: the IdP verifies the secret it presented (the gateway
+            // holds none).
+            if confidential && form_secret.is_none() {
+                return Err(client_refused(
+                    "This client is confidential: authenticate it (client_secret_basic or \
+                     client_secret_post).",
+                )
+                .into());
+            }
             if form_secret.is_some() || is_pkce {
                 require_server_idp_pairing(state, tenant_id, mcp_server, idp).await?;
                 return Ok(form_secret.map(String::from));
@@ -1442,9 +2455,51 @@ async fn resolve_client_secret(
             return Err(error_response(
                 StatusCode::NOT_FOUND,
                 &format!("OAuth client configuration not found: {reason}"),
-            ));
+            )
+            .into());
         }
     };
+
+    // A confidential client of the facade authenticates with the secret the
+    // gateway holds for it: verified here, before anything is sent upstream.
+    // The stored secret is never filled in for a caller that presented none.
+    if confidential {
+        let Some(presented) = form_secret else {
+            return Err(client_refused(
+                "This client is confidential: authenticate it (client_secret_basic or \
+                 client_secret_post).",
+            )
+            .into());
+        };
+        let Some(ref encrypted) = oauth_client.encrypted_client_secret else {
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Confidential client has no stored secret",
+            )
+            .into());
+        };
+        let stored = state
+            .encryption
+            .decrypt_row(
+                crate::services::encryption::Row::new(
+                    "oauth_app_clients",
+                    "encrypted_client_secret",
+                    &oauth_client.id,
+                    Some(&oauth_client.tenant_id),
+                ),
+                encrypted,
+            )
+            .map_err(|e| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Failed to decrypt client secret: {e}"),
+                )
+            })?;
+        if !facade_grants::secret_matches(&facade_grants::digest(&stored), presented) {
+            return Err(client_refused("The client's secret is not valid.").into());
+        }
+        return Ok(Some(stored));
+    }
 
     // If provided in form, use it
     if let Some(secret) = form_secret {
@@ -1459,12 +2514,23 @@ async fn resolve_client_secret(
     // Decrypt stored secret
     match oauth_client.encrypted_client_secret {
         Some(ref encrypted) => {
-            let decrypted = state.encryption.decrypt(encrypted).map_err(|e| {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Failed to decrypt client secret: {e}"),
+            let decrypted = state
+                .encryption
+                .decrypt_row(
+                    crate::services::encryption::Row::new(
+                        "oauth_app_clients",
+                        "encrypted_client_secret",
+                        &oauth_client.id,
+                        Some(&oauth_client.tenant_id),
+                    ),
+                    encrypted,
                 )
-            })?;
+                .map_err(|e| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Failed to decrypt client secret: {e}"),
+                    )
+                })?;
             Ok(Some(decrypted))
         }
         None => {
@@ -1472,7 +2538,8 @@ async fn resolve_client_secret(
                 Err(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Confidential client has no stored secret",
-                ))
+                )
+                .into())
             } else {
                 Ok(None)
             }
@@ -1575,7 +2642,7 @@ async fn extract_tenant_id(
     state: &SharedState,
     tenant: Option<axum::Extension<TenantContext>>,
     mcp_server_id: &str,
-) -> Result<String, Response> {
+) -> Result<String, ErrResponse> {
     // Prefer the middleware-resolved tenant if available
     if let Some(t) = tenant {
         return Ok(t.tenant_id.clone());
@@ -1592,6 +2659,7 @@ async fn extract_tenant_id(
     result
         .map(|(tid,)| tid)
         .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "Missing tenant context"))
+        .map_err(Into::into)
 }
 
 /// The base of every URL the OAuth routes advertise (issuer, metadata,
@@ -1599,6 +2667,136 @@ async fn extract_tenant_id(
 /// header: a caller must not choose the issuer or token endpoint a client is
 /// told to use. Behind a proxy, a public URL that is missing or says
 /// localhost is the operator's setting to fix (the gateway warns at start).
+/// `token` verified as a `usage` token this gateway's facade issued for
+/// `tenant_id`, now, under that tenant's token signing keys.
+async fn facade_token(
+    state: &SharedState,
+    tenant_id: &str,
+    token: &str,
+    usage: mcp_access_token::Use,
+) -> Result<mcp_access_token::McpTokenClaims, mcp_access_token::Invalid> {
+    mcp_access_token::verify(
+        state.oauth_token_manager.mcp_token_keys(),
+        &state.config.public_url,
+        tenant_id,
+        token,
+        usage,
+        brutor_time::UtcDateTime::now().unix_seconds(),
+    )
+    .await
+}
+
+/// The tenant's token signing keys could not be read, or it has none that
+/// signs: no facade token is issued or accepted (503).
+fn keys_unavailable() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the token signing keys could not be read, or the tenant has none that signs; retry",
+    )
+}
+
+/// The resources (RFC 8707) a token of the facade of `mcp_server` may be
+/// issued for: the server's governed MCP route, and the route of each
+/// enabled virtual server of the tenant that has the server as a member
+/// (the virtual server names this facade as one of its authorization
+/// servers). `requested` is the client's `resource`; `None` asks for the
+/// server's own route. `Ok(None)`: not a resource of this facade
+/// (`invalid_target`).
+async fn token_audience(
+    state: &SharedState,
+    tenant_id: &str,
+    mcp_server_id: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>, ErrResponse> {
+    let public = &state.config.public_url;
+    let own = mcp_access_token::resource(public, "mcp", mcp_server_id);
+    let Some(requested) = requested.map(|r| r.trim_end_matches('/')) else {
+        return Ok(Some(own));
+    };
+    if requested == own {
+        return Ok(Some(own));
+    }
+    let vmcp_prefix = mcp_access_token::resource(public, "vmcp", "");
+    let Some(virtual_server_id) = requested
+        .strip_prefix(vmcp_prefix.as_str())
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
+        return Ok(None);
+    };
+    let capabilities: Option<Option<Value>> = sqlx::query_scalar(
+        "SELECT capabilities FROM virtual_servers WHERE id = $1 AND tenant_id = $2 AND enabled = true",
+    )
+    .bind(virtual_server_id)
+    .bind(tenant_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| lookup_failed("the virtual server", e))?;
+    let Some(capabilities) = capabilities else {
+        return Ok(None);
+    };
+    let capabilities = capabilities.unwrap_or(Value::Null);
+    let member = crate::services::vmcp_catalog::Kind::ALL.iter().any(|kind| {
+        crate::services::vmcp_catalog::names_by_server(&capabilities, *kind)
+            .contains_key(mcp_server_id)
+    });
+    Ok(member.then(|| requested.to_string()))
+}
+
+/// Issue the facade's access and refresh tokens for `grant`, carrying the
+/// current generation of the stored credential (whatever `grant` says of
+/// it). A credential that is gone or revoked meanwhile gets none.
+async fn issue_tokens(
+    state: &SharedState,
+    grant: &mcp_access_token::Grant<'_>,
+) -> Result<mcp_access_token::Issued, ErrResponse> {
+    let generation = match mcp_access_token::current_generation(
+        &state.db,
+        grant.tenant_id,
+        grant.subject,
+        grant.mcp_server_id,
+        grant.idp_id,
+    )
+    .await
+    {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return Err(token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "The stored credential is revoked: authorize again.",
+            )
+            .into());
+        }
+        Err(e) => return Err(lookup_failed("the stored credential", e).into()),
+    };
+    let grant = mcp_access_token::Grant {
+        credential_generation: &generation,
+        ..grant.clone()
+    };
+    mcp_access_token::issue(
+        state.oauth_token_manager.mcp_token_keys(),
+        &state.config.public_url,
+        &grant,
+        brutor_time::UtcDateTime::now().unix_seconds(),
+        state.config.jwt_expires_in,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, tenant_id = grant.tenant_id, "oauth: no MCP token issued");
+        keys_unavailable()
+    })
+    .map_err(Into::into)
+}
+
+fn invalid_target() -> Response {
+    token_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_target",
+        "The resource is not a governed route this authorization server issues tokens for: \
+         the MCP route of this server, or the route of a virtual MCP server it is a member of.",
+    )
+}
+
 fn gateway_base(state: &crate::services::AppState) -> String {
     state.config.public_url.trim_end_matches('/').to_string()
 }
@@ -1633,6 +2831,58 @@ fn anonymous_auth(tenant_id: &str) -> crate::models::auth::AuthContext {
         agent_impl: crate::services::agent_impl::request_carriers(),
         admission_hold: None,
     }
+}
+
+/// Put a facade code back after its upstream exchange failed, for its
+/// remaining lifetime (none left: it stays spent). Best effort: a code that
+/// cannot be put back is spent, and the client authorizes again.
+async fn put_back_code(state: &SharedState, code: &str, cs: &crate::services::cimd::CodeState) {
+    let Some(ttl) = cs.remaining_secs(brutor_time::UtcDateTime::now().unix_seconds()) else {
+        return;
+    };
+    let Some(mut redis) = state.redis.clone() else {
+        return;
+    };
+    if let Err(e) = crate::services::cimd::redis_put_json(
+        &mut redis,
+        &format!("{}{code}", crate::services::cimd::CODE_KEY_PREFIX),
+        cs,
+        ttl,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "a facade code could not be put back after a failed exchange");
+    }
+}
+
+/// An RFC 6749 §5.2 error answer of the token endpoint.
+fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": error, "error_description": description})),
+    )
+        .into_response()
+}
+
+/// `503 temporarily_unavailable` (RFC 6749 §5.2 extension): the exchange
+/// could not be claimed, so it was not made. The description starts with the
+/// refusal's code; `Retry-After` says when to try again.
+fn exchange_claim_unavailable(reason: &str) -> Response {
+    tracing::error!(
+        reason,
+        "oauth: token exchange refused, the exchange claim is unavailable"
+    );
+    let mut resp = token_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "exchange_claim_unavailable: the exchange could not be recorded as in progress, so the \
+         code was not sent to the identity provider; retry",
+    );
+    resp.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("5"),
+    );
+    resp
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
@@ -1804,11 +3054,15 @@ pub(crate) async fn discover_capabilities(
     server: &McpServer,
     access_token: &str,
 ) -> Result<CapabilityDiscovery, String> {
-    let target_url = if let Some(ref mcp_path) = server.mcp_endpoint_path {
-        format!("{}{}", server.base_url, mcp_path)
-    } else {
-        server.base_url.clone()
-    };
+    // The base joined with the endpoint path by a URL parser, and the joined
+    // URL judged by the outbound policy (`services::mcp_upstream_url`).
+    let target_url = crate::services::mcp_upstream_url::target(
+        &server.base_url,
+        server.mcp_endpoint_path.as_deref(),
+        None,
+    )
+    .map_err(|denied| denied.to_string())?
+    .to_string();
 
     // Era detection, per the spec's own flow: probe
     // `server/discover` first; a DiscoverResult means the upstream is a
@@ -2243,67 +3497,134 @@ async fn discover_list(
     }
 }
 
-// =============================================================================
-// RFC 7591 Dynamic Client Registration — thin proxy
-// =============================================================================
+// ════════════════════════════════════════════════════════════════════
+// The authorize bridge (see `services::cimd`): every authorization
+// request the facade receives goes upstream with the gateway's callback,
+// PKCE and state, so every authorization response passes through it.
+// ════════════════════════════════════════════════════════════════════
 
-// /// Proxy RFC 7591 Dynamic Client Registration requests to the IdP's
-// /// registration endpoint. This allows MCP clients following the OIDC
-// /// discovery document to register through the gateway.
-// ════════════════════════════════════════════════════════════════════
-// CIMD authorize bridge. See services::cimd for the
-// three-leg design. Non-CIMD client ids pass through untouched.
-// ════════════════════════════════════════════════════════════════════
-/// Inbound authorize endpoint. Advertised in the rewritten IdP
-/// metadata; user-agents land here from MCP clients building an
-/// authorization-code flow.
+/// A client the IdP knows, as the facade resolves it at authorize time.
+struct KnownClient {
+    /// The redirect URIs the client may be sent back to.
+    redirect_uris: Vec<String>,
+    /// A public client (no secret): PKCE S256 is required of it.
+    public: bool,
+}
+
+/// The client `client_id` of the tenant's IdP `idp_id`: one registered
+/// through the facade (`oauth_facade_clients`), else an active OAuth App
+/// Client of the tenant for that IdP. `Ok(None)`: the facade does not know
+/// it.
+async fn known_client(
+    state: &SharedState,
+    tenant_id: &str,
+    idp_id: &str,
+    client_id: &str,
+) -> Result<Option<KnownClient>, ErrResponse> {
+    let registered: Option<(Value, String)> = sqlx::query_as(
+        "SELECT redirect_uris::jsonb, token_endpoint_auth_method FROM oauth_facade_clients \
+         WHERE tenant_id = $1 AND idp_id = $2 AND client_id = $3",
+    )
+    .bind(tenant_id)
+    .bind(idp_id)
+    .bind(client_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| lookup_failed("the facade's registered clients", e))?;
+    if let Some((uris, method)) = registered {
+        return Ok(Some(KnownClient {
+            redirect_uris: string_list(&uris),
+            public: method == "none",
+        }));
+    }
+    let app: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT redirect_uri, client_type FROM oauth_app_clients \
+         WHERE tenant_id = $1 AND idp_id = $2 AND client_id = $3 AND is_active = true \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(idp_id)
+    .bind(client_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| lookup_failed("the OAuth App Clients", e))?;
+    Ok(app.map(|(redirect, client_type)| KnownClient {
+        redirect_uris: redirect.into_iter().filter(|r| !r.is_empty()).collect(),
+        public: client_type.as_deref() != Some("confidential"),
+    }))
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.as_str().map(String::from))
+        .collect()
+}
+
+/// An OAuth error answer of the authorize step (RFC 6749 §4.1.2.1 is for
+/// a valid redirect URI; these are refused before one is established).
+fn authorize_refused(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": error, "error_description": description})),
+    )
+        .into_response()
+}
+
+/// Inbound authorize endpoint, advertised in the facade's discovery
+/// document. Every client is bridged: a CIMD client with the gateway-owned
+/// IdP client of its document, any other with its own client id, which the
+/// facade must know (registered through its `/register`, or an OAuth App
+/// Client of the tenant). The redirect URI must be one the client
+/// registered.
 pub(crate) async fn authorize(
     State(state): State<SharedState>,
+    client_addr: crate::routes::request::Caller,
     Path((mcp_server_id, idp_server_id)): Path<(String, String)>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let tenant_id = match extract_tenant_id(&state, None, &mcp_server_id).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let idp = match load_idp(&state, &idp_server_id, &tenant_id).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let Some(idp_authorize) = idp.authorization_endpoint.clone().filter(|e| !e.is_empty()) else {
         return error_response(StatusCode::BAD_REQUEST, "IdP has no authorization endpoint");
     };
 
     let client_id = params.get("client_id").cloned().unwrap_or_default();
+    let is_cimd = crate::services::cimd::is_cimd_client_id(&client_id);
 
-    // Registered (non-CIMD) clients: pure pass-through — same query, the
-    // client's own redirect_uri, the IdP does everything. Behavior is
-    // identical to the pre-bridge direct flow.
-    if !crate::services::cimd::is_cimd_client_id(&client_id) {
-        let qs = serde_urlencoded::to_string(&params).unwrap_or_default();
-        let sep = if idp_authorize.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        return axum::response::Redirect::temporary(&format!("{idp_authorize}{sep}{qs}"))
-            .into_response();
+    // The request's shape is checked first: a malformed authorize is a 400
+    // whether or not the bridge's Redis backend is available.
+    if client_id.is_empty() {
+        return authorize_refused(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "client_id is required",
+        );
     }
-
-    // ── CIMD path ──────────────────────────────────────────────────
-    // Validate the request shape first — a malformed authorize is a 400
-    // regardless of whether the bridge's Redis backend is available.
     if params.get("response_type").map(String::as_str) != Some("code") {
         return error_response(StatusCode::BAD_REQUEST, "response_type must be 'code'");
     }
-    // Public clients — PKCE S256 is mandatory.
-    let Some(code_challenge) = params.get("code_challenge").cloned() else {
-        return error_response(
+    // PKCE (S256) is required of every client, public or confidential
+    // (OAuth 2.1, the MCP authorization profile): a code is never redeemable
+    // without the verifier of the client that started the flow.
+    let code_challenge = params.get("code_challenge").cloned();
+    if code_challenge.is_none() {
+        return authorize_refused(
             StatusCode::BAD_REQUEST,
-            "CIMD clients must use PKCE (code_challenge missing)",
+            "invalid_request",
+            "PKCE is required: send code_challenge with code_challenge_method S256.",
         );
-    };
-    if params.get("code_challenge_method").map(String::as_str) != Some("S256") {
+    }
+    if code_challenge.is_some()
+        && params.get("code_challenge_method").map(String::as_str) != Some("S256")
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "code_challenge_method must be S256",
@@ -2313,51 +3634,125 @@ pub(crate) async fn authorize(
         return error_response(StatusCode::BAD_REQUEST, "redirect_uri is required");
     };
 
+    // A registered client is resolved before Redis is needed: an unknown
+    // client or a redirect URI it did not register is refused as such.
+    let known = if is_cimd {
+        None
+    } else {
+        match known_client(&state, &tenant_id, &idp_server_id, &client_id).await {
+            Ok(Some(k)) => Some(k),
+            Ok(None) => {
+                return authorize_refused(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_client",
+                    "This client is not known to this authorization server: register it at its \
+                     registration_endpoint, or use an OAuth App Client of the tenant.",
+                );
+            }
+            Err(resp) => return resp.into(),
+        }
+    };
+    if let Some(ref k) = known
+        && !k.redirect_uris.iter().any(|u| u == &redirect_uri)
+    {
+        return authorize_refused(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "redirect_uri is not one this client registered",
+        );
+    }
+
     let Some(redis) = state.redis.clone() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            "CIMD bridging requires Redis",
+            "The authorization bridge requires Redis",
         );
     };
     let mut redis = redis;
 
-    // Fetch + validate the metadata document (SSRF-guarded).
-    let doc_json = match crate::services::cimd::fetch_document(&client_id).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(cimd_url = %client_id, error = %e, "CIMD document fetch rejected");
-            return error_response(StatusCode::BAD_REQUEST, &e);
+    // The resource the client asks authorization for (RFC 8707): a governed
+    // route this facade issues tokens for, checked before the person signs in.
+    let resource = match params.get("resource") {
+        Some(requested) => {
+            match token_audience(&state, &tenant_id, &mcp_server_id, Some(requested)).await {
+                Ok(Some(audience)) => Some(audience),
+                Ok(None) => {
+                    return authorize_refused(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_target",
+                        "The resource is not a governed route this authorization server issues \
+                         tokens for.",
+                    );
+                }
+                Err(resp) => return resp.into(),
+            }
         }
+        None => None,
     };
-    let doc = match crate::services::cimd::validate_doc(&client_id, &doc_json) {
-        Ok(d) => d,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-    };
-    if !doc.redirect_uris.iter().any(|u| u == &redirect_uri) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "redirect_uri is not listed in the CIMD document",
-        );
-    }
 
     let gateway_base = gateway_base(&state);
     let gateway_issuer = format!("{gateway_base}/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}");
     let gateway_callback = format!("{gateway_issuer}/callback");
 
-    // One gateway-owned IdP client per (idp, cimd_url), created lazily.
-    let (idp_client_id, idp_client_secret_enc) = match ensure_cimd_idp_client(
-        &state,
-        &tenant_id,
-        &idp,
-        &client_id,
-        &doc,
-        &gateway_callback,
-        &doc_json,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(e) => return error_response(StatusCode::BAD_GATEWAY, &e),
+    let (client, idp_client_id) = if is_cimd {
+        // Fetch + validate the metadata document (SSRF-guarded), each fetch
+        // counted against the CIMD fetch rate limit first. Why a fetch
+        // failed is logged, never answered: the endpoint is unauthenticated,
+        // and the reason would tell anyone which ports and statuses a host has.
+        if let Err(resp) =
+            charge_cimd_fetch_limits(&state, &tenant_id, client_addr.ip().as_deref(), &client_id)
+                .await
+        {
+            return resp.into();
+        }
+        let doc_json = match crate::services::cimd::fetch_document(&client_id).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(cimd_url = %client_id, error = %e, "CIMD document fetch rejected");
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "The client's metadata document (client_id) could not be fetched",
+                );
+            }
+        };
+        let doc = match crate::services::cimd::validate_doc(&client_id, &doc_json) {
+            Ok(d) => d,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+        };
+        if !doc.redirect_uris.iter().any(|u| u == &redirect_uri) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "redirect_uri is not listed in the CIMD document",
+            );
+        }
+        // One gateway-owned IdP client per (idp, cimd_url), created lazily.
+        let (cimd_client_row, idp_client_id, idp_client_secret_enc) = match ensure_cimd_idp_client(
+            &state,
+            &tenant_id,
+            &idp,
+            &client_id,
+            &doc,
+            &gateway_callback,
+            &doc_json,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(e) => return error_response(StatusCode::BAD_GATEWAY, &e),
+        };
+        (
+            crate::services::cimd::BridgedClient::Cimd {
+                cimd_url: client_id.clone(),
+                cimd_client_row,
+                idp_client_secret_enc,
+            },
+            idp_client_id,
+        )
+    } else {
+        (
+            crate::services::cimd::BridgedClient::Registered,
+            client_id.clone(),
+        )
     };
 
     // Stash the client leg; send the user-agent upstream with OUR leg.
@@ -2367,14 +3762,16 @@ pub(crate) async fn authorize(
         tenant_id: tenant_id.clone(),
         mcp_server_id: mcp_server_id.clone(),
         idp_server_id: idp_server_id.clone(),
-        cimd_url: client_id.clone(),
+        client_id: client_id.clone(),
+        client,
         client_redirect_uri: redirect_uri,
         client_state: params.get("state").cloned(),
         client_code_challenge: code_challenge,
+        client_confidential: known.as_ref().is_some_and(|k| !k.public),
         gateway_verifier: gateway_verifier.clone(),
         gateway_callback: gateway_callback.clone(),
         idp_client_id: idp_client_id.clone(),
-        idp_client_secret_enc,
+        resource,
     };
     if let Err(e) = crate::services::cimd::redis_put_json(
         &mut redis,
@@ -2398,7 +3795,9 @@ pub(crate) async fn authorize(
         ),
         ("code_challenge_method".to_string(), "S256".to_string()),
     ];
-    for passthrough in ["scope", "resource", "audience", "prompt", "login_hint"] {
+    // `resource` is the gateway's own route, the resource of this facade's
+    // tokens: the identity provider is not its authorization server.
+    for passthrough in ["scope", "audience", "prompt", "login_hint", "nonce"] {
         if let Some(v) = params.get(passthrough) {
             upstream.push((passthrough.to_string(), v.clone()));
         }
@@ -2410,25 +3809,26 @@ pub(crate) async fn authorize(
         '?'
     };
     tracing::info!(
-        cimd_url = %client_id,
+        client_id = %client_id,
+        cimd = is_cimd,
         idp_id = %idp_server_id,
-        "CIMD authorize bridged to IdP"
+        "authorization request bridged to the IdP"
     );
     axum::response::Redirect::temporary(&format!("{idp_authorize}{sep}{qs}")).into_response()
 }
 
-/// IdP redirect target for bridged flows: swap the IdP code for a
-/// gateway `gwc_…` code and bounce the user-agent back to the CIMD
-/// client's own redirect_uri.
+/// IdP redirect target of every bridged flow: check the IdP's `iss`, swap
+/// the IdP code for a gateway `gwc_…` code and send the user-agent back to
+/// the client's own redirect_uri, naming the facade as the issuer.
 pub(crate) async fn cimd_callback(
     State(state): State<SharedState>,
     Path((mcp_server_id, idp_server_id)): Path<(String, String)>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let Some(redis) = state.redis.clone() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            "CIMD bridging requires Redis",
+            "The authorization bridge requires Redis",
         );
     };
     let mut redis = redis;
@@ -2460,11 +3860,57 @@ pub(crate) async fn cimd_callback(
         );
     }
 
-    let redirect_sep = if bridge.client_redirect_uri.contains('?') {
-        '&'
-    } else {
-        '?'
+    // The facade names itself on every authorization response it sends
+    // (success and error alike); the client compares it with the `issuer` of
+    // the facade's discovery document.
+    let facade_issuer = format!(
+        "{}/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}",
+        gateway_base(&state)
+    );
+    let back_to_client = |mut q: Vec<(String, String)>, client_state: Option<String>| {
+        if let Some(s) = client_state {
+            q.push(("state".to_string(), s));
+        }
+        q.push(("iss".to_string(), facade_issuer.clone()));
+        let qs = serde_urlencoded::to_string(&q).unwrap_or_default();
+        let sep = if bridge.client_redirect_uri.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        axum::response::Redirect::temporary(&format!("{}{sep}{qs}", bridge.client_redirect_uri))
+            .into_response()
     };
+
+    // The gateway is the identity provider's client here: the provider's
+    // answer must name the provider (mix-up defence), before anything of it
+    // is used, an error included.
+    let idp = match load_idp(&state, &idp_server_id, &bridge.tenant_id).await {
+        Ok(i) => i,
+        Err(resp) => return resp.into(),
+    };
+    if let Err(refusal) = crate::services::oauth_iss::check(
+        params.get("iss").map(String::as_str),
+        &idp.issuer,
+        crate::services::oauth_iss::advertised(idp.cached_config.as_ref()),
+    ) {
+        tracing::warn!(
+            idp_id = %idp_server_id,
+            mcp_server_id = %mcp_server_id,
+            reason = %refusal,
+            "authorization response refused: its issuer is not the identity provider's"
+        );
+        return back_to_client(
+            vec![
+                ("error".to_string(), "access_denied".to_string()),
+                (
+                    "error_description".to_string(),
+                    format!("The identity provider's answer was refused: {refusal}."),
+                ),
+            ],
+            bridge.client_state.clone(),
+        );
+    }
 
     // IdP-side error → propagate to the client per RFC 6749 §4.1.2.1.
     if let Some(error) = params.get("error") {
@@ -2472,15 +3918,7 @@ pub(crate) async fn cimd_callback(
         if let Some(d) = params.get("error_description") {
             q.push(("error_description".to_string(), d.clone()));
         }
-        if let Some(s) = bridge.client_state {
-            q.push(("state".to_string(), s));
-        }
-        let qs = serde_urlencoded::to_string(&q).unwrap_or_default();
-        return axum::response::Redirect::temporary(&format!(
-            "{}{redirect_sep}{qs}",
-            bridge.client_redirect_uri
-        ))
-        .into_response();
+        return back_to_client(q, bridge.client_state.clone());
     }
 
     let Some(upstream_code) = params.get("code").cloned() else {
@@ -2493,10 +3931,11 @@ pub(crate) async fn cimd_callback(
         crate::services::cimd::random_token(32)
     );
     let client_state = bridge.client_state.clone();
-    let client_redirect = bridge.client_redirect_uri.clone();
     let code_state = crate::services::cimd::CodeState {
-        bridge,
+        bridge: bridge.clone(),
         upstream_code,
+        expires_at: brutor_time::UtcDateTime::now().unix_seconds()
+            + i64::try_from(crate::services::cimd::CODE_TTL_SECS).unwrap_or(i64::MAX),
     };
     if let Err(e) = crate::services::cimd::redis_put_json(
         &mut redis,
@@ -2509,13 +3948,7 @@ pub(crate) async fn cimd_callback(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
 
-    let mut q = vec![("code".to_string(), gw_code)];
-    if let Some(s) = client_state {
-        q.push(("state".to_string(), s));
-    }
-    let qs = serde_urlencoded::to_string(&q).unwrap_or_default();
-    axum::response::Redirect::temporary(&format!("{client_redirect}{redirect_sep}{qs}"))
-        .into_response()
+    back_to_client(vec![("code".to_string(), gw_code)], client_state)
 }
 
 /// Lazily DCR one gateway-owned client at the IdP per (idp, cimd_url)
@@ -2529,9 +3962,9 @@ async fn ensure_cimd_idp_client(
     doc: &crate::services::cimd::CimdDoc,
     gateway_callback: &str,
     raw_doc: &Value,
-) -> Result<(String, Option<String>), String> {
-    let existing: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT idp_client_id, idp_client_secret_encrypted FROM oauth_cimd_clients \
+) -> Result<(String, String, Option<String>), String> {
+    let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, idp_client_id, idp_client_secret_encrypted FROM oauth_cimd_clients \
          WHERE tenant_id = $1 AND idp_id = $2 AND cimd_url = $3",
     )
     .bind(tenant_id)
@@ -2541,7 +3974,7 @@ async fn ensure_cimd_idp_client(
     .await
     .map_err(|e| format!("cimd client lookup failed: {e}"))?;
 
-    if let Some((client_id, secret_enc)) = existing {
+    if let Some((row_id, client_id, secret_enc)) = existing {
         // Refresh the cached doc opportunistically (best-effort).
         let _ = sqlx::query(
             "UPDATE oauth_cimd_clients SET doc = $1, doc_fetched_at = NOW() \
@@ -2553,7 +3986,7 @@ async fn ensure_cimd_idp_client(
         .bind(cimd_url)
         .execute(&state.db)
         .await;
-        return Ok((client_id, secret_enc));
+        return Ok((row_id, client_id, secret_enc));
     }
 
     let registration_endpoint = idp
@@ -2597,47 +4030,77 @@ async fn ensure_cimd_idp_client(
         .and_then(|v| v.as_str())
         .ok_or("IdP registration response missing client_id")?
         .to_string();
+    // The row's id is chosen first: the secret is sealed for that row. A
+    // concurrent authorize that registered the same (idp, cimd_url) first
+    // keeps its row, and this one uses it (its own IdP client is left
+    // unused, as any lost race leaves one).
+    let row_id = format!("cimd-{}", crate::services::cimd::random_token(12));
     let secret_enc = match body.get("client_secret").and_then(|v| v.as_str()) {
         Some(secret) => Some(
             state
                 .encryption
-                .encrypt(secret)
+                .encrypt_row(
+                    crate::services::encryption::Row::new(
+                        "oauth_cimd_clients",
+                        "idp_client_secret_encrypted",
+                        &row_id,
+                        Some(tenant_id),
+                    ),
+                    secret,
+                )
                 .map_err(|e| format!("secret encryption failed: {e}"))?,
         ),
         None => None,
     };
 
-    sqlx::query(
+    let inserted: Option<(String,)> = sqlx::query_as(
         "INSERT INTO oauth_cimd_clients \
          (id, tenant_id, idp_id, cimd_url, idp_client_id, idp_client_secret_encrypted, doc, doc_fetched_at, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW(), NOW()) \
-         ON CONFLICT (tenant_id, idp_id, cimd_url) DO UPDATE SET \
-         idp_client_id = EXCLUDED.idp_client_id, \
-         idp_client_secret_encrypted = EXCLUDED.idp_client_secret_encrypted, \
-         doc = EXCLUDED.doc, doc_fetched_at = NOW(), updated_at = NOW()",
+         ON CONFLICT (tenant_id, idp_id, cimd_url) DO NOTHING RETURNING id",
     )
-    .bind(format!("cimd-{}", crate::services::cimd::random_token(12)))
+    .bind(&row_id)
     .bind(tenant_id)
     .bind(&idp.id)
     .bind(cimd_url)
     .bind(&idp_client_id)
     .bind(&secret_enc)
     .bind(raw_doc)
-    .execute(&state.db)
+    .fetch_optional(&state.db)
     .await
     .map_err(|e| format!("cimd client persist failed: {e}"))?;
+    if inserted.is_none() {
+        let winner: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT id, idp_client_id, idp_client_secret_encrypted FROM oauth_cimd_clients \
+             WHERE tenant_id = $1 AND idp_id = $2 AND cimd_url = $3",
+        )
+        .bind(tenant_id)
+        .bind(&idp.id)
+        .bind(cimd_url)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| format!("cimd client lookup failed: {e}"))?;
+        return Ok(winner);
+    }
 
     tracing::info!(
         cimd_url,
         idp_id = %idp.id,
         "Registered gateway-owned IdP client for CIMD bridge"
     );
-    Ok((idp_client_id, secret_enc))
+    Ok((row_id, idp_client_id, secret_enc))
 }
 
+/// Dynamic client registration (RFC 7591) through the facade: the client
+/// is registered at the IdP with the facade's callback as its only
+/// redirect URI, and the redirect URIs it asked for are kept by the gateway
+/// (`oauth_facade_clients`), where the facade's authorize step sends the
+/// user back. A secret the IdP issues goes to the client, which presents it
+/// at the facade's token endpoint; the gateway stores none.
 pub(crate) async fn register_client(
     State(state): State<SharedState>,
-    Path((_mcp_server_id, idp_server_id)): Path<(String, String)>,
+    client_addr: crate::routes::request::Caller,
+    Path((mcp_server_id, idp_server_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
@@ -2706,87 +4169,441 @@ pub(crate) async fn register_client(
         }
     };
 
-    // Read and forward the request body
+    // Who may register (`dcr_mode`, set per provider by an administrator):
+    // nobody until the operator says so. The rate limit is charged first,
+    // so a refused try counts too.
+    if let Err(resp) =
+        charge_registration_limits(&state, &tenant_id, client_addr.ip().as_deref()).await
+    {
+        return resp.into();
+    }
+    match registration_mode(&idp) {
+        RegistrationMode::Disabled => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": "Dynamic client registration is off for this identity \
+                                          provider, or the provider does not exist.",
+                })),
+            )
+                .into_response();
+        }
+        RegistrationMode::InitialAccessToken => {
+            match spend_initial_access_token(&state, &idp, &headers).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut resp = (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": "invalid_token",
+                            "error_description": "This provider registers clients with an \
+                                                  initial access token only: send \
+                                                  Authorization: Bearer <initial access token>.",
+                        })),
+                    )
+                        .into_response();
+                    resp.headers_mut().insert(
+                        axum::http::header::WWW_AUTHENTICATE,
+                        axum::http::HeaderValue::from_static("Bearer error=\"invalid_token\""),
+                    );
+                    return resp;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "oauth: an initial access token could not be read");
+                    return db_unavailable();
+                }
+            }
+        }
+        RegistrationMode::Open => {}
+    }
+
+    // The server must be the tenant's: the facade's callback names it.
+    if let Err(resp) = load_mcp_server(&state, &mcp_server_id, &tenant_id).await {
+        return resp.into();
+    }
+
     let body_bytes = match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(b) => b,
         Err(e) => {
+            return registration_refused(
+                "invalid_client_metadata",
+                &format!("Invalid request body: {e}"),
+            );
+        }
+    };
+    let Ok(Value::Object(mut reg)) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return registration_refused(
+            "invalid_client_metadata",
+            "The registration request must be a JSON object",
+        );
+    };
+    // RFC 7591 §2: the redirect URIs are the client's. They are kept here;
+    // the IdP is given the facade's callback only, so every authorization
+    // response for this client passes through the gateway.
+    let client_redirects = reg
+        .get("redirect_uris")
+        .map(string_list)
+        .unwrap_or_default();
+    if client_redirects.is_empty() {
+        return registration_refused(
+            "invalid_redirect_uri",
+            "redirect_uris must name at least one URI",
+        );
+    }
+    if let Some(bad) = client_redirects
+        .iter()
+        .find(|u| u.contains('#') || reqwest::Url::parse(u).is_err())
+    {
+        return registration_refused(
+            "invalid_redirect_uri",
+            &format!("redirect_uri '{bad}' is not an absolute URI without a fragment"),
+        );
+    }
+
+    // `application_type` shaping: CLI/desktop MCP clients frequently omit
+    // it and IdPs then default to "web". When absent, it is inferred from
+    // the client's redirect URIs (loopback or a custom scheme: "native").
+    if !reg.contains_key("application_type") {
+        let is_native = client_redirects.iter().any(|u| {
+            u.starts_with("http://localhost")
+                || u.starts_with("http://127.0.0.1")
+                || (!u.starts_with("http://") && !u.starts_with("https://"))
+        });
+        let app_type = if is_native { "native" } else { "web" };
+        tracing::info!(
+            inferred_application_type = app_type,
+            "registration had no application_type: inferred from its redirect_uris"
+        );
+        reg.insert("application_type".into(), Value::String(app_type.into()));
+    }
+    let gateway_callback = format!(
+        "{}/v1/proxy/oauth/{mcp_server_id}/{idp_server_id}/callback",
+        gateway_base(&state)
+    );
+    reg.insert("redirect_uris".into(), json!([gateway_callback]));
+
+    let resp = match state
+        .http_client
+        .post(&registration_endpoint)
+        .header("content-type", "application/json")
+        .json(&Value::Object(reg.clone()))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(idp_id = %idp_server_id, error = %e, "registration at the IdP failed");
             return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid request body: {e}")})),
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("Failed to reach IdP registration endpoint: {e}")})),
             )
                 .into_response();
         }
     };
-
-    // SEP-837: DCR `application_type` shaping.
-    // CLI/desktop MCP clients frequently omit `application_type`, and
-    // IdPs then default to "web", giving native clients web-client
-    // security posture. When absent, infer it from the redirect URIs:
-    // loopback or custom-scheme redirects → "native"; else "web".
-    // Explicit values are never overridden.
-    let forwarded_body: Vec<u8> = match serde_json::from_slice::<Value>(&body_bytes) {
-        Ok(mut reg) if reg.get("application_type").is_none() => {
-            let is_native = reg
-                .get("redirect_uris")
-                .and_then(|u| u.as_array())
-                .map(|uris| {
-                    uris.iter().filter_map(|u| u.as_str()).any(|u| {
-                        u.starts_with("http://localhost")
-                            || u.starts_with("http://127.0.0.1")
-                            || (!u.starts_with("http://") && !u.starts_with("https://"))
-                    })
-                })
-                .unwrap_or(false);
-            let app_type = if is_native { "native" } else { "web" };
-            tracing::info!(
-                inferred_application_type = app_type,
-                "DCR request had no application_type — inferred from redirect_uris (SEP-837)"
-            );
-            reg["application_type"] = Value::String(app_type.into());
-            serde_json::to_vec(&reg).unwrap_or_else(|_| body_bytes.to_vec())
-        }
-        _ => body_bytes.to_vec(),
+    let status = resp.status();
+    let resp_body = resp.bytes().await.unwrap_or_default();
+    if !status.is_success() {
+        // The IdP's refusal is the client's to read (RFC 7591 §3.2.2).
+        return axum::response::Response::builder()
+            .status(status.as_u16())
+            .header("content-type", "application/json")
+            .body(Body::from(resp_body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
+    let Ok(Value::Object(mut answer)) = serde_json::from_slice::<Value>(&resp_body) else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "The IdP's registration answer is not a JSON object"})),
+        )
+            .into_response();
     };
-
-    // Forward to IdP registration endpoint
-    let resp = state
-        .http_client
-        .post(&registration_endpoint)
-        .header("content-type", "application/json")
-        .body(forwarded_body)
-        .send()
-        .await;
-
-    match resp {
-        Ok(upstream_resp) => {
-            let status = upstream_resp.status();
-            let resp_body = upstream_resp.bytes().await.unwrap_or_default();
-
-            tracing::debug!(
+    let Some(issued_client_id) = answer
+        .get("client_id")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "The IdP's registration answer has no client_id"})),
+        )
+            .into_response();
+    };
+    // RFC 7591 §2: absent, the method is `client_secret_basic`.
+    let auth_method = answer
+        .get("token_endpoint_auth_method")
+        .or_else(|| reg.get("token_endpoint_auth_method"))
+        .and_then(Value::as_str)
+        .unwrap_or("client_secret_basic")
+        .to_string();
+    let client_name = answer
+        .get("client_name")
+        .or_else(|| reg.get("client_name"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let row_id = format!("fc-{}", crate::services::cimd::random_token(12));
+    // A client id the facade keeps already is never rewritten: whoever
+    // registers cannot move another client's redirect URIs.
+    let stored = sqlx::query(
+        "INSERT INTO oauth_facade_clients \
+         (id, tenant_id, idp_id, client_id, redirect_uris, token_endpoint_auth_method, client_name, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW()) \
+         ON CONFLICT (tenant_id, idp_id, client_id) DO NOTHING",
+    )
+    .bind(&row_id)
+    .bind(&tenant_id)
+    .bind(&idp_server_id)
+    .bind(&issued_client_id)
+    .bind(sqlx::types::Json(&client_redirects))
+    .bind(&auth_method)
+    .bind(&client_name)
+    .execute(&state.db)
+    .await;
+    match stored {
+        Ok(done) if done.rows_affected() == 1 => {}
+        Ok(_) => {
+            tracing::error!(
                 idp_id = %idp_server_id,
-                registration_endpoint = %registration_endpoint,
-                status = %status,
-                "DCR registration proxy response"
+                client_id = %issued_client_id,
+                "oauth: the IdP issued a client id the facade keeps already; refused"
             );
-
-            let response = axum::response::Response::builder()
-                .status(status.as_u16())
-                .header("content-type", "application/json");
-            response.body(Body::from(resp_body)).unwrap()
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "The IdP issued a client_id that is registered already"})),
+            )
+                .into_response();
         }
         Err(e) => {
-            tracing::warn!(
-                idp_id = %idp_server_id,
-                error = %e,
-                "DCR registration proxy failed"
-            );
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("Failed to reach IdP registration endpoint: {e}")})),
-            )
-                .into_response()
+            tracing::error!(error = %e, "oauth: storing the facade's registered client failed");
+            return db_unavailable();
         }
     }
+    tracing::info!(
+        idp_id = %idp_server_id,
+        client_id = %issued_client_id,
+        "client registered through the facade"
+    );
+    // The client is told what it registered: its own redirect URIs.
+    answer.insert("redirect_uris".into(), json!(client_redirects));
+    (
+        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::CREATED),
+        Json(Value::Object(answer)),
+    )
+        .into_response()
+}
+
+/// Who may register a client of an identity provider through the facade
+/// (`idp_servers.dcr_mode`, which the Control Plane's own registration
+/// endpoint honours too). An unknown value is the most restrictive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistrationMode {
+    Disabled,
+    InitialAccessToken,
+    Open,
+}
+
+fn registration_mode(idp: &IdpServer) -> RegistrationMode {
+    match idp.dcr_mode.as_deref() {
+        Some("open") => RegistrationMode::Open,
+        Some("initial_access_token") => RegistrationMode::InitialAccessToken,
+        _ => RegistrationMode::Disabled,
+    }
+}
+
+/// Spend one use of the initial access token the request carries
+/// (`Authorization: Bearer`) for `idp`: one conditional UPDATE, so the last
+/// use cannot be spent twice. `Ok(false)`: no token, or not a live one
+/// (unknown, of another provider, expired, revoked, used up).
+async fn spend_initial_access_token(
+    state: &SharedState,
+    idp: &IdpServer,
+    headers: &HeaderMap,
+) -> Result<bool, sqlx::Error> {
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(false);
+    };
+    let spent: Option<String> = sqlx::query_scalar(
+        "UPDATE dcr_initial_access_tokens SET uses = uses + 1, last_used_at = now() \
+          WHERE token_sha256 = $1 AND tenant_id = $2 AND idp_id = $3 \
+            AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses \
+          RETURNING id",
+    )
+    .bind(facade_grants::digest(token))
+    .bind(&idp.tenant_id)
+    .bind(&idp.id)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(spent.is_some())
+}
+
+/// The registration rate limit: per address and per tenant, per hour (the
+/// Control Plane's `dcr_register` policy).
+const REGISTRATION_LIMITS: [(&str, u64); 2] = [("ip", 10), ("tenant", 100)];
+const REGISTRATION_WINDOW_SECS: i64 = 3600;
+
+/// The Redis keys the registration rate limit counts in at `now`, for
+/// `tenant_id` and the client address `ip`.
+pub fn registration_limit_keys(tenant_id: &str, ip: Option<&str>, now: i64) -> Vec<String> {
+    let window = now / REGISTRATION_WINDOW_SECS;
+    REGISTRATION_LIMITS
+        .iter()
+        .filter_map(|(scope, _)| {
+            let who = match *scope {
+                "ip" => ip?,
+                _ => tenant_id,
+            };
+            Some(format!(
+                "brutor:oauth:facade:register:{scope}:{}:{window}",
+                facade_grants::digest(who)
+            ))
+        })
+        .collect()
+}
+
+/// Charge one registration against the limits; 429 with `Retry-After` past
+/// one, 503 when the counts cannot be kept (never an unlimited relay).
+async fn charge_registration_limits(
+    state: &SharedState,
+    tenant_id: &str,
+    ip: Option<&str>,
+) -> Result<(), ErrResponse> {
+    let now = brutor_time::UtcDateTime::now().unix_seconds();
+    let keys = registration_limit_keys(tenant_id, ip, now);
+    let limits = REGISTRATION_LIMITS
+        .iter()
+        .filter(|(scope, _)| *scope != "ip" || ip.is_some())
+        .map(|(_, limit)| *limit);
+    charge_window_limits(
+        state,
+        keys.into_iter().zip(limits),
+        REGISTRATION_WINDOW_SECS,
+        now,
+        "Too many client registrations: try again later.",
+        "registration",
+    )
+    .await
+}
+
+/// The CIMD fetch rate limit of the (unauthenticated) authorize endpoint:
+/// each fetch of a client's metadata document counts per client address,
+/// per document URL within the tenant, and per tenant, per ten minutes.
+const CIMD_FETCH_LIMITS: [(&str, u64); 3] = [("ip", 30), ("client", 120), ("tenant", 600)];
+const CIMD_FETCH_WINDOW_SECS: i64 = 600;
+
+/// The Redis keys the CIMD fetch rate limit counts in at `now`, for
+/// `tenant_id`, the client address `ip` and the document URL `client_id`.
+pub fn cimd_fetch_limit_keys(
+    tenant_id: &str,
+    ip: Option<&str>,
+    client_id: &str,
+    now: i64,
+) -> Vec<String> {
+    let window = now / CIMD_FETCH_WINDOW_SECS;
+    CIMD_FETCH_LIMITS
+        .iter()
+        .filter_map(|(scope, _)| {
+            let who = match *scope {
+                "ip" => ip?.to_string(),
+                "client" => format!("{tenant_id}\n{client_id}"),
+                _ => tenant_id.to_string(),
+            };
+            Some(format!(
+                "brutor:oauth:facade:cimd:{scope}:{}:{window}",
+                facade_grants::digest(&who)
+            ))
+        })
+        .collect()
+}
+
+/// Charge one CIMD document fetch, before it is made. `Err`: the `429`
+/// answer (with `Retry-After`), or a `503` when the count cannot be kept.
+async fn charge_cimd_fetch_limits(
+    state: &SharedState,
+    tenant_id: &str,
+    ip: Option<&str>,
+    client_id: &str,
+) -> Result<(), ErrResponse> {
+    let now = brutor_time::UtcDateTime::now().unix_seconds();
+    let keys = cimd_fetch_limit_keys(tenant_id, ip, client_id, now);
+    let limits = CIMD_FETCH_LIMITS
+        .iter()
+        .filter(|(scope, _)| *scope != "ip" || ip.is_some())
+        .map(|(_, limit)| *limit);
+    charge_window_limits(
+        state,
+        keys.into_iter().zip(limits),
+        CIMD_FETCH_WINDOW_SECS,
+        now,
+        "Too many client metadata document fetches: try again later.",
+        "CIMD fetch",
+    )
+    .await
+}
+
+/// Count one use in each fixed-window counter of `limits` (key, limit):
+/// an atomic `INCR` with the window's expiry, refused (`429` with
+/// `Retry-After`, `description` as its text) as soon as one counter passes
+/// its limit. A count that cannot be kept refuses (`503`): fail closed.
+async fn charge_window_limits(
+    state: &SharedState,
+    limits: impl Iterator<Item = (String, u64)>,
+    window_secs: i64,
+    now: i64,
+    description: &str,
+    what: &str,
+) -> Result<(), ErrResponse> {
+    let Some(mut redis) = state.redis.clone() else {
+        return Err(db_unavailable().into());
+    };
+    for (key, limit) in limits {
+        let used: Result<(u64,), redis::RedisError> = redis::pipe()
+            .atomic()
+            .incr(&key, 1)
+            .expire(&key, window_secs)
+            .ignore()
+            .query_async(&mut redis)
+            .await;
+        match used {
+            Ok((used,)) if used <= limit => {}
+            Ok(_) => {
+                let left = window_secs - now % window_secs;
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": "too_many_requests",
+                        "error_description": description,
+                    })),
+                )
+                    .into_response();
+                if let Ok(v) = axum::http::HeaderValue::from_str(&left.max(1).to_string()) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, v);
+                }
+                return Err(resp.into());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, what, "oauth: a rate limit could not be kept");
+                return Err(db_unavailable().into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An RFC 7591 §3.2.2 error answer of the registration endpoint.
+fn registration_refused(error: &str, description: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": error, "error_description": description})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -2914,7 +4731,7 @@ mod tests {
         async fn ensure(
             s: &SharedState,
             i: &IdpServer,
-        ) -> Result<(String, Option<String>), String> {
+        ) -> Result<(String, String, Option<String>), String> {
             ensure_cimd_idp_client(s, "t", i, CIMD, &doc(), "https://gw/cb", &json!({"v": 1})).await
         }
 
@@ -2934,11 +4751,36 @@ mod tests {
             let i = idp(&pool, Some(&format!("{}/reg", mock.uri()))).await;
             let s = state(pool.clone());
 
-            let (id, secret) = ensure(&s, &i).await.unwrap();
+            let (row, id, secret) = ensure(&s, &i).await.unwrap();
             assert_eq!(id, "gw-client");
             let secret = secret.expect("a secret");
             assert_ne!(secret, "gw-secret", "stored encrypted");
-            assert_eq!(s.encryption.decrypt(&secret).unwrap(), "gw-secret");
+            fn sealed_for(key: &str) -> crate::services::encryption::Row<'_> {
+                crate::services::encryption::Row::new(
+                    "oauth_cimd_clients",
+                    "idp_client_secret_encrypted",
+                    key,
+                    Some("t"),
+                )
+            }
+            assert_eq!(
+                s.encryption.decrypt_row(sealed_for(&row), &secret).unwrap(),
+                "gw-secret"
+            );
+            // Sealed for its row: under another row's id it does not open.
+            assert!(
+                s.encryption
+                    .decrypt_row(sealed_for("cimd-another"), &secret)
+                    .is_err()
+            );
+            let stored: String = sqlx::query_scalar(
+                "SELECT idp_client_secret_encrypted FROM oauth_cimd_clients WHERE id = $1",
+            )
+            .bind(&row)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, secret);
 
             let sent: Value =
                 serde_json::from_slice(&mock.received_requests().await.unwrap()[0].body).unwrap();
@@ -2946,7 +4788,7 @@ mod tests {
             assert!(sent["client_name"].as_str().unwrap().contains("CLI"));
 
             // The second call reuses the row, and refreshes the cached document.
-            let (again, _) = ensure_cimd_idp_client(
+            let (again_row, again, _) = ensure_cimd_idp_client(
                 &s,
                 "t",
                 &i,
@@ -2957,7 +4799,10 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(again, "gw-client");
+            assert_eq!(
+                (again_row.as_str(), again.as_str()),
+                (row.as_str(), "gw-client")
+            );
             let stored: Value =
                 sqlx::query_scalar("SELECT doc::json FROM oauth_cimd_clients WHERE cimd_url = $1")
                     .bind(CIMD)
@@ -3021,7 +4866,7 @@ mod tests {
                 .mount(&mock)
                 .await;
             let i = idp(&pool, Some(&format!("{}/reg", mock.uri()))).await;
-            let (id, secret) = ensure(&state(pool.clone()), &i).await.unwrap();
+            let (_, id, secret) = ensure(&state(pool.clone()), &i).await.unwrap();
             assert_eq!((id.as_str(), secret), ("public", None));
         }
 
@@ -3068,7 +4913,7 @@ mod tests {
             assert!(!capabilities_expired(
                 &row(Some(json!({"tools": []}))).await
             ));
-            let now = chrono::Utc::now().timestamp();
+            let now = brutor_time::UtcDateTime::now().unix_seconds();
             let fresh = json!({"_brutor": {"ttl_ms": 60_000, "fetched_epoch": now}});
             assert!(!capabilities_expired(&row(Some(fresh)).await));
             let stale = json!({"_brutor": {"ttl_ms": 60_000, "fetched_epoch": now - 3600}});

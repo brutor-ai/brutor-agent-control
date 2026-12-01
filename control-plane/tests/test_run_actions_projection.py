@@ -25,7 +25,6 @@ import json
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from datetime import datetime, timedelta, timezone
@@ -116,14 +115,14 @@ def harness(database_url):  # noqa: F811
         s.add(AISystemRun(
             id=RUN, tenant_id=TENANT, root_task_id=ROOT, ai_system_id=SYS,
             started_at=T0, ended_at=T0 + timedelta(seconds=30), terminal_state="completed",
-            finalized_by="explicit", is_replay=False, action_count=9, subject_id="APP-1001",
+            finalized_by="explicit", action_count=9, subject_id="APP-1001",
             subject_kind="application", agent_impl_name="loan-agent", agent_impl_version="1.4.2",
             client_label="loan-portal",
         ))
         s.add(AISystemRun(
             id="run-other", tenant_id=TENANT, root_task_id="root-other", ai_system_id=SYS,
             started_at=T0 - timedelta(minutes=5), terminal_state="errored",
-            finalized_by="idle", is_replay=False, action_count=1, client_label="batch_100%",
+            finalized_by="idle", action_count=1, client_label="batch_100%",
         ))
         s.flush()
         s.add_all([
@@ -188,6 +187,18 @@ def actions(harness):
     r = harness.client.get(f"/v1/admin/runs/{RUN}", headers=harness.headers(TENANT))
     assert r.status_code == 200, r.text
     return r.json()["actions"]
+
+
+def test_a_capped_timeline_says_how_many_actions_the_run_has(harness, monkeypatch):
+    """The timeline holds the first ACTION_CAP actions; the run detail says
+    how many the run has (`actions_total`), so a screen says 'the first 500
+    of 812' rather than showing 500 as if they were all."""
+    whole = harness.client.get(f"/v1/admin/runs/{RUN}", headers=harness.headers(TENANT)).json()
+    assert whole["actions_total"] == len(whole["actions"])
+    monkeypatch.setattr(run_actions, "ACTION_CAP", 3)
+    capped = harness.client.get(f"/v1/admin/runs/{RUN}", headers=harness.headers(TENANT)).json()
+    assert capped["actions_total"] == whole["actions_total"]
+    assert len(capped["actions"]) < capped["actions_total"]
 
 
 def by_number(actions):
@@ -267,7 +278,7 @@ def test_a_script_the_catalog_does_not_register_is_never_emitted(harness):
         # On the OTHER system, so the parity test's window over SYS is exactly RUN.
         s.add(AISystemRun(id="run-script", tenant_id=TENANT, root_task_id="root-script",
                           ai_system_id=SVC, started_at=T0, terminal_state="completed",
-                          finalized_by="explicit", is_replay=False, action_count=1))
+                          finalized_by="explicit", action_count=1))
         s.add(_log(40, 0, root_task_id="root-script", proxy_type="mcp", resource_group_id=SVC,
                    proxy_subtype="skill_run", skill_id="skill-aff",
                    server_id="system-agent-skill-server-default",

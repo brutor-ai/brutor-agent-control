@@ -26,6 +26,7 @@ from app.core.admin_user.dependencies import get_current_admin, require_permissi
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
+from app.services import admin_audit
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.semantic_policy import SemanticPolicy
@@ -164,6 +165,8 @@ def create_semantic_policies_router(logger: BrutorLogger) -> APIRouter:
         # Flush so the group bindings exist before the sync reads them.
         db.flush()
         _sync_system_bindings(db, tid)
+        admin_audit.record(request, db, admin, admin_type, action="semantic_policy_create",
+                           resource_type="semantic_policy", after=row)
         db.commit()
         # Semantic policies are an enforcement control (fail_open=false
         # by default), and the proxy holds them in a TTL cache keyed on
@@ -203,6 +206,7 @@ def create_semantic_policies_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
         row = _policy_or_404(db, tid, policy_id)
+        before = admin_audit.snapshot(row)
         try:
             # `model_fields_set` tells an explicit null from an omitted key:
             # null clears a nullable column, and is dropped for a required one
@@ -218,6 +222,8 @@ def create_semantic_policies_router(logger: BrutorLogger) -> APIRouter:
         # bound; the sync adds the new pairs and reclaims the stale ones.
         db.flush()
         _sync_system_bindings(db, tid)
+        admin_audit.record(request, db, admin, admin_type, action="semantic_policy_update",
+                           resource_type="semantic_policy", before=before, after=row)
         db.commit()
         # The disable direction is the one that bites: a mis-firing
         # policy toggled `enabled=false` keeps refusing calls for the
@@ -238,11 +244,15 @@ def create_semantic_policies_router(logger: BrutorLogger) -> APIRouter:
     ):
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
-        db.delete(_policy_or_404(db, tid, policy_id))
+        row = _policy_or_404(db, tid, policy_id)
+        before = admin_audit.snapshot(row)
+        db.delete(row)
         # Flush the delete so the sync no longer sees this policy's
         # requirement and can reclaim the binding it created.
         db.flush()
         _sync_system_bindings(db, tid)
+        admin_audit.record(request, db, admin, admin_type, action="semantic_policy_delete",
+                           resource_type="semantic_policy", before=before)
         db.commit()
         block_on(invalidate_proxy_cache(
             request, "semantic_policy", tid, policy_id, "delete"

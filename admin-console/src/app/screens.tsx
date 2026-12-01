@@ -32,6 +32,8 @@
 
 import React from 'react';
 
+import { parseAiSystemRoute } from '../lib/aiSystemRoutes';
+
 import MissionControl from '../components/monitoring/MissionControl';
 import MissionControlDashboard from '../components/monitoring/MissionControlDashboard';
 import AssuranceInboxPage from '../components/monitoring/AssuranceInboxPage';
@@ -48,6 +50,7 @@ import AIAssetsTab from '../components/ai-assets/AIAssetsTab';
 import AISystemsFleetTab from '../components/ai-systems/AISystemsFleetTab';
 import LLMCatalogAdminTab from '../components/llm/catalog/LLMCatalogAdminTab';
 import MCPCatalogAdminTab from '../components/mcp/catalog/MCPCatalogAdminTab';
+import ExchangeRatesTab from '../components/currency/ExchangeRatesTab';
 import AgentSkillsTab from '../components/skills/AgentSkillsTab';
 import { SkillSourcesTab } from '../components/skills/SkillSourcesTab';
 import { FeatureDisabled } from '../components/ui/FeatureDisabled';
@@ -195,6 +198,7 @@ export const SCREENS: readonly ScreenRoute[] = [
         ids: ['agent-skills'],
         render: gated('agent_skills', 'Skills', () => <AgentSkillsTab />),
     },
+    { name: 'exchange-rates', ids: ['exchange-rates'], render: () => <ExchangeRatesTab /> },
     { name: 'agent-skill-sources', ids: ['agent-skill-sources'], render: () => <SkillSourcesTab /> },
     {
         name: 'guardrails',
@@ -245,6 +249,9 @@ export const SCREENS: readonly ScreenRoute[] = [
         // Composition tab's Simple graph (the run overlay). The run is NOT
         // part of the key: choosing another run re-routes without remounting
         // the page.
+        // `ai-systems:{groupId}:contract:run-policies[:{policyId}]` opens the
+        // Run policies sub-tab, and `ai-systems:{groupId}:runs:{runId}` one
+        // run's details on its timeline (see lib/aiSystemRoutes).
         name: 'ai-systems',
         ids: ['ai-systems'],
         prefixes: ['ai-systems:'],
@@ -252,13 +259,17 @@ export const SCREENS: readonly ScreenRoute[] = [
             if (!activeTab.startsWith('ai-systems:')) {
                 return <AISystemsFleetTab setActiveTab={setActiveTab} />;
             }
-            const [, systemId, section, runId] = activeTab.split(':');
+            const route = parseAiSystemRoute(activeTab);
+            const { systemId, section } = route ?? { systemId: '', section: undefined };
             return (
                 <AISystemsFleetTab
                     key={`ai-systems:${systemId}:${section ?? ''}`}
                     initialDrilldownId={systemId}
                     initialSection={(section as never) || undefined}
-                    routeRunId={runId || null}
+                    routeRunId={section === 'composition' ? route?.runId ?? null : null}
+                    routeOpenRunId={section === 'runs' ? route?.runId ?? null : null}
+                    routeContractSub={route?.contractSub ?? null}
+                    routePolicyId={route?.policyId ?? null}
                     setActiveTab={setActiveTab}
                 />
             );
@@ -317,19 +328,22 @@ export const SCREENS: readonly ScreenRoute[] = [
         // Control's "Open usage details"), `groups-create`.
         // A 4th segment addresses a sub-section inside the detail tab:
         // `groups:<uuid>:general:ownership` is what the contract lifecycle
-        // gate links to when it reports a missing owner or intended use.
+        // gate links to when it reports a missing owner or intended use, and
+        // `groups:<uuid>:governance:identity` (a Governance sub-tab) where it
+        // reports workload identity unmet, or a level that cannot be presented.
         name: 'groups',
         ids: ['groups', 'groups-create'],
         prefixes: ['groups:'],
         render: ({ activeTab, setActiveTab, refreshGroupTree }) => {
-            const [, selectedGroupId, detailTab, generalSection] = activeTab.startsWith('groups:')
+            const [, selectedGroupId, detailTab, section] = activeTab.startsWith('groups:')
                 ? activeTab.split(':')
                 : [];
             return (
                 <ResourceGroupsTab
                     selectedGroupId={selectedGroupId}
                     initialDetailTab={detailTab}
-                    initialGeneralSection={generalSection as never}
+                    initialGeneralSection={detailTab === 'general' ? (section as never) : undefined}
+                    initialGovernanceSection={detailTab === 'governance' ? section : undefined}
                     showCreateModal={activeTab === 'groups-create'}
                     onGroupTreeChanged={refreshGroupTree}
                     onNavigateToGroup={(id) => setActiveTab(id ? `groups:${id}` : 'groups')}
@@ -396,6 +410,7 @@ export const SCREENS: readonly ScreenRoute[] = [
             'system-tasks',
             'system-sessions',
             'system-logs',
+            'system-usage-dead-letters',
             'system-maintenance',
         ],
         render: ({ activeTab, setActiveTab, user }) => (

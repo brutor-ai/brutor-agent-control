@@ -23,13 +23,23 @@ class ProxyType(str, enum.Enum):
     # Written by the Enterprise gateway: the batch surface and the Portal API.
     BATCH = "batch"
     PORTAL = "portal"
+    # The opening of a run (`POST /v1/runs`, or an extension opening one),
+    # and the refusals of an opening. Not a governed call: every aggregate
+    # that counts calls leaves it out (`NOT_A_CALL_PROXY_TYPES`).
+    RUN = "run"
 
 
 # Every proxy type the gateway writes, in its order (`proxy::ALL`), and the
 # type of a filter on them: a request names these and nothing else
 # (`tests/test_proxy_types_are_the_gateways.py` reads the gateway's list).
 PROXY_TYPES = tuple(member.value for member in ProxyType)
-ProxyTypeName = Literal["mcp", "virtual-mcp", "llm", "skill", "oauth", "a2a", "batch", "portal"]
+ProxyTypeName = Literal["mcp", "virtual-mcp", "llm", "skill", "oauth", "a2a", "batch", "portal", "run"]
+
+#: Rows of `proxy_logs` that record something other than a governed call:
+#: the opening of a run. A query that counts calls, sums their cost or
+#: tokens, or numbers a run's steps excludes these
+#: (`tests/test_run_open_row_excluded.py` holds every such query to it).
+NOT_A_CALL_PROXY_TYPES = (ProxyType.RUN.value,)
 
 
 class ProxySubtype(str, enum.Enum):
@@ -65,6 +75,10 @@ class ProxySubtype(str, enum.Enum):
     #: `brutor-gateway-core/src/constants.rs`.
     #: A per-run ceiling (calls/tokens/cost/depth/duration) refused the step.
     RUN_CAP_REACHED = "run_cap_reached"
+    #: The run requires a declared price for the call's kind and it had none.
+    TOOL_PRICE_REQUIRED = "tool_price_required"
+    #: The call's declared price is above the tenant's maximum price per call.
+    TOOL_PRICE_ABOVE_LIMIT = "tool_price_above_limit"
     #: An access-control refusal no more specific subtype names (skill not
     #: assigned / disabled / key-restricted, A2A card not bound to the group).
     ACCESS_DENIED = "access_denied"
@@ -84,6 +98,53 @@ class ProxySubtype(str, enum.Enum):
     #: Mirrors `proxy_subtype::UNACCEPTED_CALLER` in
     #: `brutor-gateway-core/src/constants.rs`.
     UNACCEPTED_CALLER = "unaccepted_caller"
+    #: A skill load, read, render or run refused BEFORE the skill was served
+    #: or run: the AI System's active contract does not declare the version
+    #: or content hash the gateway resolved, and the contract refuses
+    #: undeclared versions (`ai_system.enforce_declared_skills`). Without
+    #: that the use is served and its record says `undeclared`.
+    #: Mirrors `proxy_subtype::SKILL_CONTRACT_UNDECLARED` in
+    #: `brutor-gateway-core/src/constants.rs`.
+    SKILL_CONTRACT_UNDECLARED = "skill_contract_undeclared"
+    #: A skill version that is revoked (`POST /agent-skills/{id}/revoke`):
+    #: refused everywhere, by name and by id, at the contract check and at
+    #: the runner dispatch. Sealed `denied`. Mirrors
+    #: `proxy_subtype::SKILL_REVOKED` in `brutor-gateway-core/src/constants.rs`.
+    SKILL_REVOKED = "skill_revoked"
+    #: Standard distribution of a skill version (the MCP Skills extension on
+    #: the Agent Skills server, the Portal's local install): its entry or a
+    #: file handed to the caller's host. Distributed, execution unobserved.
+    #: Mirrors `proxy_subtype::SKILL_DISTRIBUTION` in
+    #: `brutor-gateway-core/src/constants.rs`.
+    SKILL_DISTRIBUTION = "skill_distribution"
+    # The credential exchanges (`CREDENTIAL_EXCHANGE_SUBTYPES`): each writes
+    # its own audit row on proxy type `oauth`, issued or refused, whose
+    # subtype is the OAuth grant it ran. The row records the minting of a
+    # credential, not a call made with one: the identity summary, the
+    # credentials list and the assurance report leave it out of an AI
+    # System's calls (`not_a_credential_exchange_sql`). Each mirrors the
+    # same name in `proxy_subtype` in `brutor-gateway-core/src/constants.rs`.
+    #: A token exchange (`POST /v1/auth/token`, grant `token_exchange`).
+    TOKEN_EXCHANGE = "token_exchange"
+    #: The MCP OAuth proxy redeeming an authorization code
+    #: (`POST /v1/proxy/oauth/{server}/{idp}/token`, grant
+    #: `authorization_code`).
+    AUTHORIZATION_CODE = "authorization_code"
+    #: The MCP OAuth proxy refreshing a credential (the same endpoint, grant
+    #: `refresh_token`).
+    REFRESH_TOKEN = "refresh_token"
+    #: The gateway acquiring the service token of an MCP server registered
+    #: with `oauth_client_credentials`, for the caller's call (grant
+    #: `client_credentials`). The call itself is its own `mcp` row.
+    CLIENT_CREDENTIALS = "client_credentials"
+    #: A request to the MCP OAuth proxy's token endpoint whose grant was not
+    #: read yet. The core classifies an exchange when its route is classified
+    #: (at admission), not when it completes, and reads that endpoint's grant
+    #: from the body only later: the row of a request interrupted before then
+    #: (the gateway stopped) carries this subtype. Every request to that
+    #: endpoint asks for a credential, so the row is a credential exchange
+    #: whichever grant it would have run.
+    TOKEN_REQUEST = "token_request"
     #: An LLM-surface governance policy refused the request before the
     #: provider was called: a request-parameter policy (chat / responses /
     #: completions / Anthropic / Gemini) or a per-mode media policy
@@ -92,6 +153,25 @@ class ProxySubtype(str, enum.Enum):
     #: `proxy_subtype::LLM_GOVERNANCE_BLOCK` in
     #: `brutor-gateway-core/src/constants.rs`.
     LLM_GOVERNANCE_BLOCK = "llm_governance_block"
+    #: The opening of a run (`proxy_type = 'run'`): it sets the run's start
+    #: and its opener, and is no step. Mirrors `proxy_subtype::RUN_OPEN`.
+    RUN_OPEN = "run_open"
+    #: A person rejected a held call: it did not run. Mirrors
+    #: `proxy_subtype::APPROVAL_REJECTED`.
+    APPROVAL_REJECTED = "approval_rejected"
+
+
+#: Every credential exchange's audit row (with `ProxyType.OAUTH`), issued,
+#: refused or interrupted: the identity views leave each out of an AI
+#: System's calls. Mirrors `proxy_subtype::CREDENTIAL_EXCHANGES` in
+#: `brutor-gateway-core/src/constants.rs`.
+CREDENTIAL_EXCHANGE_SUBTYPES = (
+    ProxySubtype.TOKEN_EXCHANGE,
+    ProxySubtype.AUTHORIZATION_CODE,
+    ProxySubtype.REFRESH_TOKEN,
+    ProxySubtype.CLIENT_CREDENTIALS,
+    ProxySubtype.TOKEN_REQUEST,
+)
 
 
 class AgentAuthzDecision(str, enum.Enum):

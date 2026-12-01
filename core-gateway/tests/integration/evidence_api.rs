@@ -26,7 +26,7 @@ use brutor_gateway_core::services::SharedState;
 use brutor_gateway_core::services::background_writer::BackgroundWriter;
 use brutor_gateway_core::services::evidence::key;
 use brutor_gateway_core::services::proxy_logger;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -139,8 +139,8 @@ async fn seal(env: &Env, records: Value) -> (StatusCode, Value) {
     .await
 }
 
-fn vk_from_hex(kid: &str) -> VerifyingKey {
-    VerifyingKey::from_bytes(&hex::decode(kid).unwrap().try_into().unwrap()).unwrap()
+fn vk_from_hex(kid: &str) -> brutor_cose::PublicKey {
+    brutor_cose::PublicKey::from_kid_hex(kid).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ async fn seal_api_seals_validates_and_reports_disabled(pool: PgPool) {
     assert_eq!(st, StatusCode::OK, "{body}");
     let sealed = body["sealed"].as_array().unwrap();
     assert_eq!(sealed.len(), 2);
-    let vk = deployment_key().verifying_key();
+    let vk = brutor_cose::PublicKey::Ed25519(deployment_key().verifying_key());
     for s in sealed {
         let rec = &s["record"];
         assert!(!rec.to_string().contains("SECRET-RATIONALE-TEXT"));
@@ -821,8 +821,8 @@ async fn backfill_seals_unsealed_rows_once(pool: PgPool) {
 
     let window = json!({
         "tenant_id": env.tenant,
-        "from": (crate::common::db_now() - chrono::Duration::hours(1)).to_rfc3339(),
-        "to": (crate::common::db_now() + chrono::Duration::minutes(5)).to_rfc3339(),
+        "from": (crate::common::db_now() - brutor_time::SignedDuration::from_hours(1)).to_rfc3339(),
+        "to": (crate::common::db_now() + brutor_time::SignedDuration::from_mins(5)).to_rfc3339(),
         "limit": 100,
     });
     let (st, report) = call(&env, "POST", "/v1/evidence/backfill", Some(window.clone())).await;
@@ -900,8 +900,8 @@ async fn backfill_resumes_past_never_sealed_rows_with_a_cursor(pool: PgPool) {
 
     let mut window = json!({
         "tenant_id": env.tenant,
-        "from": (crate::common::db_now() - chrono::Duration::hours(1)).to_rfc3339(),
-        "to": (crate::common::db_now() + chrono::Duration::minutes(5)).to_rfc3339(),
+        "from": (crate::common::db_now() - brutor_time::SignedDuration::from_hours(1)).to_rfc3339(),
+        "to": (crate::common::db_now() + brutor_time::SignedDuration::from_mins(5)).to_rfc3339(),
         "limit": 2,
     });
     // First page: two queries, nothing sealed, truncated with a cursor.
@@ -972,8 +972,12 @@ async fn per_tenant_key_rotation_keeps_old_records_verifiable(pool: PgPool) {
     assert_eq!(rot_kid, deployment_kid);
     assert_eq!(rot_rec["context"]["record_type"], "ai.brutor.key-rotation");
     assert_eq!(rot_rec["context"]["new_kid"], kid1.as_str());
-    verify_record_statement(&rot_stmt, &rot_rec, &deployment_key().verifying_key())
-        .expect("rotation record is signed by the old key");
+    verify_record_statement(
+        &rot_stmt,
+        &rot_rec,
+        &brutor_cose::PublicKey::Ed25519(deployment_key().verifying_key()),
+    )
+    .expect("rotation record is signed by the old key");
 
     // New records use the tenant key.
     let (_, b) = seal(&env, json!([{"record_type": "ai.brutor.report"}])).await;
@@ -1168,8 +1172,8 @@ async fn an_unusable_tenant_key_seals_nothing_instead_of_using_the_deployment_ke
     // And the unsealed row is backfilled under the tenant's new key.
     let window = json!({
         "tenant_id": env.tenant,
-        "from": (crate::common::db_now() - chrono::Duration::hours(1)).to_rfc3339(),
-        "to": (crate::common::db_now() + chrono::Duration::minutes(5)).to_rfc3339(),
+        "from": (crate::common::db_now() - brutor_time::SignedDuration::from_hours(1)).to_rfc3339(),
+        "to": (crate::common::db_now() + brutor_time::SignedDuration::from_mins(5)).to_rfc3339(),
         "limit": 100,
     });
     let (st, report) = call(&env, "POST", "/v1/evidence/backfill", Some(window)).await;
@@ -1248,6 +1252,79 @@ async fn tree_heads_seal_the_row_chain_head(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(n, 1);
+}
+
+/// Every chain due is sealed, however many: with a cap of 32 per head, a
+/// 33rd chain active since the last head was never sealed into the tenant
+/// log (the next head's window moved past it).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_tree_head_seals_every_row_chain_due_not_the_first_32(pool: PgPool) {
+    const CHAINS: i64 = 33;
+    let env = setup(&pool).await;
+    write_rows(&pool, vec![mcp_row(&env.tenant, "tools/call")]).await;
+    let (row_id, seq): (String, i64) = sqlx::query_as(
+        "SELECT id, chain_seq FROM proxy_logs WHERE tenant_id = $1 AND chain_id IS NOT NULL \
+         ORDER BY chain_seq DESC LIMIT 1",
+    )
+    .bind(&env.tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // The row on 33 chains (as if 33 writer processes carried this tenant's
+    // rows), each chain checkpointed.
+    sqlx::query("DELETE FROM audit_chain_checkpoints")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for i in 0..CHAINS {
+        let chain_id = format!("chain-{i:02}-{}", Ulid::new());
+        if i == 0 {
+            sqlx::query("UPDATE proxy_logs SET chain_id = $2 WHERE id = $1")
+                .bind(&row_id)
+                .bind(&chain_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(
+                "INSERT INTO proxy_logs SELECT (jsonb_populate_record(NULL::proxy_logs, \
+                 to_jsonb(p) || jsonb_build_object('id', $2::text, 'chain_id', $3::text))).* \
+                 FROM proxy_logs p WHERE p.id = $1",
+            )
+            .bind(&row_id)
+            .bind(format!("{row_id}-{i}"))
+            .bind(&chain_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO audit_chain_checkpoints (id, chain_id, seq_start, seq_end, head_hash, signature, public_key) \
+             VALUES ($1, $2, 0, $3, $4, $5, $6)",
+        )
+        .bind(format!("ckpt-{}", Ulid::new()))
+        .bind(&chain_id)
+        .bind(seq)
+        .bind("a".repeat(64))
+        .bind("b".repeat(128))
+        .bind("c".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let path = format!("/v1/evidence/logs/{}/tree-head", env.tenant);
+    let (_, body) = call(&env, "POST", &path, None).await;
+    assert_eq!(body["issued"], true, "{body}");
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT count(DISTINCT record->'context'->>'chain_id') FROM action_records \
+         WHERE tenant_id = $1 AND surface = 'audit_chain'",
+    )
+    .bind(&env.tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, CHAINS, "every chain due is sealed into the head");
 }
 
 // ---------------------------------------------------------------------------

@@ -9,7 +9,6 @@ same-operator, and never trusting a key that is not a 64-hex Ed25519 key.
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -156,14 +155,15 @@ class _Resp:
     ],
 )
 def test_fetch_pinned_key_parses_authority_pubkey(monkeypatch, status, body, expected):
-    import httpx
+    from app.services import first_party_http
 
     seen = {}
 
-    def fake_get(url, timeout):
+    def fake_request(service, method, url, timeout):
         seen["url"] = url
+        assert (service, method) == ("local-witness", "GET")
         return _Resp(status, body)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(first_party_http, "first_party_request", fake_request)
     assert seed.fetch_pinned_key(URL) == expected
     assert seen["url"] == URL + "/anchor/authority-pubkey"

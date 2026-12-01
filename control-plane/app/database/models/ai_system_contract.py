@@ -296,14 +296,6 @@ class AISystemContract(Base):
         ),
     )
 
-    replay_run_id = Column(
-        String(64),
-        nullable=True,
-        comment=(
-            "The replay suite run that gated promotion (no foreign key)."
-        ),
-    )
-
     created_by = Column(String(255), nullable=True)
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -395,7 +387,6 @@ class AISystemContract(Base):
             "diff_summary": self.diff_summary,
             "lifecycle_stage_at_promotion": self.lifecycle_stage_at_promotion,
             "dry_run_summary": self.dry_run_summary,
-            "replay_run_id": self.replay_run_id,
             "created_by": self.created_by,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "approved_by": self.approved_by,

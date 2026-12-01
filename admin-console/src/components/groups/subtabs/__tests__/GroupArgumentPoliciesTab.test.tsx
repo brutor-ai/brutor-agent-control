@@ -61,6 +61,55 @@ beforeEach(() => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
+describe('GroupArgumentPoliciesTab — policies of the groups above', () => {
+    // A policy bound to an ancestor applies here too (the gateway walks the
+    // ancestor chain): the tab lists it, and says where it comes from.
+    const CHILD = {
+        id: 'rg-1',
+        name: 'engineering',
+        parent_group_id: 'rg-root',
+        ancestors: [
+            { id: 'rg-root', name: 'acme', hierarchy_level: 0 },
+            { id: 'rg-mid', name: 'platform', hierarchy_level: 1 },
+        ],
+    } as unknown as ResourceGroup;
+
+    it('lists a policy bound to an ancestor, inherited from that group', async () => {
+        mockListArgumentPolicies.mockResolvedValue({
+            policies: [
+                policy(),
+                policy({ id: 'ap-2', name: 'No shell rm', group_ids: ['rg-root'] }),
+                policy({ id: 'ap-3', name: 'Platform URL allow-list', group_ids: ['rg-mid', 'rg-1'] }),
+                policy({ id: 'ap-4', name: 'Sibling rule', group_ids: ['rg-9'] }),
+            ],
+        });
+        render(<GroupArgumentPoliciesTab group={CHILD} />);
+        expect(await screen.findByText('No shell rm')).toBeInTheDocument();
+        expect(screen.getByTestId('argument-policy-source-ap-2')).toHaveTextContent('Inherited from acme');
+        // Bound here as well as above: it is this group's own.
+        expect(screen.getByTestId('argument-policy-source-ap-3')).toHaveTextContent('Bound to this group');
+        expect(screen.getByTestId('argument-policy-source-ap-1')).toHaveTextContent('Bound to this group');
+        expect(screen.queryByText('Sibling rule')).toBeNull();
+        expect(screen.getByText('3 policies apply to this group')).toBeInTheDocument();
+    });
+
+    it('an empty own list with an inherited policy is not "no policy applies"', async () => {
+        mockListArgumentPolicies.mockResolvedValue({
+            policies: [policy({ id: 'ap-2', name: 'No shell rm', group_ids: ['rg-mid'] })],
+        });
+        render(<GroupArgumentPoliciesTab group={CHILD} />);
+        expect(await screen.findByText('No shell rm')).toBeInTheDocument();
+        expect(screen.queryByText('No Argument Policies Apply')).toBeNull();
+        expect(screen.getByTestId('argument-policy-source-ap-2')).toHaveTextContent('Inherited from platform');
+    });
+
+    it('says when the groups above were not read, rather than leaving them out silently', async () => {
+        const unread = { id: 'rg-1', name: 'engineering', parent_group_id: 'rg-root' } as ResourceGroup;
+        render(<GroupArgumentPoliciesTab group={unread} />);
+        expect(await screen.findByTestId('argument-policies-ancestors-unread')).toHaveTextContent(/groups above this one/i);
+    });
+});
+
 describe('GroupArgumentPoliciesTab — what it lists', () => {
     it('says it is loading before claiming anything about coverage', () => {
         mockListArgumentPolicies.mockReturnValue(new Promise(() => { /* never settles */ }));

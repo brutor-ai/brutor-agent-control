@@ -5,15 +5,17 @@
 The identity protocol registry.
 
 An identity provider row (`idp_servers`) speaks one protocol. Both editions
-have one: OIDC (with plain OAuth 2.0), used for MCP OAuth and agent workload
-identity. SAML single sign-on is not in this release: no edition registers
+have two: OIDC (with plain OAuth 2.0), used for MCP OAuth and agent workload
+identity, and AWS IAM (`aws_iam`), a workload issuer whose callers prove an
+IAM role with a signed `sts:GetCallerIdentity` request at the token exchange.
+An AWS IAM row is not an OAuth provider and has no URL. SAML single sign-on is not in this release: no edition registers
 the protocol `saml`, and a request naming it is refused with
 `SAML_NOT_IN_THIS_RELEASE`; a stored `saml` row is listed and nothing else.
 
 The registry holds every protocol as an `IdentityProtocolSpec`. The identity
 provider request models and the admin router (`/v1/admin/idps`) ask it and
-name no protocol but their own. `IDENTITY_PROTOCOLS` holds the one this
-package defines, `oidc`; an extension may register more
+name no protocol but their own. `IDENTITY_PROTOCOLS` holds the two this
+package defines, `oidc` and `aws_iam`; an extension may register more
 (`Extension.identity_protocols`). `tests/test_identity_protocols.py`
 holds what the registry answers.
 
@@ -40,6 +42,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Opti
 from app.composition.features import ENTERPRISE_FEATURES
 
 OIDC = "oidc"
+AWS_IAM = "aws_iam"
 
 # The answer to a request naming the protocol `saml`, in both editions.
 SAML_NOT_IN_THIS_RELEASE = (
@@ -60,6 +63,9 @@ COMMON_FIELDS: FrozenSet[str] = frozenset(
         "issuer",
         "type",
         "protocol",
+        # The workload issuer preset: both protocols have one
+        # (`app/services/workload_presets.py` checks what each kind needs).
+        "workload_kind",
         "supports_pkce",
         "supports_refresh_tokens",
         "supports_client_credentials",
@@ -72,6 +78,13 @@ COMMON_FIELDS: FrozenSet[str] = frozenset(
         "verified",
         "description",
         "logo_url",
+        # A SPIFFE issuer's trust settings: the grace of its endpoint
+        # sources, the quorum of its sources and its certificate revocation
+        # mode. Only a `spiffe` workload issuer uses them; the router
+        # refuses them on any other (`trust_bundle_invalid`, `not_spiffe`).
+        "trust_bundle_grace_s",
+        "trust_bundle_quorum",
+        "certificate_revocation_mode",
     }
 )
 
@@ -342,7 +355,11 @@ OIDC_PROTOCOL = IdentityProtocolSpec(
     name=OIDC,
     label="OIDC",
     oauth=True,
-    fields=frozenset(OIDC_URL_FIELDS) | {"registration_endpoint", "workload_audiences"},
+    # The SPIFFE trust domain and the lifetime ceiling are an OIDC workload
+    # issuer's; the presets refuse them where they do not belong, with the
+    # field named.
+    fields=frozenset(OIDC_URL_FIELDS)
+    | {"registration_endpoint", "workload_audiences", "spiffe_trust_domain", "max_token_lifetime_s"},
     # The audiences of workload tokens were never refused on another
     # protocol's request (they are stored, and mean nothing there).
     exclusive_fields=frozenset(OIDC_URL_FIELDS) | {"registration_endpoint"},
@@ -351,7 +368,40 @@ OIDC_PROTOCOL = IdentityProtocolSpec(
 )
 
 
-BUILTIN_IDENTITY_PROTOCOLS: Tuple[IdentityProtocolSpec, ...] = (OIDC_PROTOCOL,)
+# ---------------------------------------------------------------------------
+# AWS IAM: a workload issuer with no URL, no JWKS and no OAuth. The router
+# writes the synthetic issuer (`urn:brutor:aws-iam:<server id>`).
+# ---------------------------------------------------------------------------
+
+
+def _aws_iam_create_columns(request: Any) -> Dict[str, Any]:
+    """An AWS IAM row is no OAuth provider: every OAuth capability is off."""
+    if getattr(request, "protocol", None) != AWS_IAM:
+        return {}
+    return {
+        "type": "manual",
+        "supports_pkce": False,
+        "supports_refresh_tokens": False,
+        "supports_client_credentials": False,
+        "token_endpoint_auth_methods": [],
+        "scopes_supported": [],
+        "response_types_supported": [],
+        "grant_types_supported": [],
+    }
+
+
+AWS_IAM_PROTOCOL = IdentityProtocolSpec(
+    name=AWS_IAM,
+    label="AWS IAM",
+    fields=frozenset({"aws_server_id"}),
+    exclusive_fields=frozenset({"aws_server_id"}),
+    create_columns=_aws_iam_create_columns,
+    foreign_hint="Set protocol='aws_iam' and workload_kind='aws_iam' to use these.",
+    instead_hint="An AWS IAM issuer has no URL: callers sign sts:GetCallerIdentity with aws_server_id.",
+)
+
+
+BUILTIN_IDENTITY_PROTOCOLS: Tuple[IdentityProtocolSpec, ...] = (OIDC_PROTOCOL, AWS_IAM_PROTOCOL)
 
 # The registry the application reads. Extensions add to it before the
 # application serves.

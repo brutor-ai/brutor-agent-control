@@ -1,0 +1,35 @@
+[package]
+name = "brutor-time"
+version = "0.1.0"
+edition = "2024"
+description = "The platform's UTC instant and civil date-time types on jiff, with the wire format every component has always written (RFC 3339, the same digits, parsing and errors)"
+license = "Apache-2.0"
+publish = false
+authors = ["Brutor AI Ltd"]
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# sqlx Type / Encode / Decode for Postgres (timestamptz, timestamp, date),
+# through jiff-sqlx, the integration the jiff author maintains.
+postgres = ["dep:sqlx", "dep:jiff-sqlx"]
+
+[dependencies]
+# The date-time library (BurntSushi; MIT OR Unlicense). Replaces chrono
+# (RUSTSEC-2026-0543, unmaintained). 1.x is its stable line.
+jiff = { version = "1.0.2", default-features = false, features = ["std"] }
+serde = "1"
+# jiff's sqlx integration (MIT OR Unlicense, same author as jiff): the wire
+# encoding of timestamptz / timestamp / date. sqlx 0.9 is already the
+# workers' version.
+jiff-sqlx = { version = "1.0.0", features = ["postgres"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["postgres"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+# Like the evidence crates: no unsafe Rust.
+[lints.rust]
+unsafe_code = "forbid"

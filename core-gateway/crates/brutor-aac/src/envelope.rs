@@ -22,8 +22,9 @@
 //! be replayed as an envelope (or vice versa) even under the same key.
 
 use brutor_cose::cbor::{self, Value as Cbor, as_bytes, as_i64, as_text, bytes, int, text};
+use brutor_cose::key::{CoseSigner, PublicKey};
 use brutor_cose::sign1::{self, CoseSign1, alg, label};
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Serialize;
 
 use crate::CAPSULE_ID_MEDIA_TYPE;
@@ -38,22 +39,29 @@ pub enum EnvelopeError {
     CapsuleId,
     #[error("cose: {0}")]
     Cose(#[from] brutor_cose::CoseError),
+    #[error("the producer envelope is EdDSA (-8) by profile; the signing key is {0}")]
+    Algorithm(&'static str),
 }
 
 /// Sign `capsule_id` (lowercase hex) into a tagged COSE_Sign1 envelope.
-pub fn sign_producer_envelope(
+/// The profile fixes the algorithm to EdDSA: a signer of another
+/// algorithm is refused ([`EnvelopeError::Algorithm`]), never signed under
+/// a header the profile's verifiers reject.
+pub async fn sign_producer_envelope(
     capsule_id: &str,
-    key: &SigningKey,
+    signer: &dyn CoseSigner,
 ) -> Result<Vec<u8>, EnvelopeError> {
     if !is_hex64(capsule_id) {
         return Err(EnvelopeError::CapsuleId);
     }
+    if !matches!(signer.public_key(), PublicKey::Ed25519(_)) {
+        return Err(EnvelopeError::Algorithm(signer.public_key().jose_alg()));
+    }
     let payload = hex::decode(capsule_id).map_err(|_| EnvelopeError::CapsuleId)?;
-    let protected = vec![
-        (int(label::CONTENT_TYPE), text(CAPSULE_ID_MEDIA_TYPE)),
-        (int(label::KID), bytes(key.verifying_key().as_bytes())),
-    ];
-    Ok(sign1::sign_ed25519(protected, vec![], Some(&payload), key)?.encode()?)
+    let protected = vec![(int(label::CONTENT_TYPE), text(CAPSULE_ID_MEDIA_TYPE))];
+    Ok(sign1::sign(protected, vec![], Some(&payload), signer)
+        .await?
+        .encode()?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -239,24 +247,29 @@ pub fn protected_header_for(key: &VerifyingKey) -> Result<Vec<u8>, brutor_cose::
 mod tests {
     use super::*;
 
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[42u8; 32])
+    fn key() -> brutor_cose::LocalKey {
+        brutor_cose::LocalKey::ed25519(&[42u8; 32])
     }
 
     #[test]
     fn round_trip_and_exact_profile() {
         let id = "ab".repeat(32);
-        let raw = sign_producer_envelope(&id, &key()).unwrap();
+        let raw = brutor_cose::key::ready(sign_producer_envelope(&id, &key()))
+            .unwrap()
+            .unwrap();
         let r = verify_producer_envelope(&id, &raw);
         assert!(r.ok, "{r:?}");
         assert_eq!(
             r.public_key_hex.as_deref(),
-            Some(hex::encode(key().verifying_key().as_bytes()).as_str())
+            Some(key().public_key().kid_hex().as_str())
         );
         let s = CoseSign1::decode(&raw).unwrap();
         assert_eq!(
             s.protected_bytes,
-            protected_header_for(&key().verifying_key()).unwrap()
+            protected_header_for(
+                &ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]).verifying_key()
+            )
+            .unwrap()
         );
         // Wrong id → payload mismatch, never ok.
         let other = "cd".repeat(32);
@@ -267,6 +280,15 @@ mod tests {
             verify_producer_envelope(&id, &[0xd2, 0x84]).findings[0].code,
             "envelope_malformed"
         );
-        assert!(sign_producer_envelope("XYZ", &key()).is_err());
+        assert!(
+            brutor_cose::key::ready(sign_producer_envelope("XYZ", &key()))
+                .unwrap()
+                .is_err()
+        );
+        let p = brutor_cose::LocalKey::p256(&[42u8; 32]).unwrap();
+        assert!(matches!(
+            brutor_cose::key::ready(sign_producer_envelope(&"ab".repeat(32), &p)).unwrap(),
+            Err(EnvelopeError::Algorithm("ES256"))
+        ));
     }
 }

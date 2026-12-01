@@ -246,3 +246,65 @@ describe('AuditExportForm — field allowlist serialisation', () => {
         expect(payload.field_allowlist).toEqual(['id', 'timestamp', 'proxy_type']);
     });
 });
+
+
+describe('AuditExportForm: the abuse-detection preset', () => {
+    beforeEach(() => {
+        mockCreate.mockClear();
+        mockUpdate.mockReset().mockResolvedValue({});
+    });
+
+    const backend = () => fireEvent.click(screen.getByRole('button', { name: /Backend/ }));
+
+    it('disables the allow-list, lists what is never exported, and sends the preset without an allow-list', async () => {
+        render(<AuditExportForm destination={{ ...storedS3Destination(), field_allowlist: ['id', 'timestamp'] }} isEdit onCancel={() => undefined} />);
+        backend();
+        fireEvent.change(screen.getByLabelText('Preset'), { target: { value: 'abuse_detection' } });
+        expect(screen.getByLabelText(/Field Allowlist/)).toBeDisabled();
+        const excluded = screen.getByTestId('audit-export-preset-excluded');
+        for (const column of ['client_ip', 'user_agent', 'idp_user_email', 'api_key_name', 'error_message']) expect(excluded).toHaveTextContent(column);
+        expect(screen.getByTestId('audit-export-preset-fields')).toHaveTextContent('source_network, network_class, network_label');
+        fireEvent.click(screen.getByLabelText('Hash client addresses (HMAC)'));
+        fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+        const [, updates, preset] = mockUpdate.mock.calls[0] as [string, { field_allowlist: unknown }, Record<string, unknown>];
+        expect(updates.field_allowlist).toBeNull();
+        expect(preset).toEqual({ preset: 'abuse_detection', address_hmac: true });
+    });
+
+    it('creates a preset destination with hashing', async () => {
+        const { container } = render(<AuditExportForm onCancel={() => undefined} />);
+        fireEvent.change(screen.getByPlaceholderText(/Splunk evidence vault/), { target: { value: 'Partner feed' } });
+        fireEvent.change(container.querySelector('[name="destination_type"]')!, { target: { value: 'webhook' } });
+        backend();
+        fireEvent.change(container.querySelector('[name="webhook_url"]')!, { target: { value: 'https://partner.example/feed' } });
+        fireEvent.change(screen.getByLabelText('Preset'), { target: { value: 'abuse_detection' } });
+        fireEvent.click(screen.getByLabelText('Hash client addresses (HMAC)'));
+        fireEvent.click(screen.getByRole('button', { name: 'Create Destination' }));
+        await waitFor(() => expect(mockCreate).toHaveBeenCalled());
+        expect(mockCreate.mock.calls[0][0]).toMatchObject({ destination_type: 'webhook', preset: 'abuse_detection', address_hmac: true, field_allowlist: null });
+    });
+
+    it('states the consequence of rotating the address key, and sends the rotation', async () => {
+        render(<AuditExportForm destination={{ ...storedS3Destination(), preset: 'abuse_detection', has_address_hmac_key: true }} isEdit onCancel={() => undefined} />);
+        backend();
+        expect(screen.getByLabelText('Hash client addresses (HMAC)')).toBeChecked();
+        fireEvent.click(screen.getByLabelText('Rotate HMAC key'));
+        expect(screen.getByTestId('audit-export-hmac-rotate-consequence')).toHaveTextContent('can no longer be linked by address');
+        fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+        expect(mockUpdate.mock.calls[0][2]).toEqual({ preset: 'abuse_detection', address_hmac: true, rotate_address_hmac_key: true });
+    });
+
+    it('says turning hashing off deletes the key; and no preset sends no hashing', async () => {
+        render(<AuditExportForm destination={{ ...storedS3Destination(), preset: 'abuse_detection', has_address_hmac_key: true }} isEdit onCancel={() => undefined} />);
+        backend();
+        fireEvent.click(screen.getByLabelText('Hash client addresses (HMAC)'));
+        expect(screen.getByTestId('audit-export-hmac-off')).toHaveTextContent('deletes this destination');
+        fireEvent.change(screen.getByLabelText('Preset'), { target: { value: '' } });
+        expect(screen.getByLabelText(/Field Allowlist/)).not.toBeDisabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+        expect(mockUpdate.mock.calls[0][2]).toEqual({ preset: null, address_hmac: false });
+    });
+});

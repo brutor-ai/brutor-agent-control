@@ -7,6 +7,18 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { AlertCircle, Shield, X } from 'lucide-react';
 import { errorMessage } from '../../../../../lib/narrow';
 import { asyncHandler } from '../../../../../lib/asyncSafe';
+import { CLIENT_CREDENTIALS, clientCredentialsProblem, tokenAudienceProblem } from '../../../../../lib/serviceClient';
+
+/** The grants an administrator chooses among, as the Control Plane names them. */
+const GRANTS: readonly { value: string; label: string; hint: string }[] = [
+    { value: 'authorization_code', label: 'Authorization code', hint: 'A user signs in at the identity provider.' },
+    { value: 'refresh_token', label: 'Refresh token', hint: 'A signed-in user\'s token is renewed without a new sign-in.' },
+    {
+        value: CLIENT_CREDENTIALS,
+        label: 'Client credentials',
+        hint: 'The gateway obtains an MCP server\'s service token with this client (confidential, with a secret).',
+    },
+];
 
 interface OAuthAppClient {
     id: string;
@@ -19,6 +31,8 @@ interface OAuthAppClient {
     client_type: 'confidential' | 'public' | 'public_with_secret';
     supports_pkce: boolean;
     allowed_grant_types: string[];
+    /** The `resource` the gateway sends with the client credentials grant. */
+    token_audience?: string | null;
     description?: string;
 }
 
@@ -41,6 +55,11 @@ export interface OAuthAppClientPayload {
     client_type: OAuthAppClient['client_type'];
     supports_pkce: boolean;
     allowed_grant_types: string[];
+    /**
+     * The `resource` sent with the client credentials grant. Left out of a
+     * create when empty; on edit an empty string removes it.
+     */
+    token_audience?: string;
     description?: string;
 }
 
@@ -63,6 +82,7 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
         client_type: 'confidential' as 'confidential' | 'public' | 'public_with_secret',
         supports_pkce: true,
         allowed_grant_types: ['authorization_code'],
+        token_audience: '',
         description: ''
     });
     const [error, setError] = useState('');
@@ -81,6 +101,7 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
                 client_type: client.client_type,
                 supports_pkce: client.supports_pkce,
                 allowed_grant_types: client.allowed_grant_types,
+                token_audience: client.token_audience ?? '',
                 description: client.description || ''
             });
         }
@@ -101,6 +122,16 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
         }
     }, [error]);
 
+    const toggleGrant = (grant: string) => {
+        setFormData(prev => ({
+            ...prev,
+            allowed_grant_types: prev.allowed_grant_types.includes(grant)
+                ? prev.allowed_grant_types.filter(g => g !== grant)
+                : [...prev.allowed_grant_types, grant],
+        }));
+        if (error) setError('');
+    };
+
     const handleSubmit = async () => {
         setError('');
 
@@ -111,6 +142,28 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
 
         if ((formData.client_type === 'confidential' || formData.client_type === 'public_with_secret') && !formData.client_secret && !client) {
             setError('Client secret is required for confidential and public-with-secret clients');
+            return;
+        }
+
+        if (formData.allowed_grant_types.length === 0) {
+            setError('Choose at least one grant type');
+            return;
+        }
+
+        // As the Control Plane holds it: the gateway authenticates as the
+        // client in the client credentials grant. On edit a confidential
+        // client has its stored secret.
+        if (formData.allowed_grant_types.includes(CLIENT_CREDENTIALS)) {
+            const problem = clientCredentialsProblem(formData.client_type, !!formData.client_secret || !!client);
+            if (problem) {
+                setError(problem);
+                return;
+            }
+        }
+
+        const audienceProblem = tokenAudienceProblem(formData.token_audience);
+        if (audienceProblem) {
+            setError(audienceProblem);
             return;
         }
 
@@ -128,6 +181,7 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
                 client_type: formData.client_type,
                 supports_pkce: formData.supports_pkce,
                 allowed_grant_types: formData.allowed_grant_types,
+                token_audience: client ? formData.token_audience.trim() : formData.token_audience.trim() || undefined,
                 description: formData.description || undefined
             };
 
@@ -299,6 +353,48 @@ const OAuthAppClientForm: React.FC<Props> = ({ client, idps, onSave, onCancel })
                             disabled={saving}
                         />
                         <p className="text-xs text-muted mt-1">SPACE-separated list. IMPORTANT - must match scopes configured for the client ID in the Identity Provider. The 'openid' scope is required in most cases for calling the 'openid-connect/userinfo' endpoint</p>
+                    </div>
+
+                    <fieldset>
+                        <legend className="block text-sm font-medium text-secondary mb-1">Allowed grant types *</legend>
+                        <div className="space-y-1">
+                            {GRANTS.map(g => (
+                                <label key={g.value} className="flex items-start space-x-2 text-sm text-secondary">
+                                    <input
+                                        type="checkbox"
+                                        name={`grant_${g.value}`}
+                                        checked={formData.allowed_grant_types.includes(g.value)}
+                                        onChange={() => toggleGrant(g.value)}
+                                        className="h-4 w-4 mt-0.5 text-primary focus:ring-primary border-strong rounded"
+                                        disabled={saving}
+                                    />
+                                    <span>
+                                        {g.label}
+                                        <span className="block text-xs text-muted">{g.hint}</span>
+                                    </span>
+                                </label>
+                            ))}
+                        </div>
+                    </fieldset>
+
+                    <div>
+                        <label htmlFor="token_audience" className="block text-sm font-medium text-secondary mb-1">
+                            Token audience
+                        </label>
+                        <input
+                            type="text"
+                            id="token_audience"
+                            name="token_audience"
+                            value={formData.token_audience}
+                            onChange={handleChange}
+                            className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary"
+                            placeholder="https://api.example.com (optional)"
+                            disabled={saving}
+                        />
+                        <p className="text-xs text-muted mt-1">
+                            Sent as the <code>resource</code> of the client credentials grant, for an identity provider that
+                            issues tokens per API (an absolute URI). Leave empty to send none.
+                        </p>
                     </div>
 
                     <div className="flex items-center">

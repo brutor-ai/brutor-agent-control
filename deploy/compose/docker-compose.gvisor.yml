@@ -1,0 +1,42 @@
+# =============================================================================
+# Opt-in overlay: run the skill runner under gVisor.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d
+#
+# gVisor (runsc) is an application kernel: every system call of the runner
+# and of the skill scripts it runs is answered by gVisor, not by this host's
+# kernel, so a kernel bug a script reaches is gVisor's. The runner then uses
+# its gvisor sandbox backend: each script still gets its own user, mount,
+# PID, IPC, UTS and network namespaces, no capability, no_new_privs and the
+# seccomp allow-list, and, as gVisor has no Landlock, a root of its own
+# (read-only system paths, its workspace read-write, nothing else of the
+# runner's filesystem). The network stays the same: none, except the
+# runner's egress proxy. Each run keeps to its own process limit (64): gVisor
+# counts RLIMIT_NPROC across its whole sandbox, so each sandbox's first
+# process counts the script's processes and threads and ends the run past it.
+#
+# The container's process limit is 1024 here, not the 160 of the native
+# backend: under gVisor every process of a sandbox costs this host about two
+# of its own (on top of gVisor's own threads), and gVisor stops, ending every
+# run, when the host refuses it one. The runner is told the same number
+# (BRUTOR_SKILL_RUNNER_PIDS_LIMIT) and refuses to start when the runs at once
+# would not fit in it: 45 + BRUTOR_SKILL_RUNNER_MAX_CONCURRENT_RUNS x
+# (2 x BRUTOR_SKILL_RUNNER_SCRIPT_MAX_PROCESSES + 2), 305 with the defaults.
+# Raise both together.
+#
+# Needs the runsc runtime registered with this machine's Docker (install
+# gVisor, then: sudo runsc install && sudo systemctl restart docker). The
+# runner checks at start that it really runs under gVisor: if it does not,
+# GET /health answers 503 and no skill runs. Guide:
+# https://docs.brutor.ai/agent-skills/sandbox/#gvisor-backend
+# =============================================================================
+services:
+  skill-runner:
+    runtime: runsc
+    environment:
+      BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND: gvisor
+      BRUTOR_SKILL_RUNNER_PIDS_LIMIT: "1024"
+    deploy:
+      resources:
+        limits:
+          pids: 1024

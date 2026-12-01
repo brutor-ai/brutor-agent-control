@@ -14,7 +14,6 @@ outbound policy refuses by default). The Enterprise trial ships the sample
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -120,6 +119,7 @@ class TestTheSampleCard:
         assert card.supported_interfaces == [
             {
                 "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
                 "url": "http://hello-world-a2a.brutor-internal:9100",
             }
         ]

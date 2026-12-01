@@ -38,6 +38,7 @@ from __future__ import annotations
 from datetime import date
 from types import MappingProxyType
 
+from app.constants.risk_tier import HIGH_RISK_CLASSIFICATIONS
 from app.services.compliance.catalogs import common as c
 from app.services.compliance.catalogs.base import (
     INSTRUMENT_FINAL,
@@ -67,6 +68,10 @@ _DECREE = (
 _ACT_URL = "https://www.law.go.kr/법령/인공지능발전과신뢰기반조성등에관한기본법"
 _DECREE_URL = "https://www.law.go.kr/법령/인공지능발전과신뢰기반조성등에관한기본법시행령"
 _EN_URL = "https://elaw.klri.re.kr/eng_mobile/viewer.do?hseq=71019&type=new&key="
+
+#: The high-impact classification: the platform treats it as high risk
+#: everywhere (`app.constants.risk_tier`), and these obligations bind it.
+HIGH_IMPACT = frozenset(HIGH_RISK_CLASSIFICATIONS[FRAMEWORK_ID][1])
 
 #: Retention of the documents behind the high-impact measures (Decree Art 27(2)).
 HIGH_IMPACT_DOCUMENT_RETENTION_DAYS = 5 * 365
@@ -139,7 +144,7 @@ OBLIGATIONS = [
             "operated based on that AI, by the same methods and with the same exceptions as for "
             "generative AI (separate entry)."
         ),
-        risk_tiers=frozenset({"high_impact"}),
+        risk_tiers=HIGH_IMPACT,
         evidence=[c.notice_before_first_turn(), c.notice_text()],
         sources=_ART31_1_SOURCES,
     ),
@@ -201,7 +206,7 @@ OBLIGATIONS = [
             "user protection, human management and oversight, and documents recording the "
             "measures — the main content posted, and the supporting documents kept for five years."
         ),
-        risk_tiers=frozenset({"high_impact"}),
+        risk_tiers=HIGH_IMPACT,
         evidence=[
             c.override_available(),
             c.oversight_exercised(),
@@ -380,7 +385,7 @@ FRAMEWORK = Framework(
     obligations=OBLIGATIONS,
     versions=(CatalogVersion(CATALOG_VERSION, effective_from=APPLIES, note="In force 22 January 2026"),),
     classifications=frozenset({"high_impact", "not_high_impact"}),
-    classification_field="classification",
+    classification_field=HIGH_RISK_CLASSIFICATIONS[FRAMEWORK_ID][0],
     deadline_rules=MappingProxyType({}),
     retention_floors=MappingProxyType({}),
     verified_against_instrument=True,

@@ -41,6 +41,14 @@ choose a kind; they may not choose it *and* have the choice go unmentioned.
 `agent` enforces all six, which is why it is `DEFAULT_SYSTEM_KIND`: the
 strictest superset, so an unclassified system is never scored more leniently
 than it should be.
+
+## An opt-in signal is not a relaxation
+
+`delegate_basis` (a delegate's outcomes without a valid basis) is not part of
+any kind's profile: the AI System opts in (`delegate_basis_health`). On, it
+is `enforced`; off, `not_applicable` ("n/a", never green, never a zero). No
+kind relaxes it and it is never listed among a kind's relaxations: it is off
+because the system did not ask for it, not because its shape excuses it.
 """
 
 from __future__ import annotations
@@ -63,7 +71,7 @@ NOT_APPLICABLE = "not_applicable"
 
 LEVELS = frozenset({ENFORCED, ADVISORY, NOT_APPLICABLE})
 
-# The six signals, in the order the UI reads them.
+# The signals, in the order the UI reads them.
 SIGNALS = (
     "liveness",
     "behaviour",
@@ -72,7 +80,20 @@ SIGNALS = (
     "conformance",
     "oversight",
     "review",
+    # Opt-in per AI System (below), last.
+    "delegate_basis",
 )
+
+#: Signals an AI System opts into, outside every kind's profile: `enforced`
+#: when its setting is on, `not_applicable` when off.
+OPT_IN_SIGNALS = ("delegate_basis",)
+#: The signals a kind's profile decides.
+KIND_SIGNALS = tuple(s for s in SIGNALS if s not in OPT_IN_SIGNALS)
+
+
+def opt_in_levels(*, delegate_basis_health: bool = False) -> Dict[str, str]:
+    """The levels of the opt-in signals for a system's settings."""
+    return {"delegate_basis": ENFORCED if delegate_basis_health else NOT_APPLICABLE}
 
 # Signals that are never relaxed, whatever the kind. Reliability, cost and
 # conformance are shape-independent: an erroring, overspending or
@@ -87,7 +108,7 @@ ALWAYS_ENFORCED = frozenset({"reliability", "cost", "conformance", "review"})
 
 def _profile(**overrides: str) -> Dict[str, str]:
     """A profile is `enforced` everywhere except where a kind says otherwise."""
-    p = {s: ENFORCED for s in SIGNALS}
+    p = {s: ENFORCED for s in KIND_SIGNALS}
     p.update(overrides)
     return p
 
@@ -149,16 +170,19 @@ RELAXATION_REASONS: Dict[tuple, str] = {
 }
 
 
-def profile_for(system_kind: Optional[str]) -> Dict[str, str]:
-    """The signal profile for a kind.
+def profile_for(system_kind: Optional[str], *, delegate_basis_health: bool = False) -> Dict[str, str]:
+    """The signal profile for a kind, with the system's opt-in signals.
 
     An unknown or missing kind falls back to `DEFAULT_SYSTEM_KIND` (`agent`),
     the strictest profile — a system we cannot classify must never be scored
     more leniently than one we can.
     """
     if not system_kind or system_kind not in PROFILES:
-        return dict(PROFILES[DEFAULT_SYSTEM_KIND])
-    return dict(PROFILES[system_kind])
+        prof = dict(PROFILES[DEFAULT_SYSTEM_KIND])
+    else:
+        prof = dict(PROFILES[system_kind])
+    prof.update(opt_in_levels(delegate_basis_health=delegate_basis_health))
+    return prof
 
 
 def level_for(system_kind: Optional[str], signal: str) -> str:
@@ -174,7 +198,7 @@ def relaxations(system_kind: Optional[str]) -> List[Dict[str, str]]:
     """
     kind = system_kind if system_kind in PROFILES else DEFAULT_SYSTEM_KIND
     out: List[Dict[str, str]] = []
-    for signal in SIGNALS:
+    for signal in KIND_SIGNALS:
         level = PROFILES[kind][signal]
         if level == ENFORCED:
             continue
@@ -194,6 +218,8 @@ def relaxations(system_kind: Optional[str]) -> List[Dict[str, str]]:
 def apply_profile(
     system_kind: Optional[str],
     scores: Dict[str, Optional[float]],
+    *,
+    delegate_basis_health: bool = False,
 ) -> Dict[str, Any]:
     """Split scored signals into what counts and what is merely reported.
 
@@ -202,7 +228,7 @@ def apply_profile(
     `score_health` and keeps `display` for the UI, so a relaxed signal stays
     visible while no longer dragging the verdict down.
     """
-    prof = profile_for(system_kind)
+    prof = profile_for(system_kind, delegate_basis_health=delegate_basis_health)
     enforced: Dict[str, Optional[float]] = {}
     display: Dict[str, Any] = {}
     for signal in SIGNALS:
@@ -233,7 +259,7 @@ def profile_gaps(system_kind: Optional[str]) -> List[str]:
     kind = system_kind or DEFAULT_SYSTEM_KIND
     gaps = [
         f"This system is classified as '{kind}', which relaxes "
-        f"{len(rel)} of the {len(SIGNALS)} assurance signals:"
+        f"{len(rel)} of the {len(KIND_SIGNALS)} assurance signals:"
     ]
     gaps.extend(f"— {r['reason']}" for r in rel)
     return gaps

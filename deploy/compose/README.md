@@ -1,9 +1,11 @@
-# Brutor Agent Control Community Edition
+# Brutor Agent Control — Community Edition (Compose package)
 
-The open source edition of Brutor Agent Control (Apache-2.0): a control plane,
+The open source Brutor Agent Control Community Edition (Apache-2.0): a control plane,
 a core gateway and an Admin Console for governing AI agents, models and MCP
 servers, with a skill runner and a local witness for compliance evidence. One
 tenant, no license key.
+
+**Edition:** Community
 
 ## Prerequisites
 
@@ -31,8 +33,9 @@ connection, and sets up the database. Once the images are on your machine a
 start from nothing takes about 25 seconds. `docker compose ps` shows every
 service as `healthy` when it is ready.
 
-`./start.sh` (macOS, Linux) and `.\start.ps1` (Windows) do the same and then
-wait and print the addresses. Use them if you cloned the source repository
+`./start.sh` (macOS, Linux) and `.\start.ps1` (Windows) do the same, after
+downloading the cloud IP ranges (see [Cloud IP ranges](#cloud-ip-ranges)), and
+then wait and print the addresses. Use them if you cloned the source repository
 instead of downloading the package: they generate the secrets that a
 downloaded package already has in `.env`. They ask nothing, so they also run
 without a terminal. They never replace a value that is already in `.env`; if
@@ -64,6 +67,234 @@ Without `-d --wait`, Compose stays in the foreground and prints the logs.
 The images get local names (`brutor-agent-control-local/...`). A downloaded
 package does not carry the build file: it has no source to build from.
 
+### Workload identity with SPIRE
+
+Optional. An agent can authenticate to the gateway with the identity of the
+workload it runs as, instead of holding an API key. The `spire` profile of
+`docker-compose.yml` shows that on this machine:
+
+```bash
+./start.sh --with-spire          # .\start.ps1 -WithSpire on Windows
+```
+
+It starts the seven services as usual, then four more:
+
+| Service | Purpose |
+|---|---|
+| `spire-server` | SPIRE Server of the trust domain `brutor.local`: issues X.509-SVIDs of one hour and JWT-SVIDs of five minutes, and serves the trust domain's bundle on its bundle endpoint `https://spire-server:8444` inside the Docker network (not published) |
+| `spire-oidc` | Its OIDC Discovery Provider, the issuer `https://spire-oidc:8443`: publishes the JWT signing keys for other relying parties, inside the Docker network (not published) |
+| `spire-agent` | SPIRE Agent: hands each workload its identity after attesting it by its user id |
+| `spire-sample-agent` | A sample agent (Python, the `brutor-agent-auth` SDK) that makes one LLM call through the gateway with its JWT-SVID, then exits |
+
+The script also does what Compose cannot do on its own, and every step is
+safe to run again:
+
+1. It generates a single-use join token on the SPIRE Server for the SPIRE
+   Agent's first start (again only when no agent holds a valid identity, for
+   example after the stack was stopped for more than 12 hours, when it also
+   lets the SPIRE Agent start afresh), and writes the server's CA bundle to
+   `spire/runtime/bundle.pem` for that first connection.
+2. It creates the registration entry `spiffe://brutor.local/sample-agent`
+   for user id 10201, the user the sample agent runs as. The SPIRE Agent
+   attests by the user id of the calling process, which it reads in the
+   process namespace the sample agent shares with it: no Docker socket is
+   mounted anywhere.
+3. It registers, through the control plane's API as the administrator of
+   the first sign-in (from inside the `control-plane` container, so no
+   password leaves it): an identity provider "SPIRE (brutor.local)" with the
+   workload kind `spiffe`, trust domain `brutor.local`, audience `brutor`
+   and one trust bundle source, the SPIRE Server's bundle endpoint
+   `https://spire-server:8444` (kind `https_web`); an AI System "Sample
+   workload agent" in the stage proposed, with the tenant's enabled chat
+   models that have their credential assigned to it (an API key, a cloud
+   credential, or none needed: `credential_configured` of the model in the
+   control plane's API); and
+   the agent identity
+   `spiffe://brutor.local/sample-agent`, a member of that AI System and
+   allowed to call its models.
+4. It runs the sample agent, which prints its SPIFFE ID, the model it called
+   and the run it started, and then prints the credential level the control
+   plane recorded for that run (`workload`).
+
+The sample agent needs a model with its credential. The models the first
+start seeds have no API key, and the script assigns none of them: it lists
+them as "not assigned, no credential". On such a start (the first one, unless
+a model has its key already) the sample agent's call stops at the model list:
+the gateway accepted its JWT-SVID and lists no model for it (its exit status
+3). The identity works, so the start ends with exit 0 and prints the next
+step: give a model its key (Resources > AI Models > Configuration, Edit, in
+the Admin Console; how: https://docs.brutor.ai/getting-started/first-llm-call/#1-add-your-provider-api-key)
+and run `./start.sh --with-spire` again (with `--with-mtls` if you started
+with it), which assigns it. Any other failure of the sample agent (no
+JWT-SVID, the gateway refusing it, the gateway unreachable, no mutual TLS)
+ends the start with `ERROR: the sample agent's call did not succeed` and
+exit 1, the rest of the stack running. Give a model its key first and the
+start assigns it; or, after the start, give the key, assign the model to the
+AI System "Sample workload agent" and run the sample agent again:
+
+```bash
+docker compose --profile spire run --rm spire-sample-agent
+```
+
+`SPIRE_SAMPLE_MODEL` in `.env` names the model it calls; empty, it takes the
+first model the gateway lists for it.
+
+The gateway verifies the trust domain's credentials against its trust
+bundle, which it fetches from the bundle endpoint and fetches again at the
+refresh interval the endpoint names (five minutes): when SPIRE rotates its CA
+(every three days; SPIRE publishes the next CA in the bundle before it signs
+with it), the gateway already trusts the new one, and nothing is copied
+anywhere. If the endpoint cannot be reached, the gateway keeps the bundle it
+has for the issuer's grace period (four hours by default) and raises a
+critical item in the Assurance Inbox. The issuer `https://spire-oidc:8443` and
+the bundle endpoint are TLS only: the control plane refuses a SPIFFE issuer
+over plain http. The `install-ca` job signs both endpoints' certificates with
+the installation's CA at every start (the same CA as Valkey's), and the
+gateway and the control plane trust that CA through `BRUTOR_EXTRA_CA_FILE`,
+which `docker-compose.yml` sets for both. There is nothing to configure. To
+read the bundle and the discovery document the way the gateway does:
+
+```bash
+docker compose exec core curl -s --cacert /run/brutor/ca/ca.crt https://spire-server:8444
+docker compose exec core curl -s --cacert /run/brutor/ca/ca.crt \
+  https://spire-oidc:8443/.well-known/openid-configuration
+```
+
+The gateway and the control plane always allow `spire-oidc` and
+`spire-server` as outbound destinations (they do not resolve without the
+profile, so they allow nothing then).
+
+The sample agent's image is built here from `spire/sample-agent/`. Every
+package goes in by its sha256: the dependencies from PyPI at the versions and
+hashes `requirements.txt` pins, and the SDK by the one hash `sdk.txt` pins,
+from PyPI or from a wheel of it in `spire/sample-agent/wheels/` (its README
+says how to build one in a clone; it is the same file). The SPIRE images are
+pulled, pinned by version and digest.
+
+Without the switch none of this exists and the package is the seven services.
+`docker compose --profile spire down` stops the profile with the rest. A stack
+stopped for longer than the SPIRE CA's life (three days) needs nothing either:
+at its next start SPIRE makes a new CA, the start script lets the SPIRE Agent
+attest again, the gateway fetches the new bundle at its next refresh, and the
+workloads receive new SVIDs. The control plane's data is kept throughout.
+
+### Mutual TLS with the X.509-SVID
+
+Optional, with SPIRE. The gateway gains its mTLS listener, where an agent
+presents its X.509-SVID as its credential, at the level `workload_pop`: the
+certificate's key is proven in the TLS handshake, so a copied credential is
+of no use. The override `docker-compose.mtls.yml` adds it:
+
+```bash
+./start.sh --with-spire --with-mtls      # .\start.ps1 -WithSpire -WithMtls on Windows
+```
+
+The start script refuses the override without `--with-spire` (it needs the
+SPIRE Agent). With it:
+
+| What | |
+|---|---|
+| The listener | `https://localhost:8443` on this host (`BRUTOR_GATEWAY_MTLS_PORT`; `BIND_ADDRESS` as for the other ports), `https://core:8443` in the Docker network; TLS 1.3, a client certificate required |
+| Its server certificate | The gateway's own X.509-SVID, `spiffe://brutor.local/brutor-core`, with the DNS names `core` and `localhost` (no IP address: use `localhost`, not `127.0.0.1`), issued by the package's SPIRE for one hour and renewed at half of it. The gateway reads each renewal by itself within a minute: no restart, no long-lived certificate, no CA file to hand to agents |
+| `spire-tls-helper` | spiffe-helper (spire/README.md names its version and digest): fetches that SVID from the SPIRE Agent's Workload API, attested by its user id 10202 as the sample agent is, and writes it to the volume `brutor-mtls-server`, which the gateway mounts without write access. The gateway waits for it to be healthy (the certificate written and valid) |
+| The sample agent | Makes a second call over mTLS with its X.509-SVID and no token, verifying the gateway's certificate against the trust bundle its own Workload API gives it and the SPIFFE ID `spiffe://brutor.local/brutor-core`; the script prints that run's level too (`workload_pop`) |
+
+For `curl`, the bundle that verifies the gateway's certificate (valid until
+SPIRE's next CA rotation; print it again then), with an X.509-SVID of the
+trust domain and its key as the client certificate (`svid.pem` and
+`svid_key.pem`, as spiffe-helper writes them for a workload of yours):
+
+```bash
+./start.sh --with-spire --print-bundle > bundle.pem
+curl --cacert bundle.pem --cert svid.pem --key svid_key.pem -H 'X-Tenant-ID: default' \
+  https://localhost:8443/v1/proxy/llm/models
+```
+
+The commands of this README then need both files and the profile, for
+example `docker compose -f docker-compose.yml -f docker-compose.mtls.yml
+--profile spire ps`. The gateway's proxy listener (client certificates
+forwarded by a terminating proxy) is not enabled in this package: no proxy
+stands in front of it.
+
+### Cloud IP ranges
+
+The core gateway labels the network a call comes from: `cloud` when the
+client address is inside an IP range a cloud provider publishes, with the
+provider and region (`aws:eu-west-1`, `gcp:europe-west1`, `azure:westeurope`).
+The label feeds the identity findings (a key used from a network it was never
+used from, or from two networks at once); it is never used to allow or refuse
+a call.
+
+No range file is in this package or in any Brutor image, and no IP database
+(ASN or country) either. `./start.sh` (`.\start.ps1`) downloads the ranges
+before each start, after naming the sources, with the gateway's own fetch (the
+one-shot service `cloud-ip-ranges`), into the folder `cloud-ip-ranges/` beside
+`docker-compose.yml`:
+
+| Provider | Downloaded from | Written as |
+|---|---|---|
+| AWS | https://ip-ranges.amazonaws.com/ip-ranges.json | `aws-ip-ranges.json` |
+| Google Cloud | https://www.gstatic.com/ipranges/cloud.json | `google-cloud.json` |
+| Azure | only the Service Tags file you give: Microsoft publishes it as a dated file on its Download Center ("Azure IP Ranges and Service Tags - Public Cloud"), not at a fixed address | `azure-service-tags.json` |
+
+Each file is published by its provider under the provider's own terms, which
+apply to your download. The fetch checks each file, records where it came
+from, when and its sha256 in `PROVENANCE.json`, and replaces the files of the
+folder only with ones that check; a provider it cannot reach keeps its
+earlier file. The gateway has the folder mounted without write access at
+`/etc/brutor/cloud-ip-ranges` (`BRUTOR_CLOUD_IP_RANGES_DIR`), loads a file only
+when its sha256 matches `PROVENANCE.json`, and reads the folder again within
+ten minutes of a change, without a restart.
+
+```bash
+./start.sh --no-cloud-ranges          # start without the download: no address is labelled cloud
+./start.sh --azure-file ~/Downloads/ServiceTags_Public_20261117.json   # and the Azure file
+./start.sh --refresh-cloud-ranges     # download again and start nothing
+```
+
+On Windows: `.\start.ps1 -NoCloudRanges`, `.\start.ps1 -AzureFile <path>`,
+`.\start.ps1 -RefreshCloudRanges`. A download that fails does not stop the
+start: the gateway starts with the files already in the folder, or without
+the cloud label when there are none. `docker compose up -d` on its own
+downloads nothing; the same download by hand, as the folder's owner:
+
+```bash
+docker compose --profile cloud-ip-ranges run --rm --user "$(id -u):$(id -g)" cloud-ip-ranges
+```
+
+The download goes out the way the gateway does: through the egress proxy and
+with the trust file, when `.env` sets them. Its container's file system
+cannot be written, so it is given no Compose secret: when the proxy has credentials
+(`BRUTOR_OUTBOUND_PROXY_CREDENTIALS`), the start script writes them to a file
+in this folder that only you can read
+(`.cloud-ip-ranges-proxy-credentials.*`), mounts it without write access for
+the one run and deletes it when the run ends. By hand, mount a file holding them yourself:
+add `-v <file>:/run/secrets/brutor-proxy-credentials:ro` before
+`cloud-ip-ranges`. A download that fails removes what its run created (the
+one-shot `install-ca` container, and the volumes and network of a package
+that was not running yet), so it leaves nothing behind.
+
+The providers change their ranges every few days. Once a file is more than
+30 days old the gateway reports the ranges as stale (a warning in its log once
+a day, and "stale" on the network classification line of an AI System's
+Identity tab), and the start scripts say so too. Refresh them on a schedule,
+from the package folder. On macOS or Linux, a crontab line (`crontab -e`):
+
+```
+17 3 * * * cd /path/to/this/folder && ./start.sh --refresh-cloud-ranges >> refresh-cloud-ranges.log 2>&1
+```
+
+On Windows, a daily Task Scheduler task that runs
+`powershell -NoProfile -ExecutionPolicy Bypass -File C:\path\to\this\folder\start.ps1 -RefreshCloudRanges`.
+A refresh that fails exits with 1, so the scheduler reports it; the files
+already there stay as they were.
+
+An ASN or country database (MaxMind GeoLite2, IPinfo) adds labels to the
+addresses that are not in a cloud range. It is yours to obtain, under its own
+licence, if you choose to: the package sets none, and the configuration
+reference on https://docs.brutor.ai (Network classification) says how the
+gateway is given one.
+
 ## Addresses
 
 | What | Address |
@@ -94,10 +325,13 @@ password. Both values are read once, when the database is created. To change
 the password afterwards, change it in the Admin Console. This administrator is
 the only account the installation starts with.
 
-Five wrong passwords lock the account for 15 minutes. If the only administrator
-is locked out, the operator command `python main.py admin-unlock USERNAME`,
-run where the Control Plane runs, ends the lock: see
-[Administrator sign-in lock](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
+Wrong passwords never lock the account: after a few in a row the sign-in
+waits, and then asks the console for a second or two of proof of work. An
+administrator can clear an account's failed sign-ins in the Admin Console. If
+the only administrator loses the second factor and its recovery codes, the
+operator's break glass `python main.py admin-2fa-reset USERNAME --reason TEXT --witness NAME`,
+run where the Control Plane runs, removes it: see
+[Administrator sign-in protection](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
 
 Then add a model: AI Models, pick a provider, paste your API key.
 
@@ -128,8 +362,7 @@ data first (see below).
 ## Media
 
 Files users upload and models generate are kept by the core gateway on the
-Docker volume `brutor-agent-control_brutor-media` (`brutor-media` in
-`docker-compose.yml`), up to `BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES` in `.env`
+Docker volume `brutor-media` (`media` in `docker-compose.yml`), up to `BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES` in `.env`
 (10 GiB). A write that would pass the limit is refused; deleting media makes
 room again. The gateway serves the download links itself, signed and built
 from `BRUTOR_GATEWAY_PUBLIC_URL`: when the gateway is reached at another
@@ -137,12 +370,52 @@ address, set that in `.env` too. Back the volume up with the database, the
 stack stopped:
 
 ```bash
-docker run --rm -v brutor-agent-control_brutor-media:/data -v "$(pwd)/backups:/backup" \
+docker run --rm -v brutor-media:/data -v "$(pwd)/backups:/backup" \
   postgres:16.14-alpine tar czf /backup/media.tar.gz -C /data .
 ```
 
 To keep media in an S3-compatible store instead, see the configuration
 reference on https://docs.brutor.ai.
+
+## Audit spill
+
+Every governed call leaves an audit record, written to the database. When
+neither the database nor Redis takes records, the core gateway appends them
+to its audit spill on the Docker volume `brutor-audit-wal` (`audit_wal` in
+`docker-compose.yml`), flushed to disk, and writes them to the database once
+it takes writes again, also after a restart. While no store takes records,
+the gateway refuses governed calls (HTTP 503 with `Retry-After`) rather than
+serve a call it cannot record. Keep the volume with the installation:
+`docker compose down -v` deletes it with the database.
+
+## Your own certificate authorities
+
+The control plane and the gateway reach identity providers, MCP servers and
+model endpoints over TLS, and trust the system's root certificates and this
+installation's CA. A server whose certificate a private CA of yours signs (a
+Kubernetes API server as a workload issuer, your own SPIRE OIDC Discovery
+Provider, an internal MCP server) needs that CA trusted too. Copy its
+certificate (PEM, a `.crt` or `.pem` file) onto the volume `extra_trust` and
+run the `install-ca` job and the two services again:
+
+```bash
+docker compose cp corp-root.crt install-ca:/tls/extra/corp-root.crt
+docker compose up -d --force-recreate install-ca core control-plane
+```
+
+The job appends every `*.crt` and `*.pem` file there, by name, to the file
+both read (`BRUTOR_EXTRA_CA_FILE`), after the installation's CA, and prints
+the subject of each. Only CA certificates belong there: a file with a
+private key, a server's own certificate or an expired CA stops the job,
+which names the file and leaves the trust file as it was; `docker compose
+up` stops with it, so the gateway and the control plane do not run until
+the file is removed and the command is run again. To list or remove them:
+
+```bash
+docker compose run --rm --no-deps --entrypoint ls install-ca /tls/extra
+docker compose run --rm --no-deps --entrypoint rm install-ca /tls/extra/corp-root.crt
+docker compose up -d --force-recreate install-ca core control-plane
+```
 
 ## Upgrade
 
@@ -157,7 +430,7 @@ To move an installation to a newer release:
 
    ```bash
    docker compose stop
-   docker run --rm -v brutor-agent-control_postgres_data:/data -v "$(pwd)/backups:/backup" \
+   docker run --rm -v brutor-postgres-data:/data -v "$(pwd)/backups:/backup" \
      postgres:16.14-alpine tar czf /backup/postgres-before-upgrade.tar.gz -C /data .
    ```
 
@@ -178,9 +451,43 @@ with the same `.env`. What was written after the copy is lost.
 
 ```bash
 docker compose down
-docker run --rm -v brutor-agent-control_postgres_data:/data -v "$(pwd)/backups:/backup" \
+docker run --rm -v brutor-postgres-data:/data -v "$(pwd)/backups:/backup" \
   postgres:16.14-alpine sh -c 'find /data -mindepth 1 -delete && tar xzf /backup/postgres-before-upgrade.tar.gz -C /data'
 ```
+
+## Community Edition to Enterprise Edition
+
+The Enterprise Edition starts on this installation's data: the AI Systems,
+the runs, the contracts and approvals, the audit chain, the evidence and its
+witness, the sealed provider keys, the media files. Both packages name the
+Compose project and the volumes alike (`brutor-agent-control`,
+`brutor-postgres-data`, ...), so nothing is copied but the media files, which
+the Enterprise package keeps in its object store.
+
+The move is made from the Enterprise package's folder, with a licence key in
+its `.env`, by its start script:
+
+```bash
+./docker-start.sh --upgrade-from /path/to/this/folder        # .\docker-start.ps1 -UpgradeFrom C:\path\to\this\folder
+```
+
+It checks that both packages are the same release (the move keeps the
+release: upgrade this installation first if the Enterprise package is
+newer), takes an inventory of this installation and refuses to go on if it
+does not verify, backs up the databases and every volume, carries the
+secrets of this `.env` across, has the Enterprise Edition check its licence
+and the database, copies the media, starts, and verifies everything of the
+inventory again: every row of before, every audit chain, every evidence head
+and witness receipt, every sealed value. Then it renames this folder's
+`docker-compose.yml`, so that no command here acts on the installation
+again. Its guide is on https://docs.brutor.ai (Upgrades, Community Edition
+to Enterprise Edition).
+
+The way back is the backup: `./docker-start.sh --restore-from
+upgrade-backups/<time>` in the Enterprise folder. This package does not start
+on a database the Enterprise Edition has used: it says so and stops, and
+`python main.py edition-reset` of the control plane deletes the Enterprise
+data when you do want to go back on that database.
 
 ## Stop and remove
 
@@ -194,47 +501,73 @@ After the last one, delete the package folder; nothing else was installed.
 
 ## One installation per machine
 
-One installation of Brutor Agent Control runs on a machine at a time: this
-package, or the Enterprise trial, not both, and not two copies of either. The
-Compose project name (`brutor-agent-control`), the Docker network
-`brutor-network` and the default ports (3002, 5050, 8100, 5432, 8300) are
-fixed, and the Enterprise trial uses the same network name and the same
-default ports, with fixed container and volume names of its own. A start
-next to the other package fails on the first name or port that is already
-taken. A second copy of this package has the same project name: started in
-another folder, it replaces the first copy's containers and uses its data.
+One installation of Brutor Agent Control runs on a machine at a time, in
+either edition: this package and the Enterprise package are the same
+installation's. They name the Compose project (`brutor-agent-control`), the
+volumes (`brutor-postgres-data`, ...), the Docker network `brutor-network`
+and the default ports (3002, 5050, 8100, 5432, 8300) alike: the Enterprise
+Edition starts on this installation's data (see
+[Community Edition to Enterprise Edition](#community-edition-to-enterprise-edition)). A
+second copy of this package in another folder is the same installation: it
+replaces the first copy's containers and uses its data.
 
-To switch, stop the running one first, from its own folder:
+To start the other package on a machine without this installation, stop it
+first, from its own folder:
 
 ```bash
-docker compose down        # in the folder of the installation that runs; data is kept
+docker compose down        # data is kept
 ```
 
-Then start the other. `docker compose down -v` instead also deletes the
-stopped installation's data.
+`docker compose down -v` instead also deletes its data.
 
 ## What is running
 
 | Service | Purpose |
 |---|---|
 | `postgres` | Database |
-| `redis` | Valkey, an open source key-value store that speaks the Redis protocol: usage limits, sessions and cache invalidation |
+| `install-ca` | Runs once at each start: makes this installation's certificate authority (once, kept on a volume) and the certificates it signs for Valkey and the spire profile's OIDC Discovery Provider and SPIRE Server bundle endpoint; the control plane and the core gateway trust that CA, and those on `extra_trust`, besides the system's roots (`BRUTOR_EXTRA_CA_FILE`) |
+| `redis` | Valkey, an open source key-value store that speaks the Redis protocol: usage limits, sessions and cache invalidation. TLS only, with the certificate of `install-ca`, and a password per component |
 | `control-plane` | Admin API; owns the database schema |
 | `core` | The gateway your agents and clients call |
 | `admin-console` | The web console |
 | `skill-runner` | Runs skill scripts, on a private network with no way out |
 | `witness` | Receipts for signed evidence tree heads |
+| `cloud-ip-ranges` | Runs only when the start scripts download the cloud IP ranges (profile `cloud-ip-ranges`): the gateway's fetch, into `cloud-ip-ranges/`; it is given no secret but the egress proxy's credentials, as a file of the run |
+
+With `--with-spire`, also the four services of the `spire` profile (see
+Start, Workload identity with SPIRE); with `--with-mtls` as well,
+`spire-tls-helper` (see Start, Mutual TLS with the X.509-SVID).
+
+A script's memory limit in this package is held by the runner's readings every 20 ms
+and a per-process kernel cap, not by a cgroup (the runner cannot write its cgroup here): a script
+can briefly pass its own limit, a one-process burst of 400 MiB lived about 30 ms between two
+readings, but never the runner container's own memory limit (1 GB), and this grants it no
+privilege. The gVisor overlay is the strict-isolation option (it does not make the memory
+limit stricter: gVisor applies neither a cgroup's memory limit nor a per-process
+memory cap to a script's mappings).
+Guide: https://docs.brutor.ai/agent-skills/sandbox/#memory-limit
+
+To run skill scripts under gVisor, an application kernel between a script and
+your host's kernel, install gVisor (`sudo runsc install && sudo systemctl
+restart docker`) and start with the overlay:
+`docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d`.
+Guide: https://docs.brutor.ai/agent-skills/sandbox/#gvisor-backend
 
 ## Known limits
 
-- Docker Compose is the only packaged way to run the Community Edition for
-  now; there is no Helm chart yet.
+- The Community Edition runs on Docker Compose only, as one installation.
+  Kubernetes and the Helm chart, like scaling, clustering and high
+  availability, are Enterprise Edition features.
 - One instance of each service. Running several gateways or control planes
   side by side is an Enterprise Edition feature.
 - Uploaded and generated files are kept on the Docker volume `brutor-media`,
   up to 10 GiB (`BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES` in `.env`); a write past
   the limit is refused. Back the volume up with the database;
   `docker compose down -v` deletes both.
+- Audit records waiting for the database are kept on the Docker volume
+  `brutor-audit-wal`, up to 1 GiB; past that, and with the database and
+  Redis both refusing records, governed calls are refused with HTTP 503 until
+  the database takes writes again.
 
 ## Links
 
@@ -242,4 +575,13 @@ stopped installation's data.
   [what else is documented and where](docs/README.md): the package carries
   what you need to install and run it, and every other subject is a page of
   https://docs.brutor.ai
-- License: Apache-2.0, see `LICENSE` and `NOTICE`
+- Documentation: https://docs.brutor.ai
+
+## Security
+
+See SECURITY.md at the repository root. Do not open a public issue for a
+vulnerability.
+
+## License
+
+Apache-2.0: see `LICENSE` and `NOTICE` in this folder.

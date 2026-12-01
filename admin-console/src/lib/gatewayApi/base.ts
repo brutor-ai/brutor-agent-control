@@ -3,51 +3,104 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { licenceRefusalOfBody, licenceRefusalText, quotaRefusalText, reportLicenceRefusal } from '../licenceRefusal';
-import { isTenantKeyUnavailableBody, TENANT_KEY_UNAVAILABLE_TEXT } from '../gatewayRefusals';
+import { licenceRefusal, licenceRefusalText, quotaRefusalText, reportLicenceRefusal } from '../licenceRefusal';
+import { isTenantKeyUnavailable, TENANT_KEY_UNAVAILABLE_TEXT } from '../gatewayRefusals';
 import { errorKind, getRecord, getString } from '../narrow';
+import { refusalCode, serverRefusal } from '../serverRefusal';
 
 /**
- * The base of the Admin Console's API client: the session
- * token, the request method with its retries and interceptors, and the
+ * The base of the Admin Console's API client: the browser
+ * session, the request method with its retries and interceptors, and the
  * errors. The domain modules in this directory extend it; the facade
  * `GatewayApiClient` (../gatewayApiClient.ts) composes them.
  */
 
 
 
-// Token expiration event for global handling
-export const TOKEN_EXPIRED_EVENT = 'gateway_token_expired';
+// --- The browser session ------------------------------------------------
+//
+// The console's session is a cookie the page cannot read: the Control Plane
+// sets it, HttpOnly, Secure, SameSite=Strict, when a sign-in completes, and
+// every request is sent with `credentials: 'include'`. What the page holds is
+// the session's CSRF token, which every write (anything but GET, HEAD and
+// OPTIONS) carries as `X-CSRF-Token`, and when the session ends. Both live in
+// memory only, never in localStorage or sessionStorage; after a reload
+// `GET /v1/admin/session` gives them again.
 
-/** localStorage key holding the console session token. One canonical name. */
-export const GATEWAY_AUTH_TOKEN_KEY = 'gateway_auth_token';
+/** Announced when the session has ended: the auth provider returns to the sign-in form. */
+export const SESSION_ENDED_EVENT = 'gateway_session_ended';
 
-/**
- * Client-side expiry check on a JWT. Exported as a free function so callers
- * that cannot reach a GatewayApiClient instance — the MCP registry subtree
- * builds its transport outside React — enforce the same contract instead of
- * re-deriving it. A malformed token counts as expired.
- */
-export function isJwtExpired(token: string): boolean {
-    try {
-        const payload = JSON.parse(atob(token.split('.')[1]));
-        const now = Math.floor(Date.now() / 1000);
-        return payload.exp < now;
-    } catch {
-        return true;
-    }
+/** The header a write carries the session's CSRF token in. */
+export const CSRF_HEADER = 'X-CSRF-Token';
+
+/** What a sign-in says when the browser did not keep the session cookie. */
+export const SESSION_COOKIE_REFUSED =
+    'You signed in, but this browser did not keep the session cookie. The Admin Console and the Control Plane ' +
+    'must be on the same site and the Control Plane reached over HTTPS (http://localhost is the one exception).';
+
+/** The codes of the Control Plane's refusals of a request without a live session. */
+export const SESSION_REFUSALS: readonly string[] = ['session_required', 'session_ended'];
+
+interface BrowserSession {
+    csrfToken: string;
+    expiresAt: string | null;
+}
+
+let browserSession: BrowserSession | null = null;
+
+/** A session is held (signed in, as far as this page knows). */
+export function hasSession(): boolean {
+    return browserSession !== null;
+}
+
+/** When the held session ends (ISO 8601), or null. */
+export function sessionExpiresAt(): string | null {
+    return browserSession?.expiresAt ?? null;
+}
+
+/** Hold the session the Control Plane answered (its CSRF token and end). */
+export function holdSession(csrfToken: string, expiresAt: string | null): void {
+    browserSession = { csrfToken, expiresAt };
+}
+
+/** Forget the held session (the cookie is the Control Plane's to expire). */
+export function forgetSession(): void {
+    browserSession = null;
 }
 
 /**
- * Tear down the session the way the whole console expects: drop the stored
- * token and announce it, so the auth provider routes back to the login form.
- * Any transport that skips this leaves the operator staring at an in-panel
- * "HTTP 401" while the console still believes they are signed in.
+ * The session has ended: forget it and announce it, so the auth provider
+ * routes back to the sign-in form. Any transport that skips this leaves the
+ * operator staring at an in-panel "HTTP 401" while the console still
+ * believes they are signed in.
  */
-export function notifyTokenExpired(): void {
+export function notifySessionEnded(): void {
+    forgetSession();
     if (typeof window === 'undefined') return;
-    localStorage.removeItem(GATEWAY_AUTH_TOKEN_KEY);
-    window.dispatchEvent(new CustomEvent(TOKEN_EXPIRED_EVENT));
+    window.dispatchEvent(new CustomEvent(SESSION_ENDED_EVENT));
+}
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * `init` as every request to the Control Plane is sent: with the session
+ * cookie, and, for a write, the session's CSRF token. The one place this is
+ * decided, for the API client and for any transport of its own (the MCP
+ * Registry section's).
+ */
+export function withSession(init: RequestInit = {}): RequestInit {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+    if (browserSession && !SAFE_METHODS.has(method)) {
+        headers[CSRF_HEADER] = browserSession.csrfToken;
+    }
+    return { ...init, headers, credentials: 'include' };
+}
+
+/** True when a 401 body is the Control Plane's refusal of a request without a live session. */
+export function isSessionRefusal(body: unknown): boolean {
+    const code = refusalCode(body);
+    return code !== undefined && SESSION_REFUSALS.includes(code);
 }
 
 // --- An account that must change its password first ----------------------
@@ -78,7 +131,7 @@ export function isPasswordChangeRequired(error: unknown): boolean {
 // route, or the control plane answers 400. A page that shows one tenant's
 // data asks such an administrator for the tenant (`TenantScoped`) and sets
 // it here for as long as the page is shown. It is one value for every
-// client instance, as the session token's storage key is.
+// client instance, as the held session is.
 let actingTenantId: string | null = null;
 
 /** The tenant named on admin requests that name none; null for none. */
@@ -109,7 +162,7 @@ export function withTenantId(endpoint: string, tenantId: string | null): string 
  *   embedding   — ~30 s (single embeddings round-trip)
  *   audio       — ~120 s (Whisper on long inputs, TTS chunks)
  *   image       — ~300 s (gpt-image-1 + Imagen + Replicate workflows)
- *   video       — ~900 s (Sora / Veo / fal long jobs)
+ *   video       — ~900 s (fal long jobs)
  *
  * Anything else falls back to the chat budget.
  */
@@ -145,10 +198,11 @@ export function healthCheckTimeoutMs(mode?: string | null): number {
  */
 export const BULK_HEALTH_CHECK_TIMEOUT_MS = 900_000;
 
-export class TokenExpiredError extends Error {
-    constructor(message: string = 'Authentication token has expired') {
+/** The session ended while a request was made: the console returns to the sign-in form. */
+export class SessionEndedError extends Error {
+    constructor(message: string = 'The session has ended: sign in again') {
         super(message);
-        this.name = 'TokenExpiredError';
+        this.name = 'SessionEndedError';
     }
 }
 
@@ -201,7 +255,10 @@ export function withServerDetail(error: unknown): unknown {
 
 /** What the control plane answers a password sign-in with. */
 export interface PasswordSignInAnswer {
-    access_token?: string;
+    /** The session's CSRF token: present when the sign-in issued a session (the session itself is a cookie). */
+    csrf_token?: string;
+    /** When that session ends (ISO 8601). */
+    session_expires_at?: string;
     admin: any;
     admin_type?: string;
     tenant_id?: string;
@@ -214,7 +271,6 @@ export interface PasswordSignInAnswer {
     password_change_required?: boolean;
     requires_2fa?: boolean;
     requires_2fa_enrollment?: boolean;
-    temp_token?: string;
 }
 
 /** What a password sign-in gives its caller, for any kind of administrator. */
@@ -234,14 +290,14 @@ export interface PasswordSignIn {
      * issued; every other route refuses it until the change.
      */
     password_change_required?: boolean;
+    /** A code is owed: no session was issued; the second step's token is a cookie the page never sees. */
     requires_2fa?: boolean;
     /**
      * The tenant's two-factor policy requires 2FA and this admin has
-     * none: no session was issued, and `temp_token` opens the enrolment
-     * (`startTwoFactorEnrollment`, `completeTwoFactorEnrollment`).
+     * none: no session was issued, and the second-step cookie opens the
+     * enrolment (`startTwoFactorEnrollment`, `completeTwoFactorEnrollment`).
      */
     requires_2fa_enrollment?: boolean;
-    temp_token?: string;
 }
 
 /**
@@ -259,7 +315,7 @@ export interface PasswordSignIn {
  * - Gateway OAuth Client Management (Admin)
  *
  * Features:
- * - Automatic token management and injection
+ * - The session cookie and the CSRF token on every request
  * - Centralized error handling and reporting
  * - Request/response interceptors
  * - Retry logic with exponential backoff
@@ -267,17 +323,16 @@ export interface PasswordSignIn {
  */
 export class GatewayApiBase {
     protected baseUrl: string;
-    protected authToken: string | null = null;
     private defaultTimeout = 30000; // 30 seconds
     private requestInterceptors: Array<(config: RequestInit) => RequestInit> = [];
     private responseInterceptors: Array<(response: Response) => Response | Promise<Response>> = [];
     protected errorReporter: ErrorReporter;
-    private onTokenExpired?: () => void;
+    private onSessionEnded?: () => void;
 
     constructor(
         baseUrl: string = 'http://localhost:5050',
         errorReporter?: ErrorReporter,
-        onTokenExpired?: () => void
+        onSessionEnded?: () => void
     ) {
         this.baseUrl = baseUrl.replace(/\/$/, ''); // Remove trailing slash
 
@@ -286,63 +341,48 @@ export class GatewayApiBase {
             console.error(`Gateway API error in ${context?.operation ?? 'a request'}:`, errorKind(error));
         });
 
-        this.onTokenExpired = onTokenExpired;
-
-        // Get auth token from localStorage if available (browser only)
-        if (typeof window !== 'undefined') {
-            this.authToken = localStorage.getItem('gateway_auth_token');
-        }
+        this.onSessionEnded = onSessionEnded;
     }
 
     // =============================================================================
-    // Token Expired Handling
+    // The session
     // =============================================================================
 
-    /**
-     * Check if token is expired client-side (basic check)
-     */
-    private isTokenExpired(token: string): boolean {
-        return isJwtExpired(token);
+    /** The session ended: forget it, announce it, tell the owner of this client. */
+    private handleSessionEnded(): void {
+        notifySessionEnded();
+        this.onSessionEnded?.();
     }
 
     /**
-     * Handle token expiration
+     * Hold the session a sign-in step answered: its CSRF token and end. The
+     * session itself is the cookie the answer set. Nothing when the answer
+     * issued no session (a second factor or an enrolment is owed).
      */
-    private handleTokenExpired(): void {
-        console.warn('JWT token has expired, clearing auth state');
-
-        // Clear token from memory and storage, then announce it.
-        this.authToken = null;
-        notifyTokenExpired();
-
-        // Call callback if provided
-        if (this.onTokenExpired) {
-            this.onTokenExpired();
+    /**
+     * After a sign-in that issued a session: the browser kept its cookie.
+     * A browser keeps a `Secure`, `SameSite=Strict` cookie only from an
+     * https:// Control Plane (http://localhost aside) of the console's own
+     * site; elsewhere the sign-in succeeds and every request after it is
+     * refused. This asks once (`GET /v1/admin/session`) and says why instead.
+     */
+    protected async confirmSessionKept(): Promise<void> {
+        if (!hasSession()) return;
+        try {
+            await this.request('/v1/admin/session', { method: 'GET', retries: 0 });
+        } catch (error) {
+            if (error instanceof SessionEndedError) {
+                throw new GatewayAPIError(SESSION_COOKIE_REFUSED, 0, 'session_cookie_refused');
+            }
+            throw error;
         }
     }
 
-    // =============================================================================
-    // Authentication Management
-    // =============================================================================
-
-    /**
-     * Set authentication token for API requests
-     */
-    public setAuthToken(token: string): void {
-        this.authToken = token;
-        if (typeof window !== 'undefined') {
-            localStorage.setItem('gateway_auth_token', token);
-        }
-    }
-
-    /**
-     * Clear authentication token
-     */
-    public clearAuthToken(): void {
-        this.authToken = null;
-        if (typeof window !== 'undefined') {
-            localStorage.removeItem('gateway_auth_token');
-        }
+    protected holdAnsweredSession(answer: unknown): boolean {
+        const csrf = getString(answer, 'csrf_token');
+        if (!csrf) return false;
+        holdSession(csrf, getString(answer, 'session_expires_at') ?? null);
+        return true;
     }
 
     // =============================================================================
@@ -351,16 +391,17 @@ export class GatewayApiBase {
 
     /**
      * What the answer to a password sign-in means: a challenge for a second
-     * factor, an enrolment owed, or a session, whose token is stored. The one
+     * factor, an enrolment owed, or a session, which is held. The one
      * implementation, for the tenant administrator's sign-in (auth.ts) and
      * for a sign-in another API module adds for another kind of
-     * administrator. The caller clears any stored token and sends the
+     * administrator. The caller forgets any held session and sends the
      * request itself, so that the path is written where its module is.
      */
     protected acceptPasswordSignIn(response: PasswordSignInAnswer, adminType: string): PasswordSignIn {
-        // 2FA challenge: no access_token yet — the client must call
-        // /v1/admin/users/login/2fa with the temp_token and TOTP code.
-        // Propagate the flags up so useAuth can redirect to the 2FA form.
+        // 2FA challenge: no session yet — the client must call
+        // /v1/admin/users/login/2fa with a code; the second step's token is
+        // the cookie this answer set. Propagate the flag up so useAuth can
+        // show the 2FA form.
         if (response.requires_2fa) {
             return {
                 user: response.admin,
@@ -368,12 +409,11 @@ export class GatewayApiBase {
                 tenant_id: response.tenant_id,
                 tenant_display_name: response.tenant_display_name,
                 requires_2fa: true,
-                temp_token: response.temp_token,
             };
         }
 
-        // Enrolment owed: like the challenge above, no access_token.
-        // The temp_token opens the two enrolment calls (auth.ts) and
+        // Enrolment owed: like the challenge above, no session. The
+        // second-step cookie opens the two enrolment calls (auth.ts) and
         // nothing else; the session comes back from the second one.
         if (response.requires_2fa_enrollment) {
             return {
@@ -382,14 +422,10 @@ export class GatewayApiBase {
                 tenant_id: response.tenant_id,
                 tenant_display_name: response.tenant_display_name,
                 requires_2fa_enrollment: true,
-                temp_token: response.temp_token,
             };
         }
 
-        // Store the access token automatically
-        if (response.access_token) {
-            this.setAuthToken(response.access_token);
-        }
+        this.holdAnsweredSession(response);
 
         return {
             user: response.admin,
@@ -423,8 +459,8 @@ export class GatewayApiBase {
              * How to decode a 2xx body. Default 'auto' sniffs the response
              * Content-Type. The explicit forms exist so downloads and
              * YAML/CSV endpoints need no `fetch` of their own to control
-             * decoding — such an escape hatch silently skips the expiry
-             * pre-check, the 401 → session-clear path and the timeout, so a
+             * decoding — such an escape hatch silently skips the session
+             * cookie and CSRF token, the 401 → sign-out path and the timeout, so a
              * hung CSV export never aborts and an expired session surfaces
              * as the raw string "Export failed: 401" while the console still
              * believes it is logged in.
@@ -463,12 +499,6 @@ export class GatewayApiBase {
         const requestMethod = (fetchOptions.method ?? 'GET').toUpperCase();
         const retriable = idempotent ?? (requestMethod === 'GET' || requestMethod === 'HEAD');
 
-        // Check if token is expired before making request
-        if (this.authToken && this.isTokenExpired(this.authToken)) {
-            this.handleTokenExpired();
-            throw new TokenExpiredError();
-        }
-
         const url = `${this.baseUrl}${withTenantId(endpoint, ofNoTenant ? null : actingTenantId)}`;
 
         // Build headers
@@ -476,10 +506,6 @@ export class GatewayApiBase {
             'Accept': 'application/json',
             ...options.headers as Record<string, string>,
         };
-
-        if (this.authToken) {
-            headers['Authorization'] = `Bearer ${this.authToken}`;
-        }
 
         // Apply request interceptors
         let requestConfig: RequestInit = {
@@ -521,13 +547,14 @@ export class GatewayApiBase {
                 controller.abort();
             }
             try {
-                const response = await fetch(url, {
+                // With the session cookie and, for a write, the CSRF token.
+                const response = await fetch(url, withSession({
                     ...requestConfig,
                     signal: controller.signal,
-                });
+                }));
 
 
-                // Handle token expiration responses
+                // A 401: the session, or the caller's own credential
                 if (response.status === 401) {
                     const errorBody = await response.text();
                     let errorData: any = {};
@@ -538,17 +565,15 @@ export class GatewayApiBase {
                         // Fallback if response isn't JSON
                     }
 
-                    // Check for specific token expiration error codes
-                    if (
-                        errorData.code === 'TOKEN_EXPIRED' ||
-                        errorData.error === 'token_expired' ||
-                        (typeof errorData.detail === 'object' && errorData.detail?.code === 'TOKEN_EXPIRED')
-                    ) {
-                        this.handleTokenExpired();
-                        throw new TokenExpiredError(errorData.message || 'JWT token has expired');
+                    // No live session (none was presented, or it ended): the
+                    // console signs out, wherever the request was made.
+                    if (isSessionRefusal(errorData)) {
+                        this.handleSessionEnded();
+                        throw new SessionEndedError();
                     }
 
-                    // Other 401 errors (invalid token, etc.)
+                    // Any other 401 (a wrong code, a wrong current password)
+                    // leaves the session alone.
                     throw new GatewayAPIError(
                         errorData.message || 'Authentication failed',
                         401,
@@ -581,22 +606,20 @@ export class GatewayApiBase {
                                         return `${field}: ${e.msg}`;
                                     }).join('; ');
                                 } else {
-                                    // An object detail carries its sentence as
-                                    // `message`, or as `detail` where the control
-                                    // plane hands on the gateway's answer.
+                                    // A coded refusal carries its sentence as `message`.
                                     const detailMessage = typeof detail === 'string'
                                         ? detail
-                                        : (getString(detail, 'message') || getString(detail, 'detail') || null);
+                                        : (serverRefusal(errorDetails)?.message ?? null);
                                     errorMessage = errorDetails.message || errorDetails.error || detailMessage || errorMessage;
                                 }
                                 // A refusal that comes from the license or from
                                 // the tenant's quota: the console's own sentence
                                 // (licenceRefusal.ts), and whoever listens is told.
-                                const refusedByLicence = licenceRefusalOfBody(errorDetails);
+                                const refusedByLicence = licenceRefusal(errorDetails);
                                 if (refusedByLicence) {
                                     errorMessage = licenceRefusalText(refusedByLicence);
                                     reportLicenceRefusal(refusedByLicence);
-                                } else if (isTenantKeyUnavailableBody(errorDetails)) {
+                                } else if (isTenantKeyUnavailable(errorDetails)) {
                                     errorMessage = TENANT_KEY_UNAVAILABLE_TEXT;
                                 } else {
                                     errorMessage = quotaRefusalText(errorDetails) ?? errorMessage;
@@ -613,7 +636,7 @@ export class GatewayApiBase {
                     // the console goes to its change-password screen.
                     const mustChangePassword =
                         processedResponse.status === 403 &&
-                        getString(getRecord(errorDetails, 'detail'), 'code') === PASSWORD_CHANGE_REQUIRED;
+                        refusalCode(errorDetails) === PASSWORD_CHANGE_REQUIRED;
                     if (mustChangePassword && typeof window !== 'undefined') {
                         window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_REQUIRED_EVENT));
                     }
@@ -692,8 +715,8 @@ export class GatewayApiBase {
                 return processedResponse.text() as unknown as T;
 
             } catch (error: any) {
-                // Don't retry token expiration errors
-                if (error instanceof TokenExpiredError) {
+                // A session that ended is not retried.
+                if (error instanceof SessionEndedError) {
                     throw error;
                 }
 
@@ -808,7 +831,7 @@ export class GatewayApiBase {
                 ...(body === undefined ? {} : { body: JSON.stringify(body) }),
             });
         } catch (error) {
-            if (!(error instanceof TokenExpiredError)) {
+            if (!(error instanceof SessionEndedError)) {
                 this.errorReporter(error, { operation });
             }
             throw error;

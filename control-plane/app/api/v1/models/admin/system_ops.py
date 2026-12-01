@@ -22,7 +22,8 @@ multi-value arrays for OR-within-field, single string for free text.
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +46,7 @@ MaintenanceMode = Literal["off", "read_only", "drain", "paused"]
 # ---------------------------------------------------------------------------
 
 
-class SystemOperationLogResponse(BaseModel):
+class SystemOperationLogResponse(BrutorModel):
     """One audit row, surfaced to the Audit tab."""
 
     model_config = ConfigDict(extra="forbid")
@@ -80,7 +81,7 @@ class SystemOperationLogResponse(BaseModel):
     created_at: Optional[str] = None
 
 
-class SystemOperationLogListRequest(BaseModel):
+class SystemOperationLogListRequest(BrutorModel):
     """Query envelope for GET /v1/admin/system/audit.
 
     All filter fields are multi-value (OR-within-field, AND across
@@ -119,7 +120,7 @@ class SystemOperationLogListRequest(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-class SystemOperationLogListResponse(BaseModel):
+class SystemOperationLogListResponse(BrutorModel):
     """List wrapper with the audit rows + a total count for paging."""
 
     model_config = ConfigDict(extra="forbid")
@@ -138,7 +139,7 @@ class SystemOperationLogListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class SchedulerStatusResponse(BaseModel):
+class SchedulerStatusResponse(BrutorModel):
     """One row in the Background Tasks page table.
 
     The status fields are derived at read time by the endpoint — they
@@ -172,13 +173,13 @@ class SchedulerStatusResponse(BaseModel):
     )
 
 
-class SchedulerListResponse(BaseModel):
+class SchedulerListResponse(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     items: List[SchedulerStatusResponse]
 
 
-class SchedulerActionRequest(BaseModel):
+class SchedulerActionRequest(BrutorModel):
     """Body of `POST /v1/admin/system/tasks/pause`, `/tasks/resume` and
     `/tasks/trigger`: which scheduler, and optionally why."""
 
@@ -210,7 +211,7 @@ class SchedulerActionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class MaintenanceStateResponse(BaseModel):
+class MaintenanceStateResponse(BrutorModel):
     """Current per-tenant maintenance state."""
 
     model_config = ConfigDict(extra="forbid")
@@ -227,7 +228,7 @@ class MaintenanceStateResponse(BaseModel):
     )
 
 
-class MaintenancePatchRequest(BaseModel):
+class MaintenancePatchRequest(BrutorModel):
     """Body for PATCH /v1/admin/system/maintenance.
 
     Tenant id rides the auth context for tenant-admin callers; sysadmin
@@ -284,32 +285,54 @@ CounterScope = Literal[
 ]
 
 
-class CounterResetRequest(BaseModel):
+#: The subjects a reset applies to: the gateway keeps rate-limit state per
+#: tenant, resource group, model, MCP server and (the runs it started) API
+#: key. It keeps none per user.
+ResettableScope = Literal["tenant", "group", "api_key", "model", "mcp_server"]
+
+#: The subjects a cooldown is kept for.
+CooldownScope = Literal["tenant", "group", "model", "mcp_server"]
+
+#: The kinds of limit a reset may name. In-flight slots (`llm_concurrent`)
+#: belong to the calls holding them and end with them; there is no MCP
+#: session rate state to reset.
+ResettableCounterKind = Literal[
+    "llm_request_rate",
+    "llm_input_tokens",
+    "llm_output_tokens",
+    "llm_spend",
+    "mcp_tool_rate",
+]
+
+
+class CounterResetRequest(BrutorModel):
     """Body for POST /v1/admin/system/counters/reset."""
 
     model_config = ConfigDict(extra="forbid")
 
-    scope: CounterScope = Field(
+    scope: ResettableScope = Field(
         description=(
-            "What the counter is keyed on. The endpoint forwards this "
-            "verbatim to the gateway-core NOTIFY consumer."
+            "The subject whose rate-limit state is reset: `tenant` (its own "
+            "scopes and every resource group of it), `group`, `model`, "
+            "`mcp_server`, or `api_key` (the runs the key started)."
         ),
     )
     id: str = Field(
         min_length=1,
         max_length=255,
+        pattern=r"^[^:\s]+$",
         description=(
-            "Identifier of the scoped subject. Shape depends on scope: "
-            "group_id for 'group', user_id for 'user', api_key id for "
-            "'api_key', etc."
+            "Identifier of the subject in the caller's tenant: the tenant "
+            "id for `tenant`, the resource group, model, MCP server or API "
+            "key id otherwise."
         ),
     )
-    limit_types: Optional[List[str]] = Field(
+    limit_types: Optional[List[ResettableCounterKind]] = Field(
         default=None,
+        min_length=1,
         description=(
-            "Subset of limit buckets to reset (e.g. ['rpm', 'itpm']). "
-            "NULL = reset every bucket for the scope. Open enum — the "
-            "Rust runtime decides what's valid."
+            "Kinds of limit to reset. NULL = every kind the subject has, the "
+            "A2A rates and an API key's runs included."
         ),
     )
     reason: Optional[str] = Field(
@@ -318,14 +341,88 @@ class CounterResetRequest(BaseModel):
     )
 
 
-class CounterReleaseCooldownRequest(BaseModel):
+class CounterReleaseCooldownRequest(BrutorModel):
     """Body for POST /v1/admin/system/counters/release-cooldown."""
 
     model_config = ConfigDict(extra="forbid")
 
-    scope: CounterScope
-    id: str = Field(min_length=1, max_length=255)
+    scope: CooldownScope
+    id: str = Field(min_length=1, max_length=255, pattern=r"^[^:\s]+$")
     reason: Optional[str] = Field(default=None, max_length=4096)
+
+
+class SharedCountersOutcome(BrutorModel):
+    """What a reset or a release did on the shared counters, as one replica
+    reports it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["applied", "already_applied", "unreachable"] = Field(
+        description=(
+            "`applied`: this replica's run of the atomic script reset them; "
+            "`already_applied`: another replica's run had; `unreachable`: "
+            "Redis could not be reached."
+        ),
+    )
+    removed: Optional[int] = Field(default=None, description="Keys the script removed.")
+    error: Optional[str] = None
+
+
+class RecycledConnection(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
+    previous_client_id: int = Field(description="The connection's id on the Redis server before.")
+    client_id: int = Field(description="The new connection's id.")
+
+
+class ReplicaAnswer(BrutorModel):
+    """One live gateway replica's part in an acknowledged action."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: str = Field(
+        description="The replica's id (unique per process): what its listener connection is named."
+    )
+    answered: bool = Field(description="Whether it answered before the deadline.")
+    applied: bool = Field(description="Whether it carried the action out.")
+    shared: Optional[SharedCountersOutcome] = None
+    local_removed: Optional[int] = Field(
+        default=None, description="Keys removed from the replica's own state."
+    )
+    recycle: Optional[RecycledConnection] = None
+    error: Optional[str] = Field(default=None, description="Why it did not carry it out.")
+
+
+class ReplicaAcknowledgement(BrutorModel):
+    """How the live gateway replicas answered an action. The action's
+    audit record carries the same document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correlation_id: str
+    outcome: Literal["applied", "partial", "not_applied"] = Field(
+        description=(
+            "`applied`: every live replica carried it out; `partial`: some "
+            "did, and `missing` / `failed` name the others; `not_applied`: "
+            "none did (or no replica is live)."
+        ),
+    )
+    replicas: int = Field(ge=0, description="Live replicas: counted before the action, and any that answered.")
+    acknowledged: int = Field(ge=0, description="Replicas that answered before the deadline.")
+    applied: int = Field(ge=0, description="Replicas that carried the action out.")
+    missing: List[str] = Field(description="Instance ids of live replicas that did not answer in time.")
+    failed: List[str] = Field(description="Instance ids of replicas that answered without carrying it out.")
+    deadline_ms: int
+    replica_answers: List[ReplicaAnswer]
+
+
+class AcknowledgedActionResponse(BrutorModel):
+    """The answer to a counter reset or a cooldown release."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["applied", "partial", "not_applied"]
+    acknowledgement: ReplicaAcknowledgement
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +441,7 @@ CacheLayer = Literal[
 CacheScope = Literal["tenant", "group", "model", "mcp_server", "config"]
 
 
-class CacheFlushRequest(BaseModel):
+class CacheFlushRequest(BrutorModel):
     """Body for POST /v1/admin/system/caches/flush."""
 
     model_config = ConfigDict(extra="forbid")
@@ -395,7 +492,7 @@ DependencyKind = Literal[
 ]
 
 
-class HealthCard(BaseModel):
+class HealthCard(BrutorModel):
     """One row in the Overview health grid.
 
     Every dependency Brutor talks to at runtime gets a card. Card
@@ -451,7 +548,7 @@ class HealthCard(BaseModel):
     )
 
 
-class OverviewMaintenance(BaseModel):
+class OverviewMaintenance(BrutorModel):
     """Maintenance state surface on the Overview tab.
 
     Duplicates a subset of `MaintenanceStateResponse` so the Overview
@@ -465,7 +562,7 @@ class OverviewMaintenance(BaseModel):
     drain_grace_secs: Optional[int] = None
 
 
-class OverviewCounters(BaseModel):
+class OverviewCounters(BrutorModel):
     """Aggregate counts surfaced as a single header strip."""
 
     model_config = ConfigDict(extra="forbid")
@@ -477,7 +574,35 @@ class OverviewCounters(BaseModel):
     disabled: int = Field(ge=0)
 
 
-class OverviewResponse(BaseModel):
+class OverviewWarningItem(BrutorModel):
+    """One thing a warning is about (an Agent Card)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    target_route: str = Field(description="Admin-UI tab id the item links to.")
+
+
+class OverviewWarning(BrutorModel):
+    """A readiness warning the Overview lists beside the health cards.
+
+    A warning is not an outage: the platform works, and something should be
+    changed before production. `items` names what it is about; `setting_route`
+    is the tab that holds the setting that clears it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(description="Stable identifier, e.g. `unsigned_agent_cards`.")
+    title: str
+    detail: str
+    count: int = Field(ge=0)
+    items: List[OverviewWarningItem]
+    setting_route: str = Field(description="Admin-UI tab id of the setting that clears the warning.")
+
+
+class OverviewResponse(BrutorModel):
     """GET /v1/admin/system/overview body."""
 
     model_config = ConfigDict(extra="forbid")
@@ -496,6 +621,10 @@ class OverviewResponse(BaseModel):
     maintenance: OverviewMaintenance
     cards: List[HealthCard] = Field(
         description="One card per dependency, ordered by `kind` then `id`.",
+    )
+    warnings: List[OverviewWarning] = Field(
+        default_factory=list,
+        description="Readiness warnings, e.g. Agent Cards trusted with no signature. Empty when there are none.",
     )
 
 
@@ -519,7 +648,7 @@ CounterKind = Literal[
 ]
 
 
-class CounterEntry(BaseModel):
+class CounterEntry(BrutorModel):
     """One row in the Counters table."""
 
     model_config = ConfigDict(extra="forbid")
@@ -563,7 +692,7 @@ class CounterEntry(BaseModel):
     last_updated_at: Optional[str] = None
 
 
-class CounterListResponse(BaseModel):
+class CounterListResponse(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     tenant_id: str
@@ -571,7 +700,7 @@ class CounterListResponse(BaseModel):
     counters: List[CounterEntry]
 
 
-class CounterFilterQuery(BaseModel):
+class CounterFilterQuery(BrutorModel):
     """Optional query params for the GET endpoint."""
 
     model_config = ConfigDict(extra="forbid")

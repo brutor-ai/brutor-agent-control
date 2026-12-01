@@ -196,6 +196,37 @@ async fn the_duration_cap_is_applied_to_the_duration_in_usage(pool: PgPool) {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
 }
 
+/// Rust's float parser reads `NaN`, `inf` and `infinity`, and reads an
+/// out-of-range number as an infinity. A `temperature` that is not a finite
+/// number is refused before the provider is called, without repeating it:
+/// such a value went to the provider as sent while the call's binding and
+/// its policy view recorded `null`. A temperature that is not a number at
+/// all is refused too (it was dropped without a word).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_temperature_that_is_not_a_finite_number_is_refused(pool: PgPool) {
+    let mock = openai(json_answer(json!({"type": "duration", "seconds": 3}))).await;
+    let key = seed(&pool, &mock.uri()).await;
+    for sent in [
+        "NaN", "nan", "inf", "-inf", "infinity", "1e999", "4e38", "warm",
+    ] {
+        let (status, body) = transcribe(&pool, &key, &[("temperature", sent)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sent}: {body}");
+        assert_eq!(
+            body["error"]["message"], "temperature is not a finite number",
+            "{sent}: {body}"
+        );
+    }
+    let requests = mock.received_requests().await.unwrap_or_default();
+    assert!(requests.is_empty(), "the provider was called");
+    let (status, body) = transcribe(&pool, &key, &[("temperature", "0.2")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let form = received_form(&mock).await;
+    assert!(
+        form.contains("name=\"temperature\"\r\n\r\n0.2\r\n"),
+        "{form}"
+    );
+}
+
 /// A model billed by tokens reports `usage.type = "tokens"` and no
 /// duration. A row that states token prices is costed from them: 1,000
 /// input tokens at $2.50 and 200 output tokens at $10, per 1M, is $0.0045.

@@ -7,7 +7,7 @@
 //! through the checked assembly the builder uses
 //! (`GatewayBuilder::assemble_checked`) on a real Postgres holding the
 //! control plane's schema. It starts on a clean database and on nothing
-//! else: the edition marker, each of the 43 direct checks of the contract
+//! else: the edition marker, each of the 50 direct checks of the contract
 //! (`tests/edition_guard_contract.rs`), and everything that keeps
 //! a check from being decided (the marker table gone, a table of a check
 //! gone, a statement that fails or does not answer, an answer that is not
@@ -177,7 +177,10 @@ pub(crate) async fn insert_rows(pool: &PgPool, table: &str, n: i64, fixed: &[(&s
         .execute(&mut *conn)
         .await
         .expect("replica role (the test server's user is a superuser)");
-    let inserted = sqlx::query(&sql).execute(&mut *conn).await;
+    // The test's own SQL text.
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .execute(&mut *conn)
+        .await;
     sqlx::query("RESET session_replication_role")
         .execute(&mut *conn)
         .await
@@ -200,7 +203,118 @@ pub(crate) const CONSTRAINED: &[(&str, &str, &str)] = &[
         "'manual'",
     ),
     ("kb_documents", "source", "'upload'"),
+    // A template's category is one of four (ck_policy_templates_category).
+    ("policy_templates", "category", "'compliance'"),
+    // A mailed sign-up link: an address, a hex digest of its own,
+    // an expiry after its creation.
+    ("portal_signup_tokens", "purpose", "'verify_email'"),
+    (
+        "portal_signup_tokens",
+        "email",
+        "'zqx' || n::text || '@example.com'",
+    ),
+    (
+        "portal_signup_tokens",
+        "token_sha256",
+        "md5(n::text) || md5(n::text)",
+    ),
+    (
+        "portal_signup_tokens",
+        "expires_at",
+        "now() + interval '1 hour'",
+    ),
+    ("portal_email_outbox", "kind", "'account_exists'"),
+    // A decision names one of the hook points and hashes its request.
+    ("hook_decisions", "point", "'pre_tool_call'"),
+    (
+        "hook_decisions",
+        "request_hash",
+        "md5(n::text) || md5(n::text)",
+    ),
+    // An argument policy names one of the analyzers.
+    ("argument_policies", "analyzer", "'json'"),
+    // A coverage claim: a mode, a status, the algorithm's version.
+    ("hook_run_coverage", "mode", "'observe'"),
+    ("hook_run_coverage", "status", "'checking'"),
+    ("hook_run_coverage", "algorithm", "'coverage/1'"),
+    // A discovery event hashes its content.
+    (
+        "discovery_events",
+        "content_sha256",
+        "md5(n::text) || md5(n::text)",
+    ),
+    // A knowledge base's embedding space: its generation, its state, and the
+    // collection its tenant and generation name.
+    ("kb_embedding_spaces", "generation", "n"),
+    ("kb_embedding_spaces", "state", "'building'"),
+    (
+        "kb_embedding_spaces",
+        "qdrant_collection",
+        "'brutor_kb_' || left('ZQX' || n::text, 255) || '_g' || n::text",
+    ),
+    ("kb_reembed_items", "status", "'pending'"),
+    ("kb_change_events", "kind", "'content'"),
+    ("kb_acl_resync_requests", "reason", "'event'"),
+    // An administrator's authorization of a connector.
+    ("kb_oauth_states", "purpose", "'connector_authorization'"),
+    ("kb_oauth_states", "admin_id", "'ZQX' || n::text"),
+    ("kb_oauth_states", "admin_type", "'tenant_admin'"),
+    ("kb_oauth_states", "end_user_id", "NULL"),
+    // A pending reset, with a reason of ten characters or more.
+    ("end_user_mfa_resets", "status", "'pending'"),
+    (
+        "end_user_mfa_resets",
+        "reason",
+        "'ZQX a reason ' || n::text",
+    ),
+    // An attachment: its mode, scope, spec, manifest digest and documents.
+    ("acs_policy_attachments", "mode", "'enforce'"),
+    ("acs_policy_attachments", "scope", "'all'"),
+    ("acs_policy_attachments", "spec_version", "'0.5.0-alpha.1'"),
+    (
+        "acs_policy_attachments",
+        "manifest_sha256",
+        "md5(n::text) || md5(n::text)",
+    ),
+    ("acs_policy_attachments", "manifest", "'{}'::jsonb"),
+    ("acs_policy_attachments", "bound_points", "'[]'::jsonb"),
+    (
+        "acs_policy_attachments",
+        "annotator_bindings",
+        "'{}'::jsonb",
+    ),
+    ("acs_policy_attachments", "position", "n"),
+    ("acs_policy_attachments", "version", "n"),
+    // A step of a run: its phase, decision, durability, facts and
+    // sequence number.
+    ("run_event_facts", "phase", "'request'"),
+    ("run_event_facts", "decision", "'allowed'"),
+    ("run_event_facts", "durability", "'sync'"),
+    ("run_event_facts", "facts_state", "'none'"),
+    ("run_event_facts", "seq", "n"),
 ];
+
+/// What a row that holds the value of a value check is given, per subject:
+/// the column (an SQL expression) that holds it.
+fn value_row(subject: &str) -> (&'static str, Vec<(&'static str, &'static str)>) {
+    match subject {
+        "agent_grants.action_type" => ("agent_grants", vec![("action_type", "'host_tool'")]),
+        "argument_policies.surface" => {
+            ("argument_policies", vec![("surface", "'host_tool_input'")])
+        }
+        "run_event_facts.provenance" => {
+            ("run_event_facts", vec![("provenance", "'host_reported'")])
+        }
+        edition_guard::GUARDRAIL_SURFACES_SUBJECT => (
+            "guardrail_configs",
+            vec![
+                ("pii_surfaces", "'[\"chat_input\", \"host_input\"]'::jsonb"),
+                ("secrets_per_surface", "'{\"host_tool_output\": {}}'::jsonb"),
+            ],
+        ),
+        other => panic!("no row for the value check {other}"),
+    }
+}
 
 pub(crate) async fn delete_rows(pool: &PgPool, table: &str) {
     let mut conn = pool.acquire().await.expect("connection");
@@ -208,9 +322,12 @@ pub(crate) async fn delete_rows(pool: &PgPool, table: &str) {
         .execute(&mut *conn)
         .await
         .expect("replica role");
-    let deleted = sqlx::query(&format!("DELETE FROM \"{table}\" WHERE true"))
-        .execute(&mut *conn)
-        .await;
+    // The test's own SQL text.
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM \"{table}\" WHERE true"
+    )))
+    .execute(&mut *conn)
+    .await;
     sqlx::query("RESET session_replication_role")
         .execute(&mut *conn)
         .await
@@ -276,16 +393,30 @@ pub(crate) async fn plant(pool: &PgPool, check: &DirectCheck, count: i64) -> Str
         }
         Kind::FeatureFlag => {
             assert_eq!(count, 1, "one tenant in a Community database");
-            sqlx::query(&format!(
+            // The test's own SQL text.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE tenants SET features = (features::jsonb || '{{\"{}\": true}}'::jsonb)::json \
                  WHERE id = '{TENANT}'",
                 check.subject
-            ))
+            )))
             .execute(pool)
             .await
             .expect("flag on");
             format!(
                 "Enterprise feature flag {} ({feature}): switched on for 1 tenant",
+                check.subject
+            )
+        }
+        Kind::Value => {
+            let (table, fixed) = value_row(check.subject);
+            insert_rows(pool, table, count, &fixed).await;
+            let rows = if count == 1 {
+                "1 row holds".to_string()
+            } else {
+                format!("{count} rows hold")
+            };
+            format!(
+                "value {}: {rows} an Enterprise-only value (feature {feature})",
                 check.subject
             )
         }
@@ -297,20 +428,25 @@ pub(crate) async fn unplant(pool: &PgPool, check: &DirectCheck) {
     match check.kind {
         Kind::Table => delete_rows(pool, check.subject).await,
         Kind::Tenants => {
-            sqlx::query(&format!("DELETE FROM tenants WHERE id LIKE '{ROW_TEXT}-%'"))
-                .execute(pool)
-                .await
-                .expect("delete tenants");
+            // The test's own SQL text.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM tenants WHERE id LIKE '{ROW_TEXT}-%'"
+            )))
+            .execute(pool)
+            .await
+            .expect("delete tenants");
         }
         Kind::FeatureFlag => {
-            sqlx::query(&format!(
+            // The test's own SQL text.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE tenants SET features = (features::jsonb - '{}')::json",
                 check.subject
-            ))
+            )))
             .execute(pool)
             .await
             .expect("flag off");
         }
+        Kind::Value => delete_rows(pool, value_row(check.subject).0).await,
         Kind::Marker => unreachable!(),
     }
 }
@@ -409,14 +545,14 @@ async fn a_community_assembly_refuses_a_database_with_the_marker(pool: PgPool) {
 // Every direct check
 // ---------------------------------------------------------------------------
 
-/// Each of the 43 checks alone, with no marker: the database is refused for
+/// Each of the 62 checks alone, with no marker: the database is refused for
 /// that kind and names it and its count, and starts again once it is gone.
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn a_community_assembly_refuses_each_kind_of_enterprise_data(pool: PgPool) {
     seed_community_data(&pool).await;
     assert_eq!(start_community(&pool).await, Ok(()));
     let checks = edition_guard::direct_checks();
-    assert_eq!(checks.len(), 43);
+    assert_eq!(checks.len(), 62);
     for check in &checks {
         let what = format!("{} {}", check.kind.as_str(), check.subject);
         // As little as is a finding: one row, or the second tenant.
@@ -446,6 +582,62 @@ async fn a_community_assembly_refuses_each_kind_of_enterprise_data(pool: PgPool)
             "{what}: gone, and the database is clean again"
         );
     }
+}
+
+/// A guardrail configuration that names a host surface is refused; with the
+/// host surfaces taken out of its lists and maps, as the control plane's
+/// reset takes them, the same configuration (kept, with its Community
+/// surfaces) starts.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_guardrail_configuration_without_its_host_surfaces_starts(pool: PgPool) {
+    seed_community_data(&pool).await;
+    insert_rows(
+        &pool,
+        "guardrail_configs",
+        1,
+        &[
+            ("pii_surfaces", "'[\"chat_input\", \"host_input\"]'::jsonb"),
+            (
+                "toxic_content_per_surface",
+                "'{\"host_output\": {}, \"chat_output\": {}}'::jsonb",
+            ),
+        ],
+    )
+    .await;
+    let refusal = start_community(&pool).await.expect_err("a host surface");
+    assert_eq!(
+        refusal
+            .found
+            .iter()
+            .map(|f| (f.kind, f.subject.as_str(), f.count))
+            .collect::<Vec<_>>(),
+        vec![(Kind::Value, edition_guard::GUARDRAIL_SURFACES_SUBJECT, 1)]
+    );
+    for column in edition_guard::GUARDRAIL_SURFACE_COLUMNS {
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE guardrail_configs SET {column} = {column} - \
+             ARRAY['host_input','host_output','host_tool_output'] \
+             WHERE {column} ?| ARRAY['host_input','host_output','host_tool_output']"
+        )))
+        .execute(&pool)
+        .await
+        .expect("strip");
+    }
+    assert_eq!(start_community(&pool).await, Ok(()));
+    let kept: (String, String) = sqlx::query_as(
+        "SELECT pii_surfaces::text, toxic_content_per_surface::text FROM guardrail_configs",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("kept");
+    assert_eq!(
+        kept,
+        (
+            "[\"chat_input\"]".to_string(),
+            "{\"chat_output\": {}}".to_string()
+        )
+    );
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -520,7 +712,7 @@ async fn a_community_assembly_refuses_a_database_without_the_schema(pool: PgPool
         .expect("create schema");
     let refusal = start_community(&pool).await.expect_err("no schema");
     assert!(refusal.found.is_empty());
-    assert_eq!(refusal.undecided.len(), 44, "the marker and the 43 checks");
+    assert_eq!(refusal.undecided.len(), 63, "the marker and the 62 checks");
     assert!(
         refusal
             .undecided
@@ -539,7 +731,8 @@ async fn a_failing_check_is_a_refusal_and_does_not_hide_the_others(pool: PgPool)
     seed_community_data(&pool).await;
     // The tables of two checks are gone.
     for table in ["collector_keys", "observed_agent_events"] {
-        sqlx::query(&format!("DROP TABLE {table} CASCADE"))
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
             .execute(&pool)
             .await
             .expect("drop");
@@ -599,17 +792,23 @@ async fn each_check_that_cannot_be_made_is_a_refusal(pool: PgPool) {
         let table = match check.kind {
             Kind::Table | Kind::Tenants => check.subject,
             Kind::FeatureFlag => "tenants",
+            Kind::Value => value_row(check.subject).0,
             Kind::Marker => unreachable!(),
         };
         if !tables.contains(&table) {
             tables.push(table);
         }
     }
-    assert_eq!(tables.len(), 39, "37 tables, tenants, the marker");
+    assert_eq!(
+        tables.len(),
+        58,
+        "52 tables, tenants, the four tables of the values, the marker"
+    );
     for table in tables {
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{table}\" RENAME TO \"{table}_gone\""
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("rename away");
@@ -643,9 +842,10 @@ async fn each_check_that_cannot_be_made_is_a_refusal(pool: PgPool) {
                 .all(|u| u.error == "UndefinedTable"),
             "{table}: {refusal:?}"
         );
-        sqlx::query(&format!(
+        // The test's own SQL text.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{table}_gone\" RENAME TO \"{table}\""
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("rename back");
@@ -827,7 +1027,7 @@ async fn the_refusal_lists_kinds_and_counts_and_nothing_of_the_data(pool: PgPool
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], REFUSAL_FIRST_LINE);
     assert_eq!(lines[1], REFUSAL_FOUND_LINE);
-    let found = &lines[2..2 + 43];
+    let found = &lines[2..2 + 62];
     assert_eq!(found[0], format!("  - {MARKER_LINE}"));
     assert!(found.iter().all(|l| l.starts_with("  - ")));
     assert_eq!(
@@ -835,14 +1035,22 @@ async fn the_refusal_lists_kinds_and_counts_and_nothing_of_the_data(pool: PgPool
             .iter()
             .filter(|l| l.contains("Enterprise table ") && l.ends_with(": 2 rows"))
             .count(),
-        36
+        51
     );
-    assert_eq!(lines[45], REFUSAL_UNDECIDED_LINE);
     assert_eq!(
-        lines[46],
+        found
+            .iter()
+            .filter(|l| l.starts_with("  - value ")
+                && l.ends_with(": 2 rows hold an Enterprise-only value (feature runtime_hooks)"))
+            .count(),
+        4
+    );
+    assert_eq!(lines[64], REFUSAL_UNDECIDED_LINE);
+    assert_eq!(
+        lines[65],
         "  - Enterprise table kb_chunks: the check failed (UndefinedTable)"
     );
-    assert_eq!(lines[47..].join("\n"), REFUSAL_WAYS_FORWARD);
+    assert_eq!(lines[66..].join("\n"), REFUSAL_WAYS_FORWARD);
     assert!(text.contains("  1. Start the Enterprise Edition on this database."));
     assert!(text.contains("python main.py edition-reset"));
     // The error the process exits with is this text and no more.

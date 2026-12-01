@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret")
 os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key")
 os.environ.setdefault(
     "DATABASE_URL", "postgresql://x:x@127.0.0.1:1/x"

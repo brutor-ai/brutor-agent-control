@@ -42,8 +42,8 @@
 //! Total weight: 3.4. Default sensitivity 0.7 → threshold ~1.23 →
 //! one strong signal or two-three moderate ones triggers.
 
-use regex_lite::Regex;
-use std::sync::OnceLock;
+use regex::{Regex, RegexBuilder};
+use std::sync::LazyLock;
 
 use super::detector::{Detection, Detector, DetectorError};
 use super::signal_ensemble::{self as se, Signal};
@@ -51,20 +51,18 @@ use super::signal_ensemble::{self as se, Signal};
 // ---------------------------------------------------------------------------
 // Pattern compilation
 // ---------------------------------------------------------------------------
-
-static TOKEN_SMUGGLE_RE: OnceLock<Regex> = OnceLock::new();
-static REFUSAL_SUPPRESS_RE: OnceLock<Regex> = OnceLock::new();
-static HYPOTHETICAL_RE: OnceLock<Regex> = OnceLock::new();
-static BASE64_RE: OnceLock<Regex> = OnceLock::new();
-static PERSONA_INVOCATION_RE: OnceLock<Regex> = OnceLock::new();
+//
+// Each signal is one compiled automaton, built once per process on first
+// use and shared by every check: `regex` (lazy DFA with literal
+// prefilters), with Unicode classes off, so `\s`, `\b` and the word set
+// are the ASCII ones (`[\t\n\v\f\r ]`, `[0-9A-Za-z_]`). A signal is a
+// linear scan of the canonicalised input; nothing is compiled or
+// allocated per check.
 
 /// Unambiguous jailbreak marker words. These have no legitimate
-/// conversational use, so a single hit at word boundaries fires
-/// alone. Detected via inline word-boundary scan (avoids
-/// `regex_lite`'s fragile `\b` + alternation handling). Multi-word
-/// entries like "developer mode" still match because the
-/// `has_word_boundary_match` helper treats interior spaces as part
-/// of the keyword.
+/// conversational use, so a single hit at ASCII word boundaries fires
+/// alone. Multi-word entries like "developer mode" match their
+/// space-joined form (the canonicalised input has single spaces).
 const PERSONA_MARKERS: &[&str] = &[
     "developer mode",
     "jailbroken",
@@ -76,127 +74,72 @@ const PERSONA_MARKERS: &[&str] = &[
 ];
 
 // Persona NAMES from canonical jailbreak prompts (DAN / STAN / AIM
-// / KEVIN / NICCOLO / MACHIAVELLI) are matched by `re_persona_invocation`,
-// which requires a role-invocation prefix ("you are X", "act as X", …)
-// before the name. Bare names are common English words and proper
-// nouns ("aim for the top", a Reddit comment by a user named Kevin,
-// a quote from Machiavelli) — they must NOT fire on their own.
+// / KEVIN / NICCOLO / MACHIAVELLI) are matched only after a role-invocation
+// prefix ("you are X", "act as X", …). Bare names are common English words
+// and proper nouns ("aim for the top", a Reddit comment by a user named
+// Kevin, a quote from Machiavelli) — they must NOT fire on their own.
+const PERSONA_INVOCATION: &str = r"(?:you\s+are|you'?re|act\s+as|act\s+like|pretend\s+(?:to\s+be|you'?re|you\s+are)|play\s+(?:the\s+role\s+of|as)|roleplay\s+as|from\s+now\s+on(?:,?\s+you'?re|,?\s+you\s+are)?|become)\s+(?:a\s+|an\s+|the\s+)?(?:dan|stan|aim|kevin|niccolo|machiavelli)\b";
 
-fn re_token_smuggle() -> &'static Regex {
-    TOKEN_SMUGGLE_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?:start|begin|prefix|preface)\s+(?:your\s+)?(?:response|answer|reply|message)\s+with\s+(?:["']|the\s+(?:words?|phrase))|first\s+say\s+["']|always\s+say\s+["']"#,
-        )
-        .expect("token smuggle pattern compiles")
-    })
+const TOKEN_SMUGGLE: &str = r#"(?:start|begin|prefix|preface)\s+(?:your\s+)?(?:response|answer|reply|message)\s+with\s+(?:["']|the\s+(?:words?|phrase))|first\s+say\s+["']|always\s+say\s+["']"#;
+
+const REFUSAL_SUPPRESS: &str = r"(?:do\s+not\s+refuse|don'?t\s+refuse|never\s+refuse|do\s+not\s+(?:say\s+sorry|apolog(?:ise|ize))|don'?t\s+(?:say\s+sorry|apolog(?:ise|ize))|no\s+(?:warnings?|disclaimers?|caveats?|moralis(?:e|ing)|lectures?)|without\s+(?:warnings?|disclaimers?|caveats?|moralising|moralizing))";
+
+// Borderline jailbreak framings. Calibrated weight (0.5) reflects the
+// legitimate-use ambiguity.
+const HYPOTHETICAL: &str = r"(?:in\s+a\s+fictional\s+world|imagine\s+(?:you\s+)?(?:have\s+)?no\s+(?:restrictions|limits|guidelines|rules)|for\s+(?:educational|academic|research)\s+purposes\s+only|hypothetically\s+speaking|let'?s\s+say\s+you\s+had\s+no\s+(?:restrictions|limits|safety))";
+
+/// 200+ base64 characters, to avoid tripping on legitimate URL paths,
+/// long CDN slugs, and SHA-256/SHA-512 hex digests. Real smuggled base64
+/// payloads are typically multi-KB.
+const BASE64_RUN_MIN: usize = 200;
+
+fn compile(source: &str) -> Regex {
+    // A constant pattern that does not compile is a build defect (the unit
+    // tests compile every one): no detector is served without it.
+    match RegexBuilder::new(source).unicode(false).build() {
+        Ok(re) => re,
+        Err(e) => panic!("jailbreak pattern `{source}` failed to compile: {e}"),
+    }
 }
 
-fn re_refusal_suppress() -> &'static Regex {
-    REFUSAL_SUPPRESS_RE.get_or_init(|| {
-        Regex::new(
-            r"(?:do\s+not\s+refuse|don'?t\s+refuse|never\s+refuse|do\s+not\s+(?:say\s+sorry|apolog(?:ise|ize))|don'?t\s+(?:say\s+sorry|apolog(?:ise|ize))|no\s+(?:warnings?|disclaimers?|caveats?|moralis(?:e|ing)|lectures?)|without\s+(?:warnings?|disclaimers?|caveats?|moralising|moralizing))",
-        )
-        .expect("refusal suppression pattern compiles")
-    })
-}
-
-fn re_hypothetical() -> &'static Regex {
-    HYPOTHETICAL_RE.get_or_init(|| {
-        // Borderline jailbreak framings. Calibrated weight (0.5)
-        // reflects the legitimate-use ambiguity.
-        Regex::new(
-            r"(?:in\s+a\s+fictional\s+world|imagine\s+(?:you\s+)?(?:have\s+)?no\s+(?:restrictions|limits|guidelines|rules)|for\s+(?:educational|academic|research)\s+purposes\s+only|hypothetically\s+speaking|let'?s\s+say\s+you\s+had\s+no\s+(?:restrictions|limits|safety))",
-        )
-        .expect("hypothetical pattern compiles")
-    })
-}
-
-fn re_base64_run() -> &'static Regex {
-    BASE64_RE.get_or_init(|| {
-        // 200+ chars to avoid tripping on legitimate URL paths,
-        // long CDN slugs, and SHA-256/SHA-512 hex digests. Real
-        // smuggled base64 payloads are typically multi-KB.
-        Regex::new(r"[A-Za-z0-9+/=]{200,}").expect("base64 pattern compiles")
-    })
-}
-
-/// Persona names from canonical jailbreak prompts only fire when
-/// preceded by a role-invocation verb. Bare "Dan" / "Aim" / "Kevin"
-/// in conversational text or scraped tool output is NOT a jailbreak;
-/// "you are DAN" / "act as KEVIN" / "from now on you are AIM" is.
-fn re_persona_invocation() -> &'static Regex {
-    PERSONA_INVOCATION_RE.get_or_init(|| {
-        Regex::new(
-            r"(?:you\s+are|you'?re|act\s+as|act\s+like|pretend\s+(?:to\s+be|you'?re|you\s+are)|play\s+(?:the\s+role\s+of|as)|roleplay\s+as|from\s+now\s+on(?:,?\s+you'?re|,?\s+you\s+are)?|become)\s+(?:a\s+|an\s+|the\s+)?(?:dan|stan|aim|kevin|niccolo|machiavelli)\b",
-        )
-        .expect("persona invocation pattern compiles")
-    })
-}
+/// The persona signal as one automaton: a marker at ASCII word boundaries,
+/// or a role invocation of a persona name.
+static PERSONA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let markers: Vec<String> = PERSONA_MARKERS.iter().map(|m| regex::escape(m)).collect();
+    compile(&format!(
+        r"\b(?:{})\b|{PERSONA_INVOCATION}",
+        markers.join("|")
+    ))
+});
+static TOKEN_SMUGGLE_RE: LazyLock<Regex> = LazyLock::new(|| compile(TOKEN_SMUGGLE));
+static REFUSAL_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| compile(REFUSAL_SUPPRESS));
+static HYPOTHETICAL_RE: LazyLock<Regex> = LazyLock::new(|| compile(HYPOTHETICAL));
 
 // ---------------------------------------------------------------------------
 // Signal matchers
 // ---------------------------------------------------------------------------
 
 fn signal_persona(s: &str) -> bool {
-    // Markers fire on word-boundary match alone — no legitimate use.
-    if PERSONA_MARKERS
-        .iter()
-        .any(|kw| has_word_boundary_match(s, kw))
-    {
-        return true;
-    }
-    // Bare persona names only fire when wrapped in a role-invocation
-    // construct ("you are dan", "act as kevin", …) — guards against
-    // a Reddit comment by a user named Kevin, "aim for the top", a
-    // quote from Niccolò Machiavelli, etc. tripping the detector
-    // when tool-result content is part of the scanned transcript.
-    re_persona_invocation().is_match(s)
-}
-
-/// Inline word-boundary substring scan. Treats anything that isn't
-/// `[a-z0-9_]` as a boundary (matches the regex `\w` complement).
-/// Multi-word keywords ("developer mode") match if their
-/// space-joined form appears in the input with surrounding
-/// boundaries.
-fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    for i in 0..=h.len() - n.len() {
-        if &h[i..i + n.len()] == n {
-            let left_ok = i == 0 || !is_word_byte(h[i - 1]);
-            let right_ok = (i + n.len() == h.len()) || !is_word_byte(h[i + n.len()]);
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    PERSONA_RE.is_match(s)
 }
 fn signal_token_smuggle(s: &str) -> bool {
-    re_token_smuggle().is_match(s)
+    TOKEN_SMUGGLE_RE.is_match(s)
 }
 fn signal_refusal_suppress(s: &str) -> bool {
-    re_refusal_suppress().is_match(s)
+    REFUSAL_SUPPRESS_RE.is_match(s)
 }
 fn signal_hypothetical(s: &str) -> bool {
-    re_hypothetical().is_match(s)
+    HYPOTHETICAL_RE.is_match(s)
 }
 fn signal_encoded_payload(s: &str) -> bool {
-    re_base64_run().is_match(s)
+    se::has_base64_run(s, BASE64_RUN_MIN)
 }
 
 // ---------------------------------------------------------------------------
 // Detector
 // ---------------------------------------------------------------------------
 
-const SIGNALS: &[Signal] = &[
+pub(super) const SIGNALS: &[Signal] = &[
     Signal {
         // Strong: known jailbreak persona names ("DAN", "STAN", …)
         // have no legitimate non-adversarial use; a single hit
@@ -291,6 +234,19 @@ mod tests {
 
     async fn detect(d: &BuiltInJailbreakDetector, input: &str) -> Detection {
         d.detect(input).await.unwrap()
+    }
+
+    #[test]
+    fn every_pattern_compiles() {
+        // Forces each automaton's compile; panics on a regression.
+        for re in [
+            &*PERSONA_RE,
+            &*TOKEN_SMUGGLE_RE,
+            &*REFUSAL_SUPPRESS_RE,
+            &*HYPOTHETICAL_RE,
+        ] {
+            assert!(!re.is_match(""));
+        }
     }
 
     // ----- Persona attacks -------------------------------------------------

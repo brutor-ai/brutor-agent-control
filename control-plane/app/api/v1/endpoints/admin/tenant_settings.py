@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.refusal import Refusal
 from app.api.v1.models.admin.tenant_settings import (
     GOOGLE_DRIVE_PICKER_FIELDS,
     CurrentTenantResponse,
@@ -43,6 +44,7 @@ from app.core.admin_user.dependencies import (
 )
 from app.core.admin_user.permissions import Permission
 from app.core.sync_bridge import block_on
+from app.services import identity_policy
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
@@ -185,6 +187,42 @@ def _with_kept_settings(stored: Any, requested: Any) -> Any:
     return result
 
 
+def network_bound_setting_update(tenant: Tenant, requested: Any, admin: AdminPrincipal) -> tuple:
+    """(stored before, to store) for a request's
+    `network_bound_keys_in_production`.
+
+    Needs `identity_policy:manage` besides the route's permission (403). The
+    value is validated (422 `network_bound_setting_invalid`) and stored with
+    both lengths written out, plus `enabled_at` and `enabled_by`: kept from
+    the stored value while the lengths stay the same, set now when the
+    setting is switched on or its lengths change."""
+    from app.services import identity_policy as ip
+
+    if not admin.has_permission(Permission.IDENTITY_POLICY_MANAGE.value):
+        raise Refusal(
+            status.HTTP_403_FORBIDDEN,
+            "permission_denied",
+            "Changing network-bound keys accepted in production needs identity_policy:manage",
+            permission=Permission.IDENTITY_POLICY_MANAGE.value,
+        )
+    try:
+        given = ip.validate_network_bound_setting(requested)
+    except ip.InvalidNetworkBoundSetting as invalid:
+        raise Refusal(status.HTTP_422_UNPROCESSABLE_ENTITY, ip.InvalidNetworkBoundSetting.code, str(invalid))
+    before = tenant.network_bound_keys_in_production
+    if given is None:
+        return before, None
+    unchanged = (
+        ip.setting_is_on(before)
+        and all(before.get(name) == given[name] for name in ip.NETWORK_BOUND_LENGTHS)
+        and before.get("enabled_at")
+    )
+    if unchanged:
+        return before, dict(given, enabled_at=before["enabled_at"], enabled_by=before.get("enabled_by"))
+    by = getattr(admin, "username", None) or str(admin.id)
+    return before, dict(given, enabled_at=datetime.now(timezone.utc).isoformat(), enabled_by=by)
+
+
 def update_tenant_record(
         *,
         db: Session,
@@ -196,11 +234,13 @@ def update_tenant_record(
         audit: UnifiedAdminAuditLogger,
         logger: BrutorLogger,
         also: Optional[Dict[str, Any]] = None,
+        response: type = TenantResponse,
 ) -> TenantResponse:
     """Apply `updates` to `tenant`, write the audit record, return the tenant.
 
     `also` are columns the route derived from the request (a date from a
-    number of days): written and audited with the rest.
+    number of days): written and audited with the rest. `response` is the
+    model of the route's answer (`TenantResponse` or a subclass of it).
 
     The one implementation behind `PATCH /admin/tenants/current` and tenant
     management's `PATCH /admin/tenants/{tenant_id}`. It writes every field the
@@ -279,6 +319,19 @@ def update_tenant_record(
             update_data["default_approval_window_seconds"] = (
                 updates.default_approval_window_seconds
             )
+        for field in ("default_approval_reminder_percent", "default_approval_escalation_percent"):
+            if field in updates.model_fields_set:
+                update_data[field] = getattr(updates, field)
+        if {"default_approval_reminder_percent", "default_approval_escalation_percent"} & updates.model_fields_set:
+            from app.constants.approval_window import validate_percents
+
+            reminder = update_data.get("default_approval_reminder_percent",
+                                       getattr(tenant, "default_approval_reminder_percent", None))
+            escalation = update_data.get("default_approval_escalation_percent",
+                                         getattr(tenant, "default_approval_escalation_percent", None))
+            problem = validate_percents(reminder, escalation)
+            if problem:
+                raise Refusal(422, "approval_reminders_invalid", problem)
         if "ai_system_gate_policy" in updates.model_fields_set:
             # Validated on write rather than trusted. The gate is
             # deliberately forgiving when it *reads* a policy (so a policy
@@ -291,25 +344,22 @@ def update_tenant_record(
 
             problems = validate_tenant_policy(updates.ai_system_gate_policy)
             if problems:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail={
-                        "message": "Invalid AI System gate policy",
-                        "problems": problems,
-                    },
+                raise Refusal(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    "ai_system_gate_policy_invalid",
+                    "The AI System gate policy is not valid: " + "; ".join(str(p) for p in problems),
+                    problems=problems,
                 )
             update_data["ai_system_gate_policy"] = updates.ai_system_gate_policy
         if "identity_policy_default" in updates.model_fields_set:
             # Its own permission besides the route's: the default takes part
             # in every group's effective identity policy.
             if not admin.has_permission(Permission.IDENTITY_POLICY_MANAGE.value):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "message": "Changing the tenant's identity default needs identity_policy:manage",
-                        "code": "permission_denied",
-                        "permission": Permission.IDENTITY_POLICY_MANAGE.value,
-                    },
+                raise Refusal(
+                    status.HTTP_403_FORBIDDEN,
+                    "permission_denied",
+                    "Changing the tenant's identity default needs identity_policy:manage",
+                    permission=Permission.IDENTITY_POLICY_MANAGE.value,
                 )
             value = updates.identity_policy_default
             if value is not None:
@@ -318,6 +368,29 @@ def update_tenant_record(
                 refuse_unknown_issuers(db, tenant_id, value.allowed_issuers)
             update_data["identity_policy_default"] = value.model_dump() if value is not None else None
             identity_default_changed = update_data["identity_policy_default"] != tenant.identity_policy_default
+        # The maximum price per call: validated (and a raise confirmed)
+        # before anything is written; written and audited apart.
+        price_limit_change = None
+        if "max_price_per_call_usd" in updates.model_fields_set:
+            from app.services import currency_rates
+
+            price_limit_change = currency_rates.price_limit_change(
+                db, tenant, updates.max_price_per_call_usd,
+                confirmed=updates.confirm_price_limit_raise is True,
+            )
+        update_data.pop("max_price_per_call_usd", None)
+        update_data.pop("confirm_price_limit_raise", None)
+        network_bound_change = None
+        if "network_bound_keys_in_production" in updates.model_fields_set:
+            network_bound_change = network_bound_setting_update(
+                tenant, updates.network_bound_keys_in_production, admin
+            )
+            # Written below, apart: its change is audited on its own.
+            update_data.pop("network_bound_keys_in_production", None)
+            if network_bound_change[0] == network_bound_change[1]:
+                network_bound_change = None
+            else:
+                identity_default_changed = True
 
         # Keys of `settings` that have a route of their own are left as
         # they are stored: the general update neither sets nor drops them.
@@ -359,14 +432,24 @@ def update_tenant_record(
                     changes[key] = {'old': old_value, 'new': value}
                     setattr(tenant, key, value)
 
+        if network_bound_change is not None:
+            before, after = network_bound_change
+            changes["network_bound_keys_in_production"] = {"old": before, "new": after}
+            tenant.network_bound_keys_in_production = after
+        if price_limit_change is not None:
+            changes["max_price_per_call_micros"] = {"old": price_limit_change[0], "new": price_limit_change[1]}
+            tenant.max_price_per_call_micros = price_limit_change[1]
+
         tenant.updated_at = datetime.now(timezone.utc)
 
         db.flush()
         db.refresh(tenant)
 
-        if identity_default_changed:
-            # The default takes part in every group's effective identity
-            # policy: the core drops the tenant's group views.
+        if identity_default_changed or price_limit_change is not None or "default_embedding_model_id" in changes:
+            # The identity default takes part in every group's effective
+            # identity policy: the core drops the tenant's group views. The
+            # embedding model keys the semantic cache's vectors: the core
+            # drops the vectors another model embedded.
             block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, tenant_id, action="update"))
 
         audit_details = {"tenant_name": tenant.name, "changes": changes}
@@ -374,6 +457,51 @@ def update_tenant_record(
             # Same transaction as the policy itself.
             audit_details["mfa_sessions_ended"] = end_sessions_the_policy_excludes(
                 db, tenant, tenant.mfa_policy
+            )
+
+        if network_bound_change is not None:
+            before, after = network_bound_change
+            audit.log(
+                action=identity_policy.NETWORK_BOUND_AUDIT_ACTION,
+                admin=admin,
+                admin_type=admin_type,
+                tenant_id=tenant_id,
+                success=True,
+                resource_type="tenant",
+                resource_id=tenant_id,
+                details={"tenant_name": tenant.name, "before": before, "after": after},
+                ip_address=client_ip(request),
+                user_agent=request.headers.get('user-agent'),
+                request_method=request.method,
+                request_path=str(request.url.path),
+                db=db
+            )
+
+        if price_limit_change is not None:
+            from decimal import Decimal
+
+            from app.services.pricing import _numbers as pricing_numbers
+
+            before, after = price_limit_change
+            audit.log(
+                action="tool_price_limit_change",
+                admin=admin,
+                admin_type=admin_type,
+                tenant_id=tenant_id,
+                success=True,
+                resource_type="tenant",
+                resource_id=tenant_id,
+                details={
+                    "tenant_name": tenant.name,
+                    "before_usd": pricing_numbers.decimal_of(Decimal(before) / pricing_numbers.MICROS_PER_USD),
+                    "after_usd": pricing_numbers.decimal_of(Decimal(after) / pricing_numbers.MICROS_PER_USD),
+                    "raised": after > before,
+                },
+                ip_address=client_ip(request),
+                user_agent=request.headers.get('user-agent'),
+                request_method=request.method,
+                request_path=str(request.url.path),
+                db=db
             )
 
         # Audit log
@@ -399,7 +527,7 @@ def update_tenant_record(
             "changes": list(changes.keys())
         })
 
-        return TenantResponse(**tenant.to_dict())
+        return response(**tenant.to_dict())
 
     except HTTPException:
         raise

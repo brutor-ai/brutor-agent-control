@@ -33,10 +33,13 @@ happened.
 
 ## What "governed" means here
 
-`DiscoveredAsset.governance_status` is reconciled by the platform against the
-config tables, never taken from the collector's advisory hint. So `governed`
-means "we found a matching configured route", not "the collector believed it
-was fine".
+`DiscoveredAsset.governance_status` is reconciled by the platform, never taken
+from the collector's advisory hint. `governed` means "the asset matches a
+gateway-configured route AND the gateway's own telemetry shows traffic on that
+route inside the asset's observation window". A configured route with no
+gateway traffic in the window is `registered_not_observed`, and counts against
+coverage: the collector may have watched that traffic go straight to the
+provider.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from app.database.models.discovery import (
     GOV_GOVERNED,
+    GOV_REGISTERED_NOT_OBSERVED,
     GOV_UNGOVERNED,
     GOV_UNKNOWN,
     STATUS_DISMISSED,
@@ -139,9 +143,10 @@ def attest_coverage(
     )
     counts = {status: int(n) for status, n in counts_q}
     governed = counts.get(GOV_GOVERNED, 0)
+    registered_not_observed = counts.get(GOV_REGISTERED_NOT_OBSERVED, 0)
     ungoverned = counts.get(GOV_UNGOVERNED, 0)
     unknown = counts.get(GOV_UNKNOWN, 0)
-    total = governed + ungoverned + unknown
+    total = governed + registered_not_observed + ungoverned + unknown
 
     dismissed = int(
         db.query(func.count(DiscoveredAsset.id))
@@ -154,8 +159,9 @@ def attest_coverage(
     )
 
     # --- the percentage, or an honest refusal to give one -------------------
-    # `unknown` counts against coverage. An asset we could not reconcile is
-    # not a routed asset; folding it into the numerator would let an
+    # `registered_not_observed` and `unknown` count against coverage: a config
+    # match is not evidence that the observed traffic used the gateway, and an
+    # asset we could not reconcile is not a governed asset; folding it into the numerator would let an
     # unreliable reconcile pass inflate the headline figure.
     if basis == BASIS_UNMEASURED or total == 0:
         coverage_pct: Optional[float] = None
@@ -184,6 +190,7 @@ def attest_coverage(
         "basis": basis,
         "coverage_pct": coverage_pct,
         "governed": governed,
+        "registered_not_observed": registered_not_observed,
         "ungoverned": ungoverned,
         "unknown": unknown,
         "total_discovered": total,
@@ -224,12 +231,30 @@ def _statement(c: Dict[str, Any]) -> str:
         if c["basis"] == BASIS_STALE
         else ""
     )
-    return (
-        f"{pct:.0%} of the {c['total_discovered']} discovered AI assets are "
-        f"routed through the gateway and therefore in scope for this report. "
-        f"{c['ungoverned'] + c['unknown']} are not, and nothing in this "
-        f"report evidences their behaviour.{stale}"
-    )
+    registered = c["registered_not_observed"]
+    unmatched = c["ungoverned"] + c["unknown"]
+    parts = [
+        f"{pct:.0%} of the {c['total_discovered']} discovered AI assets match a "
+        f"gateway-configured route and the gateway recorded traffic on that "
+        f"route during the asset's observation window; they are in scope for "
+        f"this report."
+    ]
+    if registered:
+        parts.append(
+            f"{registered} match a gateway-configured route but the gateway "
+            f"recorded no traffic on it in their observation window, so the "
+            f"traffic observed for them may have bypassed the gateway."
+        )
+    if unmatched:
+        parts.append(
+            f"{unmatched} do not match a gateway-configured route."
+        )
+    if registered or unmatched:
+        parts.append(
+            f"In all, {registered + unmatched} have no gateway traffic observed, "
+            f"and nothing in this report evidences their behaviour."
+        )
+    return " ".join(parts) + stale
 
 
 def coverage_gaps(c: Dict[str, Any]) -> List[str]:
@@ -253,11 +278,19 @@ def coverage_gaps(c: Dict[str, Any]) -> List[str]:
             f"in over {STALE_AFTER_DAYS} days); assets added since then are "
             f"invisible to this attestation."
         )
-    unrouted = c["ungoverned"] + c["unknown"]
-    if unrouted:
+    if c["registered_not_observed"]:
         gaps.append(
-            f"{unrouted} discovered AI asset(s) are not routed through the "
-            f"gateway ({c['ungoverned']} confirmed ungoverned, "
+            f"{c['registered_not_observed']} discovered AI asset(s) are "
+            f"registered, not observed: they match a gateway-configured route, "
+            f"but the gateway recorded no traffic on it during their "
+            f"observation window. Their observed traffic may have gone direct; "
+            f"no behaviour, cost or policy evidence exists for it."
+        )
+    unmatched = c["ungoverned"] + c["unknown"]
+    if unmatched:
+        gaps.append(
+            f"{unmatched} discovered AI asset(s) do not match a gateway-configured "
+            f"route ({c['ungoverned']} with no matching route, "
             f"{c['unknown']} unreconciled). No behaviour, cost or policy "
             f"evidence exists for them."
         )

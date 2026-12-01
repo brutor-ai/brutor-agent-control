@@ -24,7 +24,9 @@ from app.database.models.admin import TenantAdmin, TenantAdminSession, TenantRol
 from app.composition.principals import PRINCIPALS, PrincipalSpec
 from app.services.mfa.policy import has_2fa, requires_2fa_for_admins, tenant_mfa_policy
 from app.core.admin_user import lockout
+from app.services import issuer_keys
 from app.core.logging_system import BrutorLogger
+from app.database.names import same_name
 
 
 def _admin_type(name: str) -> Union[AdminType, str]:
@@ -46,18 +48,16 @@ class UnifiedAuthService:
     - Session management for both admin types
     """
 
-    def __init__(
-        self,
-        jwt_secret: str,
-        jwt_expiry_hours: int = 8,
-        jwt_algorithm: str = "HS256",
-        logger: Optional[BrutorLogger] = None
-    ):
-        self.jwt_secret = jwt_secret
-        self.jwt_expiry_hours = jwt_expiry_hours
-        self.jwt_algorithm = jwt_algorithm
+    #: How long an administrator's session lives: the longest the
+    #: `admin-session` issuer signs for (`app/services/issuer_keys.py`).
+    SESSION_LIFETIME = issuer_keys.ADMIN_SESSION_LIFETIME
+
+    def __init__(self, logger: Optional[BrutorLogger] = None):
         self.logger = logger or BrutorLogger("unified-auth")
-        self.max_failed_attempts = lockout.MAX_FAILED_ATTEMPTS
+
+    @property
+    def session_lifetime_secs(self) -> int:
+        return int(self.SESSION_LIFETIME.total_seconds())
 
     def _hash_password(self, password: str) -> str:
         from app.core.password_rule import check_password
@@ -68,8 +68,10 @@ class UnifiedAuthService:
 
     def _verify_password(self, password: str, password_hash: str) -> bool:
         """Verify password against hash"""
+        from app.core.password_rule import password_matches
+
         try:
-            return bcrypt.checkpw(password.encode('utf-8'), password_hash.encode('utf-8'))
+            return password_matches(password, password_hash)
         except Exception as e:
             self.logger.error("Password verification error", context={
                 "error": str(e)
@@ -100,19 +102,17 @@ class UnifiedAuthService:
             Dict with token and admin info, or None if authentication failed
         """
         try:
-            # Find admin — by tenant+username if tenant given, or by username only
+            # Find the admin by name without regard to case
+            # (`app/database/names.py`). Without a tenant id the name must
+            # name exactly one administrator of all tenants; a name several
+            # tenants use needs the tenant.
+            query = db.query(TenantAdmin).filter(same_name(TenantAdmin.username, username))
             if tenant_id:
-                admin = db.query(TenantAdmin).filter(
-                    TenantAdmin.username == username,
-                    TenantAdmin.tenant_id == tenant_id
-                ).first()
-            else:
-                # No tenant id given: the user name is unique, resolve the tenant from it
-                admin = db.query(TenantAdmin).filter(
-                    TenantAdmin.username == username
-                ).first()
-                if admin:
-                    tenant_id = admin.tenant_id
+                query = query.filter(TenantAdmin.tenant_id == tenant_id)
+            matches = query.limit(2).all()
+            admin = matches[0] if len(matches) == 1 else None
+            if admin is not None:
+                tenant_id = admin.tenant_id
 
             if not admin:
                 # The refusal costs what a wrong password costs (no faster
@@ -120,45 +120,31 @@ class UnifiedAuthService:
                 lockout.spend_one_verification(password)
                 self.logger.warning("Tenant admin login failed - user not found", context={
                     "username": username,
-                    "tenant_id": tenant_id
+                    "tenant_id": tenant_id,
+                    "ambiguous": len(matches) > 1,
                 })
                 return None
 
-            # The lock is looked at BEFORE the password: a locked account is
-            # refused whatever was sent, so a guess made while it is locked
-            # learns nothing. A timed lock whose end has passed is released
-            # here and the count starts again.
-            if not admin.is_active or lockout.release_if_expired(admin):
+            # A deactivated account is refused BEFORE the password is looked
+            # at, at the same cost.
+            if not admin.is_active:
                 lockout.spend_one_verification(password)
-                self.logger.warning("Tenant admin login failed - inactive or locked", context={
+                self.logger.warning("Tenant admin login failed - inactive", context={
                     "username": username,
                     "tenant_id": tenant_id,
-                    "is_active": admin.is_active,
-                    "is_locked": admin.is_locked
                 })
                 return None
 
-            # A count already at the threshold on an account not marked
-            # locked (a row written by hand): it is locked now.
-            if lockout.lock_at_threshold(admin, db, max_attempts=self.max_failed_attempts):
-                lockout.spend_one_verification(password)
-                self.logger.warning("Tenant admin locked due to failed attempts", context={
-                    "username": username,
-                    "tenant_id": tenant_id,
-                    "failed_attempts": admin.failed_login_attempts
-                })
-                return None
-
-            # Verify password. A wrong one is counted and COMMITTED
-            # (`lockout.count_failure`): the route refuses by
-            # raising, which rolls this session back.
+            # Verify password. A wrong one is mirrored on the row and
+            # COMMITTED (`lockout.count_failure`): the route refuses by
+            # raising, which rolls this session back. What it costs the next
+            # try (backoff, proof of work) is the route's guard.
             if not self._verify_password(password, admin.password_hash):
-                locked = lockout.count_failure(admin, db, max_attempts=self.max_failed_attempts)
+                failures = lockout.count_failure(admin, db)
                 self.logger.warning("Tenant admin login failed - invalid password", context={
                     "username": username,
                     "tenant_id": tenant_id,
-                    "failed_attempts": admin.failed_login_attempts,
-                    "locked": locked,
+                    "failed_attempts": failures,
                 })
                 return None
 
@@ -174,10 +160,10 @@ class UnifiedAuthService:
 
             # Success - reset failed attempts. While a second factor is owed
             # the password is only half a login; the counter also tracks
-            # wrong TOTP codes (login_with_2fa, the enrolment at sign-in) and
-            # is cleared there, after the code verifies — never here, or a
-            # caller who knows the password could clear the 2FA lockout by
-            # logging in again.
+            # wrong codes (login_with_2fa, the enrolment at sign-in) and is
+            # cleared there, after the code verifies — never here, or a caller
+            # who knows the password could clear what wrong codes cost by
+            # signing in again.
             if not (has_second_factor or must_enrol):
                 lockout.clear(admin)
                 admin.last_login = datetime.now(timezone.utc)
@@ -194,8 +180,8 @@ class UnifiedAuthService:
 
             # The policy requires 2FA and this admin has none: NO session.
             # The token below is good for enrolling a first factor and for
-            # nothing else (`type`, not `typ`: `verify_token` refuses it, and
-            # so do the core proxy and the registry, which share the secret).
+            # nothing else: the sign-in issuer signs it, and no session
+            # verifier (here, the Core Gateway) accepts that issuer's tokens.
             if must_enrol:
                 return self._second_factor_challenge(
                     admin, tenant_id, db,
@@ -208,6 +194,8 @@ class UnifiedAuthService:
                 admin, tenant_id, db, ip_address=ip_address, user_agent=user_agent
             )
 
+        except issuer_keys.SigningUnavailable as e:
+            self.signing_unavailable(db, e)
         except Exception as e:
             self.logger.error("Tenant admin login error", context={
                 "username": username,
@@ -238,7 +226,6 @@ class UnifiedAuthService:
         """What a tenant admin's password sign-in answers instead of a session
         while a second factor is owed: a short-lived token of `token_type`
         and the `flag` the client routes on."""
-        now = datetime.now(timezone.utc)
         payload = {
             'type': token_type,
             'admin_id': admin.id,
@@ -247,10 +234,10 @@ class UnifiedAuthService:
             # tenant_id presence (a sysadmin challenge has tenant_id=None
             # too; before this field existed they were indistinguishable).
             'admin_type': AdminType.TENANT_ADMIN_TYPE.value,
-            'iat': now,
-            'exp': now + timedelta(minutes=minutes),
         }
-        temp_token = jwt.encode(payload, self.jwt_secret, algorithm=self.jwt_algorithm)
+        # Signed by the sign-in issuer: no session verifier accepts it, and
+        # the code and enrolment steps accept nothing else.
+        temp_token = issuer_keys.sign(db, issuer_keys.SIGN_IN, payload, timedelta(minutes=minutes))
 
         # Get tenant info for display
         from app.database.models.tenant import Tenant
@@ -312,7 +299,7 @@ class UnifiedAuthService:
         return {
             'access_token': token,
             'token_type': 'bearer',
-            'expires_in': self.jwt_expiry_hours * 3600,
+            'expires_in': self.session_lifetime_secs,
             'admin_type': AdminType.TENANT_ADMIN_TYPE.value,
             'tenant_id': tenant_id,
             'tenant_display_name': tenant_display_name,
@@ -330,26 +317,20 @@ class UnifiedAuthService:
         self,
         admin: TenantAdmin,
         tenant_id: str,
-        db: Optional[Session] = None,
+        db: Session,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
     ) -> str:
         """
-        Create a JWT for a tenant admin: the session of every completed
-        tenant-admin sign-in (password alone, password + code, enrolment).
-
-        Mints the JWT AND persists a matching TenantAdminSession row —
-        `verify_token` looks up the session by jti on every request, so
-        without the session row every follow-up API call fails with
-        "Invalid or expired token". Pass `db` to persist the session
-        (recommended); callers that already created their own session
-        row may pass db=None, but that's a footgun and will break auth.
+        The session token of a tenant admin's completed sign-in (password
+        alone, password + code, enrolment), and its TenantAdminSession row
+        (`verify_token` looks the session up by `jti` on every request). An
+        ES256 token of the `admin-session` issuer, which the control plane
+        and the Core Gateway verify with the issuer's public keys.
         """
         role_name = admin.role.name if admin.role else None
         permissions = admin.role.get_permissions() if admin.role else []
         session_id = str(uuid.uuid4())
-        now = datetime.now(timezone.utc)
-        expires_at = now + timedelta(hours=self.jwt_expiry_hours)
 
         payload = {
             # Every admin token says so; a verifier requires it.
@@ -361,31 +342,48 @@ class UnifiedAuthService:
             'role_id': admin.role_id,
             'role_name': role_name,
             'permissions': permissions,
-            'iat': now,
-            'exp': expires_at,
             'jti': session_id,
         }
-        token = jwt.encode(payload, self.jwt_secret, algorithm=self.jwt_algorithm)
+        token, issued_at, expires_at = self.sign_session(db, payload)
 
-        if db is not None:
-            token_hash = hashlib.sha256(token.encode()).hexdigest()
-            session = TenantAdminSession(
-                id=session_id,
-                tenant_id=tenant_id,
-                admin_id=admin.id,
-                token_hash=token_hash,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                created_at=now,
-                expires_at=expires_at,
-                last_activity=now,
-                is_active=True,
-                risk_score=0.0,
-            )
-            db.add(session)
-            db.flush()
+        session = TenantAdminSession(
+            id=session_id,
+            tenant_id=tenant_id,
+            admin_id=admin.id,
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+            ip_address=ip_address,
+            user_agent=user_agent,
+            created_at=issued_at,
+            expires_at=expires_at,
+            last_activity=issued_at,
+            is_active=True,
+            risk_score=0.0,
+        )
+        db.add(session)
+        db.flush()
 
         return token
+
+    def signing_unavailable(self, db: Session, error: Exception):
+        """No key of the issuer signs now (its key was retired before its
+        successor's activation, or does not open): nothing of the sign-in is
+        kept, and the answer is 503, never a refusal of the password."""
+        db.rollback()
+        self.logger.error("Sign-in refused: no issuer key signs now", context={"error": str(error)})
+        from app.core.refusal import Refusal
+
+        raise Refusal(503, "sign_in_unavailable",
+                      "No session can be signed now: the session signing key was retired before its "
+                      "successor's activation. Try again after the activation.")
+
+    def sign_session(self, db: Session, payload: Dict[str, Any]) -> Tuple[str, datetime, datetime]:
+        """Sign a session's claims with the `admin-session` issuer: the
+        token, when it was issued and when it expires (its `iat` and `exp`).
+        Every principal's session is signed here."""
+        token = issuer_keys.sign(db, issuer_keys.ADMIN_SESSION, payload, self.SESSION_LIFETIME)
+        claims = jwt.decode(token, options={"verify_signature": False})
+        return (token, datetime.fromtimestamp(claims["iat"], timezone.utc),
+                datetime.fromtimestamp(claims["exp"], timezone.utc))
 
     #: `typ` of every admin session token: `create_admin_jwt` mints it, and so
     #: does every other principal's sign-in.
@@ -436,14 +434,14 @@ class UnifiedAuthService:
             Tuple of (Admin, Session, admin_type) or None if invalid
         """
         try:
-            payload = jwt.decode(token, self.jwt_secret, algorithms=[self.jwt_algorithm])
+            payload = issuer_keys.verify(db, issuer_keys.ADMIN_SESSION, token)
             return self.verify_claims(payload, db)
 
-        except jwt.ExpiredSignatureError:
-            self.logger.debug("JWT token expired")
+        except issuer_keys.ExpiredToken:
+            self.logger.debug("Session token expired")
             return None
-        except jwt.InvalidTokenError:
-            self.logger.debug("Invalid JWT token")
+        except issuer_keys.InvalidToken:
+            self.logger.debug("Not a session token of the admin-session issuer")
             return None
         except Exception as e:
             self.logger.error("Token verification error", context={
@@ -451,13 +449,13 @@ class UnifiedAuthService:
             }, exc_info=True)
             return None
 
-    def token_claims(self, token: str) -> Optional[Dict[str, Any]]:
-        """The claims of a token this service signed and that has not
-        expired, or None. `verify_claims` says whether they are still a
-        session."""
+    def token_claims(self, token: str, db: Session) -> Optional[Dict[str, Any]]:
+        """The claims of a session token of the `admin-session` issuer that
+        has not expired, or None. `verify_claims` says whether they are
+        still a session."""
         try:
-            return jwt.decode(token, self.jwt_secret, algorithms=[self.jwt_algorithm])
-        except jwt.InvalidTokenError:
+            return issuer_keys.verify(db, issuer_keys.ADMIN_SESSION, token)
+        except issuer_keys.InvalidToken:
             return None
 
     def verify_claims(
@@ -513,12 +511,8 @@ class UnifiedAuthService:
             True if successful
         """
         try:
-            payload = jwt.decode(
-                token,
-                self.jwt_secret,
-                algorithms=[self.jwt_algorithm],
-                options={"verify_exp": False}
-            )
+            # A sign-out ends the session whatever its expiry.
+            payload = issuer_keys.verify(db, issuer_keys.ADMIN_SESSION, token, verify_exp=False)
             jwt_id = payload.get('jti')
             principal = self._principal_of(payload)
             if principal is None:
@@ -579,7 +573,7 @@ class UnifiedAuthService:
             # Check if admin exists in this tenant
             existing = db.query(TenantAdmin).filter(
                 TenantAdmin.tenant_id == tenant_id,
-                (TenantAdmin.username == username) | (TenantAdmin.email == email)
+                same_name(TenantAdmin.username, username) | same_name(TenantAdmin.email, email)
             ).first()
 
             if existing:
@@ -620,7 +614,6 @@ class UnifiedAuthService:
                 full_name=full_name,
                 role_id=role.id,  # Assign role via role_id
                 is_active=True,
-                is_locked=False,
                 failed_login_attempts=0,
                 created_at=datetime.now(timezone.utc),
                 created_by=created_by
@@ -650,51 +643,24 @@ class UnifiedAuthService:
             }, exc_info=True)
             raise
 
-    def unlock_admin(self, admin_id: str, admin_type: AdminType, tenant_id: Optional[str], db: Session) -> bool:
-        """
-        Unlock a locked admin account
-
-        Args:
-            admin_id: Admin ID
-            admin_type: a registered principal's name ('system' or 'tenant')
-            tenant_id: Required for an administrator pinned to a tenant
-            db: Database session
-
-        Returns:
-            True if unlocked. False for an administrator that is not found,
-            and for a type that is not a registered principal: it is never
-            looked up as some other principal's.
-        """
-        try:
-            principal = PRINCIPALS.get(admin_type)
-            if principal is None or principal.find_admin is None:
-                return False
-            if not principal.platform_wide and not tenant_id:
-                return False
-
-            admin = principal.find_admin(db, admin_id)
-            if admin is not None and not principal.platform_wide and admin.tenant_id != tenant_id:
-                admin = None
-
-            if not admin:
-                return False
-
-            lockout.clear(admin)
-            admin.updated_at = datetime.now(timezone.utc)
-            db.flush()
-
-            self.logger.info(f"{principal.name.title()} admin unlocked", context={
-                "admin_id": admin_id,
-                "username": admin.username,
-                "admin_type": admin_type
-            })
-
-            return True
-
-        except Exception as e:
-            self.logger.error("Failed to unlock admin", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type,
-                "error": str(e)
-            }, exc_info=True)
-            return False
+    def clear_failed_sign_ins(
+        self, admin_id: str, admin_type: Union[AdminType, str], tenant_id: Optional[str], db: Session
+    ) -> Optional[Any]:
+        """Forget an administrator's failed sign-ins on the row (the route
+        forgets them in the sign-in guard too). Returns the administrator, or
+        None for one that is not found — also for a type that is not a
+        registered principal, which is never looked up as some other
+        principal's, and for an administrator of another tenant than
+        `tenant_id`. Flushes; the caller commits."""
+        principal = PRINCIPALS.get(admin_type)
+        if principal is None or principal.find_admin is None:
+            return None
+        if not principal.platform_wide and not tenant_id:
+            return None
+        admin = principal.find_admin(db, admin_id)
+        if admin is None or (not principal.platform_wide and admin.tenant_id != tenant_id):
+            return None
+        lockout.clear(admin)
+        admin.updated_at = datetime.now(timezone.utc)
+        db.flush()
+        return admin

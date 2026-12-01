@@ -1,0 +1,8 @@
+# The SDK, by its version and the sha256 of its wheel: the same file whether it
+# was built in a clone (wheels/README.md) or is the one on PyPI, since the
+# SDK's release build is reproducible (sdk/python/brutor-agent-auth/
+# scripts/build_release.py). The SDK's CI holds this pin to the wheel a
+# release build of the commit makes (sdk-python.yml); after a change to the
+# SDK, the new sha256 is the one that build prints.
+brutor-agent-auth==0.2.0 \
+    --hash=sha256:c3d1bae81cf4085db0cdaa2c522273de276f53efd4a893e21f4f329ace34299d

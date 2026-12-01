@@ -386,7 +386,9 @@ async fn another_tenants_key_does_not_poll(pool: PgPool) {
         &pool,
         "another tenant's key",
         Some(&foreign),
-        StatusCode::UNAUTHORIZED,
+        // The tenant layer refuses a key of another tenant than the request
+        // names (`tenant_mismatch`) before the route runs.
+        StatusCode::FORBIDDEN,
     )
     .await;
     // Asked on its own tenant, it finds nothing of this tenant's.

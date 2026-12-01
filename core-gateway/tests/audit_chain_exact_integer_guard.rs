@@ -3,7 +3,7 @@
 
 //! Guard: a row is sealed only after its JSON columns were made exact.
 //!
-//! Why it matters: the row hash covers six JSON columns as RFC 8785 text,
+//! Why it matters: the row hash covers eight JSON columns as RFC 8785 text,
 //! which prints an integer above 2^53 − 1 as the nearest double. Two such
 //! integers within one double's rounding hash the same, so an edit between
 //! them verifies. `audit_chain::make_sealed_json_exact` stores such an

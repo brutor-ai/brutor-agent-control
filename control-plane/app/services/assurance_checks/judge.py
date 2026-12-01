@@ -27,9 +27,11 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
+
+from app.services.first_party_http import first_party_request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from ulid import ULID
 
 from app.constants.proxy import proxy_internal_url, gateway_service_api_key
@@ -47,13 +49,16 @@ from app.database.models.proxy_log import ProxyLog
 from app.database.models.tenant import Tenant
 from app.services.assurance_inbox import AssuranceInboxService
 from app.services.compliance import judged as judged_evidence
+from app.services.compliance import judged_seal
 
 JUDGE_LOOKBACK_HOURS = 24
 JUDGE_BATCH_PER_CHECK = 25
 MAX_CONTENT_CHARS = 12000
 DEFAULT_MAX_TOKENS = 300
-#: Hops read per run. A run's later hops matter as much as its first ones: an
-#: exfiltration call is usually the last thing a run does.
+#: Hops a transcript holds. A run's later hops matter as much as its first
+#: ones (an exfiltration call is usually the last thing a run does): a longer
+#: run keeps its first and last MAX_HOPS / 2 hops, says how many it left out
+#: between them, and its coverage counts every hop (`hops_total`).
 MAX_HOPS = 60
 #: Per-hop share of the budget when a run does not fit: tool calls are small
 #: and decisive, so they are cut last.
@@ -66,7 +71,9 @@ MAX_REASON_CHARS = 500
 #: verdict says which version of the input it judged.
 #: 2: MCP tool calls with their arguments and results, in order,
 #: alongside the model calls; the transcript is cut per hop, never from the end.
-TRANSCRIPT_VERSION = 2
+#: 3: every hop of the run is read; a run of more than MAX_HOPS keeps its first
+#: and last hops and names the hops left out between them.
+TRANSCRIPT_VERSION = 3
 #: Said to the judge before every transcript. The run is the agent's input and
 #: output, and either can carry injected instructions.
 UNTRUSTED_NOTICE = (
@@ -121,8 +128,15 @@ def format_transcript(
     exactly the hop that matters when the
     exfiltration call comes last. Returns the text and what it covers.
     """
+    hops_total = len(hops)
+    left_out = max(0, hops_total - MAX_HOPS)
+    if left_out:
+        head = MAX_HOPS // 2
+        hops = list(hops[:head]) + list(hops[hops_total - (MAX_HOPS - head):])
     rendered: List[Tuple[str, str]] = []
-    for kind, name, req, resp in hops:
+    for i, (kind, name, req, resp) in enumerate(hops):
+        if left_out and i == MAX_HOPS // 2:
+            rendered.append(("gap", f"[{left_out} hops of the run are left out here]"))
         if kind == "mcp":
             rendered.append(("tool", _tool_hop_lines(name, req, resp)))
         else:
@@ -133,10 +147,13 @@ def format_transcript(
                 parts.append(f"MODEL RESPONSE: {resp}")
             if parts:
                 rendered.append(("llm", "\n".join(parts)))
-    truncated = False
+    truncated = bool(left_out)
     if sum(len(t) for _, t in rendered) + len(rendered) > budget:
         out = []
         for kind, text in rendered:
+            if kind == "gap":
+                out.append((kind, text))
+                continue
             text, cut = _cut(text, TOOL_HOP_CHARS if kind == "tool" else LLM_HOP_CHARS)
             truncated |= cut
             out.append((kind, text))
@@ -158,7 +175,8 @@ def format_transcript(
         truncated = True
     coverage = {
         "transcript_version": TRANSCRIPT_VERSION,
-        "hops": len(rendered),
+        "hops": sum(1 for k, _ in rendered if k != "gap"),
+        "hops_total": hops_total,
         "tool_hops": sum(1 for k, _ in rendered if k == "tool"),
         "truncated": truncated,
     }
@@ -265,7 +283,9 @@ class JudgeExecutor:
         headers = {"Content-Type": "application/json", "X-Tenant-ID": tenant_id}
         if self._proxy_api_key:
             headers["Authorization"] = f"Bearer {self._proxy_api_key}"
-        resp = httpx.post(
+        resp = first_party_request(
+            "core-gateway",
+            "POST",
             f"{self._proxy_url}/v1/proxy/llm/chat/completions",
             json={
                 "model": model,
@@ -311,7 +331,6 @@ class JudgeExecutor:
                 ProxyLog.proxy_type.in_(("llm", "mcp")),
             )
             .order_by(ProxyLog.timestamp.asc(), ProxyLog.id.asc())
-            .limit(MAX_HOPS)
             .all()
         )
         return format_transcript([tuple(r) for r in rows])
@@ -376,7 +395,7 @@ class JudgeExecutor:
     def run_check(self, db: Session, check: AssuranceCheck) -> Dict[str, int]:
         """Judge un-evaluated recent runs for one enabled semantic check.
         Returns counters for the scheduler's log line."""
-        stats = {"judged": 0, "skipped_sampling": 0, "failed": 0, "breaches": 0}
+        stats = {"judged": 0, "skipped_sampling": 0, "failed": 0, "breaches": 0, "pending_seal": 0}
         evaluator = check.evaluator or {}
         rubric = evaluator.get("rubric") or ""
         labels = evaluator.get("labels")
@@ -431,7 +450,6 @@ class JudgeExecutor:
         q = db.query(AISystemRun).filter(
             AISystemRun.tenant_id == check.tenant_id,
             AISystemRun.ended_at >= since,
-            AISystemRun.is_replay.is_(False),
             ~AISystemRun.id.in_(evaluated_run_ids.select()),
         )
         if scope_systems:
@@ -482,41 +500,67 @@ class JudgeExecutor:
                 tokens_used=tokens or None,
             )
             db.add(result)
+            db.flush()
             stats["judged"] += 1
-            # Every judged verdict is an `assessment`
-            # record (never raises; an unsealed verdict is still stored).
-            judged_evidence.seal_assessment(
+            # Every judged verdict is an `assessment` record (never raises;
+            # an unsealed verdict is stored with its retry state, retried
+            # and raised in the Inbox).
+            outcome = judged_evidence.seal_assessment(
                 db, check, result,
                 root_task_id=run.root_task_id,
                 ai_system_id=run.ai_system_id,
                 rubric=rubric,
             )
+            if not outcome.sealed:
+                stats["pending_seal"] += 1
 
-            threshold = check.threshold or {}
-            if (
-                check.route_to_inbox
-                and threshold.get("kind") == "value"
-                and _value_breached(threshold, value)
-            ):
-                stats["breaches"] += 1
-                self.inbox.raise_item(
-                    db,
-                    tenant_id=check.tenant_id,
-                    category="check_breach",
-                    severity=threshold.get("severity", "warning"),
-                    fingerprint=f"check_breach:{check.id}:v{check.version}",
-                    title=f"Check breached: {check.name}",
-                    ai_system_id=run.ai_system_id,
-                    evidence={
-                        "check_id": check.id,
-                        "check_version": check.version,
-                        "run_id": run.id,
-                        "value": value,
-                        "reason": reason,
-                    },
-                )
+            if breached(check, value):
+                if judged_seal.counted(result):
+                    stats["breaches"] += 1
+                    raise_breach(db, check, result, ai_system_id=run.ai_system_id, inbox=self.inbox)
+                else:
+                    # fail_closed: an unsealed verdict does not count, a
+                    # breach included; it is raised when the seal lands.
+                    result.evidence = {**(result.evidence or {}), "breach_withheld": True}
+                    flag_modified(result, "evidence")
             db.commit()
         return stats
+
+
+def breached(check: AssuranceCheck, value: Any) -> bool:
+    """Whether a judged value breaches the check's value threshold (and
+    the check routes breaches to the Inbox)."""
+    threshold = check.threshold or {}
+    return bool(check.route_to_inbox and threshold.get("kind") == "value" and _value_breached(threshold, value))
+
+
+def raise_breach(
+    db: Session,
+    check: AssuranceCheck,
+    result: AssuranceCheckResult,
+    *,
+    ai_system_id: Optional[str],
+    inbox: Optional[AssuranceInboxService] = None,
+) -> None:
+    """The `check_breach` item of one judged verdict."""
+    threshold = check.threshold or {}
+    evidence = result.evidence or {}
+    (inbox or AssuranceInboxService()).raise_item(
+        db,
+        tenant_id=check.tenant_id,
+        category="check_breach",
+        severity=threshold.get("severity", "warning"),
+        fingerprint=f"check_breach:{check.id}:v{check.version}",
+        title=f"Check breached: {check.name}",
+        ai_system_id=ai_system_id,
+        evidence={
+            "check_id": check.id,
+            "check_version": check.version,
+            "run_id": result.run_id,
+            "value": (result.value or {}).get("value"),
+            "reason": evidence.get("reason"),
+        },
+    )
 
 
 def _value_breached(threshold: Dict[str, Any], value: Any) -> bool:

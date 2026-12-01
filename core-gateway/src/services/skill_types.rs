@@ -24,7 +24,7 @@ use serde_json::Value;
 /// script returned exit 0 AND no `Unresolved` references were
 /// reported by the runner. Per-script detail lives in
 /// `script_results`.
-#[allow(dead_code)]
+#[derive(Default)]
 pub struct SkillExecutionOutput {
     pub success: bool,
     pub output: String,
@@ -35,6 +35,19 @@ pub struct SkillExecutionOutput {
     pub loaded_assets: HashMap<String, String>,
     pub loaded_resources: HashMap<String, String>,
     pub unresolved_refs: Vec<String>,
+
+    /// The content hash the skill runner verified before it ran anything:
+    /// the SHA-256 of the version's content manifest, which the runner
+    /// recomputed from the manifest it was sent and compared with the hash
+    /// signed into its token. `None` when the runner ran nothing.
+    pub content_hash: Option<String>,
+    /// The runner's refusal code when it refused the version's content or
+    /// had no working sandbox (`content_hash_mismatch`, `sandbox_unavailable`,
+    /// ...): the execution's `error_type`.
+    pub refusal: Option<String>,
+    /// What the scripts reached on the network, as the runner's egress proxy
+    /// recorded it (`{"allowed": [...], "denied": [...]}`).
+    pub egress: Option<Value>,
 }
 
 impl SkillExecutionOutput {
@@ -119,6 +132,7 @@ mod tests {
             loaded_assets: HashMap::new(),
             loaded_resources: HashMap::new(),
             unresolved_refs: vec![],
+            ..Default::default()
         }
     }
 
@@ -155,6 +169,7 @@ mod tests {
             loaded_assets: HashMap::new(),
             loaded_resources: HashMap::new(),
             unresolved_refs: vec![],
+            ..Default::default()
         };
         let blocks = out.to_content_blocks();
         assert_eq!(blocks.len(), 1);
@@ -173,6 +188,7 @@ mod tests {
             loaded_assets: HashMap::new(),
             loaded_resources: HashMap::new(),
             unresolved_refs: vec![],
+            ..Default::default()
         };
         let blocks = out.to_content_blocks();
         assert_eq!(blocks.len(), 1);
@@ -189,6 +205,7 @@ mod tests {
             loaded_assets: HashMap::new(),
             loaded_resources: HashMap::new(),
             unresolved_refs: vec![],
+            ..Default::default()
         };
         let blocks = out.to_content_blocks();
         assert_eq!(blocks.len(), 1);

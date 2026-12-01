@@ -94,7 +94,7 @@ export function LifecycleGuideModal({ onClose }: LifecycleGuideModalProps) {
                             evidence requirements — and a refusal names <em>every</em> missing piece
                             at once, not just the first. The requirement table is per-tenant
                             configurable, with one exception that is not: a system whose EU AI Act
-                            risk tier is <strong>high</strong> requires human approval on every
+                            risk tier is <strong>high</strong> or <strong>unacceptable</strong> requires human approval on every
                             transition. That floor cannot be configured away.
                         </p>
                     </section>

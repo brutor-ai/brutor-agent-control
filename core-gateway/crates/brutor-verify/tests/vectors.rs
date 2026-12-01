@@ -585,8 +585,9 @@ fn cli_record_head_statement_receipt() {
 }
 
 /// Cross-implementation interop against the upstream `scitt-cose` (Python)
-/// and, when built, its Go verifier. Needs Python with scitt-cose installed,
-/// so CI never runs it:
+/// and, when built, its Go verifier. Needs Python with scitt-cose installed
+/// (vectors/interop/requirements.txt, by hash), so a plain run skips it; the
+/// interop job of core-gateway.yml runs it:
 ///
 /// ```text
 /// SCITT_PYTHON=/path/to/venv/bin/python [SCITT_GO_VERIFY=/path/to/scitt-cose-go-verify] \

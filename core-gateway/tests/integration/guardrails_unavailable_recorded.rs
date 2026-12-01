@@ -60,8 +60,8 @@ async fn topology(pool: &PgPool, mock_uri: &str) -> String {
         .await
         .expect("card url");
     sqlx::query(
-        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
-         VALUES ('cap-gu', $1, 'echo', 'noop', true)",
+        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-gu', $1, 'echo', 'multi_turn_demo', 'demo', true)",
     )
     .bind(CARD)
     .execute(pool)

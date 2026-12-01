@@ -6,7 +6,7 @@
 //! These pin the contract that the materialized `GroupCache` honours the
 //! `inherit_from_parent` flag for RESOURCES (agent cards, models, …) exactly
 //! the way the authoritative per-request access checks
-//! (`usage::model_in_group_chain` / `mcp_server_in_group_chain`) do.
+//! (`usage::model_in_group_chain` / `server_in_group_chain`) do.
 //!
 //! This is a security regression guard: A2A agent-card access is enforced from
 //! `EffectiveGroupData::effective_agent_card_ids`. Before the fix the cache
@@ -26,7 +26,9 @@ use brutor_gateway_core::services::cache::ResourceGroupCache;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const TEST_TENANT: &str = "default";
+/// This file's own tenant, seeded by [`test_pool`]: a fresh database has
+/// none, and `resource_groups` / `agent_cards` reference `tenants`.
+const TEST_TENANT: &str = "tenant-group-cache-inheritance";
 
 fn uid() -> String {
     Uuid::new_v4().to_string()[..8].to_string()
@@ -45,6 +47,7 @@ async fn test_pool() -> PgPool {
     // database — and the cache swallows the missing-table error, so the
     // failure looked like "nothing was inherited".
     test_helpers::ensure_test_schema(&pool).await;
+    test_helpers::seed_tenant(&pool, TEST_TENANT).await;
     pool
 }
 

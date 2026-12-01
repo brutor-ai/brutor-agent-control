@@ -18,22 +18,34 @@ What is worth defending at this boundary:
     never as someone else's content.
 """
 
+import os
+
 import pytest
 
-from tests.admin_endpoint_harness import build_admin_harness
+from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
 
 from app.api.v1.endpoints.admin.agent_skills import create_agent_skills_admin_router
 from app.core.logging_system import BrutorLogger
 
 
+ON_PG = os.environ.get("BRUTOR_PG_TESTS") == "1"
+#: Publication passes admission, whose first requirement is the version's
+#: content identity: the hash only the database computes, on Postgres.
+publishes = pytest.mark.skipif(not ON_PG, reason="publication needs the content hash Postgres computes "
+                                                 "(admission; BRUTOR_PG_TESTS=1)")
+
+
 @pytest.fixture()
 def h():
-    harness = build_admin_harness(
-        [create_agent_skills_admin_router(logger=BrutorLogger("test-skills"))],
-        logger_name="test-skills",
-    )
-    yield harness
-    harness.close()
+    # On Postgres when BRUTOR_PG_TESTS=1 (a throwaway database per test),
+    # else SQLite.
+    for url in throwaway_pg_database("skills_ai_http"):
+        harness = build_admin_harness(
+            [create_agent_skills_admin_router(logger=BrutorLogger("test-skills"))],
+            logger_name="test-skills", database_url=url,
+        )
+        yield harness
+        harness.close()
 
 
 def _mk(name="refund-check", **over):
@@ -143,6 +155,7 @@ class TestLifecycle:
         assert r.status_code == 200, r.text
         return _unwrap(r.json())
 
+    @publishes
     def test_publish_then_deprecate_then_archive_then_delete(self, h):
         sid = _create(h)["id"]
         assert self._publish(h, sid)["status"].lower() == "published"
@@ -165,12 +178,14 @@ class TestLifecycle:
         r = h.client.delete(f"/v1/admin/agent-skills/{sid}", headers=h.headers())
         assert r.status_code in (200, 204), r.text
 
+    @publishes
     def test_a_published_skill_cannot_be_deleted_directly(self, h):
         sid = _create(h)["id"]
         self._publish(h, sid)
         r = h.client.delete(f"/v1/admin/agent-skills/{sid}", headers=h.headers())
         assert r.status_code in (400, 409), r.text
 
+    @publishes
     def test_deprecation_requires_a_reason(self, h):
         sid = _create(h)["id"]
         self._publish(h, sid)
@@ -181,6 +196,7 @@ class TestLifecycle:
         )
         assert r.status_code == 422
 
+    @publishes
     def test_bulk_delete_skips_published_and_reports_it(self, h):
         draft = _create(h, name="draft-skill")["id"]
         pub = _create(h, name="published-skill")["id"]

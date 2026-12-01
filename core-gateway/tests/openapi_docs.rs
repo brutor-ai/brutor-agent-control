@@ -46,7 +46,11 @@ async fn the_document_served_is_the_derived_one() {
     let (status, body) = get(OPENAPI_JSON_PATH).await;
     assert_eq!(status, StatusCode::OK);
     let served: serde_json::Value = serde_json::from_slice(&body).expect("JSON document");
-    let derived = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let mut derived = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    // Served without a credential, it names the API's MAJOR.MINOR, never
+    // the build's patch release.
+    derived["info"]["version"] =
+        serde_json::json!(brutor_gateway_core::routes::gateway::compatibility());
     assert_eq!(served, derived);
     assert!(served["paths"].as_object().is_some_and(|p| !p.is_empty()));
 }

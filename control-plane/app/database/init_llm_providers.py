@@ -212,20 +212,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "category": "chat",
         "developer_url": "https://docs.aws.amazon.com/bedrock/",
         "default_auth_type": "aws_iam",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "frequency_penalty",
-            "presence_penalty",
-            "n",
-            "parallel_tool_calls",
-            "response_format",
-            "seed",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
     },
     {
         "key": "bedrock_converse",
@@ -233,20 +219,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "category": "chat",
         "developer_url": "https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html",
         "default_auth_type": "aws_iam",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "frequency_penalty",
-            "presence_penalty",
-            "n",
-            "parallel_tool_calls",
-            "response_format",
-            "seed",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
     },
     {
         "key": "mistral",
@@ -258,17 +230,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.mistral.ai/v1/models",
         "default_api_url": "https://api.mistral.ai",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "n",
-            "presence_penalty",
-            "frequency_penalty",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -290,9 +251,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.x.ai/v1/models",
         "default_api_url": "https://api.x.ai",
         "default_auth_type": "api_key",
-        # xAI's chat API rejects `stop` and `frequency_penalty` across
-        # the grok-3-mini / grok-4* / grok-code* lineup.
-        "additional_drop_params": ["stop", "frequency_penalty"],
         "region": "global",
     },
     {
@@ -304,14 +262,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.deepseek.com/v1/models",
         "default_api_url": "https://api.deepseek.com",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -322,14 +272,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "api_key_url": "https://platform.moonshot.cn/console/api-keys",
         "models_api_url": "https://api.moonshot.cn/v1/models",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -338,14 +280,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "category": "chat",
         "developer_url": "https://intl.minimaxi.com/document",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "stream_options",
-        ],
         "region": "global",
     },
     # =========================================================================
@@ -360,12 +294,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.groq.com/openai/v1/models",
         "default_api_url": "https://api.groq.com/openai",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-        ],
         "region": "global",
     },
     {
@@ -377,14 +305,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.together.xyz/v1/models",
         "default_api_url": "https://api.together.xyz",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logit_bias",
-            "logprobs",
-            "top_logprobs",
-            "parallel_tool_calls",
-            "suffix",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -407,17 +327,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         # cheapest probe is a real one-token completion. NULL here →
         # health check falls back to the real-inference probe.
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "tools",
-            "tool_choice",
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "n",
-            "parallel_tool_calls",
-            "suffix",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -455,15 +364,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "developer_url": "https://docs.ai21.com/",
         "models_api_url": "https://api.ai21.com/studio/v1/models",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
         "region": "global",
     },
     {
@@ -499,15 +399,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "<MODEL_API_URL>/v1/models",
         "default_api_url": "http://localhost:11434",
         "default_auth_type": "none",
-        "additional_drop_params": [
-            "logit_bias",
-            "logprobs",
-            "top_logprobs",
-            "parallel_tool_calls",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
     },
     {
         "key": "vllm",
@@ -537,15 +428,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "category": "self_hosted",
         "developer_url": "https://docs.databricks.com/machine-learning/model-serving/",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "parallel_tool_calls",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
     },
     {
         "key": "huggingface",
@@ -660,19 +542,6 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
         "models_api_url": "https://api.replicate.com/v1/models",
         "default_api_url": "https://api.replicate.com",
         "default_auth_type": "api_key",
-        "additional_drop_params": [
-            "logprobs",
-            "top_logprobs",
-            "logit_bias",
-            "n",
-            "frequency_penalty",
-            "presence_penalty",
-            "parallel_tool_calls",
-            "response_format",
-            "suffix",
-            "user",
-            "stream_options",
-        ],
         "region": "global",
     },
     # =========================================================================
@@ -700,10 +569,9 @@ PROVIDER_SEED_CATALOG: List[Dict[str, Any]] = [
 def _apply_import_descriptor(obj, key: str) -> None:
     """Hand a provider-catalog row to whoever has more to say about it.
 
-    The Traffic Data Import columns (`supports_usage_import`,
-    `import_api`, `import_capabilities`) belong to an Enterprise Edition
-    feature, which stamps them through the `LLM_PROVIDER_CATALOG_ROW`
-    behaviour hook. With no hook registered the row is left as the
+    The Traffic Data Import column (`supports_usage_import`) belongs to an
+    Enterprise Edition feature, which stamps it through the
+    `LLM_PROVIDER_CATALOG_ROW` behaviour hook. With no hook registered the row is left as the
     seed wrote it."""
     from app.composition.hooks import HOOKS, LLM_PROVIDER_CATALOG_ROW
 

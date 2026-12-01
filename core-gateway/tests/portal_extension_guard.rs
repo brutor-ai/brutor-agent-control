@@ -66,6 +66,7 @@ const PORTAL_MODULES: &[&str] = &[
     "enterprise/src/routes/portal_evidence.rs",
     "enterprise/src/routes/portal_kb.rs",
     "enterprise/src/routes/portal_kb_identities.rs",
+    "enterprise/src/routes/portal_mcp_app_views.rs",
     "enterprise/src/routes/portal_mcp_apps.rs",
     "enterprise/src/routes/portal_mcps.rs",
     "enterprise/src/routes/portal_models.rs",
@@ -152,6 +153,10 @@ fn the_extension_mounts_the_portal_and_main_composes_it() {
             "/v1/public/tenants",
             "routes::public_tenant_theme::router()",
         ),
+        (
+            "/v1/public/mcp-app-views",
+            "routes::portal_mcp_app_views::router()",
+        ),
         ("/v1/portal/auth", "routes::portal_auth::router()"),
         ("/v1/portal/alerts", "routes::portal_alerts::router()"),
         ("/v1/portal/evidence", "routes::portal_evidence::router()"),
@@ -223,8 +228,11 @@ fn nothing_outside_the_portal_calls_a_portal_helper() {
         "Community code calls a helper that lives in a portal module:\n{}",
         offenders.join("\n")
     );
+    // The portal's lists ask the call path's own readings
+    // (`request::authenticate_portal_caller`); what is left of `portal_common`
+    // is the re-exported membership helper, named by a few modules.
     assert!(
-        own >= 10 || !here("enterprise/src/portal.rs"),
+        own >= 3 || !here("enterprise/src/portal.rs"),
         "the portal's own uses: {own}; the scan is stale"
     );
     let request = fs::read_to_string("src/routes/request.rs").unwrap();

@@ -213,4 +213,28 @@ describe('AIAssetFactsheet', () => {
         });
         expect(_stableToast.success).toHaveBeenCalledWith('Snapshot captured');
     });
+
+    it('pages through more snapshots than one page holds, back to the first after a capture', async () => {
+        mockListFactsheetSnapshots.mockImplementation(
+            (_id: string, { limit = 50, offset = 0 }: { limit?: number; offset?: number } = {}) =>
+                Promise.resolve({
+                    snapshots: Array.from({ length: Math.max(0, Math.min(limit, 60 - offset)) }, (_, i) =>
+                        buildSnapshot({ id: `snap-${offset + i}`, trigger: `trigger-${offset + i}` }),
+                    ),
+                    total: 60,
+                }),
+        );
+        renderTab();
+        expect(await screen.findByText('trigger-0')).toBeInTheDocument();
+        expect(screen.queryByText('trigger-50')).toBeNull();
+        expect(screen.getByTestId('snapshots-pager-page')).toHaveTextContent('Page 1 of 2');
+        fireEvent.click(screen.getByTestId('snapshots-pager-next'));
+        expect(await screen.findByText('trigger-59')).toBeInTheDocument();
+        expect(mockListFactsheetSnapshots).toHaveBeenLastCalledWith('asset-1', { limit: 50, offset: 50 });
+        fireEvent.click(screen.getByRole('button', { name: /Capture snapshot/i }));
+        await waitFor(() =>
+            expect(mockListFactsheetSnapshots).toHaveBeenLastCalledWith('asset-1', { limit: 50, offset: 0 }),
+        );
+        expect(await screen.findByText('trigger-0')).toBeInTheDocument();
+    });
 });

@@ -13,7 +13,15 @@ impl LlmAdapter for MistralAdapter {
         "mistral"
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("max_completion_tokens", &["/max_tokens"])]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        _model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // max_completion_tokens takes priority → max_tokens
         if let Some(mct) = obj.remove("max_completion_tokens") {
             obj.insert("max_tokens".into(), mct);
@@ -25,11 +33,11 @@ impl LlmAdapter for MistralAdapter {
                 Value::String(s) if s == "required" => {
                     obj.insert("tool_choice".into(), Value::String("any".into()));
                 }
-                Value::Object(_) => {
-                    // Mistral doesn't support function-specific tool_choice
-                    obj.insert("tool_choice".into(), Value::String("any".into()));
-                }
-                _ => {} // "auto", "none" pass through
+                // "auto", "none" and a named function (`{type: "function",
+                // function: {name}}`, which Mistral takes as it is) pass
+                // through: turning a named function into "any" would let the
+                // model call a different tool than the caller forced.
+                _ => {}
             }
         }
 
@@ -44,10 +52,10 @@ impl LlmAdapter for MistralAdapter {
         if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
             for msg in messages.iter_mut() {
                 let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                if role != "tool" {
-                    if let Some(msg_obj) = msg.as_object_mut() {
-                        msg_obj.remove("name");
-                    }
+                if role != "tool"
+                    && let Some(msg_obj) = msg.as_object_mut()
+                {
+                    msg_obj.remove("name");
                 }
             }
             // Remove empty assistant messages
@@ -56,7 +64,7 @@ impl LlmAdapter for MistralAdapter {
                 if role == "assistant" {
                     let content = msg.get("content");
                     let is_empty = content
-                        .map(|c| c.as_str().map_or(false, |s| s.is_empty()) || c.is_null())
+                        .map(|c| c.as_str().is_some_and(|s| s.is_empty()) || c.is_null())
                         .unwrap_or(true);
                     let has_tool_calls = msg.get("tool_calls").is_some();
                     !is_empty || has_tool_calls
@@ -65,6 +73,7 @@ impl LlmAdapter for MistralAdapter {
                 }
             });
         }
+        Ok(())
     }
 
     // Provider-wide drop list migrated to
@@ -76,12 +85,12 @@ impl MistralAdapter {
     fn clean_tool(&self, tool: &mut Value) {
         if let Some(obj) = tool.as_object_mut() {
             obj.remove("strict");
-            if let Some(func) = obj.get_mut("function") {
-                if let Some(func_obj) = func.as_object_mut() {
-                    func_obj.remove("strict");
-                    if let Some(params) = func_obj.get_mut("parameters") {
-                        self.clean_schema(params);
-                    }
+            if let Some(func) = obj.get_mut("function")
+                && let Some(func_obj) = func.as_object_mut()
+            {
+                func_obj.remove("strict");
+                if let Some(params) = func_obj.get_mut("parameters") {
+                    self.clean_schema(params);
                 }
             }
         }
@@ -94,11 +103,11 @@ impl MistralAdapter {
             obj.remove("additionalProperties");
             obj.remove("strict");
             // Recurse into properties
-            if let Some(props) = obj.get_mut("properties") {
-                if let Some(props_obj) = props.as_object_mut() {
-                    for (_, v) in props_obj.iter_mut() {
-                        self.clean_schema(v);
-                    }
+            if let Some(props) = obj.get_mut("properties")
+                && let Some(props_obj) = props.as_object_mut()
+            {
+                for (_, v) in props_obj.iter_mut() {
+                    self.clean_schema(v);
                 }
             }
             if let Some(items) = obj.get_mut("items") {
@@ -125,24 +134,23 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("tool_choice".into(), json!("required"));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("tool_choice"), Some(&json!("any")));
     }
 
     #[test]
-    fn mistral_tool_choice_object_to_any() {
+    fn mistral_named_tool_choice_is_kept() {
+        // "any" would let the model call another tool than the one forced.
         let model = make_test_model("mistral", "mistral-large");
         let adapter = MistralAdapter;
         let mut obj = serde_json::Map::new();
-        obj.insert(
-            "tool_choice".into(),
-            json!({"type": "function", "function": {"name": "get_weather"}}),
-        );
+        let named = json!({"type": "function", "function": {"name": "get_weather"}});
+        obj.insert("tool_choice".into(), named.clone());
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
-        assert_eq!(obj.get("tool_choice"), Some(&json!("any")));
+        assert_eq!(obj.get("tool_choice"), Some(&named));
     }
 
     #[test]
@@ -152,7 +160,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("tool_choice".into(), json!("auto"));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("tool_choice"), Some(&json!("auto")));
     }
@@ -164,7 +172,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_completion_tokens".into(), json!(2048));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(2048)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -201,7 +209,7 @@ mod tests {
             }]),
         );
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         let tools = obj.get("tools").unwrap().as_array().unwrap();
         let tool = &tools[0];

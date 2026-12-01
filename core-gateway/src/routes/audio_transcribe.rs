@@ -57,19 +57,22 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use brutor_time::UtcDateTime;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 use crate::middleware::tenant::TenantContext;
 use crate::models::db::LlmModel;
 use crate::services::SharedState;
-use crate::services::llm_preflight;
+use crate::services::llm_preflight::{
+    self,
+    chat_view::{MediaShape, ResponseFormat},
+};
 use crate::services::media_storage::{MediaKind, ObjectKey};
 use crate::services::multimodal_pipeline::{
-    MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate, multimodal_preflight,
-    record_multimodal_outcome,
+    MediaRequest, MediaUnitCounters, MultimodalOutcome, abandon_gate, acquire_gate,
+    multimodal_preflight, record_multimodal_outcome,
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -80,8 +83,12 @@ pub fn router() -> Router<SharedState> {
     Router::new().route("/", post(transcribe))
 }
 
-#[derive(Default)]
+/// The multipart request's parts. As JSON (the policy attachments' view and
+/// a transform's write-back) it carries every part but the audio.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct ParsedBody {
+    #[serde(skip)]
     file: Option<Bytes>,
     file_name: Option<String>,
     file_content_type: Option<String>,
@@ -97,27 +104,92 @@ struct ParsedBody {
     chat_id: Option<String>,
 }
 
+/// The transcription request as the route forwards it, for the approval of
+/// the call to be bound to: every part, the audio by its SHA-256 (the bytes
+/// themselves are not kept in the binding).
+fn transcription_request(body: &ParsedBody, model: &str, audio: &[u8]) -> Value {
+    use sha2::Digest;
+    json!({
+        "model": model,
+        "file_sha256": hex::encode(sha2::Sha256::digest(audio)),
+        "file_name": body.file_name,
+        "file_content_type": body.file_content_type,
+        "language": body.language,
+        "languages": body.languages,
+        "prompt": body.prompt,
+        "temperature": body.temperature,
+        "response_format": body.response_format,
+        "persist": body.persist,
+        "chat_id": body.chat_id,
+    })
+}
+
+/// What the policy attachments read of a transcription: its steering
+/// prompt (none is `""`) and the parameters that shape the transcript. The
+/// audio is not text; the transcript is judged on the way out.
+impl MediaRequest for ParsedBody {
+    const SHAPE: MediaShape = MediaShape {
+        prompt: "prompt",
+        prompt_required: false,
+        parameters: &["language", "languages", "temperature", "response_format"],
+    };
+}
+
+/// The route: a governed media response returns its run
+/// (`X-Brutor-Run-Id`), stamped here on whatever [`transcribe_in_run`] answers
+/// once its run is resolved.
 async fn transcribe(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
+    headers: HeaderMap,
+    tenant: Option<axum::Extension<TenantContext>>,
+    body: Multipart,
+) -> Response {
+    let mut resolved = None;
+    let mut response = transcribe_in_run(
+        state.clone(),
+        client_addr,
+        headers,
+        tenant,
+        body,
+        &mut resolved,
+    )
+    .await;
+    if let Some((run, acting_group)) = resolved {
+        crate::services::run_identity::stamp(
+            &state,
+            response.headers_mut(),
+            &run,
+            acting_group.as_deref(),
+        )
+        .await;
+    }
+    response
+}
+
+/// [`transcribe`]'s work. Once the preflight resolves the request's run, it is
+/// left in `resolved` with the acting group, for the route to stamp.
+async fn transcribe_in_run(
+    state: SharedState,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     mut multipart: Multipart,
+    resolved: &mut Option<(crate::services::run_identity::RunResolution, Option<String>)>,
 ) -> Response {
     let started = Instant::now();
-    let client_ip = client_addr.ip();
 
     let (tenant_id, user_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip.clone(),
+        &client_addr,
         crate::routes::request::Preflight::Follows,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // ----------------------------------------------------------
@@ -167,9 +239,15 @@ async fn transcribe(
                 }
             }
             "prompt" => body.prompt = field.text().await.ok().filter(|v| !v.is_empty()),
-            "temperature" => {
-                body.temperature = field.text().await.ok().and_then(|s| s.parse().ok());
-            }
+            "temperature" => match temperature_part(&field.text().await.unwrap_or_default()) {
+                Ok(temperature) => body.temperature = temperature,
+                Err(()) => {
+                    return error_resp(
+                        StatusCode::BAD_REQUEST,
+                        "temperature is not a finite number",
+                    );
+                }
+            },
             "response_format" => {
                 body.response_format = field.text().await.ok().filter(|v| !v.is_empty());
             }
@@ -198,24 +276,36 @@ async fn transcribe(
     // Whisper bills per minute of audio; without quota
     // enforcement a tenant could upload long files in a tight
     // loop and bypass the budget cap.
+    let binding = transcription_request(&body, &model_id, &bytes);
     let mut pre = match multimodal_preflight(
         &state,
         &headers,
         &tenant_id,
         &model_id,
         "audio_transcription",
-        // Optional `prompt` field steers the transcription; it's
-        // user-supplied text and should be guardrailed even though
-        // the audio bytes themselves bypass scanning.
-        body.prompt.as_deref(),
-        client_ip.clone(),
-        |s, m| error_resp(s, m),
+        // The optional `prompt` part steers the transcription: user text,
+        // judged and guardrailed (the audio bytes are not), and rewritten
+        // in place with the parameters by a policy transform or a
+        // redaction: the upstream receives what was judged.
+        &mut body,
+        // The approval is bound to every part, the audio by its hash.
+        Some(&binding),
+        &client_addr,
+        // The audio's length bounds it, whatever the parameters say.
+        &|m: &crate::models::db::LlmModel, _: &ParsedBody| {
+            m.cost_per_audio_minute.unwrap_or(0.0) * transcription_max_seconds(bytes.len()) / 60.0
+        },
+        error_resp,
     )
     .await
     {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
+    *resolved = Some((
+        pre.run.clone(),
+        pre.target_group.as_ref().map(|g| g.id.clone()),
+    ));
 
     // Data residency. Block before any upstream
     // provider call (no gate acquired yet, so nothing to abandon).
@@ -228,7 +318,7 @@ async fn transcribe(
     .await
     {
         Ok(d) => d,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let model = std::sync::Arc::new(pre.model.clone());
@@ -236,7 +326,7 @@ async fn transcribe(
     // Step 5: resilience gate.
     let gate_guard = match acquire_gate(&state, &pre).await {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     let mut gate_guard = Some(gate_guard);
 
@@ -280,7 +370,7 @@ async fn transcribe(
     // bytes are saved even if upstream times out.
     let mut persisted_file_id: Option<String> = None;
     if body.persist {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let file_id = format!("file_{}", ulid::Ulid::new());
         let ext = body
             .file_name
@@ -298,17 +388,16 @@ async fn transcribe(
             &file_id,
             &ext,
             now,
-        ) {
-            if state
-                .media_storage
-                .put(key.as_str(), bytes.clone(), &mime)
-                .await
-                .is_ok()
-            {
-                let size_bytes = bytes.len() as i64;
-                let content_hash = sha256_hex(&bytes);
-                let res = sqlx::query(
-                    r#"
+        ) && state
+            .media_storage
+            .put(key.as_str(), bytes.clone(), &mime)
+            .await
+            .is_ok()
+        {
+            let size_bytes = bytes.len() as i64;
+            let content_hash = sha256_hex(&bytes);
+            let res = sqlx::query(
+                r#"
                     INSERT INTO media_files (
                         id, tenant_id, kind, mime_type, size_bytes, content_hash,
                         object_key, chat_id, model_id, actor_id,
@@ -316,23 +405,22 @@ async fn transcribe(
                     )
                     VALUES ($1,$2,'audio_transcription_input',$3,$4,$5,$6,$7,$8,$9,$10,$11)
                     "#,
-                )
-                .bind(&file_id)
-                .bind(&tenant_id)
-                .bind(&mime)
-                .bind(size_bytes)
-                .bind(&content_hash)
-                .bind(key.as_str())
-                .bind(&body.chat_id)
-                .bind(&model.id)
-                .bind(&user_id)
-                .bind(now)
-                .bind(now + ChronoDuration::days(DEFAULT_RETENTION_DAYS))
-                .execute(&state.db)
-                .await;
-                if res.is_ok() {
-                    persisted_file_id = Some(file_id);
-                }
+            )
+            .bind(&file_id)
+            .bind(&tenant_id)
+            .bind(&mime)
+            .bind(size_bytes)
+            .bind(&content_hash)
+            .bind(key.as_str())
+            .bind(&body.chat_id)
+            .bind(&model.id)
+            .bind(&user_id)
+            .bind(now)
+            .bind(now + brutor_time::days(DEFAULT_RETENTION_DAYS))
+            .execute(&state.db)
+            .await;
+            if res.is_ok() {
+                persisted_file_id = Some(file_id);
             }
         }
     }
@@ -402,7 +490,7 @@ async fn transcribe(
                     &state,
                     &headers,
                     "/v1/proxy/llm/audio/transcriptions",
-                    &format!("quota: {reason}"),
+                    &reason,
                     error_resp,
                 );
             }
@@ -511,38 +599,77 @@ async fn transcribe(
     // for an answer an output guardrail refuses. The provider answered, so
     // its dispatch guard closes as a success: a caller's over-long audio
     // is not a provider failure and must not open the breaker.
-    if let Some(cap) = model.max_audio_duration_seconds {
-        if duration_secs > cap as f64 {
-            let message = format!(
-                "audio duration {:.1}s exceeds the model's {}s cap",
-                duration_secs, cap
-            );
-            if let Some(guard) = gate_guard.take() {
-                guard.record_success();
-            }
-            record_multimodal_outcome(
-                &state,
-                &pre,
-                &MultimodalOutcome {
-                    status_code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                    duration_ms: started.elapsed().as_millis() as f64,
-                    success: false,
-                    error: Some(&message),
-                    cost_usd: cost,
-                    endpoint: "/v1/proxy/llm/audio/transcriptions",
-                    request_summary: None,
-                    media_units: MediaUnitCounters {
-                        audio_seconds_input: Some(duration_secs),
-                        ..Default::default()
-                    },
-                    pii_detected: false,
-                    residency: Some(&residency),
-                },
-                &headers,
-                None,
-            );
-            return error_resp(StatusCode::PAYLOAD_TOO_LARGE, &message);
+    if let Some(cap) = model.max_audio_duration_seconds
+        && duration_secs > cap as f64
+    {
+        let message = format!(
+            "audio duration {:.1}s exceeds the model's {}s cap",
+            duration_secs, cap
+        );
+        if let Some(guard) = gate_guard.take() {
+            guard.record_success();
         }
+        record_multimodal_outcome(
+            &state,
+            &pre,
+            &MultimodalOutcome {
+                status_code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                duration_ms: started.elapsed().as_millis() as f64,
+                success: false,
+                error: Some(&message),
+                cost_usd: cost,
+                endpoint: "/v1/proxy/llm/audio/transcriptions",
+                request_summary: None,
+                media_units: MediaUnitCounters {
+                    audio_seconds_input: Some(duration_secs),
+                    ..Default::default()
+                },
+                pii_detected: false,
+                residency: Some(&residency),
+            },
+            &headers,
+            None,
+        );
+        return error_resp(StatusCode::PAYLOAD_TOO_LARGE, &message);
+    }
+
+    // The policy attachments judge the transcript first (its text); a
+    // rewritten transcript is what the output guardrails judge and the
+    // caller receives.
+    if let Err(resp) = llm_preflight::judge_model_response(
+        &state,
+        &pre.refusal_scope(&headers, "/v1/proxy/llm/audio/transcriptions"),
+        pre.attachments.as_ref(),
+        ResponseFormat::Transcription,
+        &mut json_body,
+        error_resp,
+    )
+    .await
+    {
+        record_multimodal_outcome(
+            &state,
+            &pre,
+            &MultimodalOutcome {
+                // The refusal row itself was written by the judgement; this
+                // row carries what the provider billed.
+                status_code: resp.status().as_u16(),
+                duration_ms: started.elapsed().as_millis() as f64,
+                success: false,
+                error: Some("policy attachment refusal"),
+                cost_usd: cost,
+                endpoint: "/v1/proxy/llm/audio/transcriptions",
+                request_summary: None,
+                media_units: MediaUnitCounters {
+                    audio_seconds_input: Some(duration_secs),
+                    ..Default::default()
+                },
+                pii_detected: false,
+                residency: Some(&residency),
+            },
+            &headers,
+            gate_guard.take(),
+        );
+        return resp.into();
     }
 
     // Output guardrails — STT is the canonical case where output
@@ -604,7 +731,7 @@ async fn transcribe(
                     &headers,
                     gate_guard.take(),
                 );
-                return resp;
+                return resp.into();
             }
             Ok(llm_preflight::OutputCheckResult::Redacted {
                 content: new_text,
@@ -615,8 +742,42 @@ async fn transcribe(
                 // `pii_action: redact` policy would emit a warning
                 // log and still leak the original PII through to
                 // the client.
-                if let Some(obj) = json_body.as_object_mut() {
-                    obj.insert("text".to_string(), serde_json::Value::String(new_text));
+                // Its segments and words are redacted by the same change over
+                // the same spans; a redaction they cannot carry is refused (the
+                // transcript consistency rule).
+                if let Err(llm_preflight::chat_view::Unsupported(detail)) =
+                    llm_preflight::chat_view::media::rewrite_transcript(&mut json_body, &new_text)
+                {
+                    let resp = llm_preflight::refuse_inexpressible_response(
+                        &state,
+                        &pre.refusal_scope(&headers, "/v1/proxy/llm/audio/transcriptions"),
+                        "response",
+                        detail,
+                        error_resp,
+                    )
+                    .await;
+                    record_multimodal_outcome(
+                        &state,
+                        &pre,
+                        &MultimodalOutcome {
+                            status_code: resp.status().as_u16(),
+                            duration_ms: started.elapsed().as_millis() as f64,
+                            success: false,
+                            error: Some("output guardrail redaction inexpressible"),
+                            cost_usd: cost,
+                            endpoint: "/v1/proxy/llm/audio/transcriptions",
+                            request_summary: None,
+                            media_units: MediaUnitCounters {
+                                audio_seconds_input: Some(duration_secs),
+                                ..Default::default()
+                            },
+                            pii_detected: false,
+                            residency: Some(&residency),
+                        },
+                        &headers,
+                        gate_guard.take(),
+                    );
+                    return resp;
                 }
                 output_pii_redacted = pii;
             }
@@ -703,7 +864,7 @@ async fn call_openai_transcribe(
         .response_format
         .clone()
         .unwrap_or_else(|| "verbose_json".to_string());
-    let upstream_format = pick_upstream_format(&model, &response_format);
+    let upstream_format = pick_upstream_format(model, &response_format);
 
     let file_part = reqwest::multipart::Part::bytes(bytes.to_vec())
         .file_name(
@@ -1069,10 +1230,10 @@ fn assemblyai_to_openai_shape(aai: &Value) -> Value {
     if let Some(lang) = language {
         out["language"] = json!(lang);
     }
-    if let Value::Object(ref mut map) = out {
-        if let Some(words) = aai.get("words") {
-            map.insert("words".into(), words.clone());
-        }
+    if let Value::Object(ref mut map) = out
+        && let Some(words) = aai.get("words")
+    {
+        map.insert("words".into(), words.clone());
     }
     out
 }
@@ -1177,6 +1338,16 @@ async fn call_elevenlabs_transcribe(
     Ok(elevenlabs_to_openai_shape(&parsed))
 }
 
+/// The longest audio `len` bytes can hold, in seconds: what a
+/// transcription's admission reserves at the model's per-minute price
+/// before its length is known (settled to the length the provider
+/// reports). Speech codecs go down to about 6 kbit/s (Opus at its lowest
+/// usable rate), so no upload of `len` bytes plays for longer.
+fn transcription_max_seconds(len: usize) -> f64 {
+    const MIN_BITS_PER_SECOND: f64 = 6_000.0;
+    (len as f64 * 8.0 / MIN_BITS_PER_SECOND).ceil()
+}
+
 /// Pull transcript, language, and a derived duration out of
 /// ElevenLabs' Scribe response and reshape it into OpenAI's
 /// `verbose_json`-style envelope. ElevenLabs doesn't surface
@@ -1210,10 +1381,10 @@ fn elevenlabs_to_openai_shape(el: &Value) -> Value {
     if let Some(lang) = language {
         out["language"] = json!(lang);
     }
-    if let Value::Object(ref mut map) = out {
-        if let Some(ws) = words {
-            map.insert("words".into(), Value::Array(ws));
-        }
+    if let Value::Object(ref mut map) = out
+        && let Some(ws) = words
+    {
+        map.insert("words".into(), Value::Array(ws));
     }
     out
 }
@@ -1229,10 +1400,83 @@ fn elevenlabs_to_openai_shape(el: &Value) -> Value {
 //   { "config": { "languageCode": "en-US", "model": "...", ... },
 //     "audio":  { "content": "<base64>" } }
 //
-// Sync mode is capped at 60s of audio / ~10 MB. Longer files
-// require `longrunningrecognize` + polling — out of scope for
-// v1; operators can route long files through Deepgram or
-// AssemblyAI which handle long-form natively.
+// The synchronous `speech:recognize` takes at most about a minute of audio
+// and 10 MB of inline content. Anything longer is recognised with
+// `speech:longrunningrecognize`, which takes audio longer than a minute only
+// from Cloud Storage: the gateway uploads it to the model's staging bucket
+// (`model_metadata.gcs_staging_bucket`), recognises it from there, polls the
+// operation, and deletes the object whatever the outcome. Cloud Storage takes
+// no API key, so that path needs the model's Google service account
+// (`auth_type: gcp_service_account`, the `gcp_credentials_json` of its cloud
+// credentials). Without a bucket or a service account the long audio is
+// refused, with what to configure.
+
+/// The most inline audio `speech:recognize` accepts.
+const GOOGLE_INLINE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// Cloud Storage's JSON API.
+const GOOGLE_STORAGE_BASE: &str = "https://storage.googleapis.com";
+
+/// How a Google STT row authenticates.
+enum GoogleAuth {
+    /// `X-Goog-Api-Key`: synchronous recognition only.
+    ApiKey(String),
+    /// A service-account access token: every path.
+    Bearer(String),
+}
+
+impl GoogleAuth {
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            GoogleAuth::ApiKey(key) => req.header("X-Goog-Api-Key", key),
+            GoogleAuth::Bearer(token) => req.bearer_auth(token),
+        }
+    }
+}
+
+/// Whether `name` is a Cloud Storage bucket name (Google's naming rules):
+/// 3 to 63 of `a-z 0-9 - _ .`, starting and ending with a letter or digit;
+/// a name with dots at most 222, each dot-separated part 1 to 63; not an IP
+/// address; not starting with `goog`; not containing `google` or `g00gle`.
+/// The control plane refuses any other at save
+/// (`provider_config.is_gcs_bucket_name`).
+fn is_gcs_bucket_name(name: &str) -> bool {
+    let edge = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let (Some(first), Some(last)) = (name.chars().next(), name.chars().last()) else {
+        return false;
+    };
+    if !(3..=222).contains(&name.len())
+        || !name
+            .chars()
+            .all(|c| edge(c) || matches!(c, '-' | '_' | '.'))
+        || !edge(first)
+        || !edge(last)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    if (parts.len() == 1 && name.len() > 63) || parts.iter().any(|p| !(1..=63).contains(&p.len())) {
+        return false;
+    }
+    if parts.len() == 4 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    !(name.starts_with("goog") || name.contains("google") || name.contains("g00gle"))
+}
+
+/// Where and how one Google transcription runs.
+struct GoogleStt<'a> {
+    client: &'a reqwest::Client,
+    speech_base: String,
+    storage_base: String,
+    auth: GoogleAuth,
+    staging_bucket: Option<String>,
+    /// For the synchronous call.
+    sync_timeout: Duration,
+    /// For the whole long-audio path (upload, recognition, polling).
+    long_timeout: Duration,
+    poll_interval: Duration,
+}
 
 async fn call_google_stt(
     state: &SharedState,
@@ -1240,15 +1484,27 @@ async fn call_google_stt(
     body: &ParsedBody,
     bytes: &Bytes,
 ) -> Result<Value, String> {
-    let api_key = model
-        .api_key
-        .clone()
-        .ok_or_else(|| "Google STT model has no api_key configured".to_string())?;
-    let base_url = crate::services::providers::upstream_base(
+    let auth = if model.auth_type.as_deref() == Some("gcp_service_account") {
+        GoogleAuth::Bearer(
+            crate::services::anthropic_adapter::backend::vertex::get_access_token(model).await?,
+        )
+    } else {
+        GoogleAuth::ApiKey(model.api_key.clone().ok_or_else(|| {
+            "Google STT model has neither an api_key nor a Google service account".to_string()
+        })?)
+    };
+    let speech_base = crate::services::providers::upstream_base(
         model,
         crate::services::providers::ProviderApi::Transcription,
     )?;
-    let url = crate::services::providers::join_api_url(&base_url, "/v1/speech:recognize");
+    let staging_bucket = model
+        .model_metadata
+        .as_ref()
+        .and_then(|m| m.get("gcs_staging_bucket"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
 
     let language_code = body.language.clone().unwrap_or_else(|| "en-US".to_string());
 
@@ -1270,19 +1526,155 @@ async fn call_google_stt(
         config["speechContexts"] = json!([{ "phrases": [prompt] }]);
     }
 
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
-    let request_body = json!({
-        "config": config,
-        "audio": { "content": b64 },
-    });
+    let stt = GoogleStt {
+        client: &state.http_client,
+        speech_base,
+        storage_base: GOOGLE_STORAGE_BASE.to_string(),
+        auth,
+        staging_bucket,
+        sync_timeout: Duration::from_secs(model.timeout.unwrap_or(60.0) as u64),
+        long_timeout: Duration::from_secs(model.timeout.unwrap_or(900.0).max(60.0) as u64),
+        poll_interval: Duration::from_secs(2),
+    };
+    let parsed = google_transcribe(&stt, &config, bytes).await?;
+    Ok(google_stt_to_openai_shape(&parsed, &language_code))
+}
 
-    let resp = state
-        .http_client
-        .post(&url)
-        .header("X-Goog-Api-Key", api_key)
-        .json(&request_body)
-        .timeout(Duration::from_secs(model.timeout.unwrap_or(60.0) as u64))
+/// Recognise `bytes`: synchronously when they fit, else from Cloud Storage.
+/// Returns Google's recognition response (`results`, `totalBilledTime`).
+async fn google_transcribe(
+    stt: &GoogleStt<'_>,
+    config: &Value,
+    bytes: &Bytes,
+) -> Result<Value, String> {
+    if bytes.len() <= GOOGLE_INLINE_MAX_BYTES {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
+        let url =
+            crate::services::providers::join_api_url(&stt.speech_base, "/v1/speech:recognize");
+        let resp = stt
+            .auth
+            .apply(stt.client.post(&url))
+            .json(&json!({ "config": config, "audio": { "content": b64 } }))
+            .timeout(stt.sync_timeout)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP send: {e}"))?;
+        let status = resp.status();
+        let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        if status.is_success() {
+            return serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"));
+        }
+        if !google_sync_too_long(status.as_u16(), &raw) {
+            return Err(format!("Google STT {status}: {raw}"));
+        }
+    }
+    google_transcribe_long(stt, config, bytes).await
+}
+
+/// Google's answer when the audio is too long (or too large) for the
+/// synchronous call.
+fn google_sync_too_long(status: u16, raw: &str) -> bool {
+    status == 400
+        && (raw.contains("Sync input too long")
+            || raw.contains("longer than 1 min")
+            || raw.contains("payload size exceeds"))
+}
+
+async fn google_transcribe_long(
+    stt: &GoogleStt<'_>,
+    config: &Value,
+    bytes: &Bytes,
+) -> Result<Value, String> {
+    let Some(bucket) = stt.staging_bucket.as_deref() else {
+        return Err(
+            "The audio is longer than Google's synchronous limit (about a minute, 10 MB). \
+             Google recognises longer audio only from Cloud Storage: set `gcs_staging_bucket` in \
+             the model's metadata, and authenticate the model with a Google service account."
+                .to_string(),
+        );
+    };
+    // The name goes into the upload and delete URLs and the `gs://` URI:
+    // only a bucket name, or nothing is sent.
+    if !is_gcs_bucket_name(bucket) {
+        return Err(
+            "The model's `gcs_staging_bucket` is not a Cloud Storage bucket name (3 to 63 \
+             lower-case letters, digits, '-', '_' and '.', starting and ending with a letter or \
+             digit). Nothing was sent. Set the bare bucket name in the model's metadata."
+                .to_string(),
+        );
+    }
+    let GoogleAuth::Bearer(_) = &stt.auth else {
+        return Err(
+            "The audio is longer than Google's synchronous limit (about a minute, 10 MB), \
+             and recognising it goes through Cloud Storage, which takes no API key: authenticate \
+             the model with a Google service account (`gcp_service_account`)."
+                .to_string(),
+        );
+    };
+    let object = format!("brutor-stt/{}", uuid::Uuid::new_v4());
+    let encoded = object.replace('/', "%2F");
+    let deadline = tokio::time::Instant::now() + stt.long_timeout;
+
+    let upload = crate::services::providers::join_api_url(
+        &stt.storage_base,
+        &format!("/upload/storage/v1/b/{bucket}/o?uploadType=media&name={encoded}"),
+    );
+    let resp = stt
+        .auth
+        .apply(stt.client.post(&upload))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(bytes.clone())
+        .timeout(stt.long_timeout)
+        .send()
+        .await
+        .map_err(|e| format!("Cloud Storage upload: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(format!("Cloud Storage upload {status}: {raw}"));
+    }
+
+    let result =
+        google_recognize_uri(stt, config, &format!("gs://{bucket}/{object}"), deadline).await;
+
+    // The audio is the caller's: it does not stay in the bucket.
+    let delete = crate::services::providers::join_api_url(
+        &stt.storage_base,
+        &format!("/storage/v1/b/{bucket}/o/{encoded}"),
+    );
+    match stt
+        .auth
+        .apply(stt.client.delete(&delete))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {}
+        Ok(r) => {
+            tracing::warn!(bucket, object, status = %r.status(), "staged audio could not be deleted")
+        }
+        Err(e) => tracing::warn!(bucket, object, error = %e, "staged audio could not be deleted"),
+    }
+    result
+}
+
+/// `speech:longrunningrecognize` on a Cloud Storage object, polled to its end.
+async fn google_recognize_uri(
+    stt: &GoogleStt<'_>,
+    config: &Value,
+    uri: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Value, String> {
+    let start = crate::services::providers::join_api_url(
+        &stt.speech_base,
+        "/v1/speech:longrunningrecognize",
+    );
+    let resp = stt
+        .auth
+        .apply(stt.client.post(&start))
+        .json(&json!({ "config": config, "audio": { "uri": uri } }))
+        .timeout(stt.sync_timeout)
         .send()
         .await
         .map_err(|e| format!("HTTP send: {e}"))?;
@@ -1291,9 +1683,55 @@ async fn call_google_stt(
     if !status.is_success() {
         return Err(format!("Google STT {status}: {raw}"));
     }
-    let parsed: Value =
+    let operation: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;
-    Ok(google_stt_to_openai_shape(&parsed, &language_code))
+    let name = operation
+        .get("name")
+        .and_then(|n| n.as_str())
+        .ok_or_else(|| format!("Google STT started no operation: {raw}"))?
+        .to_string();
+    let poll = crate::services::providers::join_api_url(
+        &stt.speech_base,
+        &format!("/v1/operations/{name}"),
+    );
+    let mut current = operation;
+    loop {
+        if current.get("done").and_then(|d| d.as_bool()) == Some(true) {
+            if let Some(error) = current.get("error") {
+                return Err(format!(
+                    "Google STT recognition failed: {}",
+                    error
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("no message")
+                ));
+            }
+            return current
+                .get("response")
+                .cloned()
+                .ok_or_else(|| "Google STT operation ended without a response".to_string());
+        }
+        if tokio::time::Instant::now() + stt.poll_interval > deadline {
+            return Err(format!(
+                "Google STT recognition did not finish within {} s (operation {name})",
+                stt.long_timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(stt.poll_interval).await;
+        let resp = stt
+            .auth
+            .apply(stt.client.get(&poll))
+            .timeout(stt.sync_timeout)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP send: {e}"))?;
+        let status = resp.status();
+        let raw = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("Google STT {status}: {raw}"));
+        }
+        current = serde_json::from_str(&raw).map_err(|e| format!("parse Google body: {e}"))?;
+    }
 }
 
 fn google_stt_to_openai_shape(g: &Value, language_code: &str) -> Value {
@@ -1321,16 +1759,34 @@ fn google_stt_to_openai_shape(g: &Value, language_code: &str) -> Value {
     // Google's `words` use `startTime: "1.2s"` / `endTime: "1.4s"`
     // strings. We don't bother normalizing here — downstream
     // consumers can do it; the `text` + `duration` is the
-    // contract and Google STT doesn't surface duration directly.
+    // contract.
+    //
+    // `duration` is the audio time Google bills (`totalBilledTime`, a
+    // `"75s"` duration string), which is what `cost_per_audio_minute` is
+    // charged against; 0 when Google sends none.
+    let billed = g.get("totalBilledTime").and_then(|v| v.as_str());
+    let duration = billed
+        .and_then(|d| d.strip_suffix('s'))
+        .and_then(|d| d.parse::<f64>().ok())
+        // Rust's parser reads `NaN` and `inf`: no length of audio.
+        .filter(|d| d.is_finite())
+        .unwrap_or(0.0);
+    let duration = if duration < 0.0 {
+        // Google's duration format has a sign; no audio is billed a
+        // negative length. Read as 0, so the call's cost is never negative.
+        tracing::error!(
+            total_billed_time = billed.unwrap_or_default(),
+            "Google stated a negative totalBilledTime; the transcription is recorded as 0 seconds"
+        );
+        0.0
+    } else {
+        // `-0s` is zero, and written as 0.
+        duration.abs()
+    };
     json!({
         "text": transcript,
         "language": language_code,
-        // Google doesn't return audio duration in the response,
-        // so cost calc against `cost_per_audio_minute` will be
-        // 0.0 unless the caller does their own duration probe.
-        // Operators wanting accurate Google STT cost should bill
-        // per-tier, not per-minute, on this endpoint.
-        "duration": 0.0,
+        "duration": duration,
         "words": all_words,
     })
 }
@@ -1385,6 +1841,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
     hex::encode(digest)
+}
+
+/// A `temperature` part: none when empty, else a finite number. Rust's
+/// float parser reads `NaN`, `inf` and `infinity`, and an out-of-range
+/// number (`1e999`) as an infinity: JSON has none of them, the provider is
+/// not sent one, and the call's binding could not record it (`null`).
+fn temperature_part(text: &str) -> Result<Option<f32>, ()> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<f32>() {
+        Ok(temperature) if temperature.is_finite() => Ok(Some(temperature)),
+        _ => Err(()),
+    }
 }
 
 fn error_resp(status: StatusCode, message: &str) -> Response {
@@ -1458,13 +1928,34 @@ fn reported_duration_secs(answer: &Value) -> Option<f64> {
 /// - else nothing, with a warning when the row states a price: there is
 ///   nothing to price the call from.
 fn transcription_cost(model: &LlmModel, answer: &Value) -> f64 {
+    // A provider bills no negative length or count: such a statement is
+    // read as 0, with an ERROR, and the cost is never negative.
+    let billable = |what: &str, value: f64| -> f64 {
+        if value < 0.0 {
+            tracing::error!(
+                model_id = %model.id,
+                model = %model.model_name,
+                reported = what,
+                value,
+                "transcription provider reported a negative amount; it is charged as 0"
+            );
+            0.0
+        } else {
+            value.abs() // -0.0 is 0
+        }
+    };
     if let (Some(per_minute), Some(secs)) =
         (model.cost_per_audio_minute, reported_duration_secs(answer))
     {
-        return per_minute * secs / 60.0;
+        return per_minute * billable("duration", secs) / 60.0;
     }
     let usage = answer.get("usage");
-    let tokens = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_f64);
+    let tokens = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_f64)
+            .map(|count| billable(key, count))
+    };
     if usage.and_then(|u| u.get("type")).and_then(Value::as_str) == Some("tokens") {
         let input = tokens("input_tokens").unwrap_or(0.0);
         let output = tokens("output_tokens").unwrap_or(0.0);
@@ -1781,6 +2272,397 @@ mod tests {
         let out = google_stt_to_openai_shape(&g, "fr-FR");
         assert_eq!(out["text"], "");
         assert_eq!(out["language"], "fr-FR");
+    }
+
+    /// Rust's float parser reads `NaN`, `inf` and `infinity`, and reads an
+    /// out-of-range number as an infinity. None of them is a length of
+    /// audio: such a `totalBilledTime` is one Google did not state (0), and
+    /// the answer's `duration` stays a number (it was `null`).
+    #[test]
+    fn google_stt_to_openai_shape_reads_a_non_finite_billed_time_as_none() {
+        for billed in ["NaNs", "infs", "-infs", "infinitys", "1e999s"] {
+            let g = json!({ "results": [], "totalBilledTime": billed });
+            let out = google_stt_to_openai_shape(&g, "en-US");
+            assert_eq!(out["duration"], 0.0, "{billed}");
+        }
+        let g = json!({ "results": [], "totalBilledTime": "75s" });
+        assert_eq!(google_stt_to_openai_shape(&g, "en-US")["duration"], 75.0);
+    }
+
+    /// What `tracing` writes while `f` runs, at every level, as text.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    /// A length of audio is never negative. A negative `totalBilledTime`
+    /// (Google's duration format allows a sign) is one Google could not
+    /// have billed: it is read as 0, with an ERROR, so the call's cost is
+    /// never negative.
+    #[test]
+    fn google_stt_to_openai_shape_reads_a_negative_billed_time_as_zero_with_an_error() {
+        for billed in [
+            "-1.5s",
+            "-75s",
+            "-0.000001s",
+            "-1e3s",
+            "-1.7976931348623157e308s",
+        ] {
+            let g = json!({ "results": [], "totalBilledTime": billed });
+            let (out, logs) = logged(|| google_stt_to_openai_shape(&g, "en-US"));
+            assert_eq!(out["duration"], 0.0, "{billed}");
+            assert!(
+                out["duration"].as_f64().unwrap().is_sign_positive(),
+                "{billed}"
+            );
+            assert!(
+                logs.contains("ERROR") && logs.contains("totalBilledTime"),
+                "{billed}: {logs}"
+            );
+        }
+    }
+
+    /// Negative zero is zero: no error, and the answer's `duration` is 0.
+    #[test]
+    fn google_stt_to_openai_shape_reads_a_negative_zero_billed_time_as_zero() {
+        for billed in ["-0s", "-0.0s", "-0e5s"] {
+            let g = json!({ "results": [], "totalBilledTime": billed });
+            let (out, logs) = logged(|| google_stt_to_openai_shape(&g, "en-US"));
+            let duration = out["duration"].as_f64().unwrap();
+            assert!(duration == 0.0 && duration.is_sign_positive(), "{billed}");
+            assert!(!logs.contains("ERROR"), "{billed}: {logs}");
+        }
+    }
+
+    fn priced() -> LlmModel {
+        LlmModel {
+            id: "m-1".into(),
+            model_name: "whisper-1".into(),
+            cost_per_audio_minute: Some(0.006),
+            cost_per_input_token: Some(2.5),
+            cost_per_output_token: Some(10.0),
+            ..Default::default()
+        }
+    }
+
+    /// A provider's answer is never charged below 0: a negative length or
+    /// token count is a statement no provider bills by. It is read as 0,
+    /// with an ERROR naming the model; a positive one is charged as before.
+    #[test]
+    fn transcription_cost_is_never_negative() {
+        let model = priced();
+        for answer in [
+            json!({ "duration": -60.0 }),
+            json!({ "duration": -0.5 }),
+            json!({ "usage": { "type": "duration", "seconds": -30 } }),
+            json!({ "usage": { "type": "tokens", "input_tokens": -1_000_000, "output_tokens": 0 } }),
+            json!({ "usage": { "type": "tokens", "input_tokens": 0, "output_tokens": -5 } }),
+        ] {
+            let (cost, logs) = logged(|| transcription_cost(&model, &answer));
+            assert!(cost == 0.0 && cost.is_sign_positive(), "{answer}: {cost}");
+            assert!(
+                logs.contains("ERROR") && logs.contains("m-1"),
+                "{answer}: {logs}"
+            );
+        }
+        // One negative count does not cancel the other's charge.
+        let answer = json!({ "usage": { "type": "tokens", "input_tokens": -1_000_000, "output_tokens": 1_000_000 } });
+        assert_eq!(logged(|| transcription_cost(&model, &answer)).0, 10.0);
+        // Positive and zero lengths: charged as stated, no error.
+        for (answer, cost) in [
+            (json!({ "duration": 60.0 }), 0.006),
+            (json!({ "duration": 0.0 }), 0.0),
+            (json!({ "duration": -0.0 }), 0.0),
+        ] {
+            let (charged, logs) = logged(|| transcription_cost(&model, &answer));
+            assert!(
+                (charged - cost).abs() < 1e-12 && charged.is_sign_positive(),
+                "{answer}: {charged}"
+            );
+            assert!(!logs.contains("ERROR"), "{answer}: {logs}");
+        }
+    }
+
+    // -- Google: audio past the synchronous limit ---------------------------
+
+    fn stt<'a>(
+        client: &'a reqwest::Client,
+        base: &str,
+        auth: GoogleAuth,
+        bucket: Option<&str>,
+    ) -> GoogleStt<'a> {
+        GoogleStt {
+            client,
+            speech_base: base.to_string(),
+            storage_base: base.to_string(),
+            auth,
+            staging_bucket: bucket.map(str::to_string),
+            sync_timeout: Duration::from_secs(5),
+            long_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(10),
+        }
+    }
+
+    async fn too_long_sync(server: &wiremock::MockServer) {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/speech:recognize"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {"code": 400,
+                "message": "Sync input too long. For audio longer than 1 min use LongRunningRecognize with a 'uri' parameter.",
+                "status": "INVALID_ARGUMENT"}})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn google_audio_over_a_minute_is_recognised_from_cloud_storage_and_the_object_deleted() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        too_long_sync(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/stage/o"))
+            .and(query_param("uploadType", "media"))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "x"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/speech:longrunningrecognize"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "op-1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/operations/op-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "op-1", "done": true,
+                "response": {"results": [{"alternatives": [{"transcript": "a long talk"}]}], "totalBilledTime": "75s"}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let g = stt(
+            &client,
+            &server.uri(),
+            GoogleAuth::Bearer("tok".into()),
+            Some("stage"),
+        );
+        let response = google_transcribe(
+            &g,
+            &json!({"languageCode": "en-US"}),
+            &Bytes::from_static(b"audio"),
+        )
+        .await
+        .expect("recognised");
+        let out = google_stt_to_openai_shape(&response, "en-US");
+        assert_eq!(out["text"], "a long talk");
+        assert_eq!(
+            out["duration"], 75.0,
+            "the billed audio time is the duration"
+        );
+        // `expect(1)` on the upload, the recognition and the delete is
+        // checked when the server is dropped.
+    }
+
+    #[tokio::test]
+    async fn google_long_audio_needs_a_bucket_and_a_service_account() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        too_long_sync(&server).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let audio = Bytes::from_static(b"audio");
+
+        let g = stt(
+            &client,
+            &server.uri(),
+            GoogleAuth::Bearer("tok".into()),
+            None,
+        );
+        let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+        assert!(err.contains("gcs_staging_bucket"), "{err}");
+
+        let g = stt(
+            &client,
+            &server.uri(),
+            GoogleAuth::ApiKey("k".into()),
+            Some("stage"),
+        );
+        let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+        assert!(err.contains("service account"), "{err}");
+    }
+
+    /// The staging bucket becomes part of the Cloud Storage upload, the
+    /// `gs://` URI and the delete: a value that is no bucket name is refused
+    /// before anything is sent. The control plane refuses it at save
+    /// (`provider_config.is_gcs_bucket_name`), with the same vectors.
+    #[test]
+    fn a_staging_bucket_is_a_cloud_storage_bucket_name() {
+        let good = [
+            "brutor-stt-staging".to_string(),
+            "abc".to_string(),
+            "a".repeat(63),
+            "my_bucket.example.com".to_string(),
+            "0-bucket-9".to_string(),
+        ];
+        for name in &good {
+            assert!(is_gcs_bucket_name(name), "{name}");
+        }
+        let bad = [
+            "ab".to_string(),
+            "a".repeat(64),
+            "Brutor-Staging".to_string(),
+            "-bucket".to_string(),
+            "bucket-".to_string(),
+            "_bucket".to_string(),
+            "bucket.".to_string(),
+            "my..bucket".to_string(),
+            format!("{}.example", "a".repeat(64)),
+            [&"a".repeat(63); 4].map(|s| s.as_str()).join("."),
+            "192.168.5.4".to_string(),
+            "goog-staging".to_string(),
+            "my-google-bucket".to_string(),
+            "my-g00gle-bucket".to_string(),
+            "bucket/o/other".to_string(),
+            "bucket?x=1".to_string(),
+            "bucket%2Fx".to_string(),
+            " bucket ".to_string(),
+            String::new(),
+            "b\u{fc}ck".to_string(),
+        ];
+        for name in &bad {
+            assert!(!is_gcs_bucket_name(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn google_long_audio_refuses_a_bucket_that_is_no_bucket_name_and_sends_nothing() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        too_long_sync(&server).await;
+        for verb in ["DELETE", "GET", "PUT"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = reqwest::Client::new();
+        // Past the inline limit: no synchronous call either.
+        let audio = Bytes::from(vec![0u8; GOOGLE_INLINE_MAX_BYTES + 1]);
+        for bucket in ["other/o/x?uploadType=media&name=y", "Bad", "b%2F..%2Fc"] {
+            let g = stt(
+                &client,
+                &server.uri(),
+                GoogleAuth::Bearer("tok".into()),
+                Some(bucket),
+            );
+            let err = google_transcribe(&g, &json!({}), &audio).await.unwrap_err();
+            assert!(err.contains("gcs_staging_bucket"), "{err}");
+            assert!(!err.contains(bucket), "the value is not quoted: {err}");
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "nothing is sent for a bucket that is no bucket name"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_audio_over_the_inline_limit_skips_the_synchronous_call() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/speech:recognize"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/stage/o"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/speech:longrunningrecognize"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"name": "op-2", "done": true,
+                "error": {"code": 3, "message": "bad audio"}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let g = stt(
+            &client,
+            &server.uri(),
+            GoogleAuth::Bearer("tok".into()),
+            Some("stage"),
+        );
+        let big = Bytes::from(vec![0u8; GOOGLE_INLINE_MAX_BYTES + 1]);
+        let err = google_transcribe(&g, &json!({}), &big).await.unwrap_err();
+        assert!(err.contains("bad audio"), "{err}");
+    }
+
+    #[test]
+    fn google_sync_too_long_is_recognised() {
+        assert!(google_sync_too_long(
+            400,
+            "Sync input too long. For audio longer than 1 min use LongRunningRecognize"
+        ));
+        assert!(google_sync_too_long(
+            400,
+            "Request payload size exceeds the limit: 10485760 bytes."
+        ));
+        assert!(!google_sync_too_long(
+            400,
+            "Invalid recognition 'config': bad encoding."
+        ));
+        assert!(!google_sync_too_long(500, "Sync input too long"));
     }
 
     #[test]

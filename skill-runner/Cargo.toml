@@ -1,6 +1,6 @@
 [package]
 name = "brutor-skill-runner"
-version = "0.11.32"
+version = "0.11.33"
 edition = "2024"
 description = "Brutor Agent Control Skill Runner: the sandbox that runs Agent Skill scripts (isolated subprocess executor)"
 license = "Apache-2.0"
@@ -63,8 +63,33 @@ anyhow = "1"
 
 # Config
 dotenvy = "0.15"
-# Process-group kill for timed-out scripts (see executor::run_subprocess).
+# Process-group kill for timed-out scripts (see executor::run_subprocess),
+# and the raw calls of the sandbox (unshare, capabilities, prctl, ioctl).
 libc = "0.2"
+
+# SHA-256 of the content manifest and the files (the content hash). Already
+# in the tree under jsonwebtoken's `aws_lc_rs` feature.
+aws-lc-rs = "1"
+
+# An asset sent as canonical base64 is decoded to the raw bytes the content
+# manifest hashes (and the workspace receives). Already in the tree.
+base64 = "0.22"
+
+# Paths in one normal form: NFC (the Control Plane's `unicodedata.normalize`)
+# and Unicode full case folding (its `str.casefold`).
+unicode-normalization = "0.1"
+caseless = "0.2"
+
+# Safe wrappers for the workspace's `openat`/`mkdirat`/`unlinkat` without
+# following links, and the SCM_RIGHTS hand-over of the proxy's socket.
+rustix = { version = "1", features = ["fs", "net", "process", "system"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The sandbox's Landlock ruleset (filesystem, TCP, scoping), the crate of the
+# Landlock maintainers.
+landlock = "0.4"
+# The sandbox's seccomp allow-list, compiled to BPF (Firecracker's crate).
+seccompiler = "0.5"
 
 [dev-dependencies]
 # In-process HTTP client for testing axum routes without a real server.

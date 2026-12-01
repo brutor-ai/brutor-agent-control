@@ -43,8 +43,8 @@ async fn topology_in(pool: &PgPool, rg: &str, approval_grant: bool) -> String {
     common::seed_agent_card(pool, CARD, T, CARD_NAME).await;
     common::bind_agent_card_to_rg(pool, CARD, rg).await;
     sqlx::query(
-        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
-         VALUES ('cap-v1run', $1, 'echo', 'noop', true)",
+        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-v1run', $1, 'echo', 'multi_turn_demo', 'demo', true)",
     )
     .bind(CARD)
     .execute(pool)
@@ -80,8 +80,18 @@ async fn topology_in(pool: &PgPool, rg: &str, approval_grant: bool) -> String {
 
 /// `message:send` WITHOUT `x-brutor-run-id`; `task_id` names the task.
 async fn send(pool: &PgPool, key: &str, task_id: Option<&str>) -> (StatusCode, Value) {
+    send_saying(pool, key, task_id, "hi").await
+}
+
+/// [`send`] with the message text `text`.
+async fn send_saying(
+    pool: &PgPool,
+    key: &str,
+    task_id: Option<&str>,
+    text: &str,
+) -> (StatusCode, Value) {
     let mut message = json!({"messageId": ulid::Ulid::new().to_string(), "role": "ROLE_USER",
-                             "parts": [{"text": "hi"}]});
+                             "parts": [{"text": text}]});
     if let Some(t) = task_id {
         message["taskId"] = json!(t);
     }
@@ -304,8 +314,8 @@ async fn a_hold_on_a_no_run_call_names_the_run_its_task_will_have(pool: PgPool) 
         &pool,
         T,
         &run,
-        crate::common::db_now() - chrono::Duration::hours(1),
-        crate::common::db_now() + chrono::Duration::seconds(1),
+        crate::common::db_now() - brutor_time::SignedDuration::from_hours(1),
+        crate::common::db_now() + brutor_time::SignedDuration::from_secs(1),
     )
     .await
     .expect("held_ms_between");
@@ -545,4 +555,237 @@ async fn a_streamed_output_block_is_recorded_on_the_task_run(pool: PgPool) {
         Some(task_id.as_str()),
         "naming its step"
     );
+}
+
+/// The task records its caller, so a data-subject erasure of the person
+/// finds it (the control plane's `data_erasure` deletes the tasks by these
+/// columns).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_new_task_records_its_caller(pool: PgPool) {
+    let key = topology(&pool, false).await;
+    let (status, body) = send(&pool, &key, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = find(&body, "id")
+        .and_then(Value::as_str)
+        .expect("task")
+        .to_string();
+    let (key_id,): (String,) = sqlx::query_as("SELECT id FROM api_keys WHERE tenant_id = $1")
+        .bind(T)
+        .fetch_one(&pool)
+        .await
+        .expect("key id");
+    let row: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT api_key_id, gateway_user_id, subject_id, actor_agent_id FROM a2a_tasks \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(T)
+    .bind(&task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("task row");
+    assert_eq!(row.0.as_deref(), Some(key_id.as_str()), "the API key");
+    assert_eq!(
+        row.1.as_deref(),
+        Some("9961"),
+        "the key's user, as the gateway resolved it"
+    );
+    assert_eq!((row.2, row.3), (None, None), "no agent acted for anyone");
+}
+
+/// What a task verb serves: its status and body. A `:subscribe` stream is
+/// read up to its first frame (a stream on a task that does not move stays
+/// open).
+async fn served(pool: &PgPool, key: &str, method: &str, path: &str) -> (StatusCode, String) {
+    let mut req = if method == "POST" {
+        common::build_post_request(path, json!({}), Some(key), Some(T))
+    } else {
+        common::build_get_request(path, Some(key), Some(T))
+    };
+    *req.method_mut() = method.parse().expect("method");
+    let app = common::build_a2a_v1_app(common::build_test_state(pool.clone()));
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(20), app.oneshot(req))
+        .await
+        .expect("the verb answers")
+        .expect("router call");
+    let status = resp.status();
+    let mut body = resp.into_body();
+    let mut text = String::new();
+    while let Ok(Some(frame)) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), body.frame()).await
+    {
+        if let Ok(data) = frame.expect("body frame").into_data() {
+            text.push_str(&String::from_utf8_lossy(&data));
+        }
+        if path.ends_with(":subscribe") && text.contains("\n\n") {
+            break;
+        }
+    }
+    (status, text)
+}
+
+async fn only_task(pool: &PgPool) -> String {
+    let (task_id,): (String,) = sqlx::query_as("SELECT id FROM a2a_tasks WHERE tenant_id = $1")
+        .bind(T)
+        .fetch_one(pool)
+        .await
+        .expect("the message's task");
+    task_id
+}
+
+/// The stored tasks of the tenant that carry `needle` anywhere.
+async fn stored_with(pool: &PgPool, needle: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM a2a_tasks WHERE tenant_id = $1 AND task_json::text LIKE $2",
+    )
+    .bind(T)
+    .bind(format!("%{needle}%"))
+    .fetch_one(pool)
+    .await
+    .expect("stored tasks")
+}
+
+/// Every verb that serves a stored task, as (method, path, what it is).
+fn serving_verbs(task_id: &str) -> Vec<(&'static str, String, &'static str)> {
+    let base = format!("/a2a/{T}/{CARD_NAME}/tasks");
+    vec![
+        ("GET", format!("{base}/{task_id}"), "GET tasks/{id}"),
+        ("GET", base.clone(), "GET tasks"),
+        (
+            "GET",
+            format!("{base}?includeArtifacts=true"),
+            "GET tasks?includeArtifacts",
+        ),
+        ("GET", format!("{base}/{task_id}:subscribe"), ":subscribe"),
+    ]
+}
+
+/// R2-rv3-2: an answer the `a2a_outbound` guardrail blocks on `message:send`
+/// must not be readable afterwards. The task stored the handler's output as
+/// it came, and `GET tasks/{id}`, `GET tasks` and the first frame of
+/// `:subscribe` served it with no check at all.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_answer_the_outbound_guardrail_blocked_is_never_served_later(pool: PgPool) {
+    let rg = "rg-v1run-stored";
+    let key = topology_in(&pool, rg, false).await;
+    common::seed_banned_words_guardrail_surfaces(
+        &pool,
+        "gr-v1run-stored",
+        T,
+        &["your name"],
+        &["a2a_outbound"],
+    )
+    .await;
+    common::bind_guardrail_to_rg(&pool, "gr-v1run-stored", rg).await;
+
+    let (status, body) = send(&pool, &key, None).await;
+    assert_ne!(status, StatusCode::OK, "the live answer is blocked: {body}");
+    assert!(!body.to_string().contains("your name"), "{body}");
+    let task_id = only_task(&pool).await;
+    assert_eq!(
+        stored_with(&pool, "your name").await,
+        0,
+        "the task keeps only what the outbound checks let through"
+    );
+    for (method, path, what) in serving_verbs(&task_id) {
+        let (status, body) = served(&pool, &key, method, &path).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert!(
+            !body.contains("your name"),
+            "{what} served the blocked answer: {body}"
+        );
+    }
+}
+
+/// A guardrail enabled after the answer was stored still judges every read
+/// of it (and the answer `:cancel` gives): the stored task leaves the
+/// gateway under the policy in force when it leaves.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_guardrail_enabled_after_the_answer_judges_every_read(pool: PgPool) {
+    let rg = "rg-v1run-later";
+    let key = topology_in(&pool, rg, false).await;
+    let (status, body) = send(&pool, &key, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("your name"), "{body}");
+    let task_id = only_task(&pool).await;
+
+    common::seed_banned_words_guardrail_surfaces(
+        &pool,
+        "gr-v1run-later",
+        T,
+        &["your name"],
+        &["a2a_outbound"],
+    )
+    .await;
+    common::bind_guardrail_to_rg(&pool, "gr-v1run-later", rg).await;
+
+    let mut verbs = serving_verbs(&task_id);
+    verbs.push((
+        "POST",
+        format!("/a2a/{T}/{CARD_NAME}/tasks/{task_id}:cancel"),
+        ":cancel",
+    ));
+    for (method, path, what) in verbs {
+        let (status, body) = served(&pool, &key, method, &path).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert!(
+            !body.contains("your name"),
+            "{what} served an answer today's guardrail blocks: {body}"
+        );
+    }
+}
+
+/// A message the `a2a_inbound` guardrail blocks never lands in a task:
+/// `message:send` created the task (with the message in its history) before
+/// it judged the message, so the refused text sat in the task and every read
+/// served it.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_message_the_inbound_guardrail_blocks_is_never_stored(pool: PgPool) {
+    let rg = "rg-v1run-inblock";
+    let key = topology_in(&pool, rg, false).await;
+    common::seed_banned_words_guardrail_surfaces(
+        &pool,
+        "gr-v1run-inblock",
+        T,
+        &["forbiddenword"],
+        &["a2a_inbound"],
+    )
+    .await;
+    common::bind_guardrail_to_rg(&pool, "gr-v1run-inblock", rg).await;
+    let (status, body) = send_saying(&pool, &key, None, "say forbiddenword").await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored_with(&pool, "forbiddenword").await,
+        0,
+        "the refused message was stored"
+    );
+}
+
+/// The history a stored task serves is judged by the inbound guardrail in
+/// force when it is read, as the message itself would be today.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_stored_history_is_judged_when_it_is_read(pool: PgPool) {
+    let rg = "rg-v1run-history";
+    let key = topology_in(&pool, rg, false).await;
+    let (status, body) = send_saying(&pool, &key, None, "my code is 4242").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = only_task(&pool).await;
+    common::seed_banned_words_guardrail_surfaces(
+        &pool,
+        "gr-v1run-history",
+        T,
+        &["4242"],
+        &["a2a_inbound"],
+    )
+    .await;
+    common::bind_guardrail_to_rg(&pool, "gr-v1run-history", rg).await;
+    for (method, path, what) in serving_verbs(&task_id) {
+        let (status, body) = served(&pool, &key, method, &path).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert!(!body.contains("4242"), "{what} served the history: {body}");
+    }
 }

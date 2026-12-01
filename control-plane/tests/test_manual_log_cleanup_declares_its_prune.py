@@ -27,6 +27,9 @@ from app.database.models.proxy_log import ProxyLog
 from app.database.models.tenant import Tenant
 from app.services.proxy_log_service import UnifiedProxyLogService
 
+# Every prune is sealed by the Core Gateway before rows go; here a fake gateway seals.
+pytestmark = pytest.mark.usefixtures("fake_prune_sealer")
+
 
 @pytest.fixture
 def db():

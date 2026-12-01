@@ -338,11 +338,12 @@ async fn an_extensions_own_prefix_is_restricted_until_it_registers_a_rule(pool: 
         StatusCode::OK
     );
 
-    // Runtime traffic that needs no tenant header: blocked when suspended.
+    // A rule that needs no tenant header: a suspended tenant is still
+    // blocked (every rule that resolves a tenant blocks a suspended one).
     let gateway = GatewayBuilder::assemble(
         test_state(pool.clone()),
         vec![Box::new(OwnPrefix {
-            rule: Some(TenantRule::RUNTIME),
+            rule: Some(TenantRule::TENANT_OPTIONAL),
         })],
     )
     .expect("assemble");
@@ -627,7 +628,7 @@ impl Extension for Steps {
     }
     fn preflight(&self, config: &AppConfig) -> anyhow::Result<()> {
         // The configuration is the gateway's own.
-        assert_eq!(config.jwt_algorithm, "HS256");
+        assert_eq!(config.jwt_expires_in, 3600);
         self.step("preflight")
     }
     async fn prepare(&self, state: &mut AppState) -> anyhow::Result<()> {
@@ -910,6 +911,8 @@ fn the_builder_lists_its_extensions_in_order() {
 /// manifest's).
 fn community_document() -> serde_json::Value {
     let mut document = serde_json::to_value(ApiDoc::openapi()).expect("derived");
+    // Served, it names the API's MAJOR.MINOR (`openapi::docs_router`).
+    document["info"]["version"] = json!(brutor_gateway_core::routes::gateway::compatibility());
     document["info"]["license"] = json!({
         "name": COMMUNITY_API_LICENCE.name,
         "identifier": COMMUNITY_API_LICENCE.identifier,

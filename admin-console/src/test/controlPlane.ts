@@ -12,11 +12,7 @@
 
 import { vi } from 'vitest';
 
-export function jwt(claims: Record<string, unknown>): string {
-    const part = (value: object) =>
-        btoa(JSON.stringify(value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ ...claims, exp: 4102444800 })}.sig`;
-}
+import { forgetSession } from '../lib/gatewayApi/base';
 
 export const TENANT_ADMIN = {
     id: 'ta-1',
@@ -42,54 +38,95 @@ export const SYSTEM_ADMIN = {
     email: 'root@platform.test',
     full_name: 'Platform Root',
     is_active: true,
-    is_locked: false,
+    failed_sign_ins: 0,
     roles: ['super_admin'],
     permissions: ['system:admin'],
     last_login: null,
     created_at: '2026-11-15T09:00:00+00:00',
     totp_enabled: false,
 };
-export const TOKEN = jwt({ sub: 'x', typ: 'admin' });
+/** The CSRF token of a session the fake issues. */
+export const CSRF = 'csrf-of-the-session';
+
+/** A sign-in answer that issued a session (its cookie is set; the body has its CSRF token). */
+export function sessionAnswer(admin: Record<string, unknown>, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return { csrf_token: CSRF, session_expires_at: '2099-01-01T00:00:00+00:00', admin, ...extra };
+}
+
+/** The browser's session cookie, as the fake holds it: the kind and tenant it is of, or none. */
+export interface FakeSession {
+    admin_type: unknown;
+    tenant_id: string | null;
+}
 
 /** What the control plane answers (each test sets what it needs) and what it was asked. */
 export const plane: {
     me: Record<string, unknown>;
     tenantLogin: Record<string, unknown>;
     secondFactor: Record<string, unknown>;
+    /** The session cookie the browser holds; null for none. */
+    session: FakeSession | null;
     requests: string[];
-    /** The requests that carried a session token. */
-    withToken: string[];
-} = { me: TENANT_ADMIN, tenantLogin: {}, secondFactor: {}, requests: [], withToken: [] };
+    /** The requests sent while the browser held the session cookie (so it went with them). */
+    withSession: string[];
+} = { me: TENANT_ADMIN, tenantLogin: {}, secondFactor: {}, session: null, requests: [], withSession: [] };
+
+/** The browser holds a session of `adminType` (null: one that states no kind). */
+export function holdCookie(adminType: unknown, tenantId: string | null = adminType === 'tenant' ? 'acme' : null): void {
+    plane.session = { admin_type: adminType, tenant_id: tenantId };
+}
+
+const json = (status: number, payload: unknown) =>
+    Promise.resolve(new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } }));
+
+const NO_SESSION = { detail: { code: 'session_required', message: 'Authentication token required: sign in.' } };
 
 function stubFetch(): void {
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
         const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         const url = new URL(href);
         const method = (init?.method ?? 'GET').toUpperCase();
-        plane.requests.push(`${method} ${url.pathname}${url.search}`);
-        if ((init?.headers as Record<string, string> | undefined)?.Authorization) {
-            plane.withToken.push(`${method} ${url.pathname}${url.search}`);
+        const request = `${method} ${url.pathname}${url.search}`;
+        plane.requests.push(request);
+        const cookie = init?.credentials === 'include' ? plane.session : null;
+        if (cookie) plane.withSession.push(request);
+
+        // A sign-in step whose answer issued a session sets its cookie.
+        const signIn = (answer: Record<string, unknown>, adminType: unknown) => {
+            if (typeof answer.csrf_token === 'string') {
+                const admin = (answer.admin ?? {}) as Record<string, unknown>;
+                const tenant = typeof answer.tenant_id === 'string' ? answer.tenant_id : null;
+                plane.session = { admin_type: answer.admin_type ?? admin.admin_type ?? adminType, tenant_id: tenant };
+            }
+            return json(200, answer);
+        };
+        if (url.pathname === '/v1/admin/users/tenant/login') return signIn(plane.tenantLogin, 'tenant');
+        if (url.pathname === '/v1/admin/users/system/login') return signIn(sessionAnswer(SYSTEM_ADMIN), 'system');
+        if (url.pathname === '/v1/admin/users/login/2fa') return signIn(plane.secondFactor, 'tenant');
+        if (url.pathname === '/v1/admin/users/logout') {
+            plane.session = null;
+            return json(200, { message: 'Successfully logged out' });
         }
-        let payload: unknown = {};
-        if (url.pathname === '/v1/admin/users/tenant/login') payload = plane.tenantLogin;
-        else if (url.pathname === '/v1/admin/users/system/login') payload = { access_token: TOKEN, admin: SYSTEM_ADMIN };
-        else if (url.pathname === '/v1/admin/users/login/2fa') payload = plane.secondFactor;
-        else if (url.pathname === '/v1/admin/users/me') payload = plane.me;
-        else if (url.pathname === '/v1/admin/tenants/current') payload = { id: 'acme', display_name: 'Acme Corp', features: {} };
-        else if (url.pathname === '/v1/admin/resource-groups/hierarchy-tree') payload = { tree: [] };
-        return Promise.resolve(
-            new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }),
-        );
+        if (url.pathname === '/v1/admin/session') {
+            if (!cookie) return json(401, NO_SESSION);
+            return json(200, { admin_type: cookie.admin_type, tenant_id: cookie.tenant_id, expires_at: '2099-01-01T00:00:00+00:00', csrf_token: CSRF });
+        }
+        if (url.pathname === '/v1/admin/users/me') return cookie ? json(200, plane.me) : json(401, NO_SESSION);
+        if (url.pathname === '/v1/admin/tenants/current') return json(200, { id: 'acme', display_name: 'Acme Corp', features: {} });
+        if (url.pathname === '/v1/admin/resource-groups/hierarchy-tree') return json(200, { tree: [] });
+        return json(200, {});
     });
 }
 
-/** How every case starts: a tenant administrator's control plane, nothing stored, the console quiet. For a `beforeEach`. */
+/** How every case starts: a tenant administrator's control plane, no session, the console quiet. For a `beforeEach`. */
 export function resetControlPlane(): void {
     plane.me = TENANT_ADMIN;
-    plane.tenantLogin = { access_token: TOKEN, admin: TENANT_ADMIN, tenant_id: 'acme', tenant_display_name: 'Acme Corp' };
+    plane.tenantLogin = sessionAnswer(TENANT_ADMIN, { tenant_id: 'acme', tenant_display_name: 'Acme Corp' });
     plane.secondFactor = {};
+    plane.session = null;
     plane.requests = [];
-    plane.withToken = [];
+    plane.withSession = [];
+    forgetSession();
     localStorage.clear();
     stubFetch();
     for (const method of ['log', 'warn', 'error', 'info', 'debug'] as const) {

@@ -23,6 +23,10 @@ BATCH_JOBS = "batch_jobs"
 MULTI_TENANT = "multi_tenant"
 PORTAL = "portal"
 DISCOVERY = "discovery"
+# Agent runtime hooks: decisions on the actions an agent takes in process.
+# Named before its modules exist: its tables and the values only it writes
+# are in the one schema, and the edition guard refuses them by this name.
+RUNTIME_HOOKS = "runtime_hooks"
 
 ENTERPRISE_FEATURES = frozenset(
     {
@@ -37,5 +41,6 @@ ENTERPRISE_FEATURES = frozenset(
         MULTI_TENANT,
         PORTAL,
         DISCOVERY,
+        RUNTIME_HOOKS,
     }
 )

@@ -13,7 +13,16 @@ impl LlmAdapter for AzureAdapter {
         "azure"
     }
 
+    /// A Microsoft Entra ID row (`auth_type = azure_ad`) is sent with its
+    /// access token (`providers::authorize` made it ready), never with its
+    /// `api_key`; without a usable token it carries no credential. Any other
+    /// row with the resource's API key.
     fn auth_headers(&self, model: &LlmModel) -> Vec<(String, String)> {
+        if crate::services::azure_entra::applies(model) {
+            return crate::services::azure_entra::cached_token(model)
+                .map(|token| vec![("Authorization".into(), format!("Bearer {token}"))])
+                .unwrap_or_default();
+        }
         let mut headers = Vec::new();
         if let Some(ref key) = model.api_key {
             headers.push(("api-key".into(), key.clone()));
@@ -21,13 +30,22 @@ impl LlmAdapter for AzureAdapter {
         headers
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[("max_tokens", &["/max_completion_tokens"])]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // Azure OpenAI serves the OpenAI families under the same parameter
         // rules. They are one definition (`openai_family`), which reads the
         // family from the name after the catalog's `azure/` prefix: the
         // check here used to be `name.starts_with("gpt-5")` on ids seeded as
         // `azure/gpt-5.2`, which no seeded Azure model ever matched.
-        super::openai_family::apply(obj, model);
+        super::openai_family::apply(obj, model)?;
+        Ok(())
     }
 }
 
@@ -63,7 +81,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(1000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_completion_tokens"), Some(&json!(1000)));
         assert!(!obj.contains_key("max_tokens"));
@@ -76,7 +94,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(1000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("max_tokens"), Some(&json!(1000)));
         assert!(!obj.contains_key("max_completion_tokens"));
@@ -95,7 +113,10 @@ mod tests {
             obj.insert("max_tokens".into(), json!(1000));
             obj.insert("temperature".into(), json!(0.7));
             obj.insert("top_p".into(), json!(0.9));
-            AzureAdapter.transform_request(&mut obj, &model);
+            // Defaults from the model's settings: left out. A caller's own
+            // value is refused (`openai_family`).
+            crate::services::llm_adapter::mark_injected(&mut obj, &["temperature", "top_p"]);
+            AzureAdapter.transform_request(&mut obj, &model).unwrap();
             assert_eq!(
                 obj.get("max_completion_tokens"),
                 Some(&json!(1000)),
@@ -113,7 +134,7 @@ mod tests {
         let model = make_test_model("azure", "azure/gpt-5.6-luna");
         let mut obj = serde_json::Map::new();
         obj.insert("tools".into(), json!([{"type": "function"}]));
-        AzureAdapter.transform_request(&mut obj, &model);
+        AzureAdapter.transform_request(&mut obj, &model).unwrap();
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("none")));
     }
 }

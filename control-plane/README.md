@@ -1,285 +1,188 @@
-# Brutor Agent Control — Control Plane (Community Edition)
+# Brutor Agent Control — Control Plane
 
-The configuration and administration backend of Brutor Agent Control: a
-Python/FastAPI service that owns the database schema and serves the admin
-API the Admin Console talks to. It writes configuration — the tenant, admin
-users and roles, API keys, LLM models and routing, MCP servers, A2A agent
-cards, skills, resource groups, guardrails, approvals, compliance evidence —
-and the gateway (`brutor-gateway-core`, Rust) reads it and carries all
-runtime traffic.
+The configuration and administration backend of Brutor Agent Control: a Python/FastAPI service that owns the database schema and serves the admin API.
 
-**This repository's root package is the Community Edition.** The Enterprise
-Edition is a second package in [`enterprise/`](enterprise/README.md) that
-adds features to the same application; nothing in the Community package
-imports it.
+**Edition:** both (this directory is the Community package; the Enterprise extension is in `enterprise/`)
 
-Documentation for users and operators is at <https://docs.brutor.ai>.
+## What it is
 
-## The two packages
+The Control Plane writes the configuration of an installation: the tenant, admin users and roles, API keys, LLM models and routing, MCP servers, A2A agent cards, skills, resource groups, guardrails, approvals and compliance evidence. It serves the admin API the Admin Console talks to. The Core Gateway (Rust) reads the same database and carries all runtime traffic, so the two share `DATABASE_URL` and `ENCRYPTION_KEY`. The Community Edition needs no license key, no Qdrant and no object store.
 
-| | Community | Enterprise |
-|---|---|---|
-| Distribution | `brutor-agent-control-plane` (`pyproject.toml`) | `brutor-agent-control-plane-enterprise` (`enterprise/pyproject.toml`), depends on the Community one |
-| Python package | `app` | `brutor_enterprise` |
-| Application factory | `app.app:create_app` | `brutor_enterprise.app:create_app` |
-| Entry point | `python main.py`, console script `brutor-agent-control-plane` | `python enterprise/main.py`, console script `brutor-agent-control-plane-enterprise` |
-| Image | `Dockerfile` | `enterprise/Dockerfile` |
+Documentation for users and operators: <https://docs.brutor.ai>.
 
-Enterprise adds: tenant management and the system administrator
-(`multi_tenant`), the Knowledge Base, the response and prompt caches,
-Policy-as-Code, traffic import, discovery, the MCP Registry, model and MCP
-server deployment (Docker, Kubernetes), batch jobs and the User Portal's
-administration. The edition of a running process is
-the application factory it was started with; there is no flag.
+## Requirements
 
-## Prerequisites
+- Python 3.14 (`requires-python` in `pyproject.toml`, `.python-version`)
+- PostgreSQL 16 and Redis or Valkey. `docker compose up -d` starts a development pair from `docker-compose.yml`.
+- The Core Gateway, for anything beyond configuration.
+- To install from source: `pg_config` on the `PATH` and a C compiler, because `psycopg2` is built against the system libpq. On macOS: `brew install libpq` and `export PATH="$(brew --prefix libpq)/bin:$PATH"`. On Debian or Ubuntu: `apt-get install libpq-dev gcc python3-dev`.
 
-- Python 3.13
-- PostgreSQL 16 and Redis or Valkey (`docker compose up -d` starts a
-  development pair from `docker-compose.yml`)
-- The gateway, `brutor-gateway-core`, for anything beyond configuration: it
-  shares this database, `JWT_SECRET` and `ENCRYPTION_KEY`
+## Quick start
 
-The Community Edition needs no licence key, no Qdrant and no object store.
+```bash
+docker compose up -d              # PostgreSQL and Valkey for development
+pip install -e ".[dev]"
+cp .env.example .env              # then fill in the required values
+python main.py                    # http://localhost:5050
+```
+
+Other commands:
+
+```bash
+python main.py --help             # options: --listen-addr, --reload, --sql-echo, ...
+python main.py init               # create the schema and seed, then exit
+python main.py --print-env        # every environment variable, as JSON
+./start_with_gunicorn.sh community   # production start: gunicorn app.app:create_app --config gunicorn.conf.py
+```
+
+`python main.py edition-reset` deletes the Enterprise Edition's data from a database Enterprise has used, so that the Community Edition can start on it (a Community start refuses such a database and says so). It is a dry run unless given `--confirm-delete-enterprise-data`.
+
+`python main.py admin-2fa-reset USERNAME [--tenant ID] --reason TEXT --witness NAME` is the operator's break glass for an administrator's second factor. It removes the secret and every recovery code, ends the administrator's sessions, leaves the password as it is, records the operator, the witness and the reason, and prints no secret.
+
+Wrong passwords never lock an administrator's account: after a few in a row the sending address waits before its next try, and the account's next sign-in solves a short proof of work (`app/core/admin_user/lockout.py`). `DELETE /v1/admin/users/tenant/{admin_id}/failed-sign-ins` forgets the count.
 
 ## Configuration
 
-Configuration is read from the environment; a `.env` file in the working
-directory is loaded at start (a variable that is already set keeps its
-value). Every variable is defined once, in `app/env_vars.py` (name, type,
-default, whether it is required or a secret, what it accepts), and read
-through its definition; nothing else reads the environment. `.env.example`,
-the table below and the first-start table of the
-[getting-started guide](docs/getting-started-guide.md) are generated from
-those definitions (`python scripts/gen_env_docs.py`), and
-`python main.py --print-env` prints them as JSON.
+Configuration is read from the environment; a `.env` file in the working directory is loaded at start (a variable that is already set keeps its value). Every variable is defined once in `app/env_vars.py` and read through `app/env_registry.py`; nothing else reads the environment. `.env.example`, the table below and the first-start table of the [getting-started guide](docs/getting-started-guide.md) are generated from those definitions (`python scripts/gen_env_docs.py`; tests fail when they differ). `python main.py --print-env` prints them as JSON, and the reference is at <https://docs.brutor.ai>.
 
-A start checks the environment before it does anything else and refuses it,
-one line per name and never a value, for:
-
-- a value that is not of its variable's type: a boolean is one of `true`,
-  `false`, `1`, `0`, `yes`, `no`, `on`, `off`; a number is written in
-  digits; a value with a closed list of choices is one of them. A malformed
-  value never becomes the default;
-- a required variable that is not set.
-
-A `BRUTOR_*` variable that is set and that this edition does not read is
-named in a warning at start and has no effect (a container platform sets
-such names for its service links; a setting of the Enterprise Edition is one
-too).
+A start checks the environment before it does anything else and refuses it, one line per name and never a value, for a value that is not of its variable's type or a required variable that is not set. A `BRUTOR_*` variable that is set and that this edition does not read is named in a warning and has no effect.
 
 <!-- env-vars:begin (generated by scripts/gen_env_docs.py; do not edit) -->
 
 | Variable | Type | Default | Edition | Description | Accepted | Example |
 |---|---|---|---|---|---|---|
 | `DATABASE_URL` (secret) | url | **required** | both | PostgreSQL connection string of the installation's database. The Control Plane creates and migrates the schema there at start; the Core Gateway and the worker services read the same database. TLS towards PostgreSQL is set in the URL with libpq's own parameters (`?sslmode=verify-full&sslrootcert=/path/root.crt`, and `sslcert`, `sslkey` for a client certificate), as for the Core Gateway; the Control Plane never replaces them. | a postgresql:// URL | `postgresql://<user>:<password>@localhost:5432/<database>` |
-| `JWT_SECRET` (secret) | string | **required** | both | Secret the Control Plane signs administrator sessions with. Must equal the Core Gateway's JWT_SECRET. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
 | `ENCRYPTION_KEY` (secret) | string | **required** | both | Encrypts the credentials the Control Plane stores (provider keys, MCP server tokens, OAuth client secrets). Must equal the Core Gateway's ENCRYPTION_KEY, which decrypts them. A value from an example file is refused. | at least 32 characters, not a placeholder | `<output of: openssl rand -hex 32>` |
-| `REDIS_URL` (secret) | url | none | both | Redis (or Valkey) the Control Plane publishes cache invalidations on, so that the Core Gateway applies a configuration change at once. Must be the gateway's Redis. Unset: nothing is published and the gateway picks changes up when its caches expire. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
+| `REDIS_URL` (secret) | url | none | both | Redis (or Valkey) the Control Plane publishes cache invalidations on, so that the Core Gateway applies a configuration change at once, and holds its rate limits and failed sign-in counts in, so that every Control Plane process counts the same (each worker, and in the Enterprise Edition every instance of a deployment of several). Must be the gateway's Redis. Unset: nothing is published, the gateway picks changes up when its caches expire, the limits hold per process, and no day of the cost roll-up closes (the gateways' audit watermarks are read here). rediss:// connects with TLS, verifying the server's certificate. | a redis:// or rediss:// URL | `redis://<host>:6379/0` |
+| `BRUTOR_EXTRA_CA_FILE` | path | none | both | PEM file of one or more certificate authorities trusted in addition to the system's root certificates by every TLS connection the Control Plane makes: Redis (a rediss:// REDIS_URL), every client of an administrator-entered destination (identity providers, MCP servers, registries, webhooks, witnesses, traffic imports, the public services the product calls), every client of the installation's own services (the Core Gateway, the local witness, Qdrant, the MCP Registry) and the AWS SDK (the S3 audit export, the Bedrock probe, the ECS deployment). The packages (and the Enterprise Edition's Helm chart) set it to the CA they make per installation, which signs their Valkey's certificate (and the SPIRE OIDC Discovery Provider's), followed by the operator's own. Unset: the system's roots only. The start is refused when the file cannot be read or holds no certificate. | a path to a PEM file with one or more certificates | `/run/brutor/ca/ca.crt` |
 | `BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD` (secret) | string | none | both | Password of the administrator the first start creates. There is no default: the first start is refused without it. Read only when the account has to be created; changing it later does not change the account's password. | a password | `<a password of your own>` |
 | `BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME` | string | `admin` | both | User name of the administrator the first start creates in the default tenant, and, in the Enterprise Edition, of the first administrator of a tenant created without one named. | a user name | `admin` |
 | `BRUTOR_DEFAULT_TENANT_ADMIN_EMAIL` | string | `admin@example.com` | both | Email address of the administrator the first start creates. | an email address | `admin@example.com` |
 | `BRUTOR_GATEWAY_INTERNAL_URL` | url | `http://127.0.0.1:8100` | both | Base URL of the Core Gateway as the Control Plane reaches it: every call it makes to the gateway (evidence, model probes, health checks, approvals) goes there. The default serves a gateway run on the same machine; a container sets the gateway's service address. | an http:// or https:// URL | `http://core:8100` |
-| `BRUTOR_GATEWAY_SERVICE_API_KEY` (secret) | string | none | both | API key the Control Plane presents to the Core Gateway on every call it makes to it. The Control Plane registers it in the database at the first start, where the gateway finds it; the KB Uploader is given the same variable. Unset at the first start: a key is generated and written to the log once, to be set here; while it is unset the Control Plane's own calls to the gateway carry no key. | a long random string | `<output of: openssl rand -hex 32>` |
+| `BRUTOR_GATEWAY_SERVICE_API_KEY` (secret) | string | none | both | The platform service key: the API key the Control Plane presents to the Core Gateway on every call it makes to it, and the only key its internal routes take from the gateway (the partner findings the gateway's mTLS listener forwards, /v1/internal/integrations/findings, and its refusal notices): a Brutor API key, which the gateway reads only with its sk_brutor_api_ prefix (any other value is answered 401). The Control Plane registers it in the database at the first start, where the gateway finds it; the Core Gateway (with BRUTOR_CONTROL_PLANE_INTERNAL_URL) and the KB Uploader are given the same variable. The packages generate one per download. Unset: nothing is registered, the Control Plane's own calls to the gateway (model health checks, the assurance judge) are refused and its internal routes refuse every caller, until it is set and the Control Plane restarted. | sk_brutor_api_ followed by at least 32 letters, digits, - or _ | `sk_brutor_api_<output of: openssl rand -hex 24>` |
 | `BRUTOR_CONTROL_PLANE_PUBLIC_URL` | url | none | both | Base URL of the Control Plane as a browser reaches it. Reported by GET / and in the start banner. The Admin Console is given the same value under the same name. Unset: http:// and BRUTOR_CONTROL_PLANE_LISTEN_ADDR. | an http:// or https:// URL | `https://control.example.com` |
-| `BRUTOR_CORS_ORIGINS` | list | `http://localhost:3001,http://localhost:3002` | both | Origins that may call the admin API from a browser: the Admin Console's. The Core Gateway reads the same variable. | comma-separated origins (scheme://host[:port]) | `https://admin.example.com,https://portal.example.com` |
+| `BRUTOR_CORS_ORIGINS` | list | **required** | both | Origins that may call the admin API from a browser: the Admin Console's, exactly as the browser shows it (scheme, host and any port). Required: there is no default list, and never a wildcard. A browser sign-in from another origin is refused, and a session cookie is only accepted on a write that comes from one of them. The Core Gateway reads the same variable. | comma-separated origins (scheme://host[:port], http or https, no path, no wildcard) | `https://admin.example.com,https://portal.example.com` |
 | `BRUTOR_TRUSTED_PROXIES` | list | none | both | Reverse proxies whose forwarded headers are believed. A request's client IP (audit rows, sessions, dynamic client registration) is the connecting address unless that address is listed; then it is the right-most X-Forwarded-For address that is not itself listed. X-Forwarded-Proto and X-Forwarded-Host are used only from a listed proxy. Unset: no forwarded header is believed, and behind a proxy the proxy's address is recorded. The Core Gateway reads the same variable. | comma-separated IP addresses and CIDR ranges (no host names, no *) | `10.0.0.0/8,192.168.1.10` |
-| `JWT_ALGORITHM` | string | `HS256` | both | Algorithm of the tokens signed with JWT_SECRET. Must equal the Core Gateway's JWT_ALGORITHM. | HS256, HS384 or HS512 | `HS512` |
+| `BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED` | boolean | `false` | both | Refuse, with 400 forwarded_header_from_untrusted_peer, a request that carries a forwarded header (X-Forwarded-For, Forwarded, X-Real-IP, True-Client-IP, CF-Connecting-IP, X-Forwarded-Client-Cert) from a connecting address that is not in BRUTOR_TRUSTED_PROXIES, instead of recording that address as the caller. Off: such a request is served and a warning is logged at most once a minute. The Core Gateway reads the same variable. | true, false, 1, 0, yes, no, on, off | `true` |
 | `BRUTOR_CONTROL_PLANE_LISTEN_ADDR` | string | `0.0.0.0:5050` | both | Address the Control Plane's HTTP server binds, under Gunicorn (every image) and under `python main.py` (where --listen-addr takes precedence). | host:port (an IPv6 address in brackets, [::]:5050), port 1 to 65535 | `127.0.0.1:5050` |
 | `BRUTOR_VERSION` | string | `dev` | both | Version the Control Plane reports (GET /, the OpenAPI document) and records with what it measures. The images set it at build time; the packages set it to the version of the package. | a version string | `1.4.0` |
 | `BRUTOR_LOG_LEVEL` | string | `INFO` | both | Lowest level the Control Plane logs, under Gunicorn and under `python main.py` (where --log-level takes precedence). Gunicorn's own messages follow the same level. `warn` and `warning` are the same level, so that one value serves the Python and the Rust services of a package. | DEBUG, INFO, WARN or WARNING, ERROR or CRITICAL (any case) | `DEBUG` |
 | `BRUTOR_LOG_JSON_ENABLED` | boolean | `false` | both | Writes the Control Plane's log as one JSON object per line instead of text, under Gunicorn and under `python main.py` (where --json-logs also switches it on). | true, false, 1, 0, yes, no, on, off | `true` |
 | `BRUTOR_CONTROL_PLANE_DB_POOL_SIZE` | integer | `20` | both | Advanced. Connections each Control Plane worker keeps open to PostgreSQL; under load a worker opens as many again, closed when idle. With GUNICORN_WORKERS it bounds the connections the Control Plane can hold: workers x 2 x pool size, which must stay below PostgreSQL's max_connections together with the Core Gateway's pool. | a whole number, 1 or more | `10` |
 | `BRUTOR_DB_COMMAND_TIMEOUT_SECS` | integer | `60` | both | Advanced. Seconds a statement may run before PostgreSQL cancels it (statement_timeout). Migrations at start are not bound by it. | a whole number of seconds, 1 or more | `120` |
+| `BRUTOR_TOOL_PRICE_CEILING_USD` | integer | `100000` | both | The highest maximum price per call any tenant may set, in US dollars: a declared price (an MCP tool, resource or prompt, a skill, an agent task) above it is refused when it is saved and when it is called, whatever the tenant's own maximum (Settings, default 1000). Must be the Core Gateway's value. | a whole number of US dollars, 1 to 1000000000 | `100000` |
+| `BRUTOR_KEYRING_RELOAD_SECS` | integer | `30` | both | Advanced. How often the Control Plane reads the key table again to pick up a key rotation. A process never seals with a keyring older than two intervals; a staged key version activates at least 300 seconds after it is staged, which covers two intervals of every component. | a whole number of seconds, 1 to 120 | `30` |
+| `BRUTOR_KEYRING_REENCRYPT_SECS` | integer | `300` | both | Advanced. How often the re-encryption job moves the stored secrets that are not under the encrypting key version to it (one process of the installation at a time). | a whole number of seconds, 1 or more | `300` |
+| `BRUTOR_KEYRING_BACKEND` | string | `local` | both | The key backend that wraps the keyring's root keys: new key versions and re-wraps go under it. local derives the key-encryption key from ENCRYPTION_KEY in the process; aws-kms, gcp-kms, azure-key-vault, vault-transit and pkcs11 keep it in AWS KMS, Google Cloud KMS, Azure Key Vault or Managed HSM, HashiCorp Vault Transit or a PKCS#11 token (an HSM), where it never leaves. The backend named must be configured (its key variable set). Every component of an installation sets the same backends. | local, aws-kms, gcp-kms, azure-key-vault, vault-transit or pkcs11 | `aws-kms` |
+| `BRUTOR_KEYRING_REQUIRE_HSM_ENABLED` | boolean | `false` | both | Refuse the start when a configured provider backend's key is not in a hardware security module (a Cloud KMS SOFTWARE key, a Key Vault RSA key, a Vault Transit key, a software PKCS#11 slot). Needs a provider backend. | true, false, 1, 0, yes, no, on, off | `true` |
+| `BRUTOR_KEYRING_BACKEND_HEALTH_SECS` | integer | `60` | both | Advanced. How often each configured key backend is checked (its key answers, is enabled and fit, and a probe value wraps and unwraps). The result is shown under Settings, Keys and in the health report; a backend that is down stops a key rotation, never a request. | a whole number of seconds, 10 to 3600 | `60` |
+| `BRUTOR_KEYRING_AWS_KMS_KEY_ID` | string | none | both | The AWS KMS key that wraps the keyring's roots: a key ARN, an alias ARN, a key id or alias/&lt;name&gt; (a symmetric ENCRYPT_DECRYPT key). Set: the aws-kms backend is configured. Credentials: the AWS SDK's chain (environment, profile, web identity, the ECS task role, the instance role). | a key ARN, alias ARN, key id or alias/&lt;name&gt; | `arn:aws:kms:eu-west-1:123456789012:alias/brutor-keyring` |
+| `BRUTOR_KEYRING_AWS_KMS_REGION` | string | none | both | The region of the AWS KMS key. Unset: the region of the key's ARN, else the AWS SDK's region. | a region name | `eu-west-1` |
+| `BRUTOR_KEYRING_AWS_KMS_ENDPOINT` | url | none | both | Advanced. The AWS KMS endpoint (a VPC endpoint, a FIPS endpoint). Unset: the region's public endpoint. | an http:// or https:// URL | `https://kms-fips.eu-west-1.amazonaws.com` |
+| `BRUTOR_KEYRING_AWS_KMS_PREVIOUS_KEYS` | list | none | both | Key ARNs the aws-kms backend still unwraps under, besides its key: the keys roots were wrapped under before a move to another key, until the re-wrap is done. A key not listed (and not the configured one) is refused. | comma-separated key ARNs | `arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab` |
+| `BRUTOR_KEYRING_GCP_KMS_KEY` | string | none | both | The Google Cloud KMS key that wraps the keyring's roots: projects/&lt;project&gt;/locations/&lt;location&gt;/keyRings/&lt;ring&gt;/cryptoKeys/&lt;key&gt; (purpose ENCRYPT_DECRYPT; protection level HSM keeps it in Cloud HSM). Set: the gcp-kms backend is configured. | a CryptoKey resource name | `projects/acme/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring` |
+| `BRUTOR_KEYRING_GCP_KMS_ENDPOINT` | url | `https://cloudkms.googleapis.com` | both | Advanced. The Cloud KMS endpoint (a Private Service Connect endpoint, a regional endpoint). | an http:// or https:// URL | `https://cloudkms.googleapis.com` |
+| `BRUTOR_KEYRING_GCP_CREDENTIALS_FILE` | path | none | both | The Google credentials file of the gcp-kms backend: a service account key, an authorized user, or an external account (workload identity federation, with a file- or URL-sourced subject token). Unset: the metadata server (GCE, GKE workload identity, Cloud Run). | a readable file | `/run/secrets/gcp-kms-credentials.json` |
+| `BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS` | list | none | both | CryptoKey resource names the gcp-kms backend still unwraps under, besides its key, until a re- wrap to the new key is done. | comma-separated CryptoKey resource names | `projects/acme/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring-2025` |
+| `BRUTOR_KEYRING_AZURE_KEY_ID` | url | none | both | The Azure Key Vault or Managed HSM key that wraps the keyring's roots: https://&lt;vault&gt;/keys/&lt;name&gt;, optionally with /&lt;version&gt; (an RSA or RSA-HSM key permitting wrapKey and unwrapKey). Without a version, new wraps use the key's current version. Set: the azure-key-vault backend is configured. | https://&lt;vault&gt;/keys/&lt;name&gt;[/&lt;version&gt;] | `https://acme-brutor.vault.azure.net/keys/keyring` |
+| `BRUTOR_KEYRING_AZURE_TENANT_ID` | string | none | both | The Entra ID tenant of the azure-key-vault backend's client secret, certificate or federated token. A managed identity needs none. | a tenant id | `00000000-0000-0000-0000-000000000000` |
+| `BRUTOR_KEYRING_AZURE_CLIENT_ID` | string | none | both | The Entra ID application (client) id of the azure-key-vault backend; with a managed identity, the client id of a user-assigned identity (unset: the system-assigned one). | a client id | `00000000-0000-0000-0000-000000000000` |
+| `BRUTOR_KEYRING_AZURE_CLIENT_SECRET` (secret) | string | none | both | The client secret of the azure-key-vault backend's application. One of this, BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE or BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE; none of them: the managed identity. | the application's client secret | `<client secret>` |
+| `BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE` | path | none | both | A PEM file with the application's certificate and its RSA private key: the azure-key-vault backend signs in with a client assertion. | a readable PEM file | `/run/secrets/azure-kv-client.pem` |
+| `BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE` | path | none | both | A token file the platform keeps current (AKS workload identity): the azure-key-vault backend signs in with it as a federated credential. Read at every sign-in. | a file path | `/var/run/secrets/azure/tokens/azure-identity-token` |
+| `BRUTOR_KEYRING_AZURE_AUTHORITY_HOST` | url | `https://login.microsoftonline.com` | both | Advanced. The Entra ID authority (a sovereign cloud's: https://login.microsoftonline.us, https://login.chinacloudapi.cn). | an https:// URL | `https://login.microsoftonline.com` |
+| `BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS` | list | none | both | Key URLs the azure-key-vault backend still unwraps under, besides its key, until a re-wrap to the new key is done. Every version of a listed key without a version is trusted. | comma-separated key URLs | `https://acme-brutor.vault.azure.net/keys/keyring-2025` |
+| `IDENTITY_ENDPOINT` | url | none | both | Set by Azure App Service and Container Apps: their managed identity's token endpoint, which the azure-key-vault backend's managed identity uses (with IDENTITY_HEADER). Unset: the instance metadata service. | an http:// or https:// URL | `http://localhost:42356/msi/token` |
+| `IDENTITY_HEADER` (secret) | string | none | both | Set by Azure App Service and Container Apps with IDENTITY_ENDPOINT: the header value their token endpoint requires. | the platform's value | `<set by the platform>` |
+| `BRUTOR_KEYRING_VAULT_ADDR` | url | none | both | The HashiCorp Vault (or OpenBao) server of the vault-transit backend. | an http:// or https:// URL | `https://vault.internal:8200` |
+| `BRUTOR_KEYRING_VAULT_NAMESPACE` | string | none | both | The Vault Enterprise namespace of the vault-transit backend. Unset: none. | a namespace path | `brutor` |
+| `BRUTOR_KEYRING_VAULT_TRANSIT_MOUNT` | string | `transit` | both | The mount path of the Transit secrets engine. | a mount path | `transit` |
+| `BRUTOR_KEYRING_VAULT_TRANSIT_KEY` | string | none | both | The Transit key that wraps the keyring's roots: an aes256-gcm96, aes128-gcm96 or chacha20-poly1305 key that is not exportable (or a Vault Enterprise managed key, in an HSM). Set: the vault-transit backend is configured. | a key name | `brutor-keyring` |
+| `BRUTOR_KEYRING_VAULT_TOKEN` (secret) | string | none | both | A Vault token for the vault-transit backend. Exactly one way to log in: this, BRUTOR_KEYRING_VAULT_TOKEN_FILE, AppRole (BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID) or Kubernetes (BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE). | a Vault token | `<vault token>` |
+| `BRUTOR_KEYRING_VAULT_TOKEN_FILE` | path | none | both | A file holding a Vault token another process keeps current (Vault Agent's sink); read again at every log-in. | a file path | `/vault/secrets/token` |
+| `BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID` | string | none | both | The AppRole role id the vault-transit backend logs in with (with BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE). | a role id | `00000000-0000-0000-0000-000000000000` |
+| `BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE` | path | none | both | A file holding the AppRole secret id; read at every log-in. | a readable file | `/run/secrets/vault-secret-id` |
+| `BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE` | string | none | both | The Vault Kubernetes auth role the vault-transit backend logs in with, presenting the pod's service account token. | a role name | `brutor` |
+| `BRUTOR_KEYRING_VAULT_KUBERNETES_TOKEN_FILE` | path | `/var/run/secrets/kubernetes.io/serviceaccount/token` | both | Advanced. The service account token the Kubernetes log-in presents. | a file path | `/var/run/secrets/kubernetes.io/serviceaccount/token` |
+| `BRUTOR_KEYRING_VAULT_AUTH_MOUNT` | string | none | both | Advanced. The mount path of the AppRole or Kubernetes auth method. Unset: approle or kubernetes. | a mount path | `kubernetes-prod` |
+| `BRUTOR_KEYRING_VAULT_PREVIOUS_KEYS` | list | none | both | Transit keys (&lt;mount&gt;/keys/&lt;name&gt;) the vault-transit backend still unwraps under, besides its key, until a re-wrap to the new key is done. A rotation of the same Transit key needs no entry. | comma-separated &lt;mount&gt;/keys/&lt;name&gt; | `transit/keys/brutor-keyring-2025` |
+| `BRUTOR_KEYRING_PKCS11_MODULE` | path | none | both | The PKCS#11 module (a shared library) of the pkcs11 backend's token: the HSM vendor's, or SoftHSM's. | a readable file | `/usr/lib/softhsm/libsofthsm2.so` |
+| `BRUTOR_KEYRING_PKCS11_KEY` | string | none | both | The AES key on the token that wraps the keyring's roots, as a PKCS#11 URI with the token's label and the object's label or id. The key must be sensitive and not extractable. Set: the pkcs11 backend is configured. | pkcs11:token=&lt;label&gt;;object=&lt;label&gt;[;id=&lt;hex&gt;] | `pkcs11:token=brutor;object=keyring` |
+| `BRUTOR_KEYRING_PKCS11_PIN` (secret) | string | none | both | The token's user PIN. One of this or BRUTOR_KEYRING_PKCS11_PIN_FILE. | the user PIN | `<user PIN>` |
+| `BRUTOR_KEYRING_PKCS11_PIN_FILE` | path | none | both | A file holding the token's user PIN. | a readable file | `/run/secrets/pkcs11-pin` |
+| `BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS` | list | none | both | PKCS#11 URIs of keys on the same token the pkcs11 backend still unwraps under, besides its key, until a re-wrap to the new key is done. | comma-separated PKCS#11 URIs | `pkcs11:token=brutor;object=keyring-2025` |
 | `BRUTOR_GATEWAY_DB_POOL_SIZE` | integer | `20` | both | Size of the Core Gateway's PostgreSQL pool: the gateway's own setting, given to the Control Plane under the same name so that its bulk operations against the gateway (health checks of many models) stay inside it. | a whole number, 1 or more | `50` |
 | `BRUTOR_EMBEDDING_MODEL` | string | none | both | The installation's fallback embedding model, by name: used only for a tenant that has no default embedding model. A new tenant that has a model of this name is given it as its default. The Core Gateway and the KB Uploader are given the same variable and resolve in the same order (the tenant's default first), so that a query is embedded with the model its documents were. There is no default: with neither, an embedding is refused. | a model name | `text-embedding-3-small` |
 | `BRUTOR_DEFAULT_JUDGE_MODEL` | string | none | both | Model name a new tenant gets as its default judge model (LLM-judged assurance checks), when the tenant has a model of that name. Unset: the seed's own choice. | a model name | `claude-haiku-5-5` |
+| `BRUTOR_JUDGED_EVIDENCE_SEAL_POLICY` | string | `best_effort` | both | What a judged verdict, a frozen rubric or a human grade is worth while the Core Gateway has not sealed its evidence record. Every failed seal is retried (at once for a transient failure, then by the compliance scheduler with exponential backoff) and raised in the Assurance Inbox. `best_effort`: the unsealed verdict counts as it is (review sample, breach, agreement), and the Inbox item is a warning. `fail_closed`: it does not count until it is sealed, a verdict is not sealed before its rubric, a grade whose record cannot be sealed is refused with 503 and Retry-After, and the Inbox item is critical. | best_effort or fail_closed (any case) | `fail_closed` |
 | `BRUTOR_OLLAMA_BASE_URL` | url | `http://localhost:11434` | both | Address the seeded Ollama models are registered with: where the Core Gateway reaches Ollama. | an http:// or https:// URL | `http://ollama:11434` |
 | `BRUTOR_A2A_SAMPLE_PUBLIC_URL` | url | none | both | Address of the sample A2A agent (the Enterprise trial's samples/a2a): where the Core Gateway reaches it. Set, a new tenant is seeded with the sample's agent card (hello-world-a2a) carrying this address; the gateway calls it only when the outbound policy allows the host (BRUTOR_OUTBOUND_ALLOW_HOSTS). Unset: no sample card is seeded. | an http:// or https:// URL | `http://a2a-sample:9100` |
-| `BRUTOR_SHARED_MCP_SERVERS` | string | none | both | MCP servers every new tenant is registered with: a JSON array of objects with `slug` and `base_url`, and optionally `name`, `description`, `auth_type`, `auth_token`, `timeout`, `icon`. An `auth_token` may name another variable as ${NAME}; the token is stored encrypted. | a JSON array of objects | `[{"slug":"map","base_url":"http://mcp-app-map:8000/mcp"}]` |
+| `BRUTOR_SHARED_MCP_SERVERS` | string | none | both | MCP servers every new tenant is registered with: a JSON array of objects with `slug` and `base_url`, and optionally `name`, `description`, `auth_type`, `auth_token`, `timeout`, `icon`, `default_group`. An `auth_token` may name another variable as ${NAME}; the token is stored encrypted. Each server is granted to the resource group `default_group` names (Default when absent) and to no other; an entry naming a group the tenant does not have is refused and not registered. | a JSON array of objects | `[{"slug":"map","base_url":"http://mcp-app-map:8000/mcp"}]` |
 | `BRUTOR_LOCAL_WITNESS_URL` | url | none | both | Address of the witness service that runs beside this installation. Set, the witness is registered at start so that the Core Gateway has evidence tree heads countersigned there. Unset or empty: no witness is registered. | an http:// or https:// URL, or empty for none | `http://witness:8000` |
 | `BRUTOR_LOCAL_WITNESS_PINNED_KEY` | string | none | both | Public key of the local witness, pinned. Unset: the key is fetched from the witness when it is first registered. | 64 hexadecimal characters (an Ed25519 public key) | `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29` |
 | `BRUTOR_LOCAL_WITNESS_OPERATOR` | string | `brutor-witness (this deployment, same operator)` | both | Who operates the local witness, as the witness list shows it. | text | `Example Corp platform team` |
 | `BRUTOR_OUTBOUND_ALLOW_HOSTS` | list | none | both | Outbound policy. Destinations of MCP servers, model endpoints, agents, IdPs, webhooks, registries and witnesses at a private address (loopback, RFC 1918, carrier-grade NAT, IPv6 unique-local, and a name that resolves to one) are refused unless listed here; link-local and cloud metadata addresses are refused whatever this says. A host name allows every address it resolves to, *.domain the domain and its subdomains, an address or CIDR range those addresses. The Core Gateway and KB Connector Sync read the same variable. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme or path) | `mcp.internal,*.corp.example,10.20.0.0/16,ollama` |
-| `BRUTOR_GITHUB_TOKEN` (secret) | string | none | both | GitHub token the skill-source sync reads repositories with. Unset: GitHub's anonymous rate limit applies and private repositories cannot be read. | a GitHub personal access token | `<a GitHub token with read access to the repositories>` |
+| `BRUTOR_OUTBOUND_PROXY` | url | none | both | Egress proxy for administrator destinations (MCP servers, model providers, agents, IdPs, webhooks, registries, GitHub, Docker Hub, Hugging Face, the email provider, the S3 audit export, the Bedrock probe, the ECS deployment). Every https:// destination not in BRUTOR_OUTBOUND_NO_PROXY is reached through it with CONNECT, by name, after the outbound policy has judged every address the name resolves to; TLS runs end to end to the destination, so the proxy never sees plaintext. An http:// destination is always connected directly. The installation's own services (the Core Gateway, the local witness, Qdrant, the MCP Registry, Redis, the database) never use it. https:// means TLS to the proxy too, verified against the system's roots and BRUTOR_EXTRA_CA_FILE. Unset: every destination is connected directly. The environment's HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY are never used; the start is refused when one of them disagrees with this setting. The Core Gateway and the worker services read the same variable. | an http:// or https:// URL of the proxy: scheme, host and optional port only (no credentials, path, query or fragment) | `http://proxy.corp.example:3128` |
+| `BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE` | path | none | both | File whose first line is username:password for the egress proxy (BRUTOR_OUTBOUND_PROXY), split at the first colon; the password may be empty. Sent only as Proxy-Authorization (Basic) on the CONNECT to the proxy, and never logged. The start is refused when it is set without BRUTOR_OUTBOUND_PROXY, cannot be read, or is not of that form. Unset: the proxy is asked without credentials. | a path to a file whose first line is username:password | `/run/secrets/brutor-proxy-credentials` |
+| `BRUTOR_OUTBOUND_NO_PROXY` | list | none | both | Administrator destinations connected directly although BRUTOR_OUTBOUND_PROXY is set (a model server or an AWS endpoint reached privately, for example), still under the outbound policy. Matched against the URL's host as written: a host name exactly (ignoring case and a trailing dot), *.domain the domain and its subdomains, an IP address or CIDR range an IP-literal host; names are not resolved for the match. The start is refused when it is set without BRUTOR_OUTBOUND_PROXY. | comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme, path or bare *) | `models.internal,*.corp.example,10.20.0.0/16` |
+| `HTTPS_PROXY` (secret) | string | none | both | Not used by the Control Plane: the proxy of https:// requests of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `https_proxy` (secret) | string | none | both | Not used by the Control Plane: the proxy of https:// requests of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `HTTP_PROXY` (secret) | string | none | both | Not used by the Control Plane: the proxy of http:// requests of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `http_proxy` (secret) | string | none | both | Not used by the Control Plane: the proxy of http:// requests of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `ALL_PROXY` (secret) | string | none | both | Not used by the Control Plane: the proxy of every request of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `all_proxy` (secret) | string | none | both | Not used by the Control Plane: the proxy of every request of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_PROXY says | `<the same value as BRUTOR_OUTBOUND_PROXY, or unset>` |
+| `NO_PROXY` (secret) | string | none | both | Not used by the Control Plane: the hosts reached without a proxy of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_NO_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_NO_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_NO_PROXY says | `<the same value as BRUTOR_OUTBOUND_NO_PROXY, or unset>` |
+| `no_proxy` (secret) | string | none | both | Not used by the Control Plane: the hosts reached without a proxy of other programs. No client of the Control Plane routes by it; set BRUTOR_OUTBOUND_NO_PROXY instead. The start is refused when it is set and disagrees with BRUTOR_OUTBOUND_NO_PROXY (a container runtime's proxy setting injects it into every container), so that it is never silently ignored. | unset, or what BRUTOR_OUTBOUND_NO_PROXY says | `<the same value as BRUTOR_OUTBOUND_NO_PROXY, or unset>` |
+| `BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED` | boolean | `false` | both | Non-production only: let an audit export destination (a webhook, Splunk HEC, an S3-compatible endpoint) use http://, sending audit data unencrypted. Off, such a destination is refused when saved (422) and not sent to when it runs. For a local test receiver; never in production. | true, false, 1, 0, yes, no, on, off | `true` |
+| `BRUTOR_GITHUB_TOKEN` (secret) | string | none | both | The platform's GitHub token. It reads only the public repositories listed in BRUTOR_SKILL_SOURCE_PLATFORM_REPOS, to raise GitHub's anonymous rate limit for them; it is never sent for any other skill source, and a private repository is never read with it. A tenant's private repository is read with the credential saved on its skill source. Unset: the listed repositories are read anonymously. | a GitHub personal access token | `<a GitHub token with no repository access beyond public repositories>` |
+| `BRUTOR_SKILL_SOURCE_PLATFORM_REPOS` | list | none | both | Public GitHub repositories a skill source may read with the platform token (BRUTOR_GITHUB_TOKEN), as owner/repo, matched whole and ignoring case. A listed repository is still read only while GitHub reports it public. Unset: the platform token serves no skill source. | comma-separated GitHub repository names, owner/repo | `anthropics/skills` |
+| `BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS` | list | none | both | The private destinations skills may reach: networks that are not public (RFC 1918, shared 100.64/10, link-local, unique-local fc00::/7, ...) as CIDRs, and the names that may resolve into them (db.corp.example, or *.svc.cluster.local for every name below). The same setting as the Skill Runner's, set to the same value on both. Unset: none. A tenant administrator saves a skill's egress rule for a private destination only inside it: a network rule whose non-public addresses all lie inside the declared networks, a private name only when it is declared. A cloud metadata address only when declared exactly (/32 or /128); loopback, unspecified, multicast and broadcast never. | comma-separated networks (&lt;address&gt;/&lt;prefix&gt;, host bits clear) and names (host.domain or *.domain, at least two labels) | `10.20.0.0/16,fd12:3456::/48,*.svc.cluster.local,git.corp.example` |
 | `BRUTOR_RESEND_API_KEY` (secret) | string | none | both | API key of the Resend account the Control Plane sends email with (the welcome message of a new user, the notice that two-factor sign-in was switched on). Unset: no email is sent. | a Resend API key | `<a Resend API key>` |
 | `BRUTOR_RESEND_FROM_EMAIL` | string | `noreply@brutor.ai` | both | Sender address of the email the Control Plane sends. A domain verified with Resend. | an email address | `noreply@example.com` |
 | `GUNICORN_WORKERS` | integer | `2` | both | Advanced. Worker processes. The Control Plane serves administrators, not traffic: 2 is enough for most installations. Each worker has its own database pool. Every other Gunicorn setting is fixed. | a whole number, 1 or more | `4` |
 
 <!-- env-vars:end -->
 
-The Enterprise Edition reads more: see [`enterprise/README.md`](enterprise/README.md).
-
-## Run
-
-Development (uvicorn, one process). The PostgreSQL driver (`psycopg2`) is built from source against the system's libpq, so
-`pip install` needs `pg_config` on the `PATH` and a C compiler: on macOS
-`brew install libpq` and `export PATH="$(brew --prefix libpq)/bin:$PATH"` (Xcode's command line
-tools for the compiler); on Debian or Ubuntu `apt-get install libpq-dev gcc python3-dev`.
+## Development
 
 ```bash
-pip install -e ".[dev]"
-cp .env.example .env              # then fill in the required values
-python main.py                    # http://localhost:5050
-python main.py --help             # options: --listen-addr, --reload, --sql-echo, ...
-python main.py init               # only create the schema and seed, then exit
-python main.py --print-env        # every environment variable, as JSON
+BRUTOR_TEST_EDITION=community pytest tests/    # the Community suite
+pytest                                         # Enterprise mode: tests/ and enterprise/tests/ (needs enterprise/)
 ```
 
-Production (gunicorn):
-
-```bash
-./start_with_gunicorn.sh community
-# which is: gunicorn app.app:create_app --config gunicorn.conf.py
-```
-
-The Enterprise Edition: `python enterprise/main.py`,
-`./start_with_gunicorn.sh enterprise`.
-
-`python main.py edition-reset` deletes the Enterprise Edition's data from a
-database Enterprise has used, so that the Community Edition starts on it (a
-Community start refuses such a database and says so). It is a dry run unless
-given `--confirm-delete-enterprise-data`.
-
-`python main.py admin-unlock USERNAME [--tenant ID]` unlocks an administrator
-(the tenant defaults to `default`): for the installation whose only
-administrator is locked, where nobody is left to call
-`POST /v1/admin/users/tenant/{admin_id}/unlock`. Five wrong passwords lock an
-account for 15 minutes and that lock ends by itself; this ends it now. It
-changes neither the password nor a deactivated account, records itself in the
-tenant's admin audit log and prints no secret.
-
-## Database and migrations
-
-The control plane owns the schema; the gateway never changes it. Models are
-in `app/database/models/`, migrations in `alembic/versions/` (configuration:
-`alembic.ini`). **All models and all migrations belong to the Community
-package**, including the tables only Enterprise features use: there is one
-schema for both editions.
-
-A start initialises the database under an advisory lock: `alembic upgrade
-head`. An empty database gets the baseline revision (the whole schema) and
-every revision after it; a database with tables but no `alembic_version` is
-refused.
-
-```bash
-alembic revision -m "describe the change"   # a new revision for every schema change
-alembic upgrade head
-alembic current
-```
-
-More in `alembic/README.md`.
-
-## Tests
-
-```bash
-pytest                                             # Enterprise Edition: tests/ and enterprise/tests/
-BRUTOR_TEST_EDITION=community pytest tests/        # Community Edition: tests/ only
-```
-
-The Community suite (`tests/`) runs for both editions; `enterprise/tests/`
-is the Enterprise Edition's own. The suites are hermetic: SQLite in memory,
-no network, no running stack. Tests marked `live_api` and `live_e2e` are
-excluded unless asked for.
-
-Some tests need PostgreSQL. They run only when told where a **throwaway**
-server is, and each creates and drops its own database there — never point
-them at a database you keep:
+The suites are hermetic (SQLite in memory, no network, no running stack). Tests marked `live_api` and `live_e2e` are excluded unless asked for. Tests that need PostgreSQL run only when `BRUTOR_PG_TESTS=1` and `BRUTOR_PG_TEST_URL` name a **throwaway** server (each creates and drops its own database there):
 
 ```bash
 BRUTOR_PG_TESTS=1 BRUTOR_PG_TEST_URL=postgresql://USER:PASSWORD@HOST:PORT/postgres pytest tests/test_edition_install_pg.py
 ```
 
-The edition boundary file (`editions.yaml`) and the edition-install contract
-are kept outside this repository. The tests that compare the code with them
-read them from the directory `BRUTOR_EDITION_RECORDS_DIR` names; it has no
-default. Not set, those tests are skipped, each saying so; set to something
-that is not a directory, or a directory without the file, they fail:
+Tests that compare this code with another component (the Python/Rust parity tests, `tests/siblings.py`) read it from the directory beside this one (`core-gateway/`; `BRUTOR_CORE_REPO` names another place). Where it is absent the test is skipped and says so; `BRUTOR_TEST_SIBLINGS=required` turns such a skip into a failure. The extra-trust-root tests (`BRUTOR_EXTRA_CA_FILE`) need a TLS-only Valkey, which `scripts/tls-test-fixture.sh` at the repository root starts (docker) and describes in its own usage text; `BRUTOR_TEST_TLS=required` turns a missing fixture into a failure.
+
+Schema changes need an Alembic revision (`alembic revision -m "describe the change"`, `alembic upgrade head`). Models are in `app/database/models/` and migrations in `alembic/versions/`; all of them belong to the Community package, including the tables only Enterprise features use (one schema for both editions). A start runs `alembic upgrade head` under an advisory lock; a database with tables but no `alembic_version` is refused. See `alembic/README.md`.
+
+The gates are tests, run by the **Control Plane** workflow (`.github/workflows/control-plane.yml`, job "Tests (Community Edition)", with `enterprise/` deleted first):
+
+- coverage floors per edition under test and package measured (`[tool.brutor.coverage-floors]` in `pyproject.toml`, held by `tests/coverage_floors.py`): `BRUTOR_TEST_EDITION=community pytest --cov=app tests/` must reach 80 % for `app`;
+- the recorded Community OpenAPI document (`tests/fixtures/openapi_snapshot_community.json`; re-record on purpose with `BRUTOR_UPDATE_COMMUNITY_OPENAPI_SNAPSHOT=1 pytest tests/test_community_openapi_snapshot.py`), the recorded principal matrix and install seed;
+- the edition boundary: no Community module imports an Enterprise one, and a Community start loads no Enterprise module or library (`tests/test_edition_import_guard.py`, `tests/test_community_import_probe.py`, `tests/test_edition_table_guard.py`);
+- packaging, the single platform version, no undefined names, no tracked run output (`tests/test_packaging.py`, `tests/test_distribution_version.py`, `tests/test_undefined_names.py`, `tests/test_no_tracked_run_output.py`);
+- refusal and audit semantics (`tests/test_refusal_write_semantics.py`, `tests/test_audit_after_commit.py`).
+
+The same workflow also runs the dependency audit, the third-party license file check, the fresh-install schema on PostgreSQL, the Core Gateway schema fixture drift check, the Community image build and start, and the pinned images of the development compose file.
+
+Images:
 
 ```bash
-BRUTOR_EDITION_RECORDS_DIR=/path/to/edition-records pytest
+docker build -t control-community .
+scripts/smoke_images.sh --community control-community
 ```
 
-The same for the Core Gateway's source: the tests that compare a rule here
-with the gateway's (the Python/Rust parity tests) read the core from the
-directory `BRUTOR_CORE_REPO` names, at its committed `HEAD` when it is a git
-checkout. It has no default; not set, those tests are skipped, each saying
-so; set to something that is not a directory, they fail:
+The Community image carries the Community dependencies only and runs `gunicorn app.app:create_app` on port 5050.
 
-```bash
-BRUTOR_CORE_REPO=/path/to/the/core pytest
-```
-
-The gates, all of them tests:
-
-- coverage floors, one per edition under test and package measured
-  (`[tool.coverage.report]` and `[tool.brutor.coverage-floors]` in
-  `pyproject.toml`; `tests/coverage_floors.py` fails a run below one):
-
-  ```bash
-  pytest --cov=app --cov=brutor_enterprise                 # Enterprise mode: app 82 %, brutor_enterprise 73 %
-  BRUTOR_TEST_EDITION=community pytest --cov=app tests/    # Community mode: app 80 %
-  ```
-  (`pytest --cov=app` alone holds `app` to the Enterprise-mode floor, as before);
-- the recorded OpenAPI document of the Community Edition
-  (`tests/fixtures/openapi_snapshot_community.json`; re-record on purpose with
-  `BRUTOR_UPDATE_COMMUNITY_OPENAPI_SNAPSHOT=1 pytest tests/test_community_openapi_snapshot.py`),
-  and no two models sharing a class name. The Enterprise Edition's document is
-  under `enterprise/` (`enterprise/README.md`);
-- the recorded principal matrix (who may call which route) and the recorded
-  install seed of each edition;
-- the edition boundary: no Community module imports an Enterprise one, a
-  Community start loads no Enterprise module or library, and Community code
-  names an Enterprise-only table only where listed
-  (`tests/test_edition_import_guard.py`, `test_community_import_probe.py`,
-  `test_edition_table_guard.py`);
-- packaging: each package declares exactly what its code imports
-  (`tests/test_packaging.py`).
-- a model row has a destination: one with no `api_url`, of a provider the
-  gateway knows no base URL for, is refused when it is saved, and the list
-  of such providers is the gateway's, read from its source where it is
-  checked out (`tests/test_model_destination_rule.py`);
-- no log, coverage database or environment file is tracked
-  (`tests/test_no_tracked_run_output.py`);
-- the two packages have one version, the platform's
-  (`tests/test_distribution_version.py`);
-- no file uses a name it neither defines nor imports
-  (`tests/test_undefined_names.py`, pyflakes);
-- a refused request keeps only what it committed on purpose. The suite's
-  SQLite database is one connection shared by every session, on which another
-  session's commit (the audit trail's) also commits what a request had only
-  flushed; a test in which that happens and the request then refuses has seen
-  a state no server would be in, and fails
-  (`tests/refusal_write_detector.py`, wired in `tests/conftest.py`). The cases
-  themselves are held on a database with a connection per session
-  (`tests/test_refusal_write_semantics.py`);
-- the audit record of a success exists only for a write that was
-  committed: it is written when the request's own transaction commits and
-  dropped when that rolls back; the record of a refusal is written at once
-  (`tests/test_audit_after_commit.py`, on the same kind of database);
-- a test under `tests/` asserts the same whether or not the checkout has
-  `enterprise/`: Enterprise cases are in `enterprise/tests`
-  (`tests/test_app_factory.py`).
-
-A recording changes only on purpose; each test says how to re-record it.
-
-## Docker images
-
-```bash
-docker build -t control-community .                                # Community
-docker build -f enterprise/Dockerfile -t control-enterprise .      # Enterprise (same build context)
-scripts/smoke_images.sh --community control-community --enterprise control-enterprise
-```
-
-The Community image is built from a context without `enterprise/`, carries
-the sources and the Community dependencies only, and runs
-`gunicorn app.app:create_app`. The smoke script starts each image against a
-PostgreSQL and a Redis and checks what only a running image can show.
-
-## Layout
+## Project layout
 
 ```
-main.py                  Community entry point (the command line is app/cli.py)
+main.py                  entry point (the command line is app/cli.py, app/launcher.py)
 pyproject.toml           the Community package
 Dockerfile               the Community image
 gunicorn.conf.py         server configuration for both editions
@@ -287,32 +190,27 @@ start_with_gunicorn.sh   production start: community | enterprise
 alembic/                 migrations (versions/), env.py
 app/
   app.py                 the application factory
-  cli.py, launcher.py    command line
-  composition/           what the application is made of: routers, start-up steps, seed,
-                         provisioning, permissions, principals, hooks; the extension interface
+  composition/           routers, start-up steps, seed, provisioning, permissions, hooks: the extension interface
   api/v1/                endpoints/ and request/response models/
   core/                  authentication, RBAC, logging
   database/              models/, seeds, schema initialisation
   middleware/            tenant resolution, security headers
   services/              the domain logic
-  constants/, standards/, assets/
-enterprise/              the Enterprise Edition (its own README)
-  pyproject.toml, Dockerfile, main.py
-  brutor_enterprise/     one package per feature, and the extension
-  tests/
-tests/                   the Community suite (run for both editions)
-  env_registry.py        the environment-variable registry: the one place the environment is read
-  env_vars.py            the Community Edition's variables, each defined once
-scripts/                 smoke_images.sh, gen_env_docs.py and maintenance scripts
+  env_vars.py, env_registry.py   the environment variables, each defined once
+  constants/, standards/
+tests/                   the Community suite
+scripts/                 gen_env_docs.py, smoke_images.sh and maintenance scripts
 docs/                    the getting-started guide
 ```
 
-## Documentation
+## Editions
 
-<https://docs.brutor.ai> — installation, configuration reference, the API,
-governance and operations. This repository's `docs/` holds the
-[getting-started guide](docs/getting-started-guide.md).
+The package in this directory is the Community Edition. The Enterprise Edition is a second package in `enterprise/` (`brutor-agent-control-plane-enterprise`, Python package `brutor_enterprise`) that is composed with the Community application through the extension interface in `app/composition/`; it is not part of the Community distribution. Nothing in the Community package imports it, and the Community suite and image are built and run without it. The edition of a running process is the application factory it was started with (`app.app:create_app` or `brutor_enterprise.app:create_app`); there is no flag. The edition boundary is described in `editions.yaml` at the repository root.
 
-## Licence
+## Security
 
-See [LICENSE](LICENSE).
+See SECURITY.md at the repository root.
+
+## License
+
+Apache License, Version 2.0 (see LICENSE at the repository root). Source files carry the Apache-2.0 header; the extensions under `enterprise/` are proprietary. Third-party licenses are listed in `THIRD_PARTY_LICENSES`.

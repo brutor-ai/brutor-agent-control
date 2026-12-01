@@ -39,7 +39,6 @@ ENTERPRISE_ONLY_DISTRIBUTIONS = (
     "docker",
     "kubernetes",
     "qdrant-client",
-    "aiohttp",
     "croniter",
     "python-dateutil",
 )

@@ -17,8 +17,9 @@ on a database the Enterprise Edition has used.
   refusal.
 * What is Enterprise data is the same list as the boundary file
   (`editions.yaml`), and the SQL of every check is the SQL in the
-  edition-install contract the core implements from. Both are read from the
-  directory `BRUTOR_EDITION_RECORDS_DIR` names; without it those tests skip.
+  edition-install contract the core implements from. The contract is read
+  from the edition records (`release/edition-records/` of the repository, or
+  where `BRUTOR_EDITION_RECORDS_DIR` says); without them those tests skip.
 
 Every test runs on SQLite; with `BRUTOR_PG_TESTS=1` also on a throwaway
 Postgres database this module creates and drops.
@@ -45,6 +46,7 @@ from app.composition.edition import (
     composed_enterprise_features,
     default_tenant_feature_flags,
     enterprise_only_tables,
+    enterprise_values,
 )
 from app.composition.features import ENTERPRISE_FEATURES, MULTI_TENANT
 from app.services.edition import guard
@@ -60,13 +62,20 @@ from tests.edition_compositions import (
     scratch_database,
 )
 
-# The edition-install contract, in the edition records directory beside the
-# boundary file (`BRUTOR_EDITION_RECORDS_DIR`).
+# The edition-install contract, in the edition records directory
+# (`release/edition-records/`, or `BRUTOR_EDITION_RECORDS_DIR`).
 CONTRACT_NAME = "d15-contract.md"
 
 NO_FEATURES = frozenset()
 ALL_TABLES = [table for table, _ in enterprise_only_tables()]
 ALL_FLAGS = list(ENTERPRISE_TENANT_FEATURE_FLAGS)
+ALL_VALUES = [subject for subject, _feature, _values in enterprise_values()]
+
+
+def _cells(line: str) -> list:
+    """The cells of a Markdown table row: split on `|`, but not on `\\|`
+    (a pipe inside a cell, as in the `?|` operator), which is unescaped."""
+    return [cell.replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line)]
 
 DIALECTS = [
     "sqlite",
@@ -83,14 +92,31 @@ def engine(request, tmp_path_factory):
         yield scratch
 
 
-@pytest.fixture
-def db(engine):
-    """An empty schema with the Community Edition's single tenant."""
+def _with_one_tenant(engine):
     empty_every_table(engine)
     with engine.begin() as conn:
         insert_tenant(conn)
     yield engine
     empty_every_table(engine)
+
+
+@pytest.fixture
+def db(engine):
+    """An empty schema with the Community Edition's single tenant."""
+    yield from _with_one_tenant(engine)
+
+
+@pytest.fixture(scope="module", params=DIALECTS[1:])
+def pg_engine(request, tmp_path_factory):
+    """Postgres only: what SQLite cannot do (concurrent writers)."""
+    with scratch_database(request.param, tmp_path_factory) as scratch:
+        yield scratch
+
+
+@pytest.fixture
+def pg_db(pg_engine):
+    """`db`, on Postgres only."""
+    yield from _with_one_tenant(pg_engine)
 
 
 def _start(engine, features=NO_FEATURES, version="1.0.0"):
@@ -112,6 +138,33 @@ def _marker_rows(engine):
                 "enterprise_first_version, enterprise_last_version FROM edition_marker"
             )
         ).all()
+
+
+# A row of each kind that holds a value only an Enterprise feature
+# writes: (subject, table, values of the row).
+def _value_rows():
+    from app.database.models.guardrail_config import GUARDRAIL_SURFACE_COLUMNS
+
+    rows = []
+    for subject, _feature, values in enterprise_values():
+        for value in values:
+            if subject == "agent_grants.action_type":
+                rows.append((subject, value, "agent_grants", {"action_type": value, "effect": "allow"}))
+            elif subject == "argument_policies.surface":
+                rows.append((subject, value, "argument_policies", {"surface": value, "analyzer": "json"}))
+            elif subject == "run_event_facts.provenance":
+                rows.append((subject, value, "run_event_facts", {
+                    "root_task_id": "run-1", "seq": 1, "proxy_log_id": "log-1", "durability": "sync",
+                    "ai_system_id": "sys-1", "action": "host:write_file", "decision": "allowed",
+                    "phase": "request", "provenance": value, "facts_state": "none",
+                }))
+            elif subject == "guardrail_configs.surfaces":
+                for column in GUARDRAIL_SURFACE_COLUMNS:
+                    held = {value: {"enabled": True}} if column.endswith("_per_surface") else ["chat_input", value]
+                    rows.append((subject, f"{column}:{value}", "guardrail_configs", {column: held}))
+            else:
+                raise AssertionError(f"no row that holds a value of {subject}")
+    return rows
 
 
 def _assert_names_both_ways_forward(message: str) -> None:
@@ -151,7 +204,7 @@ class TestTheMapIsTheBoundaryFile:
         import app.database.models  # noqa: F401
         from app.database import Base
 
-        assert len(ALL_TABLES) == len(set(ALL_TABLES)) == 37
+        assert len(ALL_TABLES) == len(set(ALL_TABLES)) == 52
         assert set(ALL_TABLES) <= set(Base.metadata.tables)
         assert set(ENTERPRISE_ONLY_TABLES) <= ENTERPRISE_FEATURES
 
@@ -164,6 +217,33 @@ class TestTheMapIsTheBoundaryFile:
     def test_the_marker_table_is_not_enterprise_data(self):
         assert "edition_marker" not in ALL_TABLES
 
+    def test_the_enterprise_values_are_the_boundary_files_guarded_rows(self):
+        boundary = _editions_yaml()
+        rows = [
+            (subject, row["feature"], tuple(row["values"]))
+            for subject, row in boundary["shared_vocabulary"].items()
+            if row.get("edition_guard") == "value"
+        ]
+        assert list(enterprise_values()) == rows
+        assert boundary["control_plane"]["edition_guard"]["value_checks"] == "shared_vocabulary"
+        assert {feature for _s, feature, _v in rows} <= set(boundary["enterprise_features"])
+
+    def test_every_value_is_admitted_by_the_schema_and_is_no_community_value(self):
+        from app.composition import hooks
+        from app.database.models.guardrail_config import GUARDRAIL_SURFACE_COLUMNS
+
+        points = {
+            "agent_grants.action_type": hooks.GRANT_ACTION_TYPES,
+            "argument_policies.surface": hooks.ARGUMENT_POLICY_SURFACES,
+            "guardrail_configs.surfaces": hooks.GUARDRAIL_SURFACES,
+            "run_event_facts.provenance": hooks.RUN_POLICY_PROVENANCES,
+        }
+        assert set(ALL_VALUES) == set(points)
+        for subject, _feature, values in enterprise_values():
+            assert not set(values) & set(hooks.community_values(points[subject])), subject
+        assert len(GUARDRAIL_SURFACE_COLUMNS) == 14
+        assert guard.value_columns("guardrail_configs.surfaces") == ("guardrail_configs", GUARDRAIL_SURFACE_COLUMNS)
+
 
 class TestTheContractTheCoreImplementsFrom:
     """The edition-install contract carries the SQL the core runs. It is held to the SQL
@@ -174,6 +254,7 @@ class TestTheContractTheCoreImplementsFrom:
 
     def test_it_has_the_sql_of_every_check(self):
         contract = self._contract()
+        contract = contract.replace("\\|", "|")
         missing = [check.sql for check in guard.direct_checks("postgresql") if check.sql not in contract]
         assert missing == []
         assert guard.MARKER_READ_SQL in contract
@@ -182,10 +263,12 @@ class TestTheContractTheCoreImplementsFrom:
         checks = guard.direct_checks("postgresql")
         assert [c.subject for c in checks if c.kind == "table"] == ALL_TABLES
         assert [c.subject for c in checks if c.kind == "feature_flag"] == ALL_FLAGS
+        assert [c.subject for c in checks if c.kind == "value"] == ALL_VALUES
         assert sorted({c.kind for c in checks}) == [
             "feature_flag",
             "table",
             "tenants",
+            "value",
         ]
 
     def test_it_has_the_wording_of_the_refusal(self):
@@ -205,7 +288,7 @@ class TestTheContractTheCoreImplementsFrom:
         section = section[: section.index("\n## 5.")]
         rows = []
         for line in section.splitlines():
-            cells = line.split("|")
+            cells = _cells(line)
             if len(cells) != 8 or not cells[1].strip().isdigit():
                 continue
             rows.append(
@@ -224,13 +307,14 @@ class TestTheContractTheCoreImplementsFrom:
         assert f"{len(ours)} checks, run and reported in this order" in section
         assert f"in that file's order ({len(ALL_TABLES)} tables)" in section
         assert f"flag list is `control_plane.tenant_feature_flags.enterprise` ({len(ALL_FLAGS)} flags)" in section
+        assert f"in that file's order ({len(ALL_VALUES)} values)" in section
         assert f"`LIMIT {guard.ROW_CAP}` inside" in section
 
     def test_its_line_formats_are_this_planes_kinds(self):
         contract = self._contract()
         section = contract[contract.index("Line formats:") : contract.index("## 7.")]
         kinds = re.findall(r"^\| `(\w+)` \|", section, re.M)
-        assert kinds == [guard.KIND_MARKER, guard.KIND_TABLE, guard.KIND_TENANTS, guard.KIND_FLAG]
+        assert kinds == [guard.KIND_MARKER, guard.KIND_TABLE, guard.KIND_TENANTS, guard.KIND_FLAG, guard.KIND_VALUE]
 
     def test_its_refusals_are_what_this_plane_prints(self):
         """The two example refusals of section 6, the marker line aside
@@ -255,6 +339,9 @@ class TestTheContractTheCoreImplementsFrom:
                 found(guard.KIND_TENANTS, "tenants", 2),
                 found(guard.KIND_FLAG, "knowledge_base", 1),
                 found(guard.KIND_FLAG, "mcp_registry", 2),
+                found(guard.KIND_VALUE, "agent_grants.action_type", 1),
+                found(guard.KIND_VALUE, "argument_policies.surface", 2),
+                found(guard.KIND_VALUE, "guardrail_configs.surfaces", 1000),
             ],
             [],
         )
@@ -266,6 +353,7 @@ class TestTheContractTheCoreImplementsFrom:
             [
                 guard.Undecided(kind=guard.KIND_MARKER, subject=guard.MARKER_TABLE, error="UndefinedTable"),
                 guard.Undecided(kind=guard.KIND_TABLE, subject="batch_jobs", error="ProgrammingError"),
+                guard.Undecided(kind=guard.KIND_VALUE, subject="guardrail_configs.surfaces", error="UndefinedColumn"),
             ],
         )
         assert blocks[1] == undecided
@@ -381,10 +469,9 @@ class TestAnEnterpriseStart:
             assert _start(db, frozenset({MULTI_TENANT})) == ENTERPRISE
 
 
-    @pytest.mark.skipif(not pg_enabled(), reason="concurrent writers need Postgres; set BRUTOR_PG_TESTS=1")
-    def test_concurrent_starts_leave_one_consistent_row(self, db):
-        if db.dialect.name != "postgresql":
-            pytest.skip("concurrent writers need Postgres")
+    def test_concurrent_starts_leave_one_consistent_row(self, pg_db):
+        db = pg_db
+        assert db.dialect.name == "postgresql"
         errors = []
         barrier = threading.Barrier(12)
 
@@ -502,6 +589,85 @@ class TestACommunityStart:
             insert_tenant(conn, features={"knowledge_base": False, "models": True})
         assert _start(engine) == COMMUNITY
         empty_every_table(engine)
+
+    @pytest.mark.parametrize(
+        "subject,case,table,values", _value_rows(), ids=lambda v: v if isinstance(v, str) else None
+    )
+    def test_it_refuses_for_a_row_that_holds_an_enterprise_only_value(self, db, subject, case, table, values):
+        with db.begin() as conn:
+            insert_row(conn, table, **values)
+        refusal = _refusal(db)
+        assert [(f.kind, f.subject, f.feature, f.count) for f in refusal.findings] == [
+            ("value", subject, "runtime_hooks", 1)
+        ]
+        assert refusal.undecided == ()
+        message = str(refusal)
+        assert f"value {subject}: 1 row holds an Enterprise-only value (feature runtime_hooks)" in message
+        _assert_names_both_ways_forward(message)
+
+    def test_community_values_are_no_finding(self, db):
+        from app.constants.guardrail_surfaces import GUARDRAIL_CHECK_SURFACES
+        from app.database.models.agent_identity import GRANT_ACTION_TYPES
+        from app.database.models.argument_policy import ALLOWED_SURFACES
+        from app.database.models.guardrail_config import GUARDRAIL_SURFACE_COLUMNS
+
+        with db.begin() as conn:
+            # An MCP target names its server (ck_agent_grants_mcp_target,
+            # ck_argument_policies_mcp_target); every row names one.
+            for action_type in sorted(GRANT_ACTION_TYPES):
+                insert_row(conn, "agent_grants", action_type=action_type, effect="allow", target="srv-1/*")
+            for surface in ALLOWED_SURFACES:
+                insert_row(conn, "argument_policies", surface=surface, analyzer="json", target="srv-1/*")
+            every = list(GUARDRAIL_CHECK_SURFACES)
+            insert_row(conn, "guardrail_configs", **{
+                c: ({s: {"enabled": True} for s in every} if c.endswith("_per_surface") else every)
+                for c in GUARDRAIL_SURFACE_COLUMNS
+            })
+            # A surface list or map that is empty, and a JSON null.
+            insert_row(conn, "guardrail_configs", pii_surfaces=[], pii_per_surface={})
+            # A value of the feature as a value of a map, not a key: no surface.
+            insert_row(conn, "guardrail_configs", pii_per_surface={"chat_input": {"note": "host_input"}})
+        assert _start(db) == COMMUNITY
+
+    def test_rows_that_hold_values_are_counted_per_check(self, db):
+        with db.begin() as conn:
+            for _ in range(2):
+                insert_row(conn, "agent_grants", action_type="host_tool", effect="allow")
+            insert_row(conn, "guardrail_configs", pii_surfaces=["host_input"], secrets_per_surface={"host_output": {}})
+        refusal = _refusal(db)
+        assert [(f.subject, f.count) for f in refusal.findings] == [
+            ("agent_grants.action_type", 2),
+            ("guardrail_configs.surfaces", 1),
+        ]
+        message = str(refusal)
+        assert "value agent_grants.action_type: 2 rows hold an Enterprise-only value (feature runtime_hooks)" in message
+
+    def test_a_value_check_is_counted_up_to_a_cap(self, db, monkeypatch):
+        monkeypatch.setattr(guard, "ROW_CAP", 2)
+        with db.begin() as conn:
+            for _ in range(3):
+                insert_row(conn, "argument_policies", surface="host_tool_input", analyzer="json")
+        refusal = _refusal(db)
+        assert [(f.subject, f.count, f.capped) for f in refusal.findings] == [("argument_policies.surface", 2, True)]
+        assert (
+            "value argument_policies.surface: 2 or more rows hold an Enterprise-only value (feature runtime_hooks)"
+            in str(refusal)
+        )
+
+    def test_a_value_check_that_fails_is_named_by_its_subject(self, db):
+        def a_broken_value_check(dialect="postgresql"):
+            return (
+                guard.Check(
+                    kind="value", subject="guardrail_configs.surfaces", feature="runtime_hooks",
+                    sql="SELECT count(*) FROM guardrail_configs WHERE no_such_column IS NULL",
+                ),
+            )
+
+        with mock.patch.object(guard, "direct_checks", a_broken_value_check):
+            refusal = _refusal(db)
+        (line,) = [l for l in str(refusal).splitlines() if l.startswith("  - ")]
+        assert line.startswith("  - value guardrail_configs.surfaces: the check failed (")
+        assert "no_such_column" not in str(refusal)
 
     def test_it_lists_everything_it_found_with_counts_and_no_row_contents(self, db):
         secret = "s3cr3t-value-that-must-not-be-printed"

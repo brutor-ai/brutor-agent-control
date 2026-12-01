@@ -1,0 +1,18 @@
+Agent Skills fixtures
+
+The SKILL.md texts in cases.json are copied verbatim from the Agent Skills
+project, https://github.com/agentskills/agentskills, at commit
+83021e2be457a9b6679148719c1f6074f0ad975e, from these files:
+
+  docs/specification.mdx                (the examples of each field)
+  skills-ref/tests/test_validator.py    (the reference validator's test cases)
+  skills-ref/tests/test_parser.py       (the reference parser's test cases)
+
+Each case names its source file in "source". The pinned dependency list
+skills-ref-requirements.txt is taken from skills-ref/uv.lock at the same
+commit.
+
+Copyright the Agent Skills authors. Licensed under the Apache License,
+Version 2.0 (SPDX-License-Identifier: Apache-2.0); the licence text is in
+LICENSE beside this file. The cases' expectations ("upstream", "brutor",
+"rules") are this product's and are not part of the upstream work.

@@ -191,7 +191,7 @@ export class ProxyLogsApi extends GatewayApiBase {
                 limit: params.limit ?? 100,
                 offset: params.offset ?? 0,
                 ...proxyLogsQueryFilters(params),
-            };
+            } satisfies ApiRequestBody<'/v1/admin/proxy-logs/query', 'post'>;
 
             // Make the API request with POST method
             const response = await this.request<ProxyLogsResponse>(url, {
@@ -224,8 +224,8 @@ export class ProxyLogsApi extends GatewayApiBase {
     // the full /facets response on every keystroke.
     // ------------------------------------------------------------------
 
-    async fetchProxyLogFacets(
-        body: Record<string, any>,
+    async fetchProxyLogFacets<Sent>(
+        body: ApiBodyExactly<'/v1/admin/proxy-logs/facets', 'post', Sent>,
     ): Promise<{
         facets: Record<string, Array<{ value: any; count: number }>>;
         /**
@@ -243,8 +243,8 @@ export class ProxyLogsApi extends GatewayApiBase {
         );
     }
 
-    async suggestProxyLogValues(
-        body: { field: string; prefix: string; suggest_limit?: number } & Record<string, any>,
+    async suggestProxyLogValues<Sent>(
+        body: ApiBodyExactly<'/v1/admin/proxy-logs/suggest', 'post', Sent>,
     ): Promise<{ suggestions: Array<{ value: any; count: number }> }> {
         return await this.request(
             `/v1/admin/proxy-logs/suggest`,
@@ -253,8 +253,8 @@ export class ProxyLogsApi extends GatewayApiBase {
     }
 
     // Mirrors for admin-audit-logs — same shape, different prefix.
-    async searchAdminAuditLogs(
-        body: Record<string, any>,
+    async searchAdminAuditLogs<Sent>(
+        body: ApiBodyExactly<'/v1/admin/users/audit-logs/search', 'post', Sent>,
     ): Promise<{
         logs: any[];
         count: number;
@@ -269,8 +269,8 @@ export class ProxyLogsApi extends GatewayApiBase {
         );
     }
 
-    async fetchAdminAuditFacets(
-        body: Record<string, any>,
+    async fetchAdminAuditFacets<Sent>(
+        body: ApiBodyExactly<'/v1/admin/users/audit-logs/facets', 'post', Sent>,
     ): Promise<{ facets: Record<string, Array<{ value: any; count: number }>> }> {
         return await this.request(
             '/v1/admin/users/audit-logs/facets',
@@ -278,8 +278,8 @@ export class ProxyLogsApi extends GatewayApiBase {
         );
     }
 
-    async suggestAdminAuditValues(
-        body: { field: string; prefix: string; suggest_limit?: number } & Record<string, any>,
+    async suggestAdminAuditValues<Sent>(
+        body: ApiBodyExactly<'/v1/admin/users/audit-logs/suggest', 'post', Sent>,
     ): Promise<{ suggestions: Array<{ value: any; count: number }> }> {
         return await this.request(
             '/v1/admin/users/audit-logs/suggest',
@@ -302,14 +302,8 @@ export class ProxyLogsApi extends GatewayApiBase {
         return await this.request(`/v1/admin/saved-log-views?${qs.toString()}`);
     }
 
-    async createSavedLogView(
-        body: {
-            scope: 'proxy_logs' | 'admin_audit_logs';
-            name: string;
-            description?: string;
-            filters: Record<string, any>;
-            is_shared?: boolean;
-        },
+    async createSavedLogView<Sent>(
+        body: ApiBodyExactly<'/v1/admin/saved-log-views', 'post', Sent>,
     ): Promise<SavedLogView> {
         return await this.request(`/v1/admin/saved-log-views`, {
             method: 'POST',
@@ -456,7 +450,7 @@ export class ProxyLogsApi extends GatewayApiBase {
         userId: string,
         params?: {
             hours_ago?: number;
-            proxy_types?: Array<'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal'>;
+            proxy_types?: Array<'mcp' | 'virtual-mcp' | 'llm' | 'skill' | 'oauth' | 'a2a' | 'batch' | 'portal' | 'run'>;
         },
     ): Promise<UserActivityResponse> {
         try {
@@ -498,7 +492,7 @@ export class ProxyLogsApi extends GatewayApiBase {
         try {
             const response = await this.request<ProxyLogsCleanupResponse>('/v1/admin/proxy-logs/cleanup', {
                 method: 'POST',
-                body: JSON.stringify({ days_to_keep: daysToKeep })
+                body: JSON.stringify({ days_to_keep: daysToKeep } satisfies ApiRequestBody<'/v1/admin/proxy-logs/cleanup', 'post'>)
             });
 
             return response;

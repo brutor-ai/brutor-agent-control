@@ -49,7 +49,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::BRUTOR_DELEGATION_EXTENSION_URI;
+use super::{AgentExtension, BRUTOR_DELEGATION_EXTENSION_URI};
 
 /// Dialect detected on a stored card. See [`detect_dialect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +80,10 @@ pub fn detect_dialect(card_json: &Value) -> CardDialect {
     if map.contains_key("url") || map.contains_key("additionalInterfaces") {
         return CardDialect::V03;
     }
-    if let Some(Value::String(pv)) = map.get("protocolVersion") {
-        if pv.starts_with("0.") {
-            return CardDialect::V03;
-        }
+    if let Some(Value::String(pv)) = map.get("protocolVersion")
+        && pv.starts_with("0.")
+    {
+        return CardDialect::V03;
     }
     CardDialect::Unknown
 }
@@ -198,10 +198,10 @@ fn translate_v03(card_json: &Value) -> Result<Value, TranslateError> {
     // ── capabilities.extendedAgentCard from legacy flag ───────────
     let ext_card_flag = out.remove("supportsAuthenticatedExtendedCard");
     ensure_capabilities_object(&mut out);
-    if let Some(Value::Bool(b)) = ext_card_flag {
-        if let Some(Value::Object(caps)) = out.get_mut("capabilities") {
-            caps.entry("extendedAgentCard").or_insert(Value::Bool(b));
-        }
+    if let Some(Value::Bool(b)) = ext_card_flag
+        && let Some(Value::Object(caps)) = out.get_mut("capabilities")
+    {
+        caps.entry("extendedAgentCard").or_insert(Value::Bool(b));
     }
 
     // ── Drop legacy flat signature fields ─────────────────────────
@@ -274,11 +274,19 @@ pub fn ensure_delegation_extension(card_json: Value) -> Value {
         )
     });
     if !already {
-        ext_arr.push(json!({
-            "uri": BRUTOR_DELEGATION_EXTENSION_URI,
-            "description": "Brutor HMAC-signed delegation chain — anti-spoofing primitive across gateways.",
-            "required": false
-        }));
+        // Built from the strict type, so the member is in the form the
+        // A2A v1.0 type serialises it (a default such as `required: false`
+        // is omitted) and a published card re-serialises to itself.
+        let extension = AgentExtension {
+            uri: BRUTOR_DELEGATION_EXTENSION_URI.to_string(),
+            description: Some(
+                "Brutor HMAC-signed delegation chain — anti-spoofing primitive across gateways."
+                    .to_string(),
+            ),
+            required: false,
+            params: None,
+        };
+        ext_arr.push(serde_json::to_value(extension).expect("an AgentExtension serialises"));
     }
     Value::Object(map)
 }
@@ -431,6 +439,19 @@ mod tests {
         assert_eq!(exts.len(), 1);
         // Respects the caller's required=true flag — we don't overwrite.
         assert_eq!(exts[0].get("required").unwrap(), &Value::Bool(true));
+    }
+
+    #[test]
+    fn the_added_extension_is_in_the_strict_types_own_form() {
+        // The member the gateway adds is exactly what the strict A2A v1.0
+        // type serialises: a default (`required: false`) is omitted, so a
+        // published card re-serialises to the same bytes.
+        let out = ensure_delegation_extension(json!({"capabilities": {}}));
+        let added = &out["capabilities"]["extensions"][0];
+        let typed: AgentExtension =
+            serde_json::from_value(added.clone()).expect("a strict AgentExtension");
+        assert_eq!(&serde_json::to_value(&typed).expect("serialise"), added);
+        assert!(added.get("required").is_none(), "{added}");
     }
 
     #[test]

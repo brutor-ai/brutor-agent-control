@@ -46,12 +46,13 @@ def test_the_schema_fixture_is_dumped_with_the_servers_pg_dump():
     )
 
 
-# A cold run of each suite, in minutes, measured on the first public run
-# (ubuntu-latest, no pip cache): the Community suite stood at 76 % after 45
-# minutes, about 60 for all of it. The Enterprise job runs the Community suite
-# and the Enterprise Edition's own (about 30 % more tests). A timeout covers a
-# cold run with half again as much room.
-COLD_RUN_MINUTES = {"test-community": 60, "test-enterprise": 80}
+# A cold run of each suite, in minutes, on the standard 2-vCPU runner with no
+# pip cache and every Postgres test on Postgres, as last measured: the
+# Community job took 64 minutes, the Enterprise job (the Community suite and
+# the Enterprise Edition's own) 141. A timeout covers a cold run with half
+# again as much room. In this repository the Enterprise job is in a workflow
+# of its own, and enterprise/tests/test_packaging.py holds it to its number.
+COLD_RUN_MINUTES = {"test-community": 64, "test-enterprise": 141}
 
 
 def test_the_test_jobs_have_time_for_a_cold_run():

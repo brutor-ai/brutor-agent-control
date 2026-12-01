@@ -33,7 +33,7 @@ impl Serialize for Part {
         // Count the fields up-front so serde JSON can pre-allocate its
         // map (cheap optimisation, but matters for streaming serializers).
         let mut fields = 1; // content discriminant
-        if self.metadata.as_ref().map_or(false, |m| !m.is_empty()) {
+        if self.metadata.as_ref().is_some_and(|m| !m.is_empty()) {
             fields += 1;
         }
         if self.filename.is_some() {
@@ -54,10 +54,10 @@ impl Serialize for Part {
             PartContent::Data(d) => map.serialize_entry("data", d)?,
         }
 
-        if let Some(md) = &self.metadata {
-            if !md.is_empty() {
-                map.serialize_entry("metadata", md)?;
-            }
+        if let Some(md) = &self.metadata
+            && !md.is_empty()
+        {
+            map.serialize_entry("metadata", md)?;
         }
         if let Some(f) = &self.filename {
             map.serialize_entry("filename", f)?;

@@ -20,17 +20,17 @@ import os
 import uuid
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
+from tests.guardrail_payloads import surfaces
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.issuer_tokens import install_issuer_keys
 from app.api.v1.endpoints.admin.admin_rbac import create_admin_users_router
 from app.api.v1.endpoints.admin.guardrails import create_guardrails_router
 from app.core.admin_user.permissions import Permission
@@ -53,9 +53,7 @@ from app.database.models.guardrail_config import (
 )
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
-from app.services.guardrails.guardrails_service import GuardrailsService
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 REQUIRED_TABLES = [
     Tenant.__table__,
@@ -139,6 +137,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -156,13 +155,13 @@ def harness():
     logger = BrutorLogger("test")
     app.include_router(create_admin_users_router(logger), prefix="/v1")
     app.include_router(
-        create_guardrails_router(GuardrailsService(logger=logger), logger, encryption_service=None),
+        create_guardrails_router(logger, encryption_service=None),
         prefix="/v1",
     )
     app.dependency_overrides[get_db] = override_get_db
 
     client = TestClient(app)
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         setup.add(
@@ -198,7 +197,8 @@ def test_guardrail_config_full_crud_round_trip(harness, admin_token):
     r = h.client.post(
         base,
         headers=h.bearer(tok),
-        json={"name": "it-probe", "description": "d", "priority": 5, "enabled": True},
+        json={"name": "it-probe", "description": "d", "priority": 5, "enabled": True,
+              "surfaces": surfaces(chat_input=True)},
     )
     assert r.status_code == 201, r.text
     cfg = r.json()["config"]
@@ -219,10 +219,11 @@ def test_guardrail_config_full_crud_round_trip(harness, admin_token):
     r = h.client.patch(
         f"{base}/{cid}",
         headers=h.bearer(tok),
-        json={"name": "it-probe-2", "enabled": True, "priority": 9},
+        json={"revision": got["revision"], "name": "it-probe-2", "enabled": True, "priority": 9},
     )
     assert r.status_code == 200, r.text
     assert r.json()["config"]["name"] == "it-probe-2"
+    assert r.json()["config"]["revision"] == got["revision"] + 1
 
     # GET — update persisted
     r = h.client.get(f"{base}/{cid}", headers=h.bearer(tok))

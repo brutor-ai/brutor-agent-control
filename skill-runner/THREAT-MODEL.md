@@ -30,8 +30,10 @@ deployment.
 ## Trust boundaries
 
 1. **Core → runner.** Core signs an HS256 token per call, bound to one
-   `execution_id` and valid for minutes. The runner only verifies; it
-   never signs. Only core can reach the runner (network, below).
+   `execution_id`, to the exact request body, and to one runner instance
+   (`aud`: an id the runner draws at random at every start), valid for 60
+   seconds and good for one request. The runner only verifies; it never
+   signs. Only core can reach the runner (network, below).
 2. **Runner → script.** The script is untrusted. The boundary is the
    subprocess plus the container plus the network around the container.
    The runner's environment-clearing and timeouts are resource controls,
@@ -46,14 +48,28 @@ deployment.
 | Subprocess environment cleared, fixed allowlist | `executor.rs` `build_subprocess_env` | Secrets in env reaching the script directly |
 | **Runner process non-dumpable** (`prctl(PR_SET_DUMPABLE, 0)` at startup) | `main.rs` `deny_same_uid_inspection` | A same-UID script reading `/proc/1/environ` (the JWT secret; any cloud credential reference the platform puts there) or ptracing the runner. Startup fails if the call fails. Linux only. |
 | Own process group, killed on timeout | `executor.rs` | Runaway and forked processes |
+| **Per-script memory limit** (`BRUTOR_SKILL_RUNNER_SCRIPT_MEMORY_MB`). With a cgroup v2 subtree delegated to the runner's user (native backend): each sandbox runs in a cgroup of its own, joined by its first process before it runs anything, with `memory.max` the limit, `memory.swap.max` 0 and `memory.oom.group` 1; the kernel ends every process of the sandbox when they need more together, however briefly, and the run fails as below. Scripts cannot reach the cgroup file system (Landlock: `/sys` is not among their paths). Without one: the runner reads the memory of its own (anonymous and shared pages, resident or swapped; a page shared after a fork as a share of it) of every process of the script's sandbox from `/proc` every 20 ms and stops the script past the limit, and `RLIMIT_DATA` per process, the limit plus the address space an interpreter may only reserve (V8's code range for four isolates and 256 MiB: 2304 MiB on x86_64, 1280 MiB on aarch64), is the kernel's cap. Under gVisor the readings alone (`poll`: gVisor applies neither a cgroup's memory limit nor `RLIMIT_DATA` to `mmap`). `/health` names the mechanism in force and why (`sandbox.memory_limit`). The self-test fails if the runner cannot read its sandboxes' memory, and every run fails if its cgroup cannot be made | `memcap.rs`, `memwatch.rs`, `executor.rs`, `confine.rs` | One tenant's script exhausting the container's memory for every tenant: in one process, spread over many, or mapped shared |
+| **Workspace limits** (`BRUTOR_SKILL_RUNNER_RUN_WORKSPACE_MB`, default 32 MiB per run; `BRUTOR_SKILL_RUNNER_TENANT_WORKSPACE_MB`, default 64 MiB per tenant, its session data and running runs together; `BRUTOR_SKILL_RUNNER_GLOBAL_WORKSPACE_MB`, default three quarters of the workspace file system read at start, all tenants together, and the two others at most this one, or the runner refuses to start): the runner reads a run's data directory, HOME and TMPDIR every 20 ms and once more after its last process has ended, counting files at the larger of size and allocation in 4 KiB blocks, every name at least a block, hard links' data once, links unfollowed, deleted files still open (`/proc/<pid>/fd`) at their size and deleted files held only mapped at the largest a file may be; `RLIMIT_FSIZE` is at most the run's limit; extended-attribute writes are refused (seccomp). A run past a limit is stopped (`workspace_quota_exceeded`) and nothing it wrote is kept: a `run_script` works on a copy of the session's data, kept only within every limit | `quota.rs`, `diskwatch.rs`, `executor.rs`, `confine.rs` | One tenant filling the runner's `/tmp` (large, sparse, preallocated or many small files, hard links, deleted-but-open files, extended attributes) so every tenant's runs fail with `ENOSPC`; many tenants, each within its own limit, doing so together |
 | `tsx` run directly, never `npx` | `executor.rs` | npx fetching packages from a registry |
-| Read-only root FS, 64 MiB `/tmp` tmpfs, all capabilities dropped, no-new-privileges, default seccomp, non-root UID 10001, pids 64, 256 MiB, 1 CPU | Dockerfile; the deployment (Compose service or the equivalent container settings) | Persistence, privilege escalation, fork bombs, resource exhaustion |
+| **A token is used once, at one runner instance**: the runner keeps each spent token's `exec` until the token expires, and refuses a token whose `aud` is not its own instance id (`421 token_wrong_instance`, before the body is parsed or the token spent; the Core Gateway mints again for the instance the refusal names, once) | `auth.rs`, `api.rs`; core `skill_runner_client.rs` | A token captured on the runner's network replayed at the same runner (spent), at another replica, or at the same runner after a restart (its record is gone, and so is the instance the token named) |
+| **Content verified before anything runs**: the manifest's SHA-256 must be the token's `sha` claim, every file must match the manifest, every path must be in normal form | `verify.rs`, `manifest.rs`, `paths.rs` | A request whose content differs from the published version (a swapped body, a tampered file, a path that leaves the workspace) |
+| **Per-script sandbox**: user, mount, PID, IPC, UTS and network namespaces; no capabilities; `no_new_privs`; Landlock (read-only system paths, read-write workspace and scratch without execute, no `/proc`, truncation only of its own files, TCP connect to the proxy only, scoped signals and abstract sockets, and pathname Unix sockets only in its own directories); a seccomp allow-list (no ptrace, mount, setns, namespaces, keyctl, bpf, perf, userfaultfd, io_uring, raw or packet sockets) | `sandbox.rs`, `confine.rs` | A script reaching another run, the runner, the network, the kernel's larger attack surface, or files outside its workspace |
+| **Landlock ABI floor (native backend)**: ABI 3 (Linux 6.2) or the self-test fails (`/health` 503, every run refused) and so does every run's own confinement. ABI 3 is the highest ABI whose rights no other layer holds: below it `truncate(2)` is not mediated, and every run and tenant is the same user on one file system. The rights after it are held by layers the self-test checks on their own: TCP (ABI 4) by the network namespace, device ioctls (ABI 5) by the seccomp ioctl list, abstract-socket and signal scoping (ABI 6) by the network and PID namespaces; pathname Unix sockets (ABI 9) are a residual risk below it (below). The `landlock` result names each right the kernel lacks | `confine.rs` | A run that truncates another run's or tenant's files on an older kernel; a deployment that silently runs with less Landlock than it states |
+| **Per-run process limit** (`BRUTOR_SKILL_RUNNER_SCRIPT_MAX_PROCESSES`, default 64, threads included). Native: `RLIMIT_NPROC`, counted in the sandbox's own user namespace (Linux 5.14 or later). gvisor: gVisor counts `RLIMIT_NPROC` per user across its whole sandbox, so the sandbox's PID 1 traces the script (`PTRACE_O_TRACEFORK`, `TRACEVFORK`, `TRACECLONE`), sees each new task stopped before it runs, and ends the run when one more would pass the limit. Proven by a run in the self-test (`process_limit`) | `confine.rs`, `sandbox.rs` | One tenant's fork bomb taking the processes (and the memory each costs) every other run needs |
+| **Host process budget under gVisor**: every process of a gVisor sandbox costs the host about two (its systrap stub and the sentry thread), and gVisor aborts when the host refuses it one. The self-test takes a run slot of its own (`Admission::self_test_slot`), and the runner refuses to start under gvisor unless the declared container limit (`BRUTOR_SKILL_RUNNER_PIDS_LIMIT`) holds `45 + BRUTOR_SKILL_RUNNER_MAX_CONCURRENT_RUNS x (2 x BRUTOR_SKILL_RUNNER_SCRIPT_MAX_PROCESSES + 2)` | `config.rs`, `admission.rs` | A tenant's runs at their process limit (or the self-test's probe) taking the host's last process and ending every tenant's runs |
+| **Egress only through the proxy**, which applies the verified allow-list, resolves names itself, connects only to checked addresses, and refuses non-public, metadata, the runner's and the core's addresses | `egress.rs` | Data exfiltration, SSRF to internal services and the metadata endpoint, DNS rebinding |
+| **gvisor backend** (`BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor`): the runner's container runs under gVisor (`runsc`), whose application kernel answers every system call of the runner and its scripts; each sandbox gets the same namespaces, capabilities, `no_new_privs` and seccomp, and, as gVisor has no Landlock, a root of its own (read-only binds of the system paths, the workspace and scratch read-write `noexec`, nothing else of the runner's filesystem, no `/proc`) | `rootfs.rs`, `sandbox.rs`, `confine.rs` | A kernel exploit reaching the host's kernel; files of other sessions and of the runner |
+| **Fail-closed self-test** at start, every 10 minutes and on SIGHUP; `/health` 503 and every run refused while a check fails | `sandbox.rs`, `api.rs` | Running scripts on a host where the sandbox does not hold |
+| Files written relative to `O_NOFOLLOW` directory descriptors, created `O_EXCL` | `workspace.rs` | A link planted in a session redirecting a later write |
+| Read-only root FS, 256 MiB `/tmp` tmpfs, all capabilities dropped, no-new-privileges, the runner's seccomp profile (the default plus `unshare` and `sethostname`, less the set-id calls and `memfd_create`, `ioctl` only by request), non-root UID 10001, pids 160, 1 GiB, 1 CPU | Dockerfile; the deployment (Compose service or the equivalent container settings) | Persistence, privilege escalation, resource exhaustion |
+| **No way to install software at run time**: pip uninstalled, `ensurepip` (which would bootstrap pip again from its bundled wheel, unhashed) removed, no npm or npx; each asserted by the image build | Dockerfile; `deploy/tests/test_skill_runner_isolation.py` | A script installing packages it was not published with |
 | **Network: only core can reach the runner, and the runner can reach only core** | the deployment. Docker Compose: a network of its own with `internal: true` whose only members are core and the runner. Elsewhere: a security group or network policy for the runner alone, inbound on the runner's port from core only | Reaching Redis, Postgres, object storage, the vector store, model servers, the host and the internet |
 | **A cloud identity of its own with no permissions, and no remote exec into the container** | the deployment (cloud only) | Cloud credentials from the metadata endpoint being worth anything |
 
 ## Egress policy
 
-None by default. No shipped skill needs the network: a skill gets its
+None by default: a version's egress allow-list is empty unless its author
+names destinations, and the proxy refuses everything else. A skill gets its
 inputs inline, and anything governed (LLM, MCP, knowledge bases) goes
 through core, not from the script.
 
@@ -71,12 +87,72 @@ network.
   to allow that traffic, and a script can reach whatever the rule allows
   (without cloud credentials, given the control above). Narrow the rule
   to private endpoints for exactly those services.
-- **Shared kernel.** Container isolation is not a VM boundary; a kernel
-  exploit escapes it. gVisor or Firecracker would close this.
-- **Executions share a container.** Concurrent runs, including from
-  different tenants, share the network namespace and the `/tmp` tmpfs
-  (separate per-run directories, same UID). A per-run UID or a per-run
-  sandbox (nsjail) would separate them.
+- **Shared kernel (native backend).** Container isolation is not a VM
+  boundary; a kernel exploit escapes it. The gvisor backend
+  closes this: the scripts' system calls reach gVisor, not the host's
+  kernel. Under it a script may bind a TCP port on the loopback of its own
+  network namespace (Landlock refuses that natively); nothing outside the
+  namespace can reach it, and the proxy's port is taken before the script
+  starts. A Firecracker (microVM) backend is not offered.
+- **Managed services without the runner's settings.** AWS Fargate gives a
+  task no way to allow user namespaces (no custom seccomp profile, no
+  `unshare`): the self-test fails and no skill runs. Fargate is not
+  supported for the runner; run it on ECS on EC2 or on EKS (with the
+  chart's settings), where it is.
+- **Executions share a UID.** Each run has its own namespaces and
+  Landlock domain, so it cannot see or signal another; they still share
+  the `/tmp` tmpfs's size (bounded by the workspace limits). Their process
+  limits are each run's own (above).
+- **Another run's pathname Unix socket (native backend below Landlock ABI
+  9, Linux 7.1).** Landlock mediates `connect(2)` to a pathname Unix socket
+  only from ABI 9; on an older kernel a script could connect to a socket
+  another run keeps in its TMPDIR (tsx listens on one) if it knew the path.
+  The path is `<workspace>/.tmp/<ULID>/...`, a random name (80 random
+  bits) in a folder no script may list, so it cannot be learned from inside
+  a sandbox. The self-test's `landlock` result names the residual on such a
+  kernel. The gvisor backend has none: another run's folder does not exist
+  in a sandbox's root.
+- **No SNI or Host check in the egress proxy (domain fronting).** The proxy
+  allows a `CONNECT` to an allow-listed name and checks the address it
+  resolves, but it does not look inside the TLS stream: a script can send
+  a TLS ClientHello for another name (or an HTTP `Host` header) to the
+  allow-listed host. Where that host is a CDN or a shared front that
+  routes by SNI or `Host`, the script reaches any site behind the same
+  front. Allow-list only destinations you trust with this (an API's own
+  host rather than a CDN's shared name), and keep the list short.
+- **Without a delegated cgroup the memory limit is summed by reading, not
+  enforced by the kernel.** With a cgroup v2 subtree delegated to the
+  runner's user (`sandbox.memory_limit.mechanism` `cgroup` on `/health`)
+  the kernel caps each sandbox at its limit and nothing passes it. Without
+  one (`rlimit`: a container whose cgroup file system is read-only, which
+  is every container unless the runtime makes it writable and the
+  container's cgroup is delegated to the runner's user, Kubernetes
+  included) the kernel caps each process on its own, at the limit plus
+  2304 MiB on x86_64, 1280 MiB on aarch64 (`RLIMIT_DATA`), and between two readings (20 ms) a script can
+  pass its limit by what it touches in that time, up to that cap per
+  process and the container's own memory limit. Under gVisor (`poll`)
+  neither holds: gVisor's cgroups do not enforce memory limits and its
+  kernel does not apply `RLIMIT_DATA` to `mmap`, so only the readings and
+  the container's memory limit bound such a burst.
+  In the shipped packages (Docker Compose and the Helm chart) the runner's
+  cgroup is read-only, so this is what applies: a one-process burst of about
+  400 MiB lived about 30 ms between readings. It never passes the runner
+  container's own memory limit (1 GB) and gives a script no privilege; gVisor
+  is the strict-isolation option for the kernel, not a stricter memory limit.
+- **The workspace limits are read, not enforced by the file system.** The
+  runner cannot mount a size-limited file system per run (no capability;
+  the container's `/tmp` is one tmpfs), so between two readings (20 ms) a
+  script can write past a limit by what it writes in that time (each file
+  at most the run's limit). Readings during a run are of a tree the script
+  may be changing (renaming a folder back and forth can hide it from one
+  reading); the reading after the run, with none of its processes left,
+  is exact and decides what is kept. Data held only through a kernel object
+  the runner cannot read (a deleted file in flight in a socket message
+  nobody receives) is not counted. All of it lasts no longer than the run
+  and is bounded by the workspace file system's size. The global limit
+  (three quarters of `/tmp` by default) leaves the rest for the skills'
+  code, which runs read but are not charged for, and for writes between
+  two readings.
 - **Limits the hosting service does not offer.** Some managed container
   services have no pids limit or custom seccomp profile; the limits in
   the Controls table hold only where the runtime applies them.
@@ -94,3 +170,14 @@ network.
   returns output through core.
 - Runner: a BASH skill running `cat /proc/1/environ` gets
   "Permission denied" in the container.
+- Sandbox: `GET /health` lists every self-test check as `pass` (and the
+  runner's `instance`);
+  `tests/sandbox_exec.rs` runs hostile scripts in the image's confinement
+  (network, metadata, DNS, raw sockets, writes and reads outside, ptrace,
+  unshare, mount, setuid, listening sockets, another run's Unix socket, a
+  fork bomb beside another tenant's run) and every one is refused or
+  bounded.
+- gVisor: `scripts/gvisor-tests.sh` (CI job "Sandbox under gVisor", gVisor
+  pinned by checksum) runs the same tests inside the runner's image under
+  runsc with the gvisor backend, checks the image's self-test there, and
+  checks that each backend on the other runtime fails closed.

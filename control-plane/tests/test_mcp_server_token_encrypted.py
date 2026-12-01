@@ -121,7 +121,7 @@ def test_a_token_is_stored_as_ciphertext_and_never_returned(h, encryption):
     server = _server(r)
     stored = _stored(h, server["id"])
     assert stored and stored != TOKEN and TOKEN not in stored
-    assert encryption.decrypt(stored) == TOKEN
+    assert encryption.open_row(server_token.row(server["id"], "t1"), stored) == TOKEN
     for answer in (
         r,
         h.client.get(f"{API}/{server['id']}", headers=h.headers("t1")),
@@ -155,7 +155,7 @@ def test_an_update_that_does_not_name_the_token_keeps_it_and_an_empty_one_remove
     r = h.client.patch(f"{API}/{server['id']}", json={"auth_token": OTHER}, headers=h.headers("t1"))
     assert r.status_code == 200, r.text
     rotated = _stored(h, server["id"])
-    assert rotated != before and encryption.decrypt(rotated) == OTHER
+    assert rotated != before and encryption.open_row(server_token.row(server["id"], "t1"), rotated) == OTHER
     assert OTHER not in r.text and rotated not in r.text
     with h.Factory() as s:
         details = [
@@ -226,14 +226,24 @@ def test_a_manager_without_an_encryption_service_does_not_send_a_stored_value(h)
 
 
 def test_seal_and_open_are_one_pair(encryption):
-    sealed = server_token.seal(encryption, TOKEN)
-    assert sealed != TOKEN and server_token.open_token(encryption, sealed) == TOKEN
-    assert server_token.seal(encryption, None) is None and server_token.seal(encryption, "") is None
-    assert server_token.open_token(encryption, None) is None and server_token.open_token(None, "") is None
+    from types import SimpleNamespace
+
+    sealed = server_token.seal(encryption, "mcp-1", "t1", TOKEN)
+    server = SimpleNamespace(id="mcp-1", tenant_id="t1", auth_token=sealed)
+    assert sealed != TOKEN and server_token.open_token(encryption, server) == TOKEN
+    assert server_token.seal(encryption, "mcp-1", "t1", None) is None
+    assert server_token.seal(encryption, "mcp-1", "t1", "") is None
+    assert server_token.open_token(encryption, SimpleNamespace(id="mcp-1", tenant_id="t1", auth_token=None)) is None
+    assert server_token.open_token(None, SimpleNamespace(id="mcp-1", tenant_id="t1", auth_token="")) is None
     with pytest.raises(server_token.TokenUnreadable):
-        server_token.open_token(encryption, "not-ciphertext")
+        server_token.open_token(encryption, SimpleNamespace(id="mcp-1", tenant_id="t1", auth_token="not-ciphertext"))
     with pytest.raises(server_token.TokenUnreadable):
-        server_token.open_token(None, sealed)
+        server_token.open_token(None, server)
+    # Sealed for its server: another server's row, or another tenant's, does not open it.
+    for other in (SimpleNamespace(id="mcp-2", tenant_id="t1", auth_token=sealed),
+                  SimpleNamespace(id="mcp-1", tenant_id="t2", auth_token=sealed)):
+        with pytest.raises(server_token.TokenUnreadable):
+            server_token.open_token(encryption, other)
 
 
 # --- the other writers of the column ---------------------------------------------
@@ -270,7 +280,7 @@ def test_a_catalog_import_stores_the_credential_as_ciphertext(encryption):
         assert TOKEN not in r.text
         with h.Factory() as s:
             (row,) = s.query(MCPServer).all()
-            assert row.auth_token != TOKEN and encryption.decrypt(row.auth_token) == TOKEN
+            assert row.auth_token != TOKEN and encryption.open_row(server_token.row(row.id, row.tenant_id), row.auth_token) == TOKEN
     finally:
         h.close()
 
@@ -293,7 +303,7 @@ def _seed_shared(h, monkeypatch, encryption_service, spec):
     monkeypatch.setattr(seed, "_load_spec", lambda: [spec])
     monkeypatch.setattr(seed, "_installation_encryption_service", lambda logger: None)
     with h.Factory() as s:
-        seed.seed_shared_mcp_servers(s, "t1", None, LOG, encryption_service=encryption_service)
+        seed.seed_shared_mcp_servers(s, "t1", LOG, encryption_service=encryption_service)
         s.commit()
 
 
@@ -301,7 +311,7 @@ def test_the_shared_server_seed_stores_the_token_as_ciphertext(h, encryption, mo
     spec = {"slug": "map", "base_url": "http://127.0.0.1:9/mcp", "auth_type": "bearer", "auth_token": TOKEN}
     _seed_shared(h, monkeypatch, encryption, spec)
     stored = _stored(h, "shared-mcp-map-t1")
-    assert stored != TOKEN and encryption.decrypt(stored) == TOKEN
+    assert stored != TOKEN and encryption.open_row(server_token.row("shared-mcp-map-t1", "t1"), stored) == TOKEN
 
 
 def test_the_shared_server_seed_registers_no_server_whose_token_it_cannot_encrypt(h, monkeypatch):
@@ -318,7 +328,8 @@ def test_the_shared_server_seed_uses_the_installations_encryption_service(encryp
     from app.database.seed_shared_mcp_servers import _installation_encryption_service
 
     service = _installation_encryption_service(LOG)
-    assert encryption.decrypt(service.encrypt(TOKEN)) == TOKEN
+    row = server_token.row("shared-mcp-map-t1", "t1")
+    assert encryption.open_row(row, service.seal_row(row, TOKEN)) == TOKEN
 
 
 # --- a token is a bearer server's ----------------------------------------------
@@ -376,9 +387,9 @@ def test_no_writer_stores_a_token_on_a_server_that_is_not_a_bearer_server(h, enc
     (a deployment, a catalog import, a seed) is held to it as the API is."""
     def insert(s):
         s.add(MCPServer(id="mcp-direct", tenant_id="t1", name="direct", base_url="https://mcp.example",
-                        auth_type="oauth", auth_token=encryption.encrypt("tok")))
+                        auth_type="oauth", auth_token=encryption.seal_row(server_token.row("mcp-direct", "t1"), "tok")))
         s.add(MCPServer(id="mcp-bearer", tenant_id="t1", name="bearer", base_url="https://mcp.example",
-                        auth_type="bearer", auth_token=encryption.encrypt("tok")))
+                        auth_type="bearer", auth_token=encryption.seal_row(server_token.row("mcp-bearer", "t1"), "tok")))
 
     h.seed(insert)
     assert _stored(h, "mcp-direct") is None
@@ -395,27 +406,63 @@ def _server_of(body: dict) -> dict:
     return body.get("server", body)
 
 
-# --- signing a catalog entry reads the tenant's key with the router's service ---
+# --- signing a catalog entry: the tenant's Agent Card keys, sealed with the keyring ---
 
 
-def test_a_catalog_entry_is_signed_with_the_routers_encryption_service(encryption):
+def _signature_kids(signature: str) -> list:
+    import base64
+
+    out = []
+    for item in json.loads(signature):
+        protected = item["protected"]
+        out.append(json.loads(base64.urlsafe_b64decode(protected + "=" * (-len(protected) % 4)))["kid"])
+    return out
+
+
+def test_a_catalog_entry_is_signed_with_the_tenants_card_key():
+    """The router's own encryption service (the one that seals a server's
+    token) plays no part: the entry is signed with the tenant's Agent Card
+    key, which the keyring opens, so a router built without one signs too."""
     from app.database.models.mcp_catalog_entry import MCPCatalogEntry
+    from app.services.a2a import card_keys
 
-    h = _catalog_harness(encryption)
+    h = _catalog_harness(None)
     try:
         r = h.client.post("/v1/admin/mcp-catalog/cat-key/sign", headers=h.headers("t1"))
         assert r.status_code == 200, r.text
+        assert r.json()["trust_tier"] == "tenant_signed"
         with h.Factory() as s:
-            assert s.get(MCPCatalogEntry, "cat-key").signature
+            entry = s.get(MCPCatalogEntry, "cat-key")
+            [key] = card_keys.keys_of(s, "t1")
+            assert entry.signature_algorithm == card_keys.ALGORITHM
+            assert _signature_kids(entry.signature) == [key.kid]
+            assert key.private_key_encrypted not in r.text
     finally:
         h.close()
 
 
-def test_signing_without_an_encryption_service_is_refused():
+def test_signing_with_a_card_key_that_does_not_open_is_refused_and_signs_nothing():
+    """A tenant card key the keyring cannot open is the installation's
+    fault, not the request's: 503, and the entry stays as it was."""
+    from app.database.models.a2a_card_signing_key import A2ACardSigningKey
+    from app.database.models.mcp_catalog_entry import MCPCatalogEntry
+    from app.services.a2a import card_keys
+
     h = _catalog_harness(None)
     try:
+        def unopenable_key(s):
+            card_keys.ensure_key(s, "t1")
+            s.flush()
+            for row in s.query(A2ACardSigningKey).filter_by(tenant_id="t1"):
+                row.private_key_encrypted = "not-a-sealed-key"
+
+        h.seed(unopenable_key)
         r = h.client.post("/v1/admin/mcp-catalog/cat-key/sign", headers=h.headers("t1"))
         assert r.status_code == 503, r.text
-        assert "ENCRYPTION_KEY" in r.text
+        assert "does not open" in r.json()["detail"]
+        with h.Factory() as s:
+            entry = s.get(MCPCatalogEntry, "cat-key")
+            assert (entry.signature, entry.signed_by, entry.signed_at) == (None, None, None)
+            assert entry.trust_tier != "tenant_signed"
     finally:
         h.close()

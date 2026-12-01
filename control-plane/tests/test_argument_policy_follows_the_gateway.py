@@ -42,7 +42,7 @@ from app.api.v1.models.admin.argument_policy import (
 )
 from app.core.logging_system import BrutorLogger
 from app.database.models.argument_policy import ALLOWED_SEVERITIES, ArgumentPolicy
-from tests.admin_endpoint_harness import build_admin_harness
+from tests.admin_endpoint_harness import build_admin_harness, patch_at_current_revision
 from tests.core_repo import core_revision, core_source
 
 BASE = "/v1/admin/argument-policies"
@@ -53,7 +53,7 @@ AMOUNT_PRESENT = {"allow_only_if": "field_present", "values": ["amount"]}
 
 def _body(**over) -> dict:
     return {
-        "name": "p", "surface": "mcp_input", "target": "transfer_funds", "argument_key": "*", "analyzer": "json",
+        "name": "p", "surface": "mcp_input", "target": "payments/transfer_funds", "argument_key": "*", "analyzer": "json",
         "rules": [PRESENT], **over,
     }
 
@@ -122,7 +122,7 @@ def test_the_gateway_reads_a_policys_severity_as_it_is_stored():
 @pytest.mark.parametrize("severity", ["deny", "approval_required", "warn"])
 def test_a_policy_takes_each_severity_the_gateway_reads(severity):
     assert ArgumentPolicyCreateRequest(**_body(severity=severity, rules=[])).severity == severity
-    assert ArgumentPolicyUpdateRequest(severity=severity).severity == severity
+    assert ArgumentPolicyUpdateRequest(revision=1, severity=severity).severity == severity
     for request in (ArgumentPolicyCreateRequest, ArgumentPolicyUpdateRequest):
         with pytest.raises(ValidationError):
             request(**(_body(severity="block") if request is ArgumentPolicyCreateRequest else {"severity": "block"}))
@@ -159,7 +159,7 @@ def test_a_policy_level_approval_required_is_stored_by_create_and_update(h):
     r = h.client.post(BASE, json=_body(), headers=t1)
     assert r.status_code == 201, r.text
     policy_id = r.json()["id"]
-    r = h.client.patch(f"{BASE}/{policy_id}", json={"severity": "approval_required"}, headers=t1)
+    r = patch_at_current_revision(h.client, f"{BASE}/{policy_id}", {"severity": "approval_required"}, t1)
     assert r.status_code == 200 and r.json()["severity"] == "approval_required", r.text
     assert _stored(h) == [("held", "approval_required"), ("p", "approval_required")]
 
@@ -175,7 +175,7 @@ def test_a_presence_guard_does_not_inherit_a_policys_approval_required(h):
     # to `approval_required` would take that away, and is refused.
     r = h.client.post(BASE, json=_body(rules=[AMOUNT_PRESENT, THRESHOLD]), headers=t1)
     assert r.status_code == 201, r.text
-    r = h.client.patch(f"{BASE}/{r.json()['id']}", json={"severity": "approval_required"}, headers=t1)
+    r = patch_at_current_revision(h.client, f"{BASE}/{r.json()['id']}", {"severity": "approval_required"}, t1)
     assert r.status_code == 400 and "does not deny" in r.json()["detail"], r.text
     assert _stored(h) == [("p", "deny")]
 
@@ -234,7 +234,7 @@ def test_a_limit_from_one_to_its_ceiling_is_accepted_as_written(key, ceiling):
     for stated in (1, 2, ceiling):
         created = ArgumentPolicyCreateRequest(**_body(analyzer_config={key: stated}))
         assert created.analyzer_config == {key: stated}
-        assert ArgumentPolicyUpdateRequest(analyzer_config={key: stated}).analyzer_config == {key: stated}
+        assert ArgumentPolicyUpdateRequest(revision=1, analyzer_config={key: stated}).analyzer_config == {key: stated}
     assert model.analysis_limit_error({key: ceiling, "schema": {"required": ["a"]}}) is None
     assert model.analysis_limit_error(None) is None and model.analysis_limit_error({}) is None
 
@@ -247,7 +247,7 @@ def test_anything_else_is_refused_and_never_clamped(key, ceiling, stated):
         with pytest.raises(ValidationError, match=message):
             ArgumentPolicyCreateRequest(**_body(analyzer_config={key: bad}))
         with pytest.raises(ValidationError, match=message):
-            ArgumentPolicyUpdateRequest(analyzer_config={key: bad})
+            ArgumentPolicyUpdateRequest(revision=1, analyzer_config={key: bad})
         with pytest.raises(ValueError, match=message):
             model.validate_policy_as_stored([PRESENT], {key: bad}, "*", "deny")
 
@@ -261,20 +261,20 @@ def test_no_write_path_stores_a_limit_the_gateway_does_not_apply(h):
     assert r.status_code == 201 and r.json()["analyzer_config"] == {"max_depth": 32, "max_leaves": 2000}, r.text
     policy_id = r.json()["id"]
     # update: the patch itself, and a row whose stored limit is out of range
-    r = h.client.patch(f"{BASE}/{policy_id}", json={"analyzer_config": {"max_leaves": 0}}, headers=t1)
+    r = patch_at_current_revision(h.client, f"{BASE}/{policy_id}", {"analyzer_config": {"max_leaves": 0}}, t1)
     assert r.status_code == 422 and "analyzer_config.max_leaves must be an integer from 1 to 4096" in r.text, r.text
-    r = h.client.patch(f"{BASE}/{policy_id}", json={"analyzer_config": {"max_array_elements": 1024}}, headers=t1)
+    r = patch_at_current_revision(h.client, f"{BASE}/{policy_id}", {"analyzer_config": {"max_array_elements": 1024}}, t1)
     assert r.status_code == 200 and r.json()["analyzer_config"] == {"max_array_elements": 1024}, r.text
 
     def stale(s):
         s.get(ArgumentPolicy, policy_id).analyzer_config = {"max_array_elements": 5000}
 
     h.seed(stale)
-    r = h.client.patch(f"{BASE}/{policy_id}", json={"rules": [PRESENT]}, headers=t1)
+    r = patch_at_current_revision(h.client, f"{BASE}/{policy_id}", {"rules": [PRESENT]}, t1)
     assert r.status_code == 400 and "analyzer_config.max_array_elements must be an integer from 1 to 1024" in r.text
     # import
     document = (
-        "policies:\n  - name: imported\n    surface: mcp_input\n    target: t\n    argument_key: '*'\n"
+        "policies:\n  - name: imported\n    surface: mcp_input\n    target: payments/t\n    argument_key: '*'\n"
         "    analyzer: json\n    analyzer_config:\n      max_leaves: {limit}\n    rules:\n"
         "      - allow_only_if: field_present\n        values: [flag]\n"
     )
@@ -334,7 +334,7 @@ def test_the_api_refuses_it_on_create_and_on_every_update_that_makes_it_so(h):
     # A policy that holds on another surface is not moved to this one...
     holding = h.client.post(BASE, json=_body(name="holding", severity="approval_required"), headers=h.headers())
     assert holding.status_code == 201, holding.text
-    moved = h.client.patch(f"{BASE}/{holding.json()['id']}", json={"surface": LLM}, headers=h.headers())
+    moved = patch_at_current_revision(h.client, f"{BASE}/{holding.json()['id']}", {"surface": LLM}, h.headers())
     assert moved.status_code in (400, 422), moved.text
     assert NO_APPROVALS in moved.text.lower()
 
@@ -342,7 +342,7 @@ def test_the_api_refuses_it_on_create_and_on_every_update_that_makes_it_so(h):
     on_llm = h.client.post(BASE, json=_body(name="on-llm", surface=LLM), headers=h.headers())
     assert on_llm.status_code == 201, on_llm.text
     for patch in ({"severity": "approval_required"}, {"rules": [AMOUNT_PRESENT, RULE_HOLDS]}):
-        r = h.client.patch(f"{BASE}/{on_llm.json()['id']}", json=patch, headers=h.headers())
+        r = patch_at_current_revision(h.client, f"{BASE}/{on_llm.json()['id']}", patch, h.headers())
         assert r.status_code in (400, 422), (patch, r.text)
         assert NO_APPROVALS in r.text.lower()
     with h.Factory() as s:
@@ -376,7 +376,12 @@ def test_the_list_says_which_severities_each_surface_takes(h):
     from app.api.v1.models.admin import argument_policy as schema
     from app.database.models.argument_policy import ALLOWED_SURFACES
 
-    r = h.client.get(BASE, headers=h.headers())
+    from tests.community_process import fresh_registries
+
+    # The Community list: an Enterprise process also offers the surfaces its
+    # extension registers.
+    with fresh_registries():
+        r = h.client.get(BASE, headers=h.headers())
     assert r.status_code == 200, r.text
     answered = r.json()["severities_by_surface"]
     assert set(answered) == set(ALLOWED_SURFACES)

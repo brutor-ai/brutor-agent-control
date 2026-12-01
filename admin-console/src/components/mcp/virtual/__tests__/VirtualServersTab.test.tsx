@@ -8,11 +8,12 @@
  * toggle / create / edit / delete, and what the operator sees on failure.
  *
  * Also pinned: a capabilities object may carry the normaliser's non-array
- * siblings (source_mapping and friends), which once crashed the card, and a save
+ * siblings (mappings, name_prefix), which once crashed the card, and a save
  * returning `poisoned_tools` must interrupt the operator. The form
  * and delete dialog are stubs exposing their callbacks.
  */
 
+import { GatewayAPIError } from '../../../../lib/gatewayApi/base';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react';
 
@@ -134,8 +135,8 @@ describe('VirtualServersTab', () => {
                     resources: [{ capability_name: 'r1', server_id: 'up1' }],
                     prompts: [],
                     // The normaliser adds non-array siblings: they must not break the card.
-                    source_mapping: { t1: 'up1' },
-                    tool_name_prefix: 'x',
+                    mappings: { tools: { t1: { server_id: 'up1', capability_name: 't1' } } },
+                    name_prefix: 'x',
                 },
             })]);
             expect(screen.getByText('1 of 1 configurations')).toBeTruthy();
@@ -297,7 +298,9 @@ describe('VirtualServersTab', () => {
     describe('save', () => {
         const data = vmcp('a', { name: 'Renamed', owner: 'other' });
 
-        it('create passes the form data through, reloads and closes', async () => {
+        // The create takes the switch, and gives the server its id and its
+        // owner (the administrator who creates it): it refuses any other field.
+        it('create sends the fields the create takes, reloads and closes', async () => {
             await renderTab([]);
             fireEvent.click(screen.getByText('Add First Virtual Server'));
             expect(screen.getByText('form:new')).toBeTruthy();
@@ -306,7 +309,12 @@ describe('VirtualServersTab', () => {
 
             await act(async () => { await captured.form?.onSave(data); });
 
-            expect(gateway.createVirtualServer).toHaveBeenCalledWith(data);
+            expect(gateway.createVirtualServer).toHaveBeenCalledWith({
+                name: 'Renamed',
+                description: 'about a',
+                capabilities: data.capabilities,
+                enabled: true,
+            });
             expect(toast.success).toHaveBeenCalledWith('Virtual Server Created', 'Renamed has been created successfully.');
             expect(gateway.fetchVirtualServers).toHaveBeenCalledTimes(2);
             expect(screen.queryByText('form:new')).toBeNull();
@@ -355,7 +363,7 @@ describe('VirtualServersTab', () => {
             expect(gateway.updateVirtualServer).not.toHaveBeenCalled();
         });
 
-        it('poisoned overrides interrupt the operator', async () => {
+        it('a reviewed catalog shows its accepted findings', async () => {
             await renderTab([vmcp('a')]);
             fireEvent.click(screen.getByTitle('Edit'));
             gateway.updateVirtualServer.mockResolvedValue({
@@ -364,18 +372,48 @@ describe('VirtualServersTab', () => {
                     field_kind: 'name',
                     description_excerpt: 'ignore previous',
                     description_truncated: false,
-                    confidence: 0.8,
-                    patterns_matched: 1,
-                    suspicious_indicator_count: 2,
+                    rules: [{ rule: 'instruction_override', description: 'd', excerpt: 'ignore previous' }],
                 }],
             });
 
             await act(async () => { await captured.form?.onSave(data); });
 
+            expect(screen.getByText('Reviewed tool metadata saved')).toBeTruthy();
             expect(screen.getByText('renamed_tool')).toBeTruthy();
-            expect(screen.getByText(/ignore previous/)).toBeTruthy();
-            fireEvent.click(screen.getByText('Acknowledge'));
+            fireEvent.click(screen.getByText('Close'));
             expect(screen.queryByText('renamed_tool')).toBeNull();
+        });
+
+        it('a refused save is reviewed with a reason and sent again with the review', async () => {
+            await renderTab([vmcp('a')]);
+            fireEvent.click(screen.getByTitle('Edit'));
+            gateway.updateVirtualServer.mockRejectedValueOnce(new GatewayAPIError('refused', 422, 'tool_metadata_injection', {
+                detail: {
+                    code: 'tool_metadata_injection', message: 'refused', resource_type: 'virtual_server',
+                    metadata_hash: 'b'.repeat(64),
+                    findings: [{
+                        tool_name: 'renamed_tool', capability: 'tool', field_kind: 'description',
+                        description_excerpt: 'ignore previous', description_truncated: false,
+                        rules: [{ rule: 'instruction_override', description: 'd', excerpt: 'ignore previous' }],
+                    }],
+                },
+            }));
+            gateway.updateVirtualServer.mockResolvedValueOnce({ poisoned_tools: [] });
+
+            await act(async () => { await captured.form?.onSave(data); });
+            expect(screen.getByText('Tool metadata refused')).toBeTruthy();
+            fireEvent.change(screen.getByLabelText(/Why these findings are acceptable/), {
+                target: { value: 'Reviewed with the tool owner today.' },
+            });
+            await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Accept findings and save' })); });
+
+            expect(gateway.updateVirtualServer).toHaveBeenLastCalledWith(
+                data.id,
+                expect.objectContaining({
+                    metadata_review: { metadata_hash: 'b'.repeat(64), reason: 'Reviewed with the tool owner today.' },
+                }),
+            );
+            expect(screen.queryByText('Tool metadata refused')).toBeNull();
         });
     });
 

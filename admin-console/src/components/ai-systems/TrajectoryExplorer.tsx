@@ -25,11 +25,12 @@
  *     "actions apart" — this view does not claim causation, and must not be
  *     read as though it does.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { HelpTip } from '../ui/HelpTip';
 import { useGateway } from '../../hooks/useGateway';
 import { TABLE_THEAD, TABLE_TH_TYPE, TABLE_TBODY } from '../ui/tableStyles';
+import { Pagination } from '../ui/Pagination';
 import type {
     ActionHit,
     ConsequencePair,
@@ -63,6 +64,12 @@ function TypeBadge({ t }: { t?: string | null }) {
     );
 }
 
+/** Actions per page; the server pages the search (`limit` + `offset` against `total`). */
+const ACTIONS_PAGE_SIZE = 100;
+
+/** The filters of one action search, without its page. */
+type ActionQuery = Omit<NonNullable<Parameters<ReturnType<typeof useGateway>['searchActions']>[0]>, 'limit' | 'offset'>;
+
 export default function TrajectoryExplorer({
     aiSystemId,
     initialRunId,
@@ -79,6 +86,13 @@ export default function TrajectoryExplorer({
     const [onlyBlocked, setOnlyBlocked] = useState(false);
     const [periodHours, setPeriodHours] = useState(168);
     const [hits, setHits] = useState<ActionHit[]>([]);
+    // The query the table answers, its page and the count of every match:
+    // the pager walks that query, not the form as it is being edited.
+    const [shown, setShown] = useState<ActionQuery | null>(null);
+    // Set once the operator has searched: the mount sweep then leaves the table alone.
+    const searched = useRef(false);
+    const [offset, setOffset] = useState(0);
+    const [total, setTotal] = useState(0);
     const [searching, setSearching] = useState(false);
     const [searchErr, setSearchErr] = useState('');
 
@@ -91,26 +105,38 @@ export default function TrajectoryExplorer({
     const [loading, setLoading] = useState(false);
     const [loadErr, setLoadErr] = useState('');
 
-    const search = useCallback(async () => {
+    const runQuery = useCallback(async (query: ActionQuery, at: number) => {
+        searched.current = true;
         setSearching(true);
         setSearchErr('');
         try {
-            const res = await searchActions({
-                ai_system_id: aiSystemId,
-                capability: capability || undefined,
-                proxy_type: proxyType || undefined,
-                step_name: stepName || undefined,
-                only_blocked: onlyBlocked || undefined,
-                period_hours: periodHours,
-                limit: 200,
-            });
+            const res = await searchActions({ ...query, limit: ACTIONS_PAGE_SIZE, offset: at });
             setHits(res.actions ?? []);
+            setTotal(res.total ?? 0);
+            setShown(query);
+            setOffset(at);
         } catch (e) {
             setSearchErr(e instanceof Error ? e.message : 'Search failed');
         } finally {
             setSearching(false);
         }
-    }, [aiSystemId, capability, proxyType, stepName, onlyBlocked, periodHours, searchActions]);
+    }, [searchActions]);
+
+    const search = useCallback(
+        () =>
+            runQuery(
+                {
+                    ai_system_id: aiSystemId,
+                    capability: capability || undefined,
+                    proxy_type: proxyType || undefined,
+                    step_name: stepName || undefined,
+                    only_blocked: onlyBlocked || undefined,
+                    period_hours: periodHours,
+                },
+                0,
+            ),
+        [aiSystemId, capability, proxyType, stepName, onlyBlocked, periodHours, runQuery],
+    );
 
     const inspect = useCallback(
         async (id: string, step?: string | null) => {
@@ -157,11 +183,8 @@ export default function TrajectoryExplorer({
         let cancelled = false;
         runBackground((async () => {
             try {
-                const res = await searchActions({
-                    ai_system_id: aiSystemId,
-                    period_hours: 168,
-                    limit: 200,
-                });
+                const recentQuery: ActionQuery = { ai_system_id: aiSystemId, period_hours: 168 };
+                const res = await searchActions({ ...recentQuery, limit: ACTIONS_PAGE_SIZE, offset: 0 });
                 if (cancelled) return;
                 const actions = res.actions ?? [];
                 const uniq = (xs: (string | null | undefined)[]) =>
@@ -172,7 +195,12 @@ export default function TrajectoryExplorer({
                     runs: uniq(actions.map((a) => a.root_task_id)).slice(0, 25),
                 });
                 // Populate the table only if the operator hasn't searched.
-                setHits((prev) => (prev.length === 0 ? actions : prev));
+                if (!searched.current) {
+                    setHits(actions);
+                    setTotal(res.total ?? actions.length);
+                    setOffset(0);
+                    setShown(recentQuery);
+                }
                 reads.loaded('recent');
             } catch (err) {
                 // The form still works by hand; the table below is not "no actions".
@@ -309,7 +337,7 @@ export default function TrajectoryExplorer({
                             <tbody className={TABLE_TBODY}>
                                 {hits.map((h, i) => (
                                     <tr
-                                        key={`${h.correlation_id ?? i}`}
+                                        key={h.proxy_log_id}
                                         className={`border-t border-default ${
                                             h.root_task_id && h.root_task_id === runId
                                                 ? 'bg-primary-50/60'
@@ -363,6 +391,17 @@ export default function TrajectoryExplorer({
                             </tbody>
                         </table>
                     </div>
+                )}
+                {shown && total > 0 && (
+                    <Pagination
+                        className="mt-3"
+                        offset={offset}
+                        pageSize={ACTIONS_PAGE_SIZE}
+                        total={total}
+                        onChange={(next) => void runQuery(shown, next)}
+                        testIdPrefix="trajectory-actions"
+                        noun="actions"
+                    />
                 )}
                 {!searching && hits.length === 0 && !searchErr && (
                     <p className="mt-3 text-sm text-muted">

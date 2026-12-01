@@ -26,16 +26,15 @@
 //! are deduplicated by the existing `system_alerts` pipeline so a
 //! broken provider produces one row, not one-per-request.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::models::db::{LlmModel, ResourceGroup};
 use crate::services::SharedState;
 use crate::services::circuit_breaker::CircuitOpenError;
 use crate::services::system_alerts::{SystemAlertInput, spawn_raise};
-use crate::services::usage::{LlmConcurrencyGuard, acquire_llm_concurrency};
+use crate::services::usage::{
+    LlmConcurrencyGuard, LlmSlotTarget, MODEL_TOTAL_SCOPE, acquire_llm_concurrency,
+};
 
 /// Reasons the resilience layer refused to dispatch to a given model.
 #[derive(Debug)]
@@ -53,19 +52,19 @@ pub enum GateRejection {
         model_id: String,
         retry_after: Duration,
     },
-    /// Timed out waiting for a concurrency permit on this model.
-    /// Distinct from CircuitOpen — the upstream is reachable, we
-    /// just have too many in-flight calls already.
+    /// The model's own concurrency allowance (`max_concurrent_requests`,
+    /// counted across every gateway instance) is full. Distinct from
+    /// CircuitOpen: the upstream is reachable, the model just has as many
+    /// calls in flight as it may. The caller may fail over to the next
+    /// model, which has its own allowance.
     ConcurrencySaturated {
         model_id: String,
         max_concurrent: i32,
-        waited_ms: u64,
     },
     /// A resource-group / per-model concurrency cap from
     /// `llm_global_limits.concurrency.max_concurrent` (cluster-wide,
     /// Redis-backed) is saturated. Distinct from `ConcurrencySaturated`,
-    /// which is the per-pod in-process semaphore on the model's
-    /// `max_concurrent_requests` column. Maps to 429. Unlike the health/
+    /// which is the model's own `max_concurrent_requests` allowance. Maps to 429. Unlike the health/
     /// circuit rejections there is no point failing over to a sibling
     /// model at group scope (they share the counter), but the caller's
     /// existing fallback loop degrades to 429 either way.
@@ -92,11 +91,10 @@ impl std::fmt::Display for GateRejection {
             GateRejection::ConcurrencySaturated {
                 model_id,
                 max_concurrent,
-                waited_ms,
             } => write!(
                 f,
-                "model '{model_id}' concurrency cap {max_concurrent} hit \
-                 — waited {waited_ms}ms without a slot",
+                "model '{model_id}' has {max_concurrent} requests in flight, its concurrency \
+                 allowance",
             ),
             GateRejection::RgConcurrencySaturated { message, .. } => write!(f, "{message}"),
         }
@@ -174,27 +172,26 @@ pub fn gate_rejection_response(rej: &GateRejection) -> axum::response::Response 
         GateRejection::ConcurrencySaturated {
             model_id,
             max_concurrent,
-            waited_ms,
         } => {
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 axum::Json(serde_json::json!({
                     "error": {
                         "type": "concurrency_saturated",
+                        "scope": crate::services::usage::MODEL_TOTAL_SCOPE,
                         "model_id": model_id,
                         "max_concurrent": max_concurrent,
-                        "waited_ms": waited_ms,
                         "message": format!(
-                            "Model '{model_id}' is at its concurrency cap \
-                             ({max_concurrent}); waited {waited_ms}ms with \
-                             no slot available.",
+                            "Model '{model_id}' has {max_concurrent} requests in \
+                             flight across the gateway, its concurrency allowance; \
+                             retry when one ends.",
                         ),
                     }
                 })),
             )
                 .into_response();
             // Retry-After is a hint; even 1 second is enough to let
-            // an in-flight request finish and free a permit.
+            // an in-flight request finish and free a slot.
             if let Ok(v) = HeaderValue::from_str("1") {
                 resp.headers_mut()
                     .insert(HeaderName::from_static("retry-after"), v);
@@ -243,12 +240,11 @@ pub struct DispatchGuard {
     state: SharedState,
     model_id: String,
     tenant_id: String,
-    _permit: Option<OwnedSemaphorePermit>,
-    /// Cluster-wide RG/per-model concurrency slots (`llm_global_limits.
-    /// concurrency.max_concurrent`). Its own `Drop` releases the Redis
-    /// slots; holding it here ties that release to the dispatch lifetime
-    /// (streaming included), exactly like `_permit`.
-    _rg_concurrency: Option<LlmConcurrencyGuard>,
+    /// The dispatch's concurrency slots (the model's own allowance and the
+    /// group-level caps), on the shared counters. Its own `Drop` releases
+    /// them; holding it here ties that release to the dispatch lifetime
+    /// (streaming included).
+    _concurrency: LlmConcurrencyGuard,
     outcome_recorded: bool,
     finalize_state: GuardFinalizeState,
 }
@@ -429,15 +425,9 @@ impl Drop for DispatchGuard {
             "reason" => reason.to_string(),
         )
         .increment(1);
-        // OwnedSemaphorePermit auto-releases when `_permit` drops below.
+        // The concurrency slots are released when `_concurrency` drops.
     }
 }
-
-/// Maximum time to wait for a concurrency permit before giving up and
-/// returning `ConcurrencySaturated`. Kept short so clients don't
-/// queue up on a blocked model — the caller should fail over or
-/// return 503 immediately.
-const PERMIT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Minimum interval between recovery probes for a model that is
 /// `health_status='unhealthy'` in the DB. When this window has
@@ -549,6 +539,25 @@ fn try_claim_probe_slot(
     granted
 }
 
+/// The rejection of a call its concurrency slots refused: the model's own
+/// allowance (scope [`MODEL_TOTAL_SCOPE`]), or a group-level cap.
+pub fn concurrency_rejection(
+    block: &crate::services::usage::McpRateLimitBlock,
+    model: &LlmModel,
+) -> GateRejection {
+    if block.scope == MODEL_TOTAL_SCOPE {
+        GateRejection::ConcurrencySaturated {
+            model_id: model.id.clone(),
+            max_concurrent: model.max_concurrent_requests.unwrap_or_default(),
+        }
+    } else {
+        GateRejection::RgConcurrencySaturated {
+            scope: block.scope,
+            message: block.message.clone(),
+        }
+    }
+}
+
 /// Gate an LLM dispatch through all three resilience layers. Returns
 /// an RAII [`DispatchGuard`] the caller must finalise with
 /// `record_success` or `record_failure` after the upstream call.
@@ -631,109 +640,59 @@ pub async fn gate_dispatch(
         });
     }
 
-    // 3. Concurrency limiter. Get-or-create the semaphore on first
-    //    use; capacity locks on creation. If the admin later raises
-    //    `max_concurrent_requests`, the semaphore keeps its old
-    //    capacity until the next process restart — documented on the
-    //    admin field. `None` or non-positive values mean "unbounded"
-    //    and we skip semaphore acquisition entirely to avoid the
-    //    DashMap write on every request.
-    let permit = match model.max_concurrent_requests {
-        Some(cap) if cap > 0 => {
-            let sem = state
-                .llm_concurrency
-                .entry(model.id.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(cap as usize)))
-                .value()
-                .clone();
-            let wait_start = Instant::now();
-            match tokio::time::timeout(PERMIT_WAIT_TIMEOUT, sem.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => Some(permit),
-                Ok(Err(_closed)) => {
-                    // Semaphore closed — shouldn't happen in prod,
-                    // but treat as saturation.
-                    return Err(GateRejection::ConcurrencySaturated {
-                        model_id: model.id.clone(),
-                        max_concurrent: cap,
-                        waited_ms: wait_start.elapsed().as_millis() as u64,
-                    });
-                }
-                Err(_) => {
-                    let waited = wait_start.elapsed();
-                    tracing::warn!(
-                        model_id = %model.id,
-                        max_concurrent = cap,
-                        waited_ms = waited.as_millis() as u64,
-                        "LLM concurrency cap saturated — refusing dispatch"
-                    );
-                    // Dedup alert per model via downstream_provider —
-                    // capacity-side "upstream can't keep up" is the
-                    // same operator concern as "upstream is erroring"
-                    // and we want one pane of glass for both.
-                    spawn_raise(
-                        state.db.clone(),
-                        SystemAlertInput::downstream_provider(
-                            Some(tenant_id.to_string()),
-                            &model.provider,
-                            Some(model.id.clone()),
-                            Some(model.model_name.clone()),
-                            Some(format!("llm_concurrency_saturated:{}", model.id)),
-                            format!(
-                                "LLM model '{}' hit its concurrency cap ({cap}) — \
-                                 callers are queueing and timing out after \
-                                 {}ms. Raise max_concurrent_requests or add \
-                                 more model instances behind a routing group.",
-                                model.id,
-                                PERMIT_WAIT_TIMEOUT.as_millis(),
-                            ),
-                        ),
-                    );
-                    return Err(GateRejection::ConcurrencySaturated {
-                        model_id: model.id.clone(),
-                        max_concurrent: cap,
-                        waited_ms: waited.as_millis() as u64,
-                    });
-                }
-            }
+    // 3. Concurrency: the model's own allowance (`max_concurrent_requests`)
+    //    and the group / per-model / tenant / routing-group caps
+    //    (`llm_global_limits.concurrency.max_concurrent`), in-flight slots
+    //    on the shared counters, taken in ONE admission before the call is
+    //    sent and held by the guard until the dispatch ends (a stream's
+    //    included). A slot an outer layer of this request already holds is
+    //    not taken again.
+    let concurrency = match acquire_llm_concurrency(
+        &state.usage_state,
+        &state.db,
+        group,
+        LlmSlotTarget::of(model),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(block) if block.scope == MODEL_TOTAL_SCOPE => {
+            let cap = model.max_concurrent_requests.unwrap_or_default();
+            tracing::warn!(
+                model_id = %model.id,
+                max_concurrent = cap,
+                "LLM model concurrency allowance full: refusing dispatch"
+            );
+            // Dedup alert per model via downstream_provider: capacity-side
+            // "upstream can't keep up" is the same operator concern as
+            // "upstream is erroring".
+            spawn_raise(
+                state.db.clone(),
+                SystemAlertInput::downstream_provider(
+                    Some(tenant_id.to_string()),
+                    &model.provider,
+                    Some(model.id.clone()),
+                    Some(model.model_name.clone()),
+                    Some(format!("llm_concurrency_saturated:{}", model.id)),
+                    format!(
+                        "LLM model '{}' is at its concurrency allowance ({cap} requests in \
+                         flight across every gateway instance); further calls are refused \
+                         until one ends. Raise max_concurrent_requests or add more model \
+                         instances behind a routing group.",
+                        model.id,
+                    ),
+                ),
+            );
+            return Err(concurrency_rejection(&block, model));
         }
-        _ => None,
-    };
-
-    // 4. Cluster-wide RG / per-model concurrency (`llm_global_limits.
-    //    concurrency.max_concurrent`, group + model scope, restrictive/
-    //    stacking like every other limit). Acquired AFTER the in-process
-    //    permit so a rejection here drops `permit` (local) on the early
-    //    return — no leak. `None` group → skipped (nothing to resolve
-    //    limits against).
-    let rg_concurrency = match group {
-        Some(g) => match acquire_llm_concurrency(
-            &state.usage_state,
-            &state.db,
-            g,
-            &model.id,
-            // Each dispatch attempt (primary, then each fallback model) holds
-            // its own slots.
-            model.routed_via_group_id.as_deref(),
-        )
-        .await
-        {
-            Ok(guard) => Some(guard),
-            Err(block) => {
-                return Err(GateRejection::RgConcurrencySaturated {
-                    scope: block.scope,
-                    message: block.message,
-                });
-            }
-        },
-        None => None,
+        Err(block) => return Err(concurrency_rejection(&block, model)),
     };
 
     Ok(DispatchGuard {
         state: state.clone(),
         model_id: model.id.clone(),
         tenant_id: tenant_id.to_string(),
-        _permit: permit,
-        _rg_concurrency: rg_concurrency,
+        _concurrency: concurrency,
         outcome_recorded: false,
         finalize_state: GuardFinalizeState::Pending,
     })
@@ -794,44 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn semaphore_bounds_concurrent_acquisitions() {
-        // The concurrency limiter is a standard Semaphore — capping
-        // concurrent permits is what matters; verify directly.
-        let semaphores: DashMap<String, Arc<Semaphore>> = DashMap::new();
-        let sem = semaphores
-            .entry("model-y".to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(2)))
-            .value()
-            .clone();
-
-        let p1 = sem.clone().try_acquire_owned();
-        let p2 = sem.clone().try_acquire_owned();
-        let p3 = sem.clone().try_acquire_owned();
-        assert!(p1.is_ok());
-        assert!(p2.is_ok());
-        assert!(p3.is_err(), "third acquire should fail (cap=2)");
-
-        drop(p1);
-        // Now a new acquire should succeed again.
-        assert!(sem.clone().try_acquire_owned().is_ok());
-    }
-
-    #[tokio::test]
-    async fn semaphore_wait_honours_timeout() {
-        // Simulate the saturation path: hold all permits, then ensure
-        // a waiter times out within the configured wait-limit.
-        let sem = Arc::new(Semaphore::new(1));
-        let _held = sem.clone().acquire_owned().await.unwrap();
-
-        let result =
-            tokio::time::timeout(Duration::from_millis(50), sem.clone().acquire_owned()).await;
-        assert!(
-            result.is_err(),
-            "waiter should time out when permits are held"
-        );
-    }
-
-    #[test]
     fn gate_rejection_display_is_informative() {
         // Display strings end up in audit logs / 503 bodies — make
         // sure they include the model id and the reason so on-call
@@ -855,12 +776,10 @@ mod tests {
         let saturated = GateRejection::ConcurrencySaturated {
             model_id: "m-3".into(),
             max_concurrent: 4,
-            waited_ms: 500,
         };
         let msg = saturated.to_string();
         assert!(msg.contains("m-3"));
         assert!(msg.contains("4"));
-        assert!(msg.contains("500"));
 
         // RG concurrency saturation carries the block's own message verbatim.
         let rg = GateRejection::RgConcurrencySaturated {

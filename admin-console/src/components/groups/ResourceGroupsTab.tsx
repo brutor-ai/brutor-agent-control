@@ -33,6 +33,10 @@ interface ResourceGroupsTabProps {
     /** Sub-section within the General tab, for deep links that target one
      *  field (e.g. the lifecycle gate's "owner is named" → 'ownership'). */
     initialGeneralSection?: 'identity' | 'ownership' | 'hierarchy' | 'audit';
+    /** Sub-tab of the Governance tab, for deep links (e.g. the lifecycle
+     *  gate's workload identity requirement, or a level that cannot be
+     *  presented → 'identity'). */
+    initialGovernanceSection?: string;
     /** Notify App that the group tree changed (create / update / delete) */
     onGroupTreeChanged: () => void;
     /** Navigate sidebar to a specific group */
@@ -48,6 +52,7 @@ const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
     showCreateModal: showCreateProp,
     initialDetailTab,
     initialGeneralSection,
+    initialGovernanceSection,
     onGroupTreeChanged,
     onNavigateToGroup,
 }) => {
@@ -162,6 +167,7 @@ const ResourceGroupsTab: React.FC<ResourceGroupsTabProps> = ({
                     onDelete={handleDelete}
                     initialTab={initialDetailTab}
                     initialGeneralSection={initialGeneralSection}
+                    initialGovernanceSection={initialGovernanceSection}
                 />
                 {createModalOpen && (
                     <CreateGroupModal

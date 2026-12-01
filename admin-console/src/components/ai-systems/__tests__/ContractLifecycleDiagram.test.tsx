@@ -109,7 +109,21 @@ describe('StageDiagram', () => {
         expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'false');
         rerender(<StageDiagram riskTier="high" />);
         expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'true');
+        rerender(<StageDiagram riskTier="unacceptable" />);
+        expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'true');
+        rerender(<StageDiagram riskTier="limited" />);
+        expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'false');
+        rerender(<StageDiagram riskTier="high" />);
         expect(screen.getByText(/unexpired impact assessment at proposed → approved/i)).toBeInTheDocument();
+    });
+
+    it("applies the floor to a Korean high-impact system whatever its EU tier", () => {
+        const { rerender } = render(
+            <StageDiagram riskTier="limited" frameworks={{ korea: { classification: 'high_impact' } }} />,
+        );
+        expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'true');
+        rerender(<StageDiagram riskTier="limited" frameworks={{ korea: { classification: 'not_high_impact' } }} />);
+        expect(screen.getByTestId('high-risk-floor')).toHaveAttribute('data-applies', 'false');
     });
 });
 

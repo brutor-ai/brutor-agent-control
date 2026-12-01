@@ -28,7 +28,6 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::call_chain::{asserted_root, derive_tenant_key};
 
 use crate::common;
 
@@ -117,17 +116,8 @@ async fn topology(pool: &PgPool, t: &str, upstream: &str) -> String {
     common::seed_api_key(pool, t, &rg, Some(9881), &format!("key-{t}")).await
 }
 
-fn run_root(state: &SharedState, t: &str, key: &str) -> String {
-    let tenant_key = derive_tenant_key(state.config.encryption_key.as_bytes(), t);
-    let auth = format!("Bearer {key}");
-    let get = |n: &str| match n {
-        "authorization" => Some(auth.clone()),
-        "x-brutor-run-id" => Some(RUN.to_string()),
-        _ => None,
-    };
-    asserted_root(&get, &tenant_key)
-        .expect("an authenticated caller may assert its run")
-        .to_string()
+async fn run_root(state: &SharedState, t: &str, key: &str) -> String {
+    common::bearer_run_root(state, t, key, RUN).await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,7 +136,7 @@ async fn a_mid_stream_abort_is_recorded(pool: PgPool, surface: Surface) {
     let upstream = gated_upstream(gate.clone()).await;
     let key = topology(&pool, t, &upstream).await;
     let state = common::build_test_state(pool.clone());
-    let root = run_root(&state, t, &key);
+    let root = run_root(&state, t, &key).await;
 
     let (app, path, body) = match surface {
         Surface::Chat => (
@@ -163,8 +153,10 @@ async fn a_mid_stream_abort_is_recorded(pool: PgPool, surface: Surface) {
         ),
     };
     let mut req = common::build_post_request(path, body, Some(&key), Some(t));
-    req.headers_mut()
-        .insert("x-brutor-run-id", RUN.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(RUN).parse().expect("run header"),
+    );
     let resp = app.oneshot(req).await.expect("router call");
     assert_eq!(
         resp.status(),

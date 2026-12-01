@@ -24,11 +24,14 @@ import vitest from '@vitest/eslint-plugin';
 import importX from 'eslint-plugin-import-x';
 import { createTypeScriptImportResolver } from 'eslint-import-resolver-typescript';
 import prettier from 'eslint-config-prettier';
-import brutorStyle from './src/ui-style/eslint/index.js';
+import brutorStyle from '@brutor/ui-style/eslint';
 import brutorConsole from './scripts/eslint/console-failure-kind.js';
+import brutorHtml from './scripts/eslint/no-raw-html.js';
 
 /** The name of the block that holds what `console.warn` and `console.error` print (see the block). */
 export const CONSOLE_FAILURE_KIND = 'console/failure-kind';
+/** The block that refuses `dangerouslySetInnerHTML` in the console's source. */
+export const NO_RAW_HTML = 'html/no-raw-html';
 
 /** The name of the one block the Enterprise package does not take (see the block). */
 export const COMMUNITY_ONLY_BOUNDARY = 'community/no-enterprise-imports';
@@ -39,7 +42,23 @@ export const COMMUNITY_ONLY_BOUNDARY = 'community/no-enterprise-imports';
  */
 const ENTERPRISE_SPECIFIER = /^((\.\.\/)+(.*\/)?enterprise(\/|$)|@enterprise(\/|$))/;
 /** Declared by enterprise/package.json and not by this package. */
-const ENTERPRISE_ONLY_PACKAGES = ['@monaco-editor/react', 'monaco-editor', 'react-markdown', 'remark-gfm', 'javascript-obfuscator'];
+const ENTERPRISE_ONLY_PACKAGES = [
+  '@codemirror/autocomplete',
+  '@codemirror/commands',
+  '@codemirror/lang-json',
+  '@codemirror/lang-yaml',
+  '@codemirror/language',
+  '@codemirror/lint',
+  '@codemirror/search',
+  '@codemirror/state',
+  '@codemirror/view',
+  '@lezer/common',
+  '@lezer/highlight',
+  'javascript-obfuscator',
+  'react-markdown',
+  'remark-gfm',
+  'yaml',
+];
 const BOUNDARY_MESSAGE =
   'src/ is the Community Edition and must stand without enterprise/ beside it: nothing under src/ may load from enterprise/. Contribute it through the extension seam (src/app/extensions.ts) instead.';
 
@@ -57,7 +76,6 @@ export default tseslint.config(
       // itself with these same rules (enterprise/eslint.config.js).
       'enterprise/**',
       'src/lib/generated/**', // openapi-typescript output; not ours to lint
-      'src/ui-style/**',      // vendored from brutor-ui-style; linted in that repo
       'docs/**',
     ],
   },
@@ -226,7 +244,7 @@ export default tseslint.config(
     },
   },
 
-  // Shared style-system rules (brutor-ui-style).
+  // Shared style-system rules (ui-style/, the @brutor/ui-style workspace).
   //
   // `prefer-layout-primitives` is an ERROR and must stay at zero: it catches
   // the construction that only lays out correctly under global rules such as
@@ -280,6 +298,20 @@ export default tseslint.config(
     plugins: { 'brutor-console': brutorConsole },
     rules: {
       'brutor-console/failure-kind': 'error',
+    },
+  },
+
+  // Text is rendered as text: `dangerouslySetInnerHTML` is refused in the
+  // console's source, tests included (a partner's finding title is data,
+  // never markup). The rule is scripts/eslint/no-raw-html.js;
+  // `src/lib/__tests__/noRawHtml.lint.test.ts` runs it on text and on a
+  // planted file.
+  {
+    name: NO_RAW_HTML,
+    files: ['src/**/*.{ts,tsx,js,jsx}'],
+    plugins: { 'brutor-html': brutorHtml },
+    rules: {
+      'brutor-html/no-raw-html': 'error',
     },
   },
 

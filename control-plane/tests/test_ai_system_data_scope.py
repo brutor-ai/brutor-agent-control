@@ -24,14 +24,15 @@ from tests.test_ai_system_response_endpoints import (  # noqa: F401 — fixtures
 from app.database.models.ai_system_data_scope import (
     AISystemRecordAccess,
     AISystemRunScope,
+    matching_record,
     validate_config,
 )
 
 CONFIG = {
     "mode": "audit",
     "keys": [{"key": "customer"}, {"key": "requester"}],
-    "rules": [{"tool": "crm_get_customer", "argument": "customer_id", "key": "customer"}],
-    "unscoped_tools": ["crm_list_customers"],
+    "rules": [{"tool": "ms-crm/crm_get_customer", "argument": "customer_id", "key": "customer"}],
+    "unscoped_tools": ["ms-crm/crm_list_customers"],
 }
 
 
@@ -69,17 +70,17 @@ class TestConfig:
     def test_enforce_warns_about_what_it_will_refuse(self, harness):
         seed(harness, lambda s: add_system(s, "sys"))
         warnings = _put(harness, "sys", {**CONFIG, "mode": "enforce"}).json()["warnings"]
-        assert any("crm_list_customers" in w for w in warnings)
+        assert any("ms-crm/crm_list_customers" in w for w in warnings)
         assert any("X-Brutor-Run-Scope" in w for w in warnings)
 
     @pytest.mark.parametrize(
         "bad, says",
         [
             ({**CONFIG, "mode": "block"}, "mode"),
-            ({**CONFIG, "rules": [{"tool": "t", "argument": "a", "key": "nope"}]}, "not one of the declared keys"),
-            ({**CONFIG, "rules": [{"tool": "t", "argument": "a..b", "key": "customer"}]}, "dotted path"),
+            ({**CONFIG, "rules": [{"tool": "ms-crm/t", "argument": "a", "key": "nope"}]}, "not one of the declared keys"),
+            ({**CONFIG, "rules": [{"tool": "ms-crm/t", "argument": "a..b", "key": "customer"}]}, "dotted path"),
             ({**CONFIG, "keys": [{"key": "Customer"}]}, "lower-case"),
-            ({**CONFIG, "unscoped_tools": ["crm_get_customer"]}, "cannot both"),
+            ({**CONFIG, "unscoped_tools": ["ms-crm/crm_get_customer"]}, "cannot both"),
         ],
     )
     def test_a_bad_config_is_refused_with_a_reason(self, harness, bad, says):
@@ -114,14 +115,15 @@ class TestContract:
         s = harness.Factory()
         after, h2 = resolve_and_hash(s, s.get(ResourceGroup, "sys"))
         s.close()
-        assert after["data_scope"]["rules"][0]["tool"] == "crm_get_customer"
+        assert after["data_scope"]["rules"][0]["tool"] == "ms-crm/crm_get_customer"
         assert h1 != h2, "changing what a run may touch is a contract change"
 
 
-def _access(s, run, customer_ref, at, requester=None, subject=None):
+def _access(s, run, customer_ref, at, requester=None, subject=None, kid="kr-000000000001", refs=None):
     s.add(AISystemRecordAccess(
         id=f"ra-{run}-{customer_ref}", tenant_id="t1", ai_system_id="sys", root_task_id=run,
         tool="crm_get_customer", scope_key="customer", record_ref=customer_ref,
+        record_ref_kid=kid, record_refs=refs if refs is not None else {kid: customer_ref},
         verdict="in_scope", mode="audit", subject_id=subject, accessed_at=at,
     ))
     if requester and not s.get(AISystemRunScope, f"rs-{run}"):
@@ -194,6 +196,72 @@ class TestReach:
         assert p["groups_over_limit"] == 1
         assert p["top"][0] == {"group": "S7", "max_distinct_records": 25}
         assert {"group": "(undeclared)", "max_distinct_records": 1} in p["top"]
+
+    def test_the_preview_counts_a_record_reached_across_a_rotation_once(self, harness):
+        now = datetime.now(timezone.utc)
+        old, new = "kr-000000000001", "kr-000000000002"
+
+        def _seed(s):
+            add_system(s, "sys")
+            # Before the rotation: two records under the first version.
+            for i in range(2):
+                _access(s, f"pre-{i}", f"old-{i}", now - timedelta(hours=3, minutes=i),
+                        requester="S7", kid=old)
+            # After it: the same two records cite the second version and still
+            # carry the first's reference; a third record is new.
+            for i in range(3):
+                refs = {new: f"new-{i}", old: f"old-{i}"}
+                _access(s, f"post-{i}", f"new-{i}", now - timedelta(minutes=30 - i),
+                        requester="S7", kid=new, refs=refs)
+
+        seed(harness, _seed)
+        _put(harness, "sys", CONFIG)
+        r = harness.client.post(
+            "/v1/admin/ai-systems/sys/reach-rules/preview",
+            headers=harness.login("t1"),
+            json={"scope_key": "customer", "group_by": "scope:requester",
+                  "window_hours": 24, "max_distinct": 2},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["top"][0] == {"group": "S7", "max_distinct_records": 3}
+
+
+class _Row:
+    def __init__(self, at, kid, refs):
+        self.accessed_at, self.record_ref_kid, self.record_refs = at, kid, refs
+        self.record_ref = refs.get(kid) if refs else None
+
+
+def test_records_are_matched_under_the_version_every_row_carries():
+    t = datetime(2026, 11, 24, tzinfo=timezone.utc)
+    rows = [
+        _Row(t, "kr-a", {"kr-a": "x"}),
+        _Row(t + timedelta(hours=1), "kr-b", {"kr-b": "y", "kr-a": "x"}),
+        _Row(t + timedelta(hours=2), "kr-b", {"kr-b": "z", "kr-a": "w"}),
+    ]
+    assert matching_record(rows) == ["kr-a:x", "kr-a:x", "kr-a:w"]
+    # Once the first version's rows are gone, the second is carried by all.
+    assert matching_record(rows[1:2] + [_Row(t + timedelta(hours=3), "kr-b", {"kr-b": "y"})]) == [
+        "kr-b:y", "kr-b:y",
+    ]
+    # A tie goes to the version the earliest row carries.
+    tie = [_Row(t, "kr-b", {"kr-b": "1", "kr-a": "2"}), _Row(t + timedelta(hours=1), "kr-b", {"kr-b": "3", "kr-a": "4"})]
+    assert matching_record(tie) == ["kr-a:2", "kr-a:4"]
+    # A row that lacks the matching version is matched under the one it cites.
+    lagging = rows[:2] + [_Row(t + timedelta(hours=1), "kr-b", {"kr-b": "q"})]
+    assert matching_record(lagging) == ["kr-a:x", "kr-a:x", "kr-b:q"]
+    # No reference, no record.
+    assert matching_record([_Row(t, None, None)]) == [None]
+    assert matching_record([]) == []
+
+
+def test_an_access_cites_its_record_ref_version():
+    from app.services.keyring import citations
+    from app.services.keyring.purpose import Purpose
+
+    c = {c.name: c for c in citations.registered()}["ai_system_record_access"]
+    assert c.purpose is Purpose.RECORD_REF
+    assert "record_ref_kid = :kid" in c.count_sql
 
 
 def test_validation_is_pure_and_normalises():

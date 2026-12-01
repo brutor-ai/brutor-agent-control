@@ -17,10 +17,12 @@ from typing import List, Optional, Union
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import Field
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.core import validation_errors
 from app.core.sync_bridge import block_on
 from app.api.v1.models.admin.argument_policy import (
     ArgumentPolicyCreateRequest,
@@ -30,6 +32,8 @@ from app.api.v1.models.admin.argument_policy import (
     ArgumentPolicyUpdateRequest,
     PREDICATES_BY_ANALYZER,
     PREDICATES_REQUIRING_VALUES,
+    refuse_surface_not_kept,
+    severities_by_surface,
     validate_policy_as_stored,
 )
 from app.constants.tenant import TenantResourceTypes
@@ -47,6 +51,8 @@ from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.argument_policy import ArgumentPolicy
 from app.database.models.resource_group import ResourceGroup
 from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import mcp_targets, policy_revisions
+from app.services.policy_revisions import ARGUMENT_POLICY, StaleRevision
 from app.middleware.trusted_proxies import client_ip
 
 
@@ -86,6 +92,16 @@ def _validate_merged_predicates(
 _GUARD_INPUTS = frozenset({"rules", "analyzer_config", "argument_key", "severity", "surface"})
 
 
+def _stated_revision(entry: dict) -> Optional[int]:
+    """The revision an imported entry states it was written against, if any."""
+    value = entry.get("revision")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise HTTPException(400, f"Entry {entry.get('name')!r}: revision must be a positive integer")
+    return value
+
+
 def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
     router = APIRouter(prefix="/admin/argument-policies", tags=["Argument Policies"])
 
@@ -123,6 +139,9 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
         return ArgumentPolicyListResponse(
             policies=[_to_response(p) for p in rows],
             total=len(rows),
+            # Every surface there is, an extension's among them: a stored
+            # policy may be on any of them.
+            severities_by_surface=severities_by_surface(),
         )
 
     # =====================================================================
@@ -185,7 +204,9 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
                     "rules": p.rules,
                     "enabled": p.enabled,
                     "severity": p.severity,
+                    "during_skill": p.during_skill,
                     "groups": [g.name for g in (p.groups or [])],
+                    "revision": p.revision,
                 }
                 for p in policies
             ],
@@ -221,7 +242,7 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
     # POLICY-AS-CODE: YAML IMPORT (upsert by name)
     # =====================================================================
 
-    class _ImportResult(BaseModel):
+    class _ImportResult(BrutorModel):
         created: List[str] = Field(default_factory=list)
         updated: List[str] = Field(default_factory=list)
         unchanged: List[str] = Field(default_factory=list)
@@ -258,14 +279,29 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
         names that don't resolve are reported in `unresolved_groups`
         but the policy is still written.
 
+        An entry that states `revision` (the export does) is a change made
+        against that revision: when it would change a policy that has moved
+        on since, nothing in the document is written and the answer is 409
+        `stale_revision`. An entry that changes nothing is not checked, and
+        an entry without `revision` is applied whatever the policy's.
+
         Request body is raw YAML (Content-Type:
         application/x-yaml or text/yaml).
+
+        A number JSON has not (`.nan`, `.inf`, `-.inf`, `1.0e+999`, an
+        integer past a double's range) anywhere in the document refuses it
+        whole with 422 (`yaml_invalid`, located at the number), as a JSON
+        body holding one is refused.
         """
         admin_obj, tenant_id, admin_type = admin_and_tenant
 
         raw = block_on(request.body())
         try:
-            doc = yaml.safe_load(raw.decode("utf-8"))
+            doc = validation_errors.yaml_load(raw.decode("utf-8"))
+        except validation_errors.NonFiniteYAMLNumber as e:
+            # A number JSON has not (`.nan`, `.inf`, past a double's range):
+            # refused as a JSON body holding one is, and nothing is written.
+            raise validation_errors.yaml_refused(e) from None
         except yaml.YAMLError as e:
             raise HTTPException(400, f"Invalid YAML: {e}") from e
         except UnicodeDecodeError as e:
@@ -282,6 +318,7 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
             )
 
         result = _ImportResult()
+        stale: List[StaleRevision] = []
 
         all_groups = (
             db.query(ResourceGroup)
@@ -307,6 +344,7 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
                     rules=entry.get("rules") or [],
                     enabled=entry.get("enabled", True),
                     severity=entry.get("severity", "deny"),
+                    during_skill=entry.get("during_skill"),
                 )
             except Exception as e:
                 result.errors.append({
@@ -348,6 +386,7 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
                     rules=[r.model_dump(exclude_none=True) for r in create_body.rules],
                     enabled=create_body.enabled,
                     severity=create_body.severity,
+                    during_skill=create_body.during_skill,
                 )
                 new_policy.groups = resolved_groups
                 db.add(new_policy)
@@ -368,9 +407,17 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
                     or (existing.rules or []) != rules_dump
                     or existing.enabled != create_body.enabled
                     or existing.severity != create_body.severity
+                    or existing.during_skill != create_body.during_skill
                     or sorted([g.id for g in existing.groups]) != sorted([g.id for g in resolved_groups])
                 )
                 if changed:
+                    try:
+                        policy_revisions.expect_revision(
+                            existing, _stated_revision(entry), ARGUMENT_POLICY
+                        )
+                    except StaleRevision as e:
+                        stale.append(e)
+                        continue
                     existing.description = create_body.description
                     existing.surface = create_body.surface
                     existing.target = create_body.target
@@ -380,12 +427,24 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
                     existing.rules = rules_dump
                     existing.enabled = create_body.enabled
                     existing.severity = create_body.severity
+                    existing.during_skill = create_body.during_skill
                     existing.groups = resolved_groups
+                    # A change of the bindings alone raises the revision too.
+                    policy_revisions.touch(existing)
                     result.updated.append(create_body.name)
                 else:
                     result.unchanged.append(create_body.name)
 
-        db.flush()
+        if stale:
+            db.rollback()
+            raise policy_revisions.http_conflicts(
+                stale,
+                "Nothing was imported: these policies were changed since the revision the document states",
+            )
+        try:
+            policy_revisions.flush(db, ARGUMENT_POLICY, None)
+        except StaleRevision as e:
+            raise policy_revisions.http_conflict(e) from e
 
         audit.log(
             action="argument_policy_import",
@@ -500,6 +559,7 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
             rules=[rule.model_dump(exclude_none=True) for rule in body.rules],
             enabled=body.enabled,
             severity=body.severity,
+            during_skill=body.during_skill,
         )
 
         if body.group_ids:
@@ -586,11 +646,19 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
         )
         if not policy:
             raise HTTPException(404, f"Argument policy {policy_id} not found")
+        refused = refuse_surface_not_kept(body.surface, policy.surface)
+        if refused:
+            raise HTTPException(422, refused)
+
+        try:
+            policy_revisions.expect_revision(policy, body.revision, ARGUMENT_POLICY)
+        except StaleRevision as e:
+            raise policy_revisions.http_conflict(e) from e
 
         before = policy.to_dict()
 
-        # Apply patch fields
-        patch = body.model_dump(exclude_unset=True, exclude_none=False)
+        # Apply patch fields (the revision is the precondition, not a field)
+        patch = body.model_dump(exclude_unset=True, exclude_none=False, exclude={"revision"})
         # Null clears a nullable field. Everything else is NOT NULL, so there is
         # no state to move to and it is dropped (same rule as `version`).
         patch = {k: v for k, v in patch.items() if v is not None or k in ("description", "analyzer_config")}
@@ -643,13 +711,22 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
 
+        # The row as it will be stored names the server of an mcp_input
+        # policy's tool, whichever half the patch carries.
+        mcp_targets.refuse_policy_target(
+            patch.get("surface", policy.surface), patch.get("target", policy.target)
+        )
+
         for field, value in patch.items():
             if field == "rules" and value is not None:
                 policy.rules = value
             else:
                 setattr(policy, field, value)
 
-        db.flush()
+        try:
+            policy_revisions.flush(db, ARGUMENT_POLICY, policy)
+        except StaleRevision as e:
+            raise policy_revisions.http_conflict(e) from e
         db.refresh(policy)
 
         audit.log(
@@ -767,6 +844,10 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
         )
         if not policy:
             raise HTTPException(404, f"Argument policy {policy_id} not found")
+        try:
+            policy_revisions.expect_revision(policy, body.revision, ARGUMENT_POLICY)
+        except StaleRevision as e:
+            raise policy_revisions.http_conflict(e) from e
 
         old_ids = [g.id for g in policy.groups]
 
@@ -793,7 +874,12 @@ def create_argument_policies_router(logger: BrutorLogger) -> APIRouter:
             )
 
         policy.groups = groups
-        db.flush()
+        policy_revisions.touch(policy)
+        try:
+            policy_revisions.flush(db, ARGUMENT_POLICY, policy)
+        except StaleRevision as e:
+            raise policy_revisions.http_conflict(e) from e
+        db.refresh(policy)
 
         audit.log(
             action="argument_policy_groups_update",

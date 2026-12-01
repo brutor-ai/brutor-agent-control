@@ -31,7 +31,6 @@ from app import env_vars  # noqa: E402
 
 # The application is imported, not run: its models want these to exist.
 env_vars.DATABASE_URL.set_default("postgresql://verify:verify@localhost/verify")
-env_vars.JWT_SECRET.set_default("verify-licensed-sources-not-a-real-secret-0000")
 env_vars.ENCRYPTION_KEY.set_default("a" * 43 + "=")
 
 from app.services.compliance.catalogs import CATALOGS  # noqa: E402

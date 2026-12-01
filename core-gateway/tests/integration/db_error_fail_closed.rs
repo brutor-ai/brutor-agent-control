@@ -26,10 +26,13 @@ use brutor_gateway_core::{middleware, routes};
 use crate::common;
 
 pub(crate) async fn make_unreadable(pool: &PgPool, table: &str) {
-    sqlx::query(&format!("ALTER TABLE {table} RENAME TO {table}_unreadable"))
-        .execute(pool)
-        .await
-        .expect("rename table");
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} RENAME TO {table}_unreadable"
+    )))
+    .execute(pool)
+    .await
+    .expect("rename table");
 }
 
 pub(crate) async fn send(app: Router, mut req: Request<Body>) -> (StatusCode, String) {
@@ -70,6 +73,30 @@ async fn an_unreadable_run_scope_is_refused_not_opened(pool: PgPool) {
 
     make_unreadable(&pool, "proxy_logs").await;
     let (st, body) = send(app, get("/v1/runs/rt-dbe-1", &key, t)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// Was: the run's history level was read with the error turned into "no
+/// run row", so a page of events was answered 200 with `history: null`, as
+/// for a run the gateway keeps no history level for.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_unreadable_run_history_level_is_refused_not_left_out(pool: PgPool) {
+    let t = "dbe-run-events";
+    common::seed_tenant(&pool, t).await;
+    common::seed_resource_group(&pool, "rg-dbe-run-events", t).await;
+    let key = common::seed_shared_group_api_key(&pool, t, "rg-dbe-run-events", "svc").await;
+    let state = common::build_test_state(pool.clone());
+    let app = Router::new()
+        .nest("/v1/runs", routes::runs::router())
+        .layer(middleware::tenant::TenantLayer::new(state.clone()))
+        .with_state(state);
+    let page = || get("/v1/runs/rt-dbe-events-1/events", &key, t);
+
+    let (st, body) = send(app.clone(), page()).await;
+    assert_eq!(st, StatusCode::OK, "control: {body}");
+
+    make_unreadable(&pool, "ai_system_runs").await;
+    let (st, body) = send(app, page()).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
 

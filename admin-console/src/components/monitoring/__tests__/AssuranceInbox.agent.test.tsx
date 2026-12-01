@@ -30,6 +30,7 @@ const stableGateway = {
     },
 };
 
+vi.mock('../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: () => false }) }));
 vi.mock('../../../hooks/useGateway', () => ({
     useGateway: () => stableGateway,
 }));

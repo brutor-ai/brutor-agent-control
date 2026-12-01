@@ -15,7 +15,7 @@ wheels/
 # Mac file
 .DS_Store
 
-# Secrets — runtime configuration. Carries JWT_SECRET, ENCRYPTION_KEY,
+# Secrets — runtime configuration. Carries ENCRYPTION_KEY,
 # admin default passwords, DB / Redis URLs. Ship .env.example (no
 # secret values) as the template; every developer / deployment
 # provides their own real .env. If .env was tracked before this

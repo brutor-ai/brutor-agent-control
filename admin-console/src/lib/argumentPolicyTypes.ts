@@ -35,15 +35,19 @@ export type Severity = 'deny' | 'approval_required' | 'warn';
  */
 export const SURFACE_MODEL_TOOL_CALLS: Surface = 'llm_output_tool_calls';
 
-/** The severities each surface takes, as the Control Plane answers them with the list (`severities_by_surface`). */
-export type SeveritiesBySurface = Partial<Record<Surface, readonly Severity[]>>;
+/**
+ * The severities each surface takes, as the Control Plane answers them with
+ * the list (`severities_by_surface`): every surface it accepts, the console's
+ * and any an extension adds.
+ */
+export type SeveritiesBySurface = Readonly<Partial<Record<string, readonly Severity[]>>>;
 
 /**
  * The severities a policy, or a rule, on `surface` may have: those the
  * Control Plane answers for it. A surface it answered none for is offered
  * the two every surface takes, deny and warn.
  */
-export function severitiesOn(surface: Surface, bySurface: SeveritiesBySurface): readonly Severity[] {
+export function severitiesOn(surface: string, bySurface: SeveritiesBySurface): readonly Severity[] {
     return bySurface[surface] ?? ['deny', 'warn'];
 }
 
@@ -91,8 +95,8 @@ export interface ArgumentPolicyRule {
     value?: unknown;
     /**
      * Overrides the policy severity for this rule only. This is what makes a
-     * BAND expressible in one policy: rules are evaluated in order and the
-     * first match wins, so ordering is the band.
+     * BAND expressible in one policy: every rule is evaluated and the
+     * strictest that matches decides, in whatever order the rules are.
      */
     severity?: Severity;
     message?: string;
@@ -124,6 +128,8 @@ export interface ArgumentPolicy {
     rules: ArgumentPolicyRule[];
     enabled: boolean;
     severity: PolicySeverity;
+    /** 1 when created, one more on every change: what an edit states it was made against. */
+    revision: number;
     group_ids: string[];
     // Populated by the API for admin-UI rendering (GroupTreeDisplay);
     // the contract makes it optional, and an absent one reads as [].
@@ -288,6 +294,48 @@ export const SURFACE_LABEL: Record<Surface, string> = {
     mcp_input: 'MCP inbound tool/call',
     skill_input: 'Skill execution input',
 };
+
+/** A surface's label: the console's, or its name for a surface the console does not configure. */
+export function surfaceLabel(value: string): string {
+    return isConsoleSurface(value) ? SURFACE_LABEL[value] : value;
+}
+
+/** A surface the console configures: it has a label, target pickers and help written for it. */
+export function isConsoleSurface(value: string): value is Surface {
+    return Object.prototype.hasOwnProperty.call(SURFACE_LABEL, value);
+}
+
+/** One option of the surface picker. */
+export interface SurfaceOption {
+    value: string;
+    label: string;
+    /** Whether a policy may be put on it here. */
+    offered: boolean;
+}
+
+/**
+ * The surfaces of the picker: every surface the Control Plane answers, in
+ * its order (the keys of `severities_by_surface`), and the policy's own when
+ * the answer does not hold it. Offered are the surfaces a new policy may be
+ * put on (`create_surfaces`) that the console configures (it has a target
+ * picker and help for them); any other is shown by its name and not
+ * offered: it is configured where it was added.
+ */
+export function surfaceOptions(
+    bySurface: Readonly<Record<string, unknown>>,
+    createSurfaces: readonly string[],
+    current?: string,
+): SurfaceOption[] {
+    const values = Object.keys(bySurface);
+    for (const value of [...createSurfaces, ...(current === undefined ? [] : [current])]) {
+        if (!values.includes(value)) values.push(value);
+    }
+    return values.map((value) => ({
+        value,
+        label: surfaceLabel(value),
+        offered: createSurfaces.includes(value) && isConsoleSurface(value),
+    }));
+}
 
 export const ANALYZER_LABEL: Record<Analyzer, string> = {
     sql: 'SQL',

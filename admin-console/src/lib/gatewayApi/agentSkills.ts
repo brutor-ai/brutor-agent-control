@@ -12,7 +12,7 @@
  * call them on the client, not on this class.
  */
 
-import {
+import type {
     AgentSkillConfig,
     AgentSkillCreateRequest,
     AgentSkillListResponse,
@@ -20,24 +20,39 @@ import {
     AgentSkillCatalogResponse,
     AgentSkillImportResponse,
     SkillValidationResponse,
-    AgentSkillSearchRequest,
     AgentSkillSearchResponse,
     ExecutionSummary,
     AgentSkillResource,
-    AgentSkillResourceCreateRequest,
     AgentSkillResourceListResponse,
     AgentSkillScript,
-    AgentSkillScriptCreateRequest,
     AgentSkillScriptListResponse,
     AgentSkillAsset,
-    AgentSkillAssetCreateRequest,
     AgentSkillAssetListResponse,
     SkillSourceResponse,
     SkillSourceListResponse,
-    SkillSourceCreateRequest,
 } from '../agentSkillTypes';
 import { GatewayApiBase } from './base';
-import type { ApiBodyExactly } from '../api/controlPlaneTypes';
+import { everyPage } from '../paging';
+
+/** The scan and scan-request routes' largest page. */
+const SKILL_SCANS_PAGE_MAX = 200;
+import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import type { SkillPricingTable } from '../declaredPrices';
+import type {
+    AdmissionDecision,
+    AdmissionException,
+    AdmissionPolicyInForce,
+    AdmissionPolicyUpdateBody,
+    ConformanceRowReport,
+    ConformanceUploadReport,
+    EvidenceList,
+    ExceptionGrantBody,
+    ScanRequestRecord,
+    ScanResult,
+} from '../skillAdmission';
+import type { DependencyInventory, InventoryResponse } from '../skillProvenance';
+import type { PinResult, RevokeResult, SelectionResult, SkillVersionsView } from '../skillLifecycle';
+import type { DistributionState } from '../skillDistribution';
 
 export class AgentSkillsApi extends GatewayApiBase {
 
@@ -92,7 +107,23 @@ export class AgentSkillsApi extends GatewayApiBase {
     async createAgentSkill(data: AgentSkillCreateRequest): Promise<AgentSkillDetailResponse> {
         return this.request<AgentSkillDetailResponse>(
             '/v1/admin/agent-skills',
-            { method: 'POST', body: JSON.stringify(data) }
+            { method: 'POST', body: JSON.stringify(data satisfies ApiRequestBody<'/v1/admin/agent-skills', 'post'>) }
+        );
+    }
+
+    /**
+     * Declare a skill's price per invocation, or remove it with null. The
+     * price belongs to the skill, not to a version: a published skill's
+     * price can be changed. A price the Control Plane refuses is its 422
+     * `skill_pricing_invalid`.
+     */
+    async setAgentSkillPricing(skillId: string, pricing: SkillPricingTable | null): Promise<AgentSkillDetailResponse> {
+        return this.request<AgentSkillDetailResponse>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}`,
+            {
+                method: 'PATCH',
+                body: JSON.stringify({ pricing } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}', 'patch'>),
+            }
         );
     }
 
@@ -131,7 +162,7 @@ export class AgentSkillsApi extends GatewayApiBase {
     }> {
         return this.request(
             `/v1/admin/agent-skills/bulk-delete`,
-            { method: 'POST', body: JSON.stringify({ skill_ids: skillIds }) }
+            { method: 'POST', body: JSON.stringify({ skill_ids: skillIds } satisfies ApiRequestBody<'/v1/admin/agent-skills/bulk-delete', 'post'>) }
         );
     }
 
@@ -146,18 +177,32 @@ export class AgentSkillsApi extends GatewayApiBase {
     async validateAgentSkill(skillId: string): Promise<SkillValidationResponse> {
         return this.request<SkillValidationResponse>(
             `/v1/admin/agent-skills/${skillId}/validate`,
-            { method: 'POST', body: JSON.stringify({ skill_id: skillId }) }
+            { method: 'POST' }
         );
     }
 
     /**
-     * Publish a skill (draft/validated → published).
-     * Published skills become immutable.
+     * Publish a skill (draft/validated → published). Its content was fixed
+     * when it left draft; a change is a new version.
      */
     async publishAgentSkill(skillId: string): Promise<AgentSkillConfig> {
         const response = await this.request<AgentSkillDetailResponse>(
             `/v1/admin/agent-skills/${skillId}/publish`,
-            { method: 'POST', body: JSON.stringify({ skill_id: skillId }) }
+            { method: 'POST' }
+        );
+        return response.skill;
+    }
+
+    /**
+     * Create a new draft version copied from this one (its content, files,
+     * egress allow-list and group assignments with their settings). Without
+     * `version`, the Control Plane takes the next patch after the highest
+     * version of the skill's name.
+     */
+    async createAgentSkillVersion(skillId: string, version?: string): Promise<AgentSkillConfig> {
+        const response = await this.request<AgentSkillDetailResponse>(
+            `/v1/admin/agent-skills/${skillId}/versions`,
+            { method: 'POST', body: JSON.stringify((version ? { version } : {}) satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/versions', 'post'>) }
         );
         return response.skill;
     }
@@ -169,7 +214,7 @@ export class AgentSkillsApi extends GatewayApiBase {
     async deprecateAgentSkill(skillId: string, reason: string): Promise<AgentSkillConfig> {
         const response = await this.request<AgentSkillDetailResponse>(
             `/v1/admin/agent-skills/${skillId}/deprecate`,
-            { method: 'POST', body: JSON.stringify({ skill_id: skillId, reason }) }
+            { method: 'POST', body: JSON.stringify({ skill_id: skillId, reason } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/deprecate', 'post'>) }
         );
         return response.skill;
     }
@@ -181,7 +226,7 @@ export class AgentSkillsApi extends GatewayApiBase {
     async archiveAgentSkill(skillId: string): Promise<AgentSkillConfig> {
         const response = await this.request<AgentSkillDetailResponse>(
             `/v1/admin/agent-skills/${skillId}/archive`,
-            { method: 'POST', body: JSON.stringify({}) }
+            { method: 'POST' }
         );
         return response.skill;
     }
@@ -228,7 +273,7 @@ export class AgentSkillsApi extends GatewayApiBase {
     /**
      * Advanced search across skills with pagination and filtering.
      */
-    async searchAgentSkills(request: AgentSkillSearchRequest): Promise<AgentSkillSearchResponse> {
+    async searchAgentSkills<Sent>(request: ApiBodyExactly<'/v1/admin/agent-skills/search', 'post', Sent>): Promise<AgentSkillSearchResponse> {
         return this.request<AgentSkillSearchResponse>(
             '/v1/admin/agent-skills/search',
             { method: 'POST', body: JSON.stringify(request) }
@@ -245,7 +290,7 @@ export class AgentSkillsApi extends GatewayApiBase {
     async assignSkillToGroups(skillId: string, groupIds: string[]): Promise<AgentSkillConfig> {
         const response = await this.request<AgentSkillDetailResponse>(
             `/v1/admin/agent-skills/${skillId}/groups`,
-            { method: 'POST', body: JSON.stringify({ group_ids: groupIds }) }
+            { method: 'POST', body: JSON.stringify({ group_ids: groupIds } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/groups', 'post'>) }
         );
         return response.skill;
     }
@@ -324,10 +369,9 @@ export class AgentSkillsApi extends GatewayApiBase {
     /**
      * Create a new resource file for a skill.
      */
-    async createSkillResource(
+    async createSkillResource<Sent>(
         skillId: string,
-        data: AgentSkillResourceCreateRequest
-    ): Promise<AgentSkillResource> {
+        data: ApiBodyExactly<'/v1/admin/agent-skills/{skill_id}/resources', 'post', Sent>): Promise<AgentSkillResource> {
         const resp = await this.request<{ resource: AgentSkillResource }>(
             `/v1/admin/agent-skills/${skillId}/resources`,
             { method: 'POST', body: JSON.stringify(data) }
@@ -391,10 +435,9 @@ export class AgentSkillsApi extends GatewayApiBase {
     /**
      * Create a new script file for a skill.
      */
-    async createSkillScript(
+    async createSkillScript<Sent>(
         skillId: string,
-        data: AgentSkillScriptCreateRequest
-    ): Promise<AgentSkillScript> {
+        data: ApiBodyExactly<'/v1/admin/agent-skills/{skill_id}/scripts', 'post', Sent>): Promise<AgentSkillScript> {
         const resp = await this.request<{ script: AgentSkillScript }>(
             `/v1/admin/agent-skills/${skillId}/scripts`,
             { method: 'POST', body: JSON.stringify(data) }
@@ -458,10 +501,9 @@ export class AgentSkillsApi extends GatewayApiBase {
     /**
      * Create a new asset file for a skill.
      */
-    async createSkillAsset(
+    async createSkillAsset<Sent>(
         skillId: string,
-        data: AgentSkillAssetCreateRequest
-    ): Promise<AgentSkillAsset> {
+        data: ApiBodyExactly<'/v1/admin/agent-skills/{skill_id}/assets', 'post', Sent>): Promise<AgentSkillAsset> {
         const resp = await this.request<{ asset: AgentSkillAsset }>(
             `/v1/admin/agent-skills/${skillId}/assets`,
             { method: 'POST', body: JSON.stringify(data) }
@@ -502,8 +544,9 @@ export class AgentSkillsApi extends GatewayApiBase {
 // ============================================================================
 
     //
-    // Operators paste a GitHub URL; the Rust scheduler in gateway-core
-    // walks the repo on a 1h cadence and ingests every SKILL.md it finds.
+    // Operators paste a GitHub URL; the Control Plane's sync scheduler
+    // walks the repo on its cadence and ingests every SKILL.md it finds,
+    // reading it with the credential saved on the source, or with none.
     // Manual `refreshSkillSource()` clears `last_attempted_at` so the next
     // scheduler tick picks the row up immediately.
 
@@ -527,8 +570,8 @@ export class AgentSkillsApi extends GatewayApiBase {
         );
     }
 
-    async createSkillSource(
-        data: SkillSourceCreateRequest,
+    async createSkillSource<Sent>(
+        data: ApiBodyExactly<'/v1/admin/skill-sources', 'post', Sent>,
     ): Promise<SkillSourceResponse> {
         return this.request<SkillSourceResponse>(
             '/v1/admin/skill-sources',
@@ -567,6 +610,17 @@ export class AgentSkillsApi extends GatewayApiBase {
         );
     }
 
+    /**
+     * Test the source's stored credential against its repository again.
+     * The answer is the source, with the credential shown valid or invalid.
+     */
+    async testSkillSourceCredential(id: string): Promise<SkillSourceResponse> {
+        return this.request<SkillSourceResponse>(
+            `/v1/admin/skill-sources/${id}/credential/test`,
+            { method: 'POST' },
+        );
+    }
+
 // ============================================================================
 // Agent Skill Export — SKILL.md-portable ZIP for Claude Desktop, etc.
 // ============================================================================
@@ -581,6 +635,213 @@ export class AgentSkillsApi extends GatewayApiBase {
     async exportAgentSkill(skillId: string): Promise<Blob> {
         return await this.request<Blob>(
             `/v1/admin/agent-skills/${skillId}/export`,
+            { method: 'POST' },
+        );
+    }
+
+    // ============================================================================
+    // Conformance (dry run), scans and admission
+    // ============================================================================
+
+    /** Check zip(s) against the Agent Skills format: every rule broken, nothing written. */
+    async checkAgentSkillUploads(files: File[]): Promise<ConformanceUploadReport> {
+        const formData = new FormData();
+        for (const file of files) {
+            formData.append('files', file);
+        }
+        return this.request<ConformanceUploadReport>('/v1/admin/agent-skills/conformance', {
+            method: 'POST',
+            body: formData,
+            headers: {}, // Let the browser set Content-Type for FormData
+        });
+    }
+
+    /** Check a stored skill version against the format: every rule it breaks. */
+    async getAgentSkillConformance(skillId: string): Promise<ConformanceRowReport> {
+        return this.request<ConformanceRowReport>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/conformance`,
+            { method: 'GET' },
+        );
+    }
+
+    /** Scan the version's exact content (all scanners, or the ones named). */
+    async scanAgentSkill(skillId: string, scanners?: string[]): Promise<ScanResult> {
+        const body = (scanners ? { scanners } : {}) satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/scans', 'post'>;
+        return this.request<ScanResult>(`/v1/admin/agent-skills/${encodeURIComponent(skillId)}/scans`, {
+            method: 'POST',
+            body: JSON.stringify(body),
+        });
+    }
+
+    /** Every scan of the version, newest first (read page after page); `current`: only of its current content hash. */
+    async listAgentSkillScans(skillId: string, current = true): Promise<EvidenceList> {
+        const { rows, last } = await everyPage(
+            (page) => this.request<EvidenceList>(
+                `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/scans?current=${current ? 'true' : 'false'}&limit=${page.limit}&offset=${page.offset}`,
+                { method: 'GET' },
+            ),
+            (r) => r.evidence,
+            SKILL_SCANS_PAGE_MAX,
+        );
+        return { ...last, evidence: rows, limit: rows.length, offset: 0 };
+    }
+
+    /** The admission decision for the version, with the caller as the would-be publisher. */
+    async getAgentSkillAdmission(skillId: string): Promise<AdmissionDecision> {
+        const response = await this.request<{ admission: AdmissionDecision }>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/admission`,
+            { method: 'GET' },
+        );
+        return response.admission;
+    }
+
+    async listAgentSkillAdmissionExceptions(skillId: string): Promise<AdmissionException[]> {
+        const response = await this.request<{ exceptions: AdmissionException[] }>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/admission/exceptions`,
+            { method: 'GET' },
+        );
+        return response.exceptions;
+    }
+
+    /** Waive one scanner requirement for the version's current content hash, with a reason, until an expiry. */
+    async grantAgentSkillAdmissionException(skillId: string, body: ExceptionGrantBody): Promise<AdmissionException> {
+        const sent = body satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/admission/exceptions', 'post'>;
+        const response = await this.request<{ exception: AdmissionException }>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/admission/exceptions`,
+            { method: 'POST', body: JSON.stringify(sent) },
+        );
+        return response.exception;
+    }
+
+    async revokeAgentSkillAdmissionException(skillId: string, exceptionId: string, reason: string): Promise<AdmissionException> {
+        const sent = { reason } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/admission/exceptions/{exception_id}/revoke', 'post'>;
+        const response = await this.request<{ exception: AdmissionException }>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/admission/exceptions/${encodeURIComponent(exceptionId)}/revoke`,
+            { method: 'POST', body: JSON.stringify(sent) },
+        );
+        return response.exception;
+    }
+
+    /** The admission policy in force (version 0: the default). */
+    async getSkillAdmissionPolicy(): Promise<AdmissionPolicyInForce> {
+        return this.request<AdmissionPolicyInForce>('/v1/admin/skill-admission/policy', { method: 'GET' });
+    }
+
+    /** Every version of the admission policy, newest first. */
+    async listSkillAdmissionPolicyVersions(): Promise<AdmissionPolicyInForce[]> {
+        const response = await this.request<{ versions: AdmissionPolicyInForce[] }>(
+            '/v1/admin/skill-admission/policy/versions',
+            { method: 'GET' },
+        );
+        return response.versions;
+    }
+
+    /** Store the whole policy as the next version; `expected_version` is the version in force. */
+    async putSkillAdmissionPolicy(body: AdmissionPolicyUpdateBody): Promise<AdmissionPolicyInForce> {
+        const sent = body satisfies ApiRequestBody<'/v1/admin/skill-admission/policy', 'put'>;
+        return this.request<AdmissionPolicyInForce>('/v1/admin/skill-admission/policy', {
+            method: 'PUT',
+            body: JSON.stringify(sent),
+        });
+    }
+
+    /** The version's scan requests, newest first: queued, running and settled (`current`: only of its current content hash). */
+    async listAgentSkillScanRequests(skillId: string, current = true): Promise<ScanRequestRecord[]> {
+        // Every page: the panel shows every request of the version.
+        const { rows } = await everyPage(
+            (page) => this.request<{ requests: ScanRequestRecord[]; total: number }>(
+                `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/scan-requests?current=${current ? 'true' : 'false'}&limit=${page.limit}&offset=${page.offset}`,
+                { method: 'GET' },
+            ),
+            (r) => r.requests,
+            SKILL_SCANS_PAGE_MAX,
+        );
+        return rows;
+    }
+
+    /** What the version's files declare and lock, bound to its content hash, with the unpinned and unhashed counts and the publisher trust status. */
+    async getAgentSkillDependencyInventory(skillId: string): Promise<DependencyInventory> {
+        const response = await this.request<InventoryResponse>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/dependency-inventory`,
+            { method: 'GET' },
+        );
+        return response.inventory;
+    }
+
+    // ============================================================================
+    // Lifecycle: revocation, versions of a name, the active version, pins
+    // ============================================================================
+
+    /** Revoke the version for good, with a reason (final: it never changes status again). Needs agent_skill:update. */
+    async revokeAgentSkill(skillId: string, reason: string): Promise<RevokeResult<AgentSkillConfig>> {
+        const sent = { reason } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/revoke', 'post'>;
+        return this.request<RevokeResult<AgentSkillConfig>>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/revoke`,
+            { method: 'POST', body: JSON.stringify(sent) },
+        );
+    }
+
+    /** Every version of a name (highest first), the tenant's active version and the group pins. */
+    async getSkillVersions(name: string): Promise<SkillVersionsView> {
+        return this.request<SkillVersionsView>(`/v1/admin/skill-versions/${encodeURIComponent(name)}`, { method: 'GET' });
+    }
+
+    /** Select the tenant's active version of a name (an older published version is a rollback). Needs agent_skill:publish. */
+    async selectActiveSkillVersion(name: string, skillId: string, reason?: string): Promise<SelectionResult> {
+        const sent = (reason ? { skill_id: skillId, reason } : { skill_id: skillId }) satisfies ApiRequestBody<'/v1/admin/skill-versions/{name}/active', 'put'>;
+        return this.request<SelectionResult>(`/v1/admin/skill-versions/${encodeURIComponent(name)}/active`, {
+            method: 'PUT',
+            body: JSON.stringify(sent),
+        });
+    }
+
+    /** Clear the selection: a group then reaches the highest published version assigned to it. Needs agent_skill:publish. */
+    async clearActiveSkillVersion(name: string): Promise<SelectionResult> {
+        return this.request<SelectionResult>(`/v1/admin/skill-versions/${encodeURIComponent(name)}/active`, { method: 'DELETE' });
+    }
+
+    /** Pin a group to a published version of a name that is assigned to it. Needs agent_skill:publish. */
+    async pinSkillVersion(name: string, groupId: string, skillId: string): Promise<PinResult> {
+        const sent = { skill_id: skillId } satisfies ApiRequestBody<'/v1/admin/skill-versions/{name}/pins/{group_id}', 'put'>;
+        return this.request<PinResult>(
+            `/v1/admin/skill-versions/${encodeURIComponent(name)}/pins/${encodeURIComponent(groupId)}`,
+            { method: 'PUT', body: JSON.stringify(sent) },
+        );
+    }
+
+    /** Remove a group's pin on a name. Needs agent_skill:publish. */
+    async unpinSkillVersion(name: string, groupId: string): Promise<PinResult> {
+        return this.request<PinResult>(
+            `/v1/admin/skill-versions/${encodeURIComponent(name)}/pins/${encodeURIComponent(groupId)}`,
+            { method: 'DELETE' },
+        );
+    }
+
+    // ============================================================================
+    // Standard distribution: the switch, admission's clearance
+    // ============================================================================
+
+    /** The version's standard distribution: the switch, admission's clearance (decided again when it is not in force), whether it is distributed and why not. */
+    async getAgentSkillDistribution(skillId: string): Promise<DistributionState> {
+        return this.request<DistributionState>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/distribution`,
+            { method: 'GET' },
+        );
+    }
+
+    /** Switch the version's standard distribution on or off (off by default). Needs agent_skill:publish. */
+    async setAgentSkillDistribution(skillId: string, enabled: boolean): Promise<DistributionState> {
+        const sent = { enabled } satisfies ApiRequestBody<'/v1/admin/agent-skills/{skill_id}/distribution', 'put'>;
+        return this.request<DistributionState>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/distribution`,
+            { method: 'PUT', body: JSON.stringify(sent) },
+        );
+    }
+
+    /** Decide the version's distribution clearance now. Needs agent_skill:publish. */
+    async evaluateAgentSkillDistribution(skillId: string): Promise<DistributionState> {
+        return this.request<DistributionState>(
+            `/v1/admin/agent-skills/${encodeURIComponent(skillId)}/distribution/evaluate`,
             { method: 'POST' },
         );
     }

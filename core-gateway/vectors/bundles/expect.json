@@ -3,14 +3,14 @@
     {
       "description": "a run (root_task_id selector, contiguous): approval chain, two-phase action, a block and a denial; two heads with a consistency proof; the newest head witnessed by a scitt receipt and carried as a Transparent Statement",
       "expect": {
-        "bundle_digest": "aa9732219419604f55ea7ef1ad14637a1abef288d25eeb757b62f852af9f7539",
+        "bundle_digest": "c4de586f051a6d4dbb3372fc6607ace42a615c89dda74ba943296fc6d5baee87",
         "codes": [],
         "heads_verified": 2,
         "ok": true,
         "proofs_verified": 6,
         "records_verified": 6
       },
-      "expected_digest": "aa9732219419604f55ea7ef1ad14637a1abef288d25eeb757b62f852af9f7539",
+      "expected_digest": "c4de586f051a6d4dbb3372fc6607ace42a615c89dda74ba943296fc6d5baee87",
       "file": "golden/run-contiguous.json",
       "keys": "keys/well-known.json",
       "witness_keys": [
@@ -20,7 +20,7 @@
     {
       "description": "an explicit record id (producer-selected) and its chain parent followed at closure_depth 1",
       "expect": {
-        "bundle_digest": "4e8478a8d4db76b96d7f061560a40b2e2954f83fb53a45bffcbe71f5d8e2a18f",
+        "bundle_digest": "28e3c61dbe3786a59eb6f22d260586477fffd53ef95ace8d7269953575c563fb",
         "codes": [],
         "heads_verified": 2,
         "ok": true,
@@ -37,7 +37,7 @@
     {
       "description": "closure_depth 0: the chain parent is not followed and is listed in completeness.missing (records_mode declared_incomplete)",
       "expect": {
-        "bundle_digest": "0ba031313a5e8130203f94b441cd3590c9e6f518476230a5cc7b4e9384c4e6c9",
+        "bundle_digest": "d96f51cd47264d1850f2945e77826417cdd54f89e1b095fa44a1124dcf90b6e8",
         "codes": [],
         "heads_verified": 2,
         "ok": true,
@@ -69,9 +69,44 @@
       ]
     },
     {
+      "description": "the single-record bundle with its record statement and tree head signed with ES256 by a P-256 key (a KMS, HSM or PKCS#11 key)",
+      "expect": {
+        "bundle_digest": "da00f0a41e6e6c265749e577df2f7f1528c5fc4299d1c422bd87de8257bbf497",
+        "codes": [],
+        "heads_verified": 1,
+        "ok": true,
+        "proofs_verified": 1,
+        "records_verified": 1
+      },
+      "expected_digest": null,
+      "file": "golden/single-record-es256.json",
+      "keys": "keys/well-known.json",
+      "witness_keys": [
+        "3f09ef99ddf662818513adac94d6e220186225f5d99ce94ca7263a4bbaf08699"
+      ]
+    },
+    {
+      "description": "the ES256 bundle against a keys document that does not list the P-256 key: the record statement and the head are untrusted",
+      "expect": {
+        "bundle_digest": "da00f0a41e6e6c265749e577df2f7f1528c5fc4299d1c422bd87de8257bbf497",
+        "codes": [
+          "untrusted_kid",
+          "untrusted_kid"
+        ],
+        "heads_verified": 0,
+        "ok": false,
+        "proofs_verified": 0,
+        "records_verified": 0
+      },
+      "expected_digest": null,
+      "file": "tampered/es256-against-stranger.json",
+      "keys": "keys/stranger.json",
+      "witness_keys": []
+    },
+    {
       "description": "G1 with no trusted keys and no witness key: self-consistent under the keys the statements name; the receipt is not checked",
       "expect": {
-        "bundle_digest": "aa9732219419604f55ea7ef1ad14637a1abef288d25eeb757b62f852af9f7539",
+        "bundle_digest": "c4de586f051a6d4dbb3372fc6607ace42a615c89dda74ba943296fc6d5baee87",
         "codes": [
           "kid_not_pinned",
           "receipt_not_checked"
@@ -89,7 +124,7 @@
     {
       "description": "G1 against a keys document that does not list the signer (wrong kid): every head and record statement is untrusted",
       "expect": {
-        "bundle_digest": "aa9732219419604f55ea7ef1ad14637a1abef288d25eeb757b62f852af9f7539",
+        "bundle_digest": "c4de586f051a6d4dbb3372fc6607ace42a615c89dda74ba943296fc6d5baee87",
         "codes": [
           "untrusted_kid",
           "untrusted_kid",
@@ -115,7 +150,7 @@
     {
       "description": "one record member changed after sealing",
       "expect": {
-        "bundle_digest": "20f8a757ff378ee7785f6c3986ec13fe30ddadbe74b0949d27ef7446ba180985",
+        "bundle_digest": "3bec31031505d8475e6290a1035db08c0563ca71caaae0c3635a4767179fdf57",
         "codes": [
           "record_semantic_error",
           "statement_payload_mismatch"
@@ -135,7 +170,7 @@
     {
       "description": "record 0 presented with record 5's statement",
       "expect": {
-        "bundle_digest": "3bd531d9e363eab4c940ba4921fc54374fb1ce87f8abb0f3235acf08a2f37009",
+        "bundle_digest": "cb3f81e78b441e497f6d8b0dbc083c06d30497692d249678553751b252dc440a",
         "codes": [
           "statement_payload_mismatch"
         ],
@@ -154,7 +189,7 @@
     {
       "description": "an inclusion path with its last node removed",
       "expect": {
-        "bundle_digest": "be920dec42df9d671faaf9acbc20764e0783ac6ac805acc89943736fd2f23e84",
+        "bundle_digest": "ad00350af495452b79acc650dc227cbfc0bb918fefc3371f94a4a3430deda3c9",
         "codes": [
           "proof_invalid"
         ],
@@ -173,7 +208,7 @@
     {
       "description": "a record without an inclusion proof (the manifest self-report no longer matches either)",
       "expect": {
-        "bundle_digest": "fe484ea5ce4d184fa65c8ea82d4df1f3453863c08e767942ff709cc35c1515fa",
+        "bundle_digest": "1a292044bb614b1f71dda20292fb532f6a0093fdabc6592dc04fc49ffd6c8c75",
         "codes": [
           "proof_missing",
           "self_report_mismatch"
@@ -193,7 +228,7 @@
     {
       "description": "a proof claiming another leaf index than the record's seq",
       "expect": {
-        "bundle_digest": "d0ac740e8dd40ff4f7ddc07523787a09e750234742220f20be072a48e9d71d84",
+        "bundle_digest": "673e103408f85a25a23b3ab4d9ddd26a9e3b7121716f25d901e58cfac791cde5",
         "codes": [
           "leaf_index_mismatch"
         ],
@@ -212,7 +247,7 @@
     {
       "description": "the newest head's signature with one bit flipped (its receipt no longer matches either)",
       "expect": {
-        "bundle_digest": "f17c18342f84ddae4b075ca825b0ad3700f22ee6bb63f80404fa2df81223a20e",
+        "bundle_digest": "2d939f85e29d437463b1e79f94257dad2e801372ffaa9bc48bf9707251df8daf",
         "codes": [
           "head_invalid",
           "receipt_invalid"
@@ -232,7 +267,7 @@
     {
       "description": "the first head re-signed by a key outside the trusted set",
       "expect": {
-        "bundle_digest": "6e6a0163c97f749b0865c9d242a5716bc479291d79d803427ebe3ed2448adc96",
+        "bundle_digest": "333e877cdd9a43586b36b20ec69023263c60bf379d152bab8a405925fb661bb9",
         "codes": [
           "untrusted_kid"
         ],
@@ -251,7 +286,7 @@
     {
       "description": "a consistency proof node zeroed",
       "expect": {
-        "bundle_digest": "006adc7285be796ca7cd65d61e7e4e33db92a287e7be374f70dd69e17dda4aee",
+        "bundle_digest": "12287f12b4e687ab435c6213c752ba5ad138eb392fa02212c8560318f3041553",
         "codes": [
           "consistency_invalid"
         ],
@@ -270,7 +305,7 @@
     {
       "description": "two heads without the proof that links them",
       "expect": {
-        "bundle_digest": "6ad6852118b26d0f1c378c52f92e3860c072a35323772bb8a6e4f7d28bb3fa6d",
+        "bundle_digest": "ae5f5b50fe583b280608b2557724e2a38bc51995844b8a37fe49ef853bf64430",
         "codes": [
           "consistency_missing"
         ],
@@ -289,7 +324,7 @@
     {
       "description": "the Transparent Statement is not the head it is carried with",
       "expect": {
-        "bundle_digest": "d04a896c78881597357151051277d2702277a9bf22a5ca9c1e8efafdfaa1f550",
+        "bundle_digest": "7a5c6e45c22030ce1ca06b001035cf9d2332aa2e19114077c261a2f8adbf0161",
         "codes": [
           "transparent_statement_mismatch"
         ],
@@ -308,7 +343,7 @@
     {
       "description": "the witness receipt's signature with one bit flipped",
       "expect": {
-        "bundle_digest": "102d8866200392bafa4c3b5e45f2639924ca72e225a0b9f80d8f11196af93eb9",
+        "bundle_digest": "7a271b32cff40025251a2fa0d0f79590e875efbbf991267bbf8992cc669078ca",
         "codes": [
           "receipt_invalid"
         ],
@@ -327,7 +362,7 @@
     {
       "description": "an edit to digest-covered content (an extension) checked against the digest the producer sealed",
       "expect": {
-        "bundle_digest": "9bff7dd88b2fdb24c14412d9f5e40f3adbfa3110921701c7ce6279888586cf05",
+        "bundle_digest": "0fffa237a6bb09a1dac39b25c376287420b3473b93b41280acabf9d349fb1386",
         "codes": [
           "bundle_digest_mismatch"
         ],
@@ -336,7 +371,7 @@
         "proofs_verified": 6,
         "records_verified": 6
       },
-      "expected_digest": "aa9732219419604f55ea7ef1ad14637a1abef288d25eeb757b62f852af9f7539",
+      "expected_digest": "c4de586f051a6d4dbb3372fc6607ace42a615c89dda74ba943296fc6d5baee87",
       "file": "tampered/digest-mismatch.json",
       "keys": "keys/well-known.json",
       "witness_keys": [
@@ -346,7 +381,7 @@
     {
       "description": "a chain parent neither included nor listed missing (dropped, not declared)",
       "expect": {
-        "bundle_digest": "85cebee3fd34b2bc98e288cc78dec410c4f5a22514a59b74cdbc94abdc1a1987",
+        "bundle_digest": "80fb1c53483c5f8280e5a18ffa8202a91d77ff47e6d2b32662160cc64fee1a59",
         "codes": [
           "closure_parent_dropped"
         ],
@@ -365,7 +400,7 @@
     {
       "description": "missing is non-empty but the manifest claims records_mode complete",
       "expect": {
-        "bundle_digest": "cdc50f9fe5d3150ed2da8fa7f00512c7194d9de5252e21bec4cfcd4af2deca8f",
+        "bundle_digest": "6562d457577f14232e4510855dea11dda10aa1da59631f64189b2b0b88372892",
         "codes": [
           "records_mode_mismatch"
         ],
@@ -384,7 +419,7 @@
     {
       "description": "an explicit-id bundle carrying a validly signed and proven record nobody selected",
       "expect": {
-        "bundle_digest": "67495c45e03351f5f8e796a576faccabfd2e74743f4d042000130d521def50e7",
+        "bundle_digest": "0cc7f9f3bc1dcf4f5ece1af41ccc077aab23108217c86cdcb242987112f909e3",
         "codes": [
           "record_not_in_selector"
         ],

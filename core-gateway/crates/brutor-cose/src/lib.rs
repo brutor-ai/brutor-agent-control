@@ -10,6 +10,7 @@
 //! * CWT claims in a COSE header — RFC 9597 (label **15**, never 13).
 //! * COSE Receipts — RFC 9942 (`vds` 395 in the protected header,
 //!   `vdp` 396 in the unprotected header, inclusion proofs at key −1).
+//! * EdDSA (RFC 9053 §2.2) and ES256 (RFC 9053 §2.1) — [`key`].
 //! * Merkle tree — RFC 6962 / RFC 9162 (leaf `0x00`, node `0x01`).
 //! * Transparent Statement — RFC 9943 (receipts at unprotected 394).
 //!
@@ -19,11 +20,13 @@
 //! from any RFC 9943 transparency service.
 
 pub mod cbor;
+pub mod key;
 pub mod merkle;
 pub mod receipt;
 pub mod sign1;
 
 pub use cbor::Value;
+pub use key::{CoseSigner, LocalKey, PublicKey};
 pub use merkle::Hash;
 
 /// Errors surfaced by every module. Never panics on hostile bytes.
@@ -47,8 +50,12 @@ pub enum CoseError {
     BadSignature,
     #[error("payload is detached; caller must supply it")]
     DetachedPayload,
-    #[error("kid header (4) is not a 32-byte Ed25519 key")]
+    #[error("kid header (4) is not the public key of the declared algorithm in its normal form")]
     BadKid,
+    #[error("the signer did not sign: {0}")]
+    Signer(String),
+    #[error("the signer returned a signature that does not verify under its public key")]
+    UnverifiableSignature,
     #[error("merkle: {0}")]
     Merkle(#[from] merkle::MerkleError),
     #[error("receipt: {0}")]

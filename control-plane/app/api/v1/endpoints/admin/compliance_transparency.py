@@ -23,7 +23,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.admin._compliance_http import (
@@ -48,14 +49,14 @@ from app.database.models.resource_mixins import actor_name
 from app.services.compliance import notices as svc
 
 
-class NoticeExemption(BaseModel):
+class NoticeExemption(BrutorModel):
     asserted: bool = False
     basis: Optional[str] = Field(None, description="obvious_from_context | authorised_by_law | no_natural_person | other")
     rationale: Optional[str] = Field(None, max_length=4000)
     declaration_record_id: Optional[str] = None
 
 
-class NoticeConfigOut(BaseModel):
+class NoticeConfigOut(BrutorModel):
     id: Optional[str] = None
     tenant_id: str
     ai_system_id: Optional[str] = None
@@ -71,12 +72,12 @@ class NoticeConfigOut(BaseModel):
     source: Optional[str] = Field(None, description="system | tenant | default (effective view only)")
 
 
-class NoticeConfigListResponse(BaseModel):
+class NoticeConfigListResponse(BrutorModel):
     items: List[NoticeConfigOut]
     total: int
 
 
-class NoticeConfigPutRequest(BaseModel):
+class NoticeConfigPutRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     enabled: bool = True
@@ -85,7 +86,7 @@ class NoticeConfigPutRequest(BaseModel):
     exemption: Optional[NoticeExemption] = None
 
 
-class NoticeConfigSaveResponse(BaseModel):
+class NoticeConfigSaveResponse(BrutorModel):
     config: NoticeConfigOut
     seal: SealStatus
     declaration: Optional[SealStatus] = Field(
@@ -93,12 +94,12 @@ class NoticeConfigSaveResponse(BaseModel):
     )
 
 
-class NoticeConfigDeleteResponse(BaseModel):
+class NoticeConfigDeleteResponse(BrutorModel):
     deleted: bool
     seal: SealStatus
 
 
-class TransparencyStatementOut(BaseModel):
+class TransparencyStatementOut(BrutorModel):
     key: str
     statement: str = ""
     basis: str
@@ -111,7 +112,7 @@ class TransparencyStatementOut(BaseModel):
     facts: Dict[str, Any] = Field(default_factory=dict)
 
 
-class TransparencySummary(BaseModel):
+class TransparencySummary(BrutorModel):
     tenant_id: str
     ai_system_id: Optional[str] = None
     window_start: str

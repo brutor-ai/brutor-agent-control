@@ -18,6 +18,11 @@ import { expect } from 'vitest';
 const ROOT = path.resolve(__dirname, '..', '..');
 const SCRIPT = path.join(ROOT, 'docker-entrypoint.sh');
 const WEB_ROOT = '/usr/share/nginx/html';
+const NGINX_ROOT = '/etc/nginx';
+/** The template both Dockerfiles copy to `/etc/nginx/security-headers.conf.template`. */
+const TEMPLATE = path.join(ROOT, 'nginx-security-headers.conf');
+/** Where the script writes nginx's logging (`NGINX_CONF_DIR`). */
+const CONF_DIR = '/etc/nginx/conf.d';
 
 const created: string[] = [];
 
@@ -33,6 +38,8 @@ export interface ContainerRun {
     written: string | null;
     /** Whether the script went on to start nginx. */
     nginxStarted: boolean;
+    /** The security headers it rendered (`/etc/nginx/conf.d/security-headers.conf`), or null for none. */
+    headers: string | null;
 }
 
 /** Run the entrypoint with `env` as the container's environment. */
@@ -41,8 +48,11 @@ export function startContainer(env: Record<string, string>): ContainerRun {
     created.push(dir);
     const bin = path.join(dir, 'bin');
     const html = path.join(dir, 'html');
+    const nginxDir = path.join(dir, 'nginx');
     mkdirSync(bin);
     mkdirSync(html);
+    mkdirSync(path.join(nginxDir, 'conf.d'), { recursive: true });
+    writeFileSync(path.join(nginxDir, 'security-headers.conf.template'), readFileSync(TEMPLATE, 'utf8'));
     // The script ends by starting nginx: a stand-in that says it was started.
     const started = path.join(dir, 'nginx-started');
     writeFileSync(path.join(bin, 'nginx'), `#!/bin/sh\ntouch "${started}"\nexit 0\n`);
@@ -50,16 +60,30 @@ export function startContainer(env: Record<string, string>): ContainerRun {
     // The same script, writing into a directory of this test's.
     const script = path.join(dir, 'entrypoint.sh');
     const source = readFileSync(SCRIPT, 'utf8');
-    // The script writes into the web root.
+    // The script writes into the web root and into nginx's directory.
     expect(source).toContain(WEB_ROOT);
-    writeFileSync(script, source.split(WEB_ROOT).join(html));
+    expect(source).toContain(`NGINX_DIR=${NGINX_ROOT}`);
+    // And nginx's logging into the same stand-in (logJsonEntrypoint.test.ts covers it).
+    expect(source).toContain(CONF_DIR);
+    writeFileSync(
+        script,
+        source
+            .split(WEB_ROOT)
+            .join(html)
+            .split(CONF_DIR)
+            .join(path.join(nginxDir, 'conf.d'))
+            .split(`NGINX_DIR=${NGINX_ROOT}`)
+            .join(`NGINX_DIR=${nginxDir}`),
+    );
     const result = spawnSync('/bin/sh', [script], { env: { PATH: `${bin}:/usr/bin:/bin`, ...env }, encoding: 'utf8' });
     const file = path.join(html, 'env-config.js');
+    const headers = path.join(nginxDir, 'conf.d', 'security-headers.conf');
     return {
         status: result.status,
         output: `${result.stdout}${result.stderr}`,
         written: existsSync(file) ? readFileSync(file, 'utf8') : null,
         nginxStarted: existsSync(started),
+        headers: existsSync(headers) ? readFileSync(headers, 'utf8') : null,
     };
 }
 

@@ -1,0 +1,4 @@
+# What the download writes here (README.md): never part of the package or of git.
+*
+!.gitignore
+!README.md

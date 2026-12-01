@@ -1,0 +1,17 @@
+# What a release build of the SDK reads: the build frontend and the build
+# backend, each with what it pulls in. scripts/build_release.py builds with
+# exactly these (no build isolation, which would fetch the newest backend), so
+# the same commit gives byte-identical archives everywhere.
+#
+# build-requirements.txt is this list with the sha256 of every file of each
+# version on PyPI; install it with --require-hashes. After a change here, write
+# it again from this directory (pip-tools 7.5.2 on pip 25.2, Python 3.14):
+#
+#   python3.14 -m venv /tmp/pin && /tmp/pin/bin/pip install pip==25.2 pip-tools==7.5.2
+#   CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url build-requirements.in" \
+#     /tmp/pin/bin/pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url \
+#     --output-file build-requirements.txt build-requirements.in
+#
+# The backend's pin is pyproject.toml's build-system requires too.
+build==1.6.1
+hatchling==1.33.0

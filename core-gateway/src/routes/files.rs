@@ -39,16 +39,17 @@
 //! denies cross-tenant reads in S3 — but those are belt-and-
 //! braces, the row-level check here is the primary control).
 
+use crate::services::err_response::ErrResponse;
 use axum::{
     Json, Router,
     body::Bytes as BodyBytes,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use brutor_time::UtcDateTime;
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
 use serde::Serialize;
 use serde_json::json;
 use std::time::Duration;
@@ -56,6 +57,7 @@ use std::time::Duration;
 use crate::middleware::tenant::TenantContext;
 use crate::services::SharedState;
 use crate::services::media_storage::{KeyError, MediaKind, ObjectKey, StorageError};
+use crate::services::url_params::Path;
 
 /// Default retention for new uploads.
 /// Per-tenant overrides come from `tenants.media_retention_days`
@@ -111,24 +113,22 @@ struct SignedUrlResponse {
 
 async fn upload_file(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     mut multipart: Multipart,
 ) -> Response {
-    let client_ip = client_addr.ip();
-
     let (tenant_id, user_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     // ------------------------------------------------------------------
@@ -223,7 +223,7 @@ async fn upload_file(
     // rows + this upload) against the tenant's limit.
     // ------------------------------------------------------------------
     if let Err(resp) = enforce_quota(&state, &tenant_id, bytes.len() as i64).await {
-        return resp;
+        return resp.into();
     }
 
     // ------------------------------------------------------------------
@@ -232,7 +232,7 @@ async fn upload_file(
     let file_id = format!("file_{}", ulid::Ulid::new());
     let ext = pick_extension(&mime_type, original_filename.as_deref());
 
-    let object_key = match ObjectKey::build(&tenant_id, kind, &file_id, &ext, Utc::now()) {
+    let object_key = match ObjectKey::build(&tenant_id, kind, &file_id, &ext, UtcDateTime::now()) {
         Ok(k) => k,
         Err(KeyError::InvalidTenantId(msg)) => {
             return error_resp(
@@ -250,8 +250,8 @@ async fn upload_file(
 
     let content_hash = sha256_hex(&bytes);
     let size_bytes = bytes.len() as i64;
-    let now = Utc::now();
-    let expires_at = now + ChronoDuration::days(DEFAULT_RETENTION_DAYS);
+    let now = UtcDateTime::now();
+    let expires_at = now + brutor_time::days(DEFAULT_RETENTION_DAYS);
     let actor_id = user_id.clone();
 
     // ------------------------------------------------------------------
@@ -335,29 +335,28 @@ async fn upload_file(
 
 async fn get_metadata(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(file_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     match load_file_row(&state, &tenant_id, &actor_id, &file_id).await {
         Ok(Some(row)) => Json(row.into_response_payload()).into_response(),
         Ok(None) => not_found(&file_id),
-        Err(resp) => resp,
+        Err(resp) => resp.into(),
     }
 }
 
@@ -367,35 +366,34 @@ async fn get_metadata(
 
 async fn get_signed_url(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(file_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     let row = match load_file_row(&state, &tenant_id, &actor_id, &file_id).await {
         Ok(Some(row)) => row,
         Ok(None) => return not_found(&file_id),
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     if row.deleted_at.is_some() {
         return error_resp(StatusCode::GONE, "file is deleted");
     }
-    if row.is_expired_at(Utc::now()) {
+    if row.is_expired_at(UtcDateTime::now()) {
         return error_resp(StatusCode::GONE, "file retention expired");
     }
 
@@ -482,34 +480,33 @@ async fn get_signed_url(
 
 async fn get_content(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(file_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     let row = match load_file_row(&state, &tenant_id, &actor_id, &file_id).await {
         Ok(Some(row)) => row,
         Ok(None) => return not_found(&file_id),
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     if row.deleted_at.is_some() {
         return error_resp(StatusCode::GONE, "file is deleted");
     }
-    if row.is_expired_at(Utc::now()) {
+    if row.is_expired_at(UtcDateTime::now()) {
         return error_resp(StatusCode::GONE, "file retention expired");
     }
 
@@ -565,14 +562,14 @@ async fn get_content(
     // ignore the disposition header for inline `<video>` /
     // `<img>` rendering, but honour it for `Save As` / the
     // existing portal Download button.
-    if let Some(name) = row.display_name.as_deref() {
-        if !name.is_empty() {
-            // Sanitise to avoid header injection — strip CR/LF and
-            // wrap in quotes per RFC 6266.
-            let safe = name.replace(['\r', '\n', '"'], "_");
-            if let Ok(v) = format!("inline; filename=\"{safe}\"").parse() {
-                response_headers.insert(axum::http::header::CONTENT_DISPOSITION, v);
-            }
+    if let Some(name) = row.display_name.as_deref()
+        && !name.is_empty()
+    {
+        // Sanitise to avoid header injection — strip CR/LF and
+        // wrap in quotes per RFC 6266.
+        let safe = name.replace(['\r', '\n', '"'], "_");
+        if let Ok(v) = format!("inline; filename=\"{safe}\"").parse() {
+            response_headers.insert(axum::http::header::CONTENT_DISPOSITION, v);
         }
     }
 
@@ -585,23 +582,22 @@ async fn get_content(
 
 async fn delete_file(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
     Path(file_id): Path<String>,
 ) -> Response {
-    let client_ip = client_addr.ip();
     let (tenant_id, actor_id, _username) = match crate::routes::request::extract_media_caller(
         &state,
         &headers,
         &tenant,
-        client_ip,
+        &client_addr,
         crate::routes::request::Preflight::None,
     )
     .await
     {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
 
     let updated = sqlx::query(concat!(
@@ -659,9 +655,9 @@ struct FileRow {
     chat_id: Option<String>,
     model_id: Option<String>,
     display_name: Option<String>,
-    created_at: chrono::DateTime<Utc>,
-    expires_at: chrono::DateTime<Utc>,
-    deleted_at: Option<chrono::DateTime<Utc>>,
+    created_at: UtcDateTime,
+    expires_at: UtcDateTime,
+    deleted_at: Option<UtcDateTime>,
     access_count: i32,
 }
 
@@ -684,7 +680,7 @@ impl FileRow {
         }
     }
 
-    fn is_expired_at(&self, now: chrono::DateTime<Utc>) -> bool {
+    fn is_expired_at(&self, now: UtcDateTime) -> bool {
         now >= self.expires_at
     }
 }
@@ -700,7 +696,7 @@ async fn load_file_row(
     tenant_id: &str,
     actor_id: &str,
     file_id: &str,
-) -> Result<Option<FileRow>, Response> {
+) -> Result<Option<FileRow>, ErrResponse> {
     let row: Option<FileRow> = sqlx::query_as(concat!(
         r#"
         SELECT id, tenant_id, kind, mime_type, size_bytes, content_hash,
@@ -732,7 +728,7 @@ async fn enforce_quota(
     state: &SharedState,
     tenant_id: &str,
     new_bytes: i64,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     let quota: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT media_storage_quota_bytes FROM tenants WHERE id = $1")
             .bind(tenant_id)
@@ -780,7 +776,8 @@ async fn enforce_quota(
                 "media storage quota exceeded: used={} + new={} > limit={}",
                 used, new_bytes, limit
             ),
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -812,19 +809,19 @@ fn classify_storage_error_for_write(err: StorageError, key: &str) -> Response {
 fn pick_extension(mime: &str, filename: Option<&str>) -> String {
     // Prefer the original filename's extension when supplied
     // (preserves "user uploaded foo.HEIC" through the round-trip).
-    if let Some(name) = filename {
-        if let Some((_stem, ext)) = name.rsplit_once('.') {
-            let ext = ext.to_ascii_lowercase();
-            // ObjectKey only accepts [a-z0-9]{1,8}, so we validate
-            // the extension before adopting it.
-            if ext.len() <= 8
-                && !ext.is_empty()
-                && ext
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            {
-                return ext;
-            }
+    if let Some(name) = filename
+        && let Some((_stem, ext)) = name.rsplit_once('.')
+    {
+        let ext = ext.to_ascii_lowercase();
+        // ObjectKey only accepts [a-z0-9]{1,8}, so we validate
+        // the extension before adopting it.
+        if ext.len() <= 8
+            && !ext.is_empty()
+            && ext
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            return ext;
         }
     }
     match mime.to_ascii_lowercase().as_str() {

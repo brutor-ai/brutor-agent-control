@@ -86,11 +86,17 @@ export function findWorkflows(root: string = REPO_ROOT, component: string = COMP
 }
 
 /**
- * How many times the bake file publishes `repository` built from `component`'s directory: the target block
- * `target "<component>" {`, `inherits = ["community"]`, `context = "<component>"`, `tags = tags("<repository>")`.
+ * How many times the bake file publishes `repository` built from `component`'s Dockerfile: the target block
+ * `target "<component>" {`, `inherits = ["community"]`, `context = "."`, `dockerfile = "<component>/Dockerfile"`,
+ * `tags = tags("<repository>")`. The context is the repository root, the npm workspace root the
+ * console's install reads (`@brutor/ui-style` is a workspace beside it).
  */
 export function publishedFromComponent(bake: string, repository: string, component: string): number {
-    return bake.split(`target "${component}" {\n  inherits = ["community"]\n  context = "${component}"\n  tags = tags("${repository}")\n`).length - 1;
+    return (
+        bake.split(
+            `target "${component}" {\n  inherits = ["community"]\n  context = "."\n  dockerfile = "${component}/Dockerfile"\n  tags = tags("${repository}")\n`,
+        ).length - 1
+    );
 }
 
 /** The bake file sets the registry to `ghcr.io`, once. */

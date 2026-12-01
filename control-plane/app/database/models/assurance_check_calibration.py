@@ -39,7 +39,14 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import validates
 
 from app.database import Base
-from app.database.models.evidence_columns import check_vocab, created_at_column, iso, number
+from app.database.models.evidence_columns import (
+    check_vocab,
+    created_at_column,
+    iso,
+    number,
+    seal_retry_columns,
+    seal_retry_table_args,
+)
 
 REVIEW_RESULTS = frozenset({"met", "not_met", "n/a"})
 
@@ -65,8 +72,17 @@ class AssuranceCheckRubric(Base):
     period_end = Column(Date, nullable=True, comment="NULL while current")
     record_id = Column(String(64), nullable=True, comment="ai.brutor.rubric record; NULL = not sealed")
     created_at = created_at_column()
+    # Where the seal of the `ai.brutor.rubric` record stands.
+    (
+        seal_state,
+        seal_attempts,
+        seal_next_attempt_at,
+        seal_error,
+        seal_detail,
+    ) = seal_retry_columns()
 
     __table_args__ = (
+        *seal_retry_table_args("rubric", "ix_assurance_check_rubrics_seal_due"),
         Index(
             "uq_assurance_check_rubrics_period",
             "check_id",
@@ -117,8 +133,18 @@ class AssuranceCheckReview(Base):
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
     adjudication_record_id = Column(String(64), nullable=True)
     created_at = created_at_column()
+    # Where the seal of the grade's `ai.brutor.adjudication` record stands
+    # (NULL until the review is graded).
+    (
+        seal_state,
+        seal_attempts,
+        seal_next_attempt_at,
+        seal_error,
+        seal_detail,
+    ) = seal_retry_columns()
 
     __table_args__ = (
+        *seal_retry_table_args("review", "ix_assurance_check_reviews_seal_due"),
         Index(
             "uq_assurance_check_reviews_sample",
             "check_id",

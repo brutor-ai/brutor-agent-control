@@ -18,12 +18,6 @@ import { beforeEach, vi } from 'vitest'
 // assertion passes, which is every time it is right.
 configure({ asyncUtilTimeout: 5000 })
 
-// Vite injects __APP_VERSION__ at build time. The test env
-// doesn't run the Vite define plugin, so any component that
-// references the global blows up. Stub it before any module
-// reads it.
-;(globalThis as any).__APP_VERSION__ = 'test'
-
 // The container's configuration, as docker-entrypoint.sh writes it
 // (src/env.ts reads it under the variables' own names).
 Object.defineProperty(window, '_env_', {

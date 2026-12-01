@@ -104,7 +104,7 @@ async fn topology(pool: &PgPool, mock_uri: &str, caller: Caller, hold: bool) -> 
                  VALUES ('g-rc', $1, 'agent-rc', 'mcp_tool', $2, $3, true)",
             )
             .bind(TENANT)
-            .bind(TOOL)
+            .bind(format!("ms-rclock/{TOOL}"))
             .bind(if hold { "approval_required" } else { "allow" })
             .execute(pool)
             .await
@@ -142,8 +142,10 @@ fn call(key: &str, run: &str, token: Option<&str>) -> Request<Body> {
         Some(key),
         Some(TENANT),
     );
-    req.headers_mut()
-        .insert("x-brutor-run-id", run.parse().expect("run header"));
+    req.headers_mut().insert(
+        "x-brutor-run-id",
+        common::process_run(run).parse().expect("run header"),
+    );
     if let Some(t) = token {
         req.headers_mut()
             .insert("x-approval-token", t.parse().expect("token header"));
@@ -153,27 +155,15 @@ fn call(key: &str, run: &str, token: Option<&str>) -> Request<Body> {
 
 /// The `root_task_id` the gateway derives for this key's asserted run — the
 /// id the run clock is keyed on.
-fn run_root(state: &SharedState, key: &str, run: &str) -> String {
-    let tenant_key = brutor_gateway_core::services::call_chain::derive_tenant_key(
-        state.config.encryption_key.as_bytes(),
-        TENANT,
-    );
-    let auth = format!("Bearer {key}");
-    let get = |n: &str| match n {
-        "authorization" => Some(auth.clone()),
-        "x-brutor-run-id" => Some(run.to_string()),
-        _ => None,
-    };
-    brutor_gateway_core::services::call_chain::asserted_root(&get, &tenant_key)
-        .expect("an authenticated caller may assert its run")
-        .to_string()
+async fn run_root(state: &SharedState, key: &str, run: &str) -> String {
+    common::bearer_run_root(state, TENANT, key, run).await
 }
 
 /// The run has been open `AGED_MS` longer than it really has.
 async fn age_the_run(state: &SharedState, key: &str, run: &str) {
     state
         .usage_state
-        .run_backdate_start(TENANT, &run_root(state, key, run), AGED_MS)
+        .run_backdate_start(TENANT, &run_root(state, key, run).await, AGED_MS)
         .await;
 }
 

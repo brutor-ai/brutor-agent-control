@@ -21,18 +21,30 @@ impl LlmAdapter for OllamaAdapter {
         format!("/v1{default}")
     }
 
-    fn transform_request(&self, obj: &mut serde_json::Map<String, Value>, _model: &LlmModel) {
+    fn translated_params(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("max_tokens", &["/num_predict"]),
+            ("max_completion_tokens", &["/num_predict"]),
+        ]
+    }
+
+    fn transform_request(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        _model: &LlmModel,
+    ) -> Result<(), super::UnsupportedParameter> {
         // max_tokens / max_completion_tokens → num_predict
-        if let Some(mt) = obj.remove("max_tokens") {
-            if !obj.contains_key("num_predict") {
-                obj.insert("num_predict".into(), mt);
-            }
+        if let Some(mt) = obj.remove("max_tokens")
+            && !obj.contains_key("num_predict")
+        {
+            obj.insert("num_predict".into(), mt);
         }
-        if let Some(mct) = obj.remove("max_completion_tokens") {
-            if !obj.contains_key("num_predict") {
-                obj.insert("num_predict".into(), mct);
-            }
+        if let Some(mct) = obj.remove("max_completion_tokens")
+            && !obj.contains_key("num_predict")
+        {
+            obj.insert("num_predict".into(), mct);
         }
+        Ok(())
     }
 
     // Provider-wide drop list migrated to
@@ -57,7 +69,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_tokens".into(), json!(500));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("num_predict"), Some(&json!(500)));
         assert!(!obj.contains_key("max_tokens"));
@@ -70,7 +82,7 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("max_completion_tokens".into(), json!(1000));
 
-        adapter.transform_request(&mut obj, &model);
+        adapter.transform_request(&mut obj, &model).unwrap();
 
         assert_eq!(obj.get("num_predict"), Some(&json!(1000)));
         assert!(!obj.contains_key("max_completion_tokens"));

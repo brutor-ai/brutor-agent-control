@@ -130,9 +130,12 @@ export interface AssuranceCheckResult {
   evaluated_at: string | null;
 }
 
+/** One page of a check's results, with the `total` of every match. */
 export interface CheckResultListResponse {
   results: AssuranceCheckResult[];
   total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface CheckCompileResponse {
@@ -200,6 +203,8 @@ export interface DigestContent {
     severity: string;
     ai_system_id: string | null;
   }[];
+  /** Every check breach of the week; `top_check_breaches` is its top 5. */
+  check_breaches_total: number;
   systems: DigestSystemSection[];
 }
 
@@ -211,7 +216,10 @@ export interface AssuranceDigest {
   generated_at: string | null;
 }
 
+/** One page of the stored digests, with the `total` stored. */
 export interface DigestListResponse {
   digests: AssuranceDigest[];
   total: number;
+  limit: number;
+  offset: number;
 }

@@ -17,6 +17,7 @@
 //! made with [`ServicePrincipal::require_system_scope`] or
 //! [`ServicePrincipal::require_tenant_scope`].
 
+use crate::services::err_response::ErrResponse;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -44,26 +45,28 @@ impl ServicePrincipal {
     /// Routes whose data is not owned by one tenant (audit chains span
     /// every tenant a proxy process served) accept the service key or a
     /// system admin only.
-    pub fn require_system_scope(&self) -> Result<(), Response> {
+    pub fn require_system_scope(&self) -> Result<(), ErrResponse> {
         match self {
             ServicePrincipal::PlatformKey | ServicePrincipal::SystemAdmin => Ok(()),
             ServicePrincipal::TenantAdmin(_) => Err(deny(
                 StatusCode::FORBIDDEN,
                 "this route is system-scoped: a service key or system admin session is required",
-            )),
+            )
+            .into()),
         }
     }
 
     /// Routes that act on one tenant accept the service key, a system
     /// admin, or a tenant admin of exactly that tenant.
-    pub fn require_tenant_scope(&self, tenant_id: &str) -> Result<(), Response> {
+    pub fn require_tenant_scope(&self, tenant_id: &str) -> Result<(), ErrResponse> {
         match self {
             ServicePrincipal::PlatformKey | ServicePrincipal::SystemAdmin => Ok(()),
             ServicePrincipal::TenantAdmin(own) if own == tenant_id => Ok(()),
             ServicePrincipal::TenantAdmin(_) => Err(deny(
                 StatusCode::FORBIDDEN,
                 "admin session is not valid for the requested tenant",
-            )),
+            )
+            .into()),
         }
     }
 }
@@ -92,15 +95,14 @@ pub async fn require_service_principal(
     state: &SharedState,
     headers: &HeaderMap,
     tenant_id: &str,
-    client_ip: Option<String>,
-) -> Result<(AuthContext, ServicePrincipal), Response> {
+    caller: &crate::routes::request::Caller,
+) -> Result<(AuthContext, ServicePrincipal), ErrResponse> {
     let ctx = auth::authenticate_request(
         headers,
         tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_ip,
+        caller,
         true,
     )
     .await
@@ -112,16 +114,13 @@ pub async fn require_service_principal(
             return Err(deny(
                 StatusCode::FORBIDDEN,
                 "the platform service key is required for this route",
-            ));
+            )
+            .into());
         }
         AuthType::GatewayJwt => {
             // `AuthContext` does not carry `admin_type`; read it from the
             // token `authenticate_request` has already verified.
-            let claims = auth::gateway_claims_from_headers(
-                headers,
-                &state.config.jwt_secret,
-                &state.credential_verifiers,
-            );
+            let claims = auth::gateway_claims_from_headers(headers, &state.credential_verifiers);
             match claims.as_ref().and_then(|c| c.admin_type.as_deref()) {
                 Some("system") => ServicePrincipal::SystemAdmin,
                 Some("tenant") => match claims.as_ref().and_then(|c| c.tenant_id.clone()) {
@@ -130,14 +129,16 @@ pub async fn require_service_principal(
                         return Err(deny(
                             StatusCode::FORBIDDEN,
                             "tenant admin token carries no tenant",
-                        ));
+                        )
+                        .into());
                     }
                 },
                 _ => {
                     return Err(deny(
                         StatusCode::FORBIDDEN,
                         "an admin session or global-scope service key is required for this route",
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -145,7 +146,8 @@ pub async fn require_service_principal(
             return Err(deny(
                 StatusCode::FORBIDDEN,
                 "an admin session or global-scope service key is required for this route",
-            ));
+            )
+            .into());
         }
     };
 
@@ -160,14 +162,15 @@ pub async fn require_platform_key(
     state: &SharedState,
     headers: &HeaderMap,
     tenant_id: &str,
-    client_ip: Option<String>,
-) -> Result<AuthContext, Response> {
-    let (ctx, principal) = require_service_principal(state, headers, tenant_id, client_ip).await?;
+    caller: &crate::routes::request::Caller,
+) -> Result<AuthContext, ErrResponse> {
+    let (ctx, principal) = require_service_principal(state, headers, tenant_id, caller).await?;
     if principal != ServicePrincipal::PlatformKey {
         return Err(deny(
             StatusCode::FORBIDDEN,
             "the platform service key is required for this route",
-        ));
+        )
+        .into());
     }
     Ok(ctx)
 }

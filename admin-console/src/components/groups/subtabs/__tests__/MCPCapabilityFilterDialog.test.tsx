@@ -195,7 +195,7 @@ describe('MCPCapabilityFilterDialog', () => {
             'bulk "%s" leaves the inherited restriction in the payload',
             async (label) => {
                 await open();
-                fireEvent.click(screen.getByRole('button', { name: new RegExp(`^${label.replace(/[()]/g, '\\$&')}$`) }));
+                fireEvent.click(screen.getByRole('button', { name: label }));
                 save();
                 await waitFor(() => expect(gateway.updateMCPCapabilityFilters).toHaveBeenCalled());
                 expect(gateway.clearMCPCapabilityFilters).not.toHaveBeenCalled();

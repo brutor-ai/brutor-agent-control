@@ -20,8 +20,9 @@ import type { components } from './generated/control-plane-api';
 // Enums / Constants
 // ============================================================================
 
+import { getArray } from './narrow';
+
 export type GuardrailAction = 'block' | 'redact' | 'warn' | 'allow';
-export type GuardrailDirection = 'input' | 'output';
 
 // Per-check provider selectors. Mirror the wire
 // constants in app/api/v1/models/admin/guardrail.py.
@@ -111,7 +112,6 @@ export interface GuardrailSurfaceToggles {
      * registration and on every catalog refresh. Detections raise
      * a Mission Control system alert. Default true.
      */
-    mcp_registration: boolean;
     skill_input: boolean;
     skill_output: boolean;
     /** Incoming A2A v1.0 message bodies. Default false. */
@@ -157,9 +157,8 @@ export function surfaceGroupLabels(
 /**
  * The surfaces a guardrail check can be put on: the names the gateway asks
  * a check's list for, and the only ones the Control Plane accepts in one
- * (`pii_surfaces`, `per_surface`, …). MCP registration is not one of them:
- * it is a switch of the configuration (`surfaces.mcp_registration`), and no
- * check list names it.
+ * (`pii_surfaces`, `per_surface`, …), and the switches of a
+ * configuration's `surfaces` map.
  */
 export type CheckSurface =
     // Per-mode LLM surfaces. Each matches one operational route.
@@ -175,8 +174,29 @@ export type CheckSurface =
     | 'skill_input' | 'skill_output'
     | 'a2a_inbound' | 'a2a_outbound';
 
-/** A row of the Surfaces tab: a check surface, or the MCP registration scan. */
-export type ConfigSurface = CheckSurface | 'mcp_registration';
+/**
+ * A surface a stored check names: one of the console's (`CheckSurface`), or
+ * one an extension registered. The Control Plane answers which surfaces a
+ * check may name and which a save may add (`CheckSurfaceVocabulary`).
+ */
+export type StoredCheckSurface = string;
+
+/** The surfaces a check of a configuration may name, as the Control Plane answers them with the configurations. */
+export interface CheckSurfaceVocabulary {
+    /** Every surface a stored check may name; a save keeps each the configuration names already. */
+    stored: readonly StoredCheckSurface[];
+    /** The surfaces a save may add, in the Control Plane's order. */
+    selectable: readonly StoredCheckSurface[];
+}
+
+/** The vocabulary of an answer that lists or carries configurations, or null when it does not say. */
+export function checkSurfaceVocabularyOf(answer: unknown): CheckSurfaceVocabulary | null {
+    const stored = getArray(answer, 'check_surfaces');
+    const selectable = getArray(answer, 'selectable_check_surfaces');
+    if (stored === undefined || selectable === undefined) return null;
+    const strings = (values: unknown[]) => values.filter((value): value is string => typeof value === 'string');
+    return { stored: strings(stored), selectable: strings(selectable) };
+}
 
 /** Per-mode LLM input surfaces. */
 export const LLM_INPUT_MODE_SURFACES: CheckSurface[] = [
@@ -230,7 +250,7 @@ export const ALL_CHECK_SURFACES: CheckSurface[] = [
  * call body would recurse).
  */
 export interface SurfaceMetaEntry {
-    surface: ConfigSurface;
+    surface: CheckSurface;
     proxyType: 'LLM Proxy' | 'MCP Proxy' | 'Agent Skills' | 'A2A';
     label: string;
     description: string;
@@ -255,7 +275,6 @@ export const SURFACE_METADATA: SurfaceMetaEntry[] = [
 
     { surface: 'mcp_input',        proxyType: 'MCP Proxy', label: 'MCP input',           description: 'Scan tool call arguments before forwarding to MCP servers.' },
     { surface: 'mcp_output',       proxyType: 'MCP Proxy', label: 'MCP output',          description: 'Scan tool call results before returning to the client.' },
-    { surface: 'mcp_registration', proxyType: 'MCP Proxy', label: 'MCP registration',    description: 'Scan tool descriptions from MCP servers’ tools/list responses at registration and on every catalog refresh. Detections raise a Mission Control system alert.' },
 
     { surface: 'skill_input',      proxyType: 'Agent Skills', label: 'Skill input',  description: 'Scan skill execution inputs before the runner invokes a skill.' },
     { surface: 'skill_output',     proxyType: 'Agent Skills', label: 'Skill output', description: 'Scan skill script output and template renders.' },
@@ -264,10 +283,6 @@ export const SURFACE_METADATA: SurfaceMetaEntry[] = [
     { surface: 'a2a_outbound',     proxyType: 'A2A', label: 'A2A outbound', description: 'Scan outgoing A2A delegations — the payload Brutor sends when one of its hosted agents calls a peer agent at another vendor or business unit. Block stops the request before it leaves the platform.' },
 ];
 
-/** The rows of SURFACE_METADATA a check can be put on: every one but MCP registration. */
-export const CHECK_SURFACE_METADATA = SURFACE_METADATA.filter(
-    (entry): entry is SurfaceMetaEntry & { surface: CheckSurface } => entry.surface !== 'mcp_registration',
-);
 
 /**
  * Per-surface override map. A check's scalar `action`/`provider`/
@@ -296,7 +311,7 @@ export interface GuardrailBuiltinConfig {
         // analyzer; built-in regex provider ignores it. Null = use
         // Presidio's default (typically 0.5).
         threshold?: number | null;
-        surfaces: CheckSurface[];
+        surfaces: StoredCheckSurface[];
         per_surface?: PerSurfaceOverride | null;
     };
     prompt_injection: {
@@ -304,14 +319,14 @@ export interface GuardrailBuiltinConfig {
         action: GuardrailAction;
         sensitivity?: number;
         provider?: PromptInjectionProvider;
-        surfaces: CheckSurface[];
+        surfaces: StoredCheckSurface[];
         per_surface?: PerSurfaceOverride | null;
     };
     jailbreak: {
         enabled: boolean;
         action: GuardrailAction;
         provider?: JailbreakProvider;
-        surfaces: CheckSurface[];
+        surfaces: StoredCheckSurface[];
         per_surface?: PerSurfaceOverride | null;
     };
     toxic_content: {
@@ -320,14 +335,14 @@ export interface GuardrailBuiltinConfig {
         threshold?: number;
         provider?: ToxicContentProvider;
         category_thresholds?: Record<string, number> | null;
-        surfaces: CheckSurface[];
+        surfaces: StoredCheckSurface[];
         per_surface?: PerSurfaceOverride | null;
     };
     banned_words: string[];
     banned_patterns: string[];
     banned_words_match_mode?: BannedWordsMatchMode;
-    banned_words_surfaces: CheckSurface[];
-    banned_patterns_surfaces: CheckSurface[];
+    banned_words_surfaces: StoredCheckSurface[];
+    banned_patterns_surfaces: StoredCheckSurface[];
     banned_words_per_surface?: PerSurfaceOverride | null;
     banned_patterns_per_surface?: PerSurfaceOverride | null;
     // Secrets detection.
@@ -335,7 +350,7 @@ export interface GuardrailBuiltinConfig {
         enabled: boolean;
         action: GuardrailAction;
         categories: SecretsCategory[];
-        surfaces: CheckSurface[];
+        surfaces: StoredCheckSurface[];
         threshold?: number;
         per_surface?: PerSurfaceOverride | null;
     };
@@ -397,6 +412,8 @@ export interface GuardrailConfigResponse {
     description?: string;
     is_default: boolean;
     priority: number;
+    /** 1 when created, one more on every saved change. */
+    revision: number;
     // Per-call scope filters surfaced on responses
     // so the form preloads them and the list view can show
     // "scoped to: srv-a / tool: search" at a glance.
@@ -420,11 +437,17 @@ export interface GuardrailConfigResponse {
 
 export interface GuardrailConfigDetailResponse {
     config: GuardrailConfigResponse;
+    /** Read with `checkSurfaceVocabularyOf`. */
+    check_surfaces?: string[];
+    selectable_check_surfaces?: string[];
 }
 
 export interface GuardrailConfigListResponse {
     configs: GuardrailConfigResponse[];
     total: number;
+    /** Read with `checkSurfaceVocabularyOf`. */
+    check_surfaces?: string[];
+    selectable_check_surfaces?: string[];
 }
 
 // ============================================================================
@@ -449,7 +472,6 @@ export interface GuardrailSurfaceTogglesRequest {
     moderation_input?: boolean;
     mcp_input?: boolean;
     mcp_output?: boolean;
-    mcp_registration?: boolean;
     skill_input?: boolean;
     skill_output?: boolean;
     a2a_inbound?: boolean;
@@ -485,17 +507,17 @@ export interface GuardrailBuiltinConfigRequest {
     // Per-check surfaces. Null/undefined means
     // "leave the row unchanged" so a PATCH that only flips an action
     // doesn't accidentally clobber the surface set.
-    pii_surfaces?: CheckSurface[] | null;
-    prompt_injection_surfaces?: CheckSurface[] | null;
-    jailbreak_surfaces?: CheckSurface[] | null;
-    toxic_content_surfaces?: CheckSurface[] | null;
-    banned_words_surfaces?: CheckSurface[] | null;
-    banned_patterns_surfaces?: CheckSurface[] | null;
+    pii_surfaces?: StoredCheckSurface[] | null;
+    prompt_injection_surfaces?: StoredCheckSurface[] | null;
+    jailbreak_surfaces?: StoredCheckSurface[] | null;
+    toxic_content_surfaces?: StoredCheckSurface[] | null;
+    banned_words_surfaces?: StoredCheckSurface[] | null;
+    banned_patterns_surfaces?: StoredCheckSurface[] | null;
     // Secrets detection.
     secrets_enabled?: boolean;
     secrets_action?: string;
     secrets_categories?: SecretsCategory[] | null;
-    secrets_surfaces?: CheckSurface[] | null;
+    secrets_surfaces?: StoredCheckSurface[] | null;
     secrets_threshold?: number;
     // Per-surface override maps. Null/undefined leaves the column
     // unchanged (PATCH-style); explicit `null` clears it.
@@ -515,6 +537,9 @@ export interface GuardrailBuiltinConfigRequest {
 export type GuardrailProviderConfigRequest = components['schemas']['GuardrailProviderConfig'];
 
 export interface GuardrailConfigUpdateRequest {
+    /** The revision the change was made against; a configuration changed
+     * since is not overwritten (409 stale_revision). */
+    revision?: number;
     name?: string;
     description?: string;
     is_default?: boolean;
@@ -568,39 +593,41 @@ export interface GuardrailGroupAssociationRequest {
 
 export interface GuardrailTestRequest {
     content: string;
-    /**
-     * Per-mode LLM tokens (chat_input, chat_output, embeddings_input, …)
-     * encode direction in the name; non-LLM kinds ('mcp', 'skill') take
-     * an explicit direction; a2a_inbound / a2a_outbound encode direction
-     * in the name. The backend Pydantic validator (`ALLOWED_SURFACES`)
-     * is the source of truth — kept as `string` here so the UI never
-     * has to mirror the runtime allowlist.
-     */
-    surface: string;
-    direction: GuardrailDirection;
-    config_id?: string;
+    /** The check surface the content arrives on (each names its direction). */
+    surface: CheckSurface;
+    /** The saved configuration the gateway runs. */
+    config_id: string;
 }
 
+/** What one check found, as the gateway reports it. */
 export interface GuardrailViolation {
-    type: string;
-    provider: string;
-    confidence: number;
+    check: string;
     action: GuardrailAction;
-    detail?: string;
-    config_id?: string;
-    config_name?: string;
+    message?: string | null;
+    config_id?: string | null;
+    config_name?: string | null;
+    surface?: string | null;
 }
 
+/** How the verdict was reached, where it matters. */
+export interface GuardrailTestNote {
+    kind: 'build_warning' | 'degraded' | 'skipped' | 'surface_off';
+    check?: string | null;
+    message: string;
+}
+
+/** The gateway's verdict on the test content. */
 export interface GuardrailTestResponse {
     action: GuardrailAction;
     blocked: boolean;
     violations: GuardrailViolation[];
+    /** The content as it would be forwarded, when the verdict is redact. */
+    redacted_content?: string | null;
+    notes: GuardrailTestNote[];
     duration_ms: number;
     surface: string;
-    direction: string;
-    configs_evaluated: number;
-    config_id?: string;
-    config_name?: string;
+    config_id: string;
+    config_name: string;
 }
 
 // ============================================================================
@@ -657,7 +684,7 @@ export function countActiveSurfaces(config: GuardrailConfigResponse): number {
         || s.moderation_input;
     let count = 0;
     if (llmActive) count++;
-    if (s.mcp_input || s.mcp_output || s.mcp_registration) count++;
+    if (s.mcp_input || s.mcp_output) count++;
     if (s.skill_input || s.skill_output) count++;
     if (s.a2a_inbound) count++;
     if (s.a2a_outbound) count++;
@@ -690,7 +717,10 @@ export interface BreakGlassWindow {
 export interface BreakGlassState {
     active: boolean;
     current: BreakGlassWindow | null;
+    /** The latest windows, newest first: a preview of `history_total`. */
     history: BreakGlassWindow[];
+    /** Every break-glass window of the tenant. */
+    history_total: number;
     max_hours: number;
     default_minutes: number;
 }

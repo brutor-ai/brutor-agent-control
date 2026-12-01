@@ -13,54 +13,69 @@
 //! Writes detailed per-request records to Postgres tables (proxy_logs,
 //! proxy_metrics, usage_logs).
 //!
-//! ## Design: bounded channels + batch consumers
+//! ## Design: queues + batch consumers
 //!
-//! Earlier this module did `tokio::spawn` per write, and each task grabbed its
-//! own pool connection to run a single-row INSERT. Under load that meant up to
-//! three concurrent connection checkouts *per request* — the writer competed
-//! with the live request path for the pool, and there was no backpressure: a
-//! slow database let spawned tasks pile up without bound.
+//! Each `write_*` call is a non-blocking send onto a queue. A single
+//! long-lived consumer task per stream drains its queue, coalesces whatever
+//! is queued into a batch (up to [`MAX_BATCH_ROWS`]), and persists it with
+//! ONE multi-row INSERT.
 //!
-//! Now each `write_*` call is a non-blocking `try_send` onto a bounded
-//! `mpsc` channel. A single long-lived consumer task per stream drains its
-//! channel, coalesces whatever is queued into a batch (up to
-//! [`MAX_BATCH_ROWS`]), and persists it with ONE multi-row INSERT. Net effect:
+//! - **proxy_logs are the audit record, and are never discarded** (under the
+//!   default `BRUTOR_AUDIT_LOSS_POLICY=fail_closed`). Their queue is bounded
+//!   by admission, not by dropping: every governed call takes a slot of the
+//!   writer's [`Custody`] before it reaches its upstream
+//!   (`services::audit_admission`), its row carries that slot, and the slot
+//!   comes back only when the row is durable. A row reaches durability in
+//!   the first of three stores that takes it:
+//!   1. Postgres (the batch INSERT);
+//!   2. the Redis spool (`usage_spool`): rows the queue had no room for go
+//!      there unstamped, and a stamped batch the database cannot take right
+//!      now goes there whole, with its chain range;
+//!   3. the local spill (`services::audit_wal`): the same, when Redis cannot
+//!      take them either, appended and flushed to disk.
 //!
-//! - **Backpressure**: the channel is bounded. proxy_metrics are *dropped*
-//!   when full (observability is best-effort; a `total_dropped` counter
-//!   surfaces it). proxy_logs are the audit record and feed run evidence and
-//!   two enforcement seeds: a row the channel has no room for goes to
-//!   a bounded overflow and on to the durable Redis spool, and a stamped
-//!   batch the database cannot take right now is spooled whole and replayed
-//!   with its chain sequence numbers. usage_logs are billing data: on a full
-//!   channel a row goes to a bounded overflow channel whose single consumer
-//!   moves it to the durable Redis spool (`usage_spool`); a batch the
-//!   database cannot take right now is spooled too, and a row the database
-//!   rejects is dead-lettered. The replayer writes spooled rows back. A row
-//!   is lost only if the overflow channel is also full, and that is counted
-//!   and logged as an error.
-//! - **Connection pressure**: three consumers hold AT MOST three concurrent
-//!   checkouts total (only during a flush; they park on `recv()` while idle),
-//!   regardless of request rate, instead of O(requests).
+//!   When none takes a batch, the writer holds it and retries, and admits
+//!   no new governed call meanwhile ([`Custody::set_failing`]). The
+//!   replayers write the Redis spool and the spill back into Postgres; a
+//!   row replayed from either is checked against `proxy_logs` first, so a
+//!   write that did commit before its acknowledgement was lost is not
+//!   written twice. Under `shed` a row is discarded instead, and every
+//!   discarded row is counted, logged and raised (see [`LossLedger`]).
+//! - **proxy_metrics are dropped** when their channel is full
+//!   (observability is best-effort; a `total_dropped` counter surfaces it).
+//! - **usage_logs are billing data**: on a full channel a row goes to a
+//!   bounded overflow channel whose single consumer moves it to the durable
+//!   Redis spool; a batch the database cannot take right now is spooled
+//!   too, and a row the database rejects is dead-lettered.
+//! - **Connection pressure**: a handful of consumers hold a few concurrent
+//!   checkouts in total (only during a flush), regardless of request rate.
 //! - **Throughput**: one round-trip per batch instead of per row.
 //!
 //! Fault isolation is preserved: if a batched INSERT fails, the consumer falls
-//! back to per-row inserts so a single poison row can't discard the whole batch
-//! (critical for `usage_logs`).
+//! back to per-row inserts so a single poison row can't discard the whole
+//! batch. A proxy_logs row the database refuses is dead-lettered (Redis, or
+//! the spill) and its chain sequence declared `write_failed`.
 //!
 //! The consumers are started lazily on the first write (that's when the pool is
 //! first available to this struct), so `BackgroundWriter::new()` stays
 //! infallible and pool-free and every existing call site is unchanged.
 
+use crate::services::cache::usage_state::store::StoreConn;
+use brutor_time::UtcDateTime;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::sync::mpsc;
 
 use crate::models::db::{ProxyLogInsert, ProxyMetricInsert, UsageLogInsert};
+use crate::services::audit_admission::{Custody, LossPolicy};
+use crate::services::audit_wal::{AuditWal, RecordKind};
+use crate::services::cache::usage_state::audit_watermark::{
+    WatermarkPin, WatermarkPublisher, WatermarkTracker,
+};
 
 /// Channel capacity per stream. Sized so a multi-second DB stall can be
 /// absorbed at realistic request rates before we start shedding load.
@@ -70,29 +85,93 @@ const USAGE_CHANNEL_CAPACITY: usize = 20_000;
 /// Usage rows waiting to be spooled when the usage channel is full.
 /// Bounded: this replaces one spawned task per row.
 const USAGE_OVERFLOW_CAPACITY: usize = 50_000;
-/// Audit rows waiting to be spooled when the log channel is full.
-/// Smaller than the usage overflow: an audit row carries body previews.
+/// Audit rows the writer holds beyond its queue, on their way to the spool
+/// or the spill. With [`LOG_CHANNEL_CAPACITY`] it makes the writer's
+/// custody: the audit rows it holds in memory, not yet durable, before it
+/// stops admitting governed calls.
 const LOG_OVERFLOW_CAPACITY: usize = 10_000;
 /// How often the replayer looks at the spool.
 const SPOOL_REPLAY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the writer waits before it tries the stores again for a batch
+/// none of them took (doubling up to the second value).
+const HOLD_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(250);
+const HOLD_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often losses are raised in the Inbox (retried while the database is
+/// down).
+const LOSS_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Max rows per multi-row INSERT. proxy_logs has 87 columns; Postgres caps a
-/// statement at 65535 bind parameters (87 × 500 = 43_500, comfortably under).
+/// Max rows per multi-row INSERT of the smaller tables (proxy_metrics has 27
+/// columns, usage_logs 31; Postgres caps a statement at 65 535 bind
+/// parameters).
 const MAX_BATCH_ROWS: usize = 500;
 
-/// Fire-and-forget background database writer.
+/// Postgres's limit on the bind parameters of one statement.
+const MAX_BIND_PARAMETERS: usize = 65_535;
+
+/// The columns of [`PROXY_LOG_INSERT_COLUMNS`].
+const fn column_count(list: &str) -> usize {
+    let b = list.as_bytes();
+    let mut i = 0;
+    let mut commas = 0;
+    while i < b.len() {
+        if b[i] == b',' {
+            commas += 1;
+        }
+        i += 1;
+    }
+    commas + 1
+}
+
+/// Max rows per proxy_logs INSERT: as many as fit in one statement's bind
+/// parameters. It was a fixed 500 when the table had 87 columns; at 136 a
+/// full batch bound 68 000 parameters, which Postgres refuses, so every full
+/// batch failed (and was spooled and replayed, failing again).
+const MAX_LOG_BATCH_ROWS: usize = MAX_BIND_PARAMETERS / column_count(PROXY_LOG_INSERT_COLUMNS);
+
+/// An audit row on its way to a store, and whether it holds a unit of the
+/// writer's custody (a row replayed from the spool or the spill does not:
+/// it was durable already).
+struct Pending {
+    row: ProxyLogInsert,
+    counted: bool,
+    /// The intent of the call that built the row: settled when the row is
+    /// durable, or left open when it is lost.
+    intent: Option<Arc<crate::services::audit_admission::IntentHandle>>,
+}
+
+impl Pending {
+    fn settle(&self, durable: bool) {
+        if let Some(i) = &self.intent {
+            i.row_settled(durable);
+        }
+    }
+}
+
+/// Non-blocking background database writer.
 ///
-/// Writes are enqueued onto bounded channels and persisted in batches by
-/// per-stream consumer tasks. See the module docs for the rationale.
+/// Writes are enqueued and persisted in batches by per-stream consumer
+/// tasks. See the module docs for the rationale.
 pub struct BackgroundWriter {
     stats: Arc<WriterStats>,
-    log_tx: mpsc::Sender<ProxyLogInsert>,
+    log_tx: mpsc::UnboundedSender<Pending>,
     metric_tx: mpsc::Sender<ProxyMetricInsert>,
     usage_tx: mpsc::Sender<UsageLogInsert>,
     /// Usage rows the usage channel had no room for.
     usage_overflow_tx: mpsc::Sender<UsageLogInsert>,
-    /// Audit rows the log channel had no room for.
-    log_overflow_tx: mpsc::Sender<ProxyLogInsert>,
+    /// Audit rows the log queue had no room for, on their way to the spool
+    /// or the spill.
+    log_overflow_tx: mpsc::UnboundedSender<Pending>,
+    /// Rows in the log queue, and how many it takes before a row goes to
+    /// the overflow instead.
+    log_queued: Arc<AtomicUsize>,
+    log_capacity: usize,
+    /// The audit rows in memory, not yet durable, plus the slots of calls in
+    /// flight: what admission is measured against.
+    custody: Arc<Custody>,
+    /// The local spill, when the deployment gives it a directory.
+    wal: Option<Arc<AuditWal>>,
+    /// Every audit row lost, to be raised.
+    losses: Arc<LossLedger>,
     /// Receivers, taken once when the consumers are lazily started.
     pending: Mutex<PendingReceivers>,
     started: AtomicBool,
@@ -106,19 +185,68 @@ pub struct BackgroundWriter {
     consumers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Signals the consumers to sweep their channels and flush.
     shutdown: tokio_util::sync::CancellationToken,
+    /// The pool the consumers were started with, for the last loss report.
+    started_pool: Mutex<Option<PgPool>>,
+    /// The Redis spool's list names and their bound.
+    spool_keys: Arc<crate::services::usage_spool::SpoolKeys>,
+    /// How long this writer's claim on spool items lasts without a renewal
+    /// (`spool_claim`): a stopped process's batch is replayed by another
+    /// within it.
+    spool_lease: std::time::Duration,
+    /// This writer's identity as a spool consumer, from its start.
+    spool_worker: Mutex<Option<Arc<crate::services::spool_claim::SpoolWorker>>>,
+    /// Closed while usage rows are held that no store takes; the admission
+    /// layer refuses governed calls meanwhile.
+    usage_gate: Arc<crate::services::usage_spool::UsageLedgerGate>,
+    /// Usage rows lost anyway, to be raised.
+    usage_losses: Arc<crate::services::usage_spool::UsageLosses>,
+    /// How a dead-lettered usage row is retried before its terminal record.
+    dead_policy: crate::services::usage_spool::DeadLetterPolicy,
     /// Cloned Redis handle for the quota-refactor SHADOW counters. `None` when
     /// Redis isn't configured → shadow recording is a no-op. Held here (not via
     /// `UsageState`) so `write_llm_usage_log` can fire it through the
     /// already-threaded `&BackgroundWriter` without touching ~13 call sites.
-    shadow_redis: Option<redis::aio::ConnectionManager>,
+    shadow_redis: Option<StoreConn>,
+    /// Where `store_bodies = redacted` takes each tenant's PII placeholder
+    /// key. `None`: a body holding PII is not stored in that mode.
+    placeholder_keys: Option<crate::services::encryption::EncryptionService>,
+    /// Sightings of the rows that landed, for the network findings
+    /// (`network_sightings`). Its consumer stops after the audit consumers,
+    /// on its own token, so the sightings of the last rows are written.
+    sightings: crate::services::network_sightings::Handoff,
+    sightings_intervals: crate::services::network_sightings::Intervals,
+    sightings_shutdown: tokio_util::sync::CancellationToken,
+    sightings_consumer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// What the audit rows' client addresses are classified with: the
+    /// gateway's loaded classification (`AppState::network_classification`,
+    /// shared, so a reload reaches the next batch). Read once per batch.
+    classification: crate::services::source_network::Classification,
+    /// The audit rows this replica holds that are not yet in Postgres (in
+    /// memory, or in its spill): its watermark (`usage_state::audit_watermark`).
+    watermark: Arc<WatermarkTracker>,
+    /// Where the watermark is published, every interval, for the control
+    /// plane's day close. `None`: not published (a writer in a test).
+    watermark_publisher: Option<Arc<WatermarkPublisher>>,
+    /// Held from the moment a spill is configured until the spill replayer
+    /// has read every stopped process's spill it adopted at start: until
+    /// then this replica cannot say which old rows wait on its volume.
+    startup_pin: Mutex<Option<WatermarkPin>>,
+    /// This replica's side of the run barrier: an explicit run end waits
+    /// for the run's accepted steps (`services::run_barrier`).
+    run_barrier: Arc<crate::services::run_barrier::RunBarrier>,
+    /// How long an explicit run end waits for them.
+    run_end_wait: std::time::Duration,
+    /// Shared by every audit task ([`MARKER_CLOSES`]).
+    marker_closes: Arc<tokio::sync::Semaphore>,
 }
 
 struct PendingReceivers {
-    log_rx: Option<mpsc::Receiver<ProxyLogInsert>>,
+    log_rx: Option<mpsc::UnboundedReceiver<Pending>>,
     metric_rx: Option<mpsc::Receiver<ProxyMetricInsert>>,
     usage_rx: Option<mpsc::Receiver<UsageLogInsert>>,
     usage_overflow_rx: Option<mpsc::Receiver<UsageLogInsert>>,
-    log_overflow_rx: Option<mpsc::Receiver<ProxyLogInsert>>,
+    log_overflow_rx: Option<mpsc::UnboundedReceiver<Pending>>,
+    sightings_rx: Option<mpsc::Receiver<crate::services::network_sightings::Sighting>>,
 }
 
 pub struct WriterStats {
@@ -132,8 +260,15 @@ pub struct WriterStats {
     /// proxy_logs rows moved to the durable spool: queued for want of
     /// room, or stamped and waiting for the database.
     pub audit_spooled: AtomicU64,
-    /// proxy_logs rows neither written nor spooled (overflow full, or no
-    /// Redis to spool to). Each is logged at ERROR.
+    /// proxy_logs rows appended to the local spill (neither Postgres nor
+    /// Redis took them).
+    pub audit_spilled: AtomicU64,
+    /// proxy_logs rows the database refused, kept on a dead list.
+    pub audit_dead_lettered: AtomicU64,
+    /// proxy_logs rows lost: discarded under `shed`, still in memory at a
+    /// shutdown no store took them in, or handed to a stopped writer. Each
+    /// is logged at ERROR, counted in `brutor_audit_rows_lost_total` and
+    /// raised in the Inbox. Under `fail_closed` while the process runs: 0.
     pub audit_lost: AtomicU64,
     /// usage_logs rows moved to the durable spool.
     pub total_spooled: AtomicU64,
@@ -152,15 +287,19 @@ impl BackgroundWriter {
         Self::with_log_channel_capacity(LOG_CHANNEL_CAPACITY)
     }
 
-    /// A writer whose audit channel holds `capacity` rows. Production uses
-    /// [`BackgroundWriter::new`]; a small channel lets a test reach the
-    /// full-channel path without a flood.
+    /// A writer whose audit queue holds `capacity` rows before rows go to
+    /// the overflow. Production uses [`BackgroundWriter::new`]; a small queue
+    /// lets a test reach the full-queue path without a flood.
     pub fn with_log_channel_capacity(capacity: usize) -> Self {
-        let (log_tx, log_rx) = mpsc::channel(capacity.max(1));
-        let (log_overflow_tx, log_overflow_rx) = mpsc::channel(LOG_OVERFLOW_CAPACITY);
+        let capacity = capacity.max(1);
+        let (log_tx, log_rx) = mpsc::unbounded_channel();
+        let (log_overflow_tx, log_overflow_rx) = mpsc::unbounded_channel();
         let (metric_tx, metric_rx) = mpsc::channel(METRIC_CHANNEL_CAPACITY);
         let (usage_tx, usage_rx) = mpsc::channel(USAGE_CHANNEL_CAPACITY);
         let (usage_overflow_tx, usage_overflow_rx) = mpsc::channel(USAGE_OVERFLOW_CAPACITY);
+        let (sightings, sightings_rx) = crate::services::network_sightings::Handoff::channel(
+            crate::services::network_sightings::CHANNEL_CAPACITY,
+        );
         Self {
             stats: Arc::new(WriterStats {
                 total_scheduled: AtomicU64::new(0),
@@ -168,6 +307,8 @@ impl BackgroundWriter {
                 total_failed: AtomicU64::new(0),
                 total_dropped: AtomicU64::new(0),
                 audit_spooled: AtomicU64::new(0),
+                audit_spilled: AtomicU64::new(0),
+                audit_dead_lettered: AtomicU64::new(0),
                 audit_lost: AtomicU64::new(0),
                 total_spooled: AtomicU64::new(0),
                 total_dead_lettered: AtomicU64::new(0),
@@ -177,29 +318,294 @@ impl BackgroundWriter {
             usage_tx,
             usage_overflow_tx,
             log_overflow_tx,
+            log_queued: Arc::new(AtomicUsize::new(0)),
+            log_capacity: capacity,
+            // The queue plus half as much again on its way to the spool or
+            // the spill (production: 20 000 + 10 000).
+            custody: Arc::new(Custody::new(
+                capacity + (capacity / 2).min(LOG_OVERFLOW_CAPACITY),
+                LossPolicy::FailClosed,
+            )),
+            wal: None,
+            losses: Arc::new(LossLedger::default()),
             pending: Mutex::new(PendingReceivers {
                 log_rx: Some(log_rx),
                 metric_rx: Some(metric_rx),
                 usage_rx: Some(usage_rx),
                 usage_overflow_rx: Some(usage_overflow_rx),
                 log_overflow_rx: Some(log_overflow_rx),
+                sightings_rx: Some(sightings_rx),
             }),
             started: AtomicBool::new(false),
             consumers: Mutex::new(Vec::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
+            started_pool: Mutex::new(None),
+            spool_keys: Arc::new(crate::services::usage_spool::SpoolKeys::for_this_process()),
+            spool_lease: crate::services::spool_claim::DEFAULT_LEASE,
+            spool_worker: Mutex::new(None),
+            usage_gate: Arc::default(),
+            usage_losses: Arc::default(),
+            dead_policy: Default::default(),
             shadow_redis: None,
+            placeholder_keys: None,
+            sightings,
+            sightings_intervals: Default::default(),
+            sightings_shutdown: tokio_util::sync::CancellationToken::new(),
+            sightings_consumer: Mutex::new(None),
+            classification: crate::services::source_network::Classification::unconfigured(),
+            watermark: Arc::new(WatermarkTracker::new()),
+            watermark_publisher: None,
+            startup_pin: Mutex::new(None),
+            run_barrier: Arc::default(),
+            run_end_wait: crate::services::run_barrier::DEFAULT_END_WAIT,
+            marker_closes: Arc::new(tokio::sync::Semaphore::new(MARKER_CLOSES)),
         }
+    }
+
+    /// How long an explicit run end waits for the run's accepted steps to be
+    /// written before it refuses. A test shortens it.
+    pub fn with_run_end_wait(mut self, wait: std::time::Duration) -> Self {
+        self.run_end_wait = wait;
+        self
+    }
+
+    /// Answer the other replicas' run barriers, and hear their answers to
+    /// this one's, over a pub/sub connection of `client` (the deployment's
+    /// Redis). Without a Redis store (`with_shadow_redis`) there are no other
+    /// replicas to answer, and nothing is started. Configure the writer
+    /// (spool namespace included) first.
+    pub fn spawn_run_barrier(&self, client: redis::Client) {
+        let Some(store) = self.shadow_redis.clone() else {
+            return;
+        };
+        self.run_barrier.spawn(
+            client,
+            store,
+            self.spool_keys.clone(),
+            self.watermark.clone(),
+        );
+    }
+
+    /// Whether this replica's run barrier is listening (and so a member the
+    /// other replicas ask).
+    pub fn run_barrier_ready(&self) -> bool {
+        self.run_barrier.is_listening()
+    }
+
+    /// Wait until every step of run `(tenant, root)` this or any other
+    /// replica accepted is in Postgres, for at most the run end wait
+    /// (`services::run_barrier`).
+    pub async fn await_run_steps(
+        &self,
+        tenant: &str,
+        root: &str,
+    ) -> Result<(), crate::services::run_barrier::NotWritten> {
+        crate::services::run_barrier::await_run_steps(
+            &self.run_barrier,
+            &self.watermark,
+            self.shadow_redis.as_ref(),
+            &self.spool_keys,
+            tenant,
+            root,
+            self.run_end_wait,
+        )
+        .await
+    }
+
+    /// Publish this instance's audit watermark under `instance_id` (one per
+    /// process: the instance lease's id) every `interval`, on
+    /// `usage_state`'s Redis, from the moment the writer starts.
+    pub fn with_audit_watermark(
+        mut self,
+        usage_state: Arc<crate::services::cache::usage_state::UsageState>,
+        instance_id: String,
+        interval: std::time::Duration,
+    ) -> Self {
+        self.watermark_publisher = Some(Arc::new(WatermarkPublisher::new(
+            self.watermark.clone(),
+            usage_state,
+            instance_id,
+            interval,
+        )));
+        self
+    }
+
+    /// The rows this replica holds that are not yet in Postgres.
+    pub fn watermark_tracker(&self) -> &Arc<WatermarkTracker> {
+        &self.watermark
+    }
+
+    /// Start the writer's tasks now rather than on the first write: the
+    /// replays of a stopped process's spill, and the watermark's publisher,
+    /// run from the process's start.
+    pub fn start(&self, pool: &PgPool) {
+        self.ensure_started(pool);
+    }
+
+    /// Classify the audit rows' client addresses with `classification`
+    /// (shared: what is installed in it later is what the next batch reads).
+    /// The gateway hands its own; without one, nothing is loaded: special
+    /// ranges and `other`, no labels.
+    pub fn with_classification(
+        mut self,
+        classification: crate::services::source_network::Classification,
+    ) -> Self {
+        self.classification = classification;
+        self
+    }
+
+    /// A writer whose hand-off to the sightings writer holds `capacity`
+    /// sightings. Production uses the default; a small one lets a test reach
+    /// the full hand-off without a flood.
+    pub fn with_sightings_channel_capacity(mut self, capacity: usize) -> Self {
+        let (handoff, rx) = crate::services::network_sightings::Handoff::channel(capacity);
+        self.sightings = handoff;
+        self.pending
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .sightings_rx = Some(rx);
+        self
+    }
+
+    /// The intervals at which network sightings are flushed (new pairs, every
+    /// pair). Production keeps the defaults; a test shortens them.
+    pub fn with_sighting_intervals(
+        mut self,
+        intervals: crate::services::network_sightings::Intervals,
+    ) -> Self {
+        self.sightings_intervals = intervals;
+        self
     }
 
     /// Attach a Redis handle for shadow quota-counter recording. Builder-style
     /// so existing `BackgroundWriter::new()` callers (tests) are unaffected.
-    pub fn with_shadow_redis(mut self, redis: Option<redis::aio::ConnectionManager>) -> Self {
+    pub fn with_shadow_redis(mut self, redis: Option<StoreConn>) -> Self {
         self.shadow_redis = redis;
+        self
+    }
+
+    /// The keyring the writer derives each tenant's PII placeholder key
+    /// from, for `store_bodies = redacted`. Set before the first write.
+    pub fn with_placeholder_keys(
+        mut self,
+        keys: crate::services::encryption::EncryptionService,
+    ) -> Self {
+        self.placeholder_keys = Some(keys);
+        self
+    }
+
+    /// The audit loss policy (`BRUTOR_AUDIT_LOSS_POLICY`). Set before the
+    /// first write.
+    pub fn with_loss_policy(mut self, policy: LossPolicy) -> Self {
+        let custody = Custody::new(self.custody.capacity(), policy);
+        if let Some(log) = self.custody.intent_log() {
+            custody.set_intent_log(log.clone());
+        }
+        self.custody = Arc::new(custody);
+        self
+    }
+
+    /// Spool under list names of its own (`usage_spool::SpoolKeys::namespaced`),
+    /// so tests sharing a Redis never take each other's rows. Set before the
+    /// first write. Not compiled into the gateway.
+    #[cfg(any(test, feature = "db-tests"))]
+    pub fn with_spool_namespace(mut self, namespace: &str) -> Self {
+        self.spool_keys = Arc::new(
+            crate::services::usage_spool::SpoolKeys::namespaced(namespace)
+                .with_max_items(self.spool_keys.max_items),
+        );
+        self
+    }
+
+    /// Each spool list holds at most `max_items` (`BRUTOR_SPOOL_MAX_ITEMS`);
+    /// a dead-lettered usage row is retried under `dead_policy`. Set before
+    /// the first write.
+    pub fn with_spool_limits(
+        mut self,
+        max_items: u64,
+        dead_policy: crate::services::usage_spool::DeadLetterPolicy,
+    ) -> Self {
+        self.spool_keys = Arc::new((*self.spool_keys).clone().with_max_items(max_items));
+        self.dead_policy = dead_policy;
+        self
+    }
+
+    /// The spool consumer lease ([`crate::services::spool_claim`]). A test
+    /// shortens it to see a stopped writer's batch reaped. Not compiled into
+    /// the gateway.
+    #[cfg(any(test, feature = "db-tests"))]
+    pub fn with_spool_lease(mut self, lease: std::time::Duration) -> Self {
+        self.spool_lease = lease;
+        self
+    }
+
+    /// This writer's spool consumer identity, once it has started.
+    pub fn spool_worker(&self) -> Option<Arc<crate::services::spool_claim::SpoolWorker>> {
+        self.spool_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The usage ledger gate: closed while usage rows are held that no store
+    /// takes.
+    pub fn usage_gate(&self) -> &Arc<crate::services::usage_spool::UsageLedgerGate> {
+        &self.usage_gate
+    }
+
+    /// Usage rows lost and not yet raised.
+    pub fn usage_losses(&self) -> &Arc<crate::services::usage_spool::UsageLosses> {
+        &self.usage_losses
+    }
+
+    /// The local spill (`BRUTOR_AUDIT_WAL_DIR`). Set before the first write.
+    pub fn with_wal(mut self, wal: Option<Arc<AuditWal>>) -> Self {
+        // Until the spill replayer has read the spills of stopped processes
+        // it adopts, the watermark vouches for nothing.
+        if wal.is_some() {
+            *self
+                .startup_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.watermark.pin());
+        }
+        // The intent log lives beside the spill (`audit_wal::IntentLog`):
+        // with a spill, every admitted call's intent is durable before it
+        // proceeds.
+        if let Some(w) = &wal {
+            match crate::services::audit_wal::IntentLog::open(w.clone()) {
+                Ok(log) => self.custody.set_intent_log(log),
+                Err(e) => {
+                    tracing::error!(error = %e, "audit intent log could not be started")
+                }
+            }
+        }
+        self.wal = wal;
         self
     }
 
     pub fn stats(&self) -> &Arc<WriterStats> {
         &self.stats
+    }
+
+    fn usage_ctx(&self, redis: Option<StoreConn>) -> UsageCtx {
+        UsageCtx {
+            stats: self.stats.clone(),
+            redis,
+            keys: self.spool_keys.clone(),
+            gate: self.usage_gate.clone(),
+            losses: self.usage_losses.clone(),
+            dead_policy: self.dead_policy,
+        }
+    }
+
+    /// The writer's custody: what governed calls are admitted against.
+    pub fn custody(&self) -> &Arc<Custody> {
+        &self.custody
+    }
+
+    /// The local spill, when there is one.
+    pub fn wal(&self) -> Option<&Arc<AuditWal>> {
+        self.wal.as_ref()
     }
 
     /// Fire-and-forget usage-counter increments for one LLM usage event. No-op
@@ -227,10 +633,31 @@ impl BackgroundWriter {
         }
     }
 
-    /// Start the three consumer tasks on first use. Idempotent and cheap on the
-    /// hot path (one relaxed atomic load once started). Must be called from
-    /// within a Tokio runtime — every `write_*` caller is on the request path,
-    /// so that always holds.
+    /// The stores an audit task lands, spools and spills into.
+    fn tiers(&self) -> Tiers {
+        Tiers {
+            stats: self.stats.clone(),
+            redis: self.shadow_redis.clone(),
+            wal: self.wal.clone(),
+            custody: self.custody.clone(),
+            losses: self.losses.clone(),
+            shutdown: self.shutdown.clone(),
+            keys: self.spool_keys.clone(),
+            sightings: self.sightings.clone(),
+            classification: self.classification.clone(),
+            watermark: self.watermark.clone(),
+            publisher: self.watermark_publisher.clone(),
+            placeholder_keys: self.placeholder_keys.clone(),
+            run_barrier: self.run_barrier.clone(),
+            run_end_wait: self.run_end_wait,
+            marker_closes: self.marker_closes.clone(),
+        }
+    }
+
+    /// Start the consumer tasks on first use. Idempotent and cheap on the
+    /// hot path (one atomic load once started). Must be called from within a
+    /// Tokio runtime — every `write_*` caller is on the request path, so that
+    /// always holds.
     fn ensure_started(&self, pool: &PgPool) {
         if self.started.load(Ordering::Acquire) {
             return;
@@ -245,28 +672,45 @@ impl BackgroundWriter {
             Some(usage_rx),
             Some(overflow_rx),
             Some(log_overflow_rx),
+            Some(sightings_rx),
         ) = (
             pending.log_rx.take(),
             pending.metric_rx.take(),
             pending.usage_rx.take(),
             pending.usage_overflow_rx.take(),
             pending.log_overflow_rx.take(),
+            pending.sightings_rx.take(),
         ) {
+            if self.custody.policy() == LossPolicy::Shed {
+                tracing::warn!(
+                    "BRUTOR_AUDIT_LOSS_POLICY=shed: governed calls are never refused for want \
+                     of audit capacity, and an audit record the writer cannot keep is \
+                     DISCARDED (counted in brutor_audit_rows_lost_total and raised as a \
+                     critical Inbox item). The default, fail_closed, refuses the call instead."
+                );
+            }
+            *self
+                .sightings_consumer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(tokio::spawn(crate::services::network_sightings::consume(
+                    pool.clone(),
+                    self.sightings_shutdown.clone(),
+                    sightings_rx,
+                    self.sightings.clone(),
+                    self.sightings_intervals,
+                )));
             let mut handles = vec![
                 tokio::spawn(log_consumer(
                     pool.clone(),
-                    self.shutdown.clone(),
                     log_rx,
-                    self.stats.clone(),
-                    self.shadow_redis.clone(),
+                    self.log_queued.clone(),
+                    self.tiers(),
                 )),
-                tokio::spawn(overflow_consumer(
-                    Stream::Audit,
-                    self.shutdown.clone(),
+                tokio::spawn(audit_overflow_consumer(
+                    pool.clone(),
                     log_overflow_rx,
-                    self.log_tx.clone(),
-                    self.stats.clone(),
-                    self.shadow_redis.clone(),
+                    self.tiers(),
                 )),
                 tokio::spawn(metric_consumer(
                     pool.clone(),
@@ -278,35 +722,88 @@ impl BackgroundWriter {
                     pool.clone(),
                     self.shutdown.clone(),
                     usage_rx,
-                    self.stats.clone(),
-                    self.shadow_redis.clone(),
+                    self.usage_ctx(self.shadow_redis.clone()),
                 )),
-                tokio::spawn(overflow_consumer(
-                    Stream::Usage,
+                tokio::spawn(usage_overflow_consumer(
                     self.shutdown.clone(),
                     overflow_rx,
                     self.usage_tx.clone(),
-                    self.stats.clone(),
-                    self.shadow_redis.clone(),
+                    self.usage_ctx(self.shadow_redis.clone()),
+                )),
+                tokio::spawn(loss_reporter(
+                    pool.clone(),
+                    self.shutdown.clone(),
+                    self.losses.clone(),
                 )),
             ];
             if let Some(redis) = self.shadow_redis.clone() {
+                let worker = Arc::new(crate::services::spool_claim::SpoolWorker::new(
+                    self.spool_keys.clone(),
+                    self.spool_lease,
+                ));
+                *self.spool_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker.clone());
+                handles.push(tokio::spawn(crate::services::spool_claim::run(
+                    worker.clone(),
+                    redis.clone(),
+                    self.shutdown.clone(),
+                )));
                 handles.push(tokio::spawn(usage_spool_replayer(
                     pool.clone(),
                     self.shutdown.clone(),
                     self.usage_tx.clone(),
-                    self.stats.clone(),
                     redis.clone(),
+                    worker.clone(),
+                    self.usage_ctx(Some(redis.clone())),
+                )));
+                let retry_pool = pool.clone();
+                handles.push(tokio::spawn(crate::services::usage_spool::monitor(
+                    pool.clone(),
+                    redis.clone(),
+                    worker.clone(),
+                    self.spool_keys.clone(),
+                    self.dead_policy,
+                    self.usage_losses.clone(),
+                    self.shutdown.clone(),
+                    move |row: UsageLogInsert| {
+                        let pool = retry_pool.clone();
+                        async move {
+                            crate::services::usage_spool::Retry::of(
+                                insert_usage(&pool, std::slice::from_ref(&row))
+                                    .await
+                                    .map(|_| ()),
+                            )
+                        }
+                    },
                 )));
                 handles.push(tokio::spawn(audit_spool_replayer(
                     pool.clone(),
+                    worker,
+                    self.log_queued.clone(),
+                    self.log_capacity,
+                    self.tiers(),
+                )));
+            }
+            if let Some(wal) = self.wal.clone() {
+                let pin = self
+                    .startup_pin
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                handles.push(tokio::spawn(audit_spill_replayer(
+                    pool.clone(),
+                    wal,
+                    self.tiers(),
+                    pin,
+                )));
+            }
+            if let Some(publisher) = self.watermark_publisher.clone() {
+                handles.push(tokio::spawn(watermark_publisher(
+                    publisher,
                     self.shutdown.clone(),
-                    self.log_tx.clone(),
-                    self.stats.clone(),
-                    redis,
                 )));
             }
             *self.consumers.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+            *self.started_pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
         }
         self.started.store(true, Ordering::Release);
     }
@@ -319,10 +816,21 @@ impl BackgroundWriter {
     /// that the runtime just aborts them mid-batch.
     ///
     /// Bounded: a database that is already unreachable must not hold a
-    /// shutdown open forever. On timeout we say how many rows were still
-    /// queued, because "we lost some" is a fact an operator needs, and
-    /// silently discarding them is what this exists to stop.
+    /// shutdown open forever. Audit rows go to the spool or the spill when
+    /// the database does not take them; what no store takes is counted lost
+    /// and logged. The spill directory is marked drained only when nothing
+    /// was left in memory, so the next process can tell a drain from a crash.
     pub async fn drain(&self, timeout: std::time::Duration) {
+        self.drain_consumers(timeout).await;
+        // Only now does this replica stop answering run barriers: until its
+        // rows were written (or the drain gave up on them), an end elsewhere
+        // had to wait for them.
+        self.run_barrier
+            .leave(std::time::Duration::from_secs(5))
+            .await;
+    }
+
+    async fn drain_consumers(&self, timeout: std::time::Duration) {
         // The senders live on `SharedState` and cannot be dropped from here,
         // so the signal is the token: each consumer sweeps its channel with
         // `try_recv` and flushes what it finds.
@@ -332,19 +840,63 @@ impl BackgroundWriter {
             let mut guard = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if handles.is_empty() {
+        let sightings = self
+            .sightings_consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if handles.is_empty() && sightings.is_none() {
+            if let Some(wal) = &self.wal {
+                mark_clean(wal);
+            }
             return;
         }
         let joined = tokio::time::timeout(timeout, async {
             for h in handles {
                 let _ = h.await;
             }
+            // Only now: the audit consumers have landed their last rows and
+            // handed over their sightings.
+            self.sightings_shutdown.cancel();
+            if let Some(h) = sightings {
+                let _ = h.await;
+            }
         })
         .await;
         match joined {
-            Ok(()) => tracing::info!("background writer drained"),
+            Ok(()) => {
+                tracing::info!("background writer drained");
+                // Every consumer is done: what this writer still has claimed
+                // goes back now rather than after its lease.
+                if let (Some(worker), Some(mut redis)) =
+                    (self.spool_worker(), self.shadow_redis.clone())
+                    && let Err(e) = worker.release(&mut redis).await
+                {
+                    tracing::warn!(error = %e, "spool claims not released; reaped after their lease");
+                }
+                // Losses recorded during the drain itself, raised now that
+                // the consumers are done.
+                let pool = self
+                    .started_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(pool) = pool {
+                    self.losses.report(&pool).await;
+                }
+                // Drained only when nothing is left in memory and every loss
+                // was raised: otherwise the next process reports this stop.
+                let (tenants, system) = self.losses.pending();
+                if let Some(wal) = &self.wal
+                    && self.custody.outstanding() == 0
+                    && tenants.is_empty()
+                    && system.is_empty()
+                {
+                    mark_clean(wal);
+                }
+            }
             Err(_) => tracing::error!(
-                queued_logs = self.log_tx.max_capacity() - self.log_tx.capacity(),
+                queued_logs = self.custody.outstanding(),
                 queued_usage = self.usage_tx.max_capacity() - self.usage_tx.capacity(),
                 "background writer did not drain within the shutdown budget; \
                  queued rows were not persisted"
@@ -352,10 +904,48 @@ impl BackgroundWriter {
         }
     }
 
-    /// Enqueue a proxy log write. Never blocks the caller and never spawns.
-    /// A row the channel has no room for goes to the bounded overflow, whose
-    /// consumer spools it durably; it is lost only if the overflow is
-    /// full too (counted in `audit_lost`, logged at ERROR).
+    /// Stop the writer's tasks the way a crash does, as far as the spill can
+    /// tell: no drain, and the spill directory is not marked drained. For the
+    /// tests of what the next process does with it. Not compiled into the
+    /// gateway.
+    #[cfg(any(test, feature = "db-tests"))]
+    pub fn abandon_for_test(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Start the writer's tasks without handing it a row. Not compiled into
+    /// the gateway.
+    #[cfg(any(test, feature = "db-tests"))]
+    pub fn start_for_test(&self, pool: &PgPool) {
+        self.ensure_started(pool);
+    }
+
+    /// Stop the writer's tasks the way a killed process does: wherever each
+    /// is (mid-batch included), with no drain, no release and no last word
+    /// to Redis. For the tests that nothing a replayer had taken is lost.
+    /// Not compiled into the gateway.
+    #[cfg(any(test, feature = "db-tests"))]
+    pub fn kill_for_test(&self) {
+        let handles =
+            std::mem::take(&mut *self.consumers.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in handles {
+            h.abort();
+        }
+        if let Some(h) = self
+            .sightings_consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            h.abort();
+        }
+    }
+
+    /// Hand a proxy_logs row to the writer. Never blocks the caller and never
+    /// spawns. The row takes over its call's audit slot (or charges a new
+    /// unit), and is kept until a store has it: under `fail_closed` it is
+    /// never discarded; under `shed` a row past the writer's capacity is
+    /// discarded and reported.
     pub fn write_proxy_log(&self, pool: PgPool, mut log: ProxyLogInsert) {
         self.ensure_started(&pool);
         // No row holds an approval token, whichever surface built it.
@@ -368,8 +958,8 @@ impl BackgroundWriter {
         // point that holds both the pool and the finished row.
         //
         // Fires before the enqueue on purpose: the row may wait in the spool
-        // (or, past every bound, be lost), but the fact that a guardrail
-        // silently skipped must not wait with it.
+        // or the spill, but the fact that a guardrail silently skipped must
+        // not wait with it.
         //
         // `spawn_raise` dedupes on a deterministic key, so a config failing on
         // every request in a storm produces one alert, not thousands.
@@ -407,21 +997,69 @@ impl BackgroundWriter {
             });
         }
         self.stats.total_scheduled.fetch_add(1, Ordering::Relaxed);
-        let log = match self.log_tx.try_send(log) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(log))
-            | Err(mpsc::error::TrySendError::Closed(log)) => log,
-        };
-        if self.log_overflow_tx.try_send(log).is_err() {
+        // The call's intent: the row names it, and completes it once durable.
+        let intent = crate::services::audit_admission::current_intent();
+        if let Some(i) = &intent {
+            let meta = log
+                .custom_metadata
+                .get_or_insert_with(|| serde_json::Value::Object(Default::default()));
+            if let Some(m) = meta.as_object_mut() {
+                m.insert("audit_intent_id".into(), serde_json::json!(i.id()));
+            }
+            i.row_started();
+        }
+        // The call's own slot, or a new unit for a row that came without one.
+        if !crate::services::audit_admission::take_scope_unit() && !self.custody.charge() {
+            // `shed`, past capacity: discarded, and said so.
             self.stats.audit_lost.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(
-                "proxy_logs audit row LOST: writer channel and overflow both full \
-                 (database and spool not keeping up)"
-            );
+            self.losses
+                .lost(&log.tenant_id, 1, LossReason::ShedAtCapacity);
+            if let Some(i) = &intent {
+                i.row_settled(false);
+            }
+            return;
+        }
+        // In this replica's custody from here until a store has it: the
+        // watermark holds at its time.
+        self.watermark.accepted_in_run(
+            &log.id,
+            log.timestamp.unix_millis(),
+            log.root_task_id
+                .as_deref()
+                .map(|root| (log.tenant_id.as_str(), root)),
+        );
+        let pending = Pending {
+            row: log,
+            counted: true,
+            intent,
+        };
+        // A full queue sends the row on to the spool or the spill, where it is
+        // durable sooner than behind a stalled database. Without either the
+        // queue takes it (custody bounds it, not the queue).
+        let overflow = self.log_queued.load(Ordering::Acquire) >= self.log_capacity
+            && (self.shadow_redis.is_some() || self.wal.is_some());
+        let sent = if overflow {
+            self.log_overflow_tx.send(pending)
+        } else {
+            self.log_queued.fetch_add(1, Ordering::AcqRel);
+            self.log_tx.send(pending).inspect_err(|_| {
+                self.log_queued.fetch_sub(1, Ordering::AcqRel);
+            })
+        };
+        if let Err(mpsc::error::SendError(p)) = sent {
+            // The writer has stopped (after its drain): nothing will take
+            // the row.
+            p.settle(false);
+            self.custody.release(1);
+            self.watermark.written(&p.row.id);
+            self.stats.audit_lost.fetch_add(1, Ordering::Relaxed);
+            self.losses
+                .lost(&p.row.tenant_id, 1, LossReason::WriterStopped);
         }
     }
 
-    /// Enqueue a proxy metric write. Best-effort, same drop policy as logs.
+    /// Enqueue a proxy metric write. Best-effort: dropped when the channel
+    /// is full.
     pub fn write_proxy_metric(&self, pool: PgPool, metric: ProxyMetricInsert) {
         self.ensure_started(&pool);
         self.stats.total_scheduled.fetch_add(1, Ordering::Relaxed);
@@ -450,18 +1088,387 @@ impl BackgroundWriter {
             Err(mpsc::error::TrySendError::Full(usage))
             | Err(mpsc::error::TrySendError::Closed(usage)) => usage,
         };
-        if self.usage_overflow_tx.try_send(usage).is_err() {
+        if let Err(e) = self.usage_overflow_tx.try_send(usage) {
             // 70 000 rows behind: the database and the spool are both not
-            // keeping up. Bounded memory wins; the loss is counted and loud.
+            // keeping up, although the usage ledger gate refuses new calls
+            // once a row is held. Bounded memory wins; the loss is counted,
+            // logged and raised in the tenant's Inbox.
+            let usage = match e {
+                mpsc::error::TrySendError::Full(u) | mpsc::error::TrySendError::Closed(u) => u,
+            };
             self.stats.total_dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(
-                "usage_logs row LOST: the usage channel and its overflow are both full \
-                 (database and spool not keeping up)"
+            self.usage_losses.lost(
+                &usage.tenant_id,
+                1,
+                crate::services::usage_spool::LOST_WRITER_FULL,
             );
         }
     }
 }
 
+fn mark_clean(wal: &AuditWal) {
+    if let Err(e) = wal.mark_clean() {
+        tracing::error!(error = %e, dir = %wal.dir().display(), "audit spill: could not mark the directory drained");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Losses: counted, logged and raised. Never silent.
+// ---------------------------------------------------------------------------
+
+/// Why an audit row was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LossReason {
+    /// `shed`: the writer was at capacity.
+    ShedAtCapacity,
+    /// `shed`: no store took the row.
+    ShedNoStore,
+    /// The process was stopping and no store took the row.
+    Shutdown,
+    /// The row was handed to a writer that had already stopped.
+    WriterStopped,
+    /// The database refused the row and no dead list took it.
+    Refused,
+}
+
+impl LossReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ShedAtCapacity => "shed_at_capacity",
+            Self::ShedNoStore => "shed_no_store",
+            Self::Shutdown => "shutdown",
+            Self::WriterStopped => "writer_stopped",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn explain(self) -> &'static str {
+        match self {
+            Self::ShedAtCapacity => {
+                "discarded under BRUTOR_AUDIT_LOSS_POLICY=shed: the audit writer was at capacity"
+            }
+            Self::ShedNoStore => {
+                "discarded under BRUTOR_AUDIT_LOSS_POLICY=shed: Postgres, the Redis spool and \
+                 the local spill all refused them"
+            }
+            Self::Shutdown => {
+                "still in memory when the gateway stopped, with Postgres, the Redis spool and the \
+                 local spill all refusing them"
+            }
+            Self::WriterStopped => "built after the audit writer had stopped",
+            Self::Refused => {
+                "refused by the database, and neither the Redis dead list nor the local spill \
+                 could keep them"
+            }
+        }
+    }
+}
+
+/// A loss with no tenant to raise it for.
+#[derive(Debug, Clone)]
+pub enum SystemLoss {
+    /// A process stopped without draining (killed, crashed): the rows it held
+    /// in memory are gone.
+    UncleanStop {
+        dir: String,
+        last_in_memory: Option<u64>,
+    },
+    /// Spill bytes that were not a valid record (torn by a crash, or damaged).
+    DamagedSpill { segment: String, bytes: u64 },
+    /// A call in flight at a stop whose tenant is not known: it cannot be
+    /// recorded as a row.
+    InterruptedWithoutTenant { intent: String, path: String },
+}
+
+/// Every audit row lost, kept until it has been raised. Each loss is logged
+/// at ERROR and counted (`brutor_audit_rows_lost_total{reason}`) at once,
+/// then raised as a critical Inbox item for its tenant (category
+/// `capture_gap`) by [`loss_reporter`], which retries while the database is
+/// down. Losses with no tenant (an unclean stop, a damaged spill) are raised
+/// as a critical system alert.
+#[derive(Default)]
+pub struct LossLedger {
+    by_tenant: Mutex<HashMap<(String, LossReason), u64>>,
+    system: Mutex<Vec<SystemLoss>>,
+}
+
+impl LossLedger {
+    pub fn lost(&self, tenant: &str, rows: u64, reason: LossReason) {
+        if rows == 0 {
+            return;
+        }
+        metrics::counter!("brutor_audit_rows_lost_total", "reason" => reason.as_str())
+            .increment(rows);
+        tracing::error!(
+            tenant_id = %tenant,
+            rows,
+            reason = reason.as_str(),
+            "proxy_logs audit rows LOST: {}",
+            reason.explain()
+        );
+        *self
+            .lock_tenants()
+            .entry((tenant.to_string(), reason))
+            .or_insert(0) += rows;
+    }
+
+    pub fn system(&self, loss: SystemLoss) {
+        match &loss {
+            SystemLoss::UncleanStop {
+                dir,
+                last_in_memory,
+            } => {
+                metrics::counter!("brutor_audit_unclean_stops_total").increment(1);
+                tracing::error!(
+                    dir = %dir,
+                    last_in_memory = ?last_in_memory,
+                    "audit writer: a gateway process stopped without draining; the audit rows it \
+                     held in memory at that moment are lost"
+                );
+            }
+            SystemLoss::InterruptedWithoutTenant { intent, path } => {
+                metrics::counter!("brutor_audit_rows_lost_total", "reason" => "interrupted_no_tenant")
+                    .increment(1);
+                tracing::error!(
+                    intent = %intent,
+                    path = %path,
+                    "audit spill: a call in flight at a stop has no tenant to be recorded under"
+                );
+            }
+            SystemLoss::DamagedSpill { segment, bytes } => {
+                metrics::counter!("brutor_audit_spill_damaged_bytes_total").increment(*bytes);
+                tracing::error!(
+                    segment = %segment,
+                    bytes,
+                    "audit spill: bytes that are not a valid record were skipped (a write torn \
+                     by a crash, or damage); the rows in them are lost"
+                );
+            }
+        }
+        self.system
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(loss);
+    }
+
+    fn lock_tenants(&self) -> std::sync::MutexGuard<'_, HashMap<(String, LossReason), u64>> {
+        self.by_tenant.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Losses not yet raised.
+    pub fn pending(&self) -> (Vec<((String, LossReason), u64)>, Vec<SystemLoss>) {
+        let t = self
+            .lock_tenants()
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let s = self
+            .system
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (t, s)
+    }
+
+    /// Raise what is pending; keep what could not be raised.
+    pub async fn report(&self, pool: &PgPool) {
+        let tenants: Vec<((String, LossReason), u64)> = self.lock_tenants().drain().collect();
+        for ((tenant, reason), rows) in tenants {
+            let raised = crate::services::assurance_inbox::raise_item(
+                pool,
+                &tenant,
+                None,
+                "capture_gap",
+                crate::services::assurance_inbox::SEV_CRITICAL,
+                &format!("capture_gap:audit_rows_lost:{}", reason.as_str()),
+                &format!(
+                    "{rows} audit record(s) of governed calls were not recorded: {}",
+                    reason.explain()
+                ),
+                serde_json::json!({
+                    "audit_rows_lost": rows,
+                    "reason": reason.as_str(),
+                    "metric": "brutor_audit_rows_lost_total",
+                }),
+            )
+            .await;
+            if raised.is_none() {
+                *self.lock_tenants().entry((tenant, reason)).or_insert(0) += rows;
+            }
+        }
+        let system: Vec<SystemLoss> =
+            std::mem::take(&mut *self.system.lock().unwrap_or_else(|e| e.into_inner()));
+        for loss in system {
+            let (code, message, context) = match &loss {
+                SystemLoss::UncleanStop {
+                    dir,
+                    last_in_memory,
+                } => (
+                    "audit_unclean_stop",
+                    format!(
+                        "A Core Gateway process stopped without draining its audit writer \
+                         (killed, crashed or out of memory). The audit records it held in memory \
+                         and had not yet persisted are lost{}. Its spilled records were \
+                         replayed.",
+                        match last_in_memory {
+                            Some(n) => format!(" (it last reported {n} in memory)"),
+                            None => String::new(),
+                        }
+                    ),
+                    serde_json::json!({"spill_dir": dir, "last_in_memory": last_in_memory}),
+                ),
+                SystemLoss::InterruptedWithoutTenant { intent, path } => (
+                    "audit_interrupted_no_tenant",
+                    format!(
+                        "A governed call ({path}) was in flight when a Core Gateway process \
+                         stopped, and no tenant is known for it, so it could not be recorded as \
+                         an interrupted call."
+                    ),
+                    serde_json::json!({"intent": intent, "path": path}),
+                ),
+                SystemLoss::DamagedSpill { segment, bytes } => (
+                    "audit_spill_damaged",
+                    format!(
+                        "{bytes} byte(s) of the audit spill were not a valid record (a write torn \
+                         by a crash, or damage) and were skipped; the audit records in them are \
+                         lost."
+                    ),
+                    serde_json::json!({"segment": segment, "bytes": bytes}),
+                ),
+            };
+            let alert = crate::services::system_alerts::SystemAlertInput::internal_error(
+                None,
+                "audit_writer",
+                Some(code.to_string()),
+                message,
+            )
+            .with_title("Audit records lost")
+            .with_context(context);
+            if crate::services::system_alerts::raise(pool, alert)
+                .await
+                .is_err()
+            {
+                self.system
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(loss);
+            }
+        }
+    }
+}
+
+/// Raises losses as they are recorded, retrying while the database is down,
+/// and once more at shutdown.
+async fn loss_reporter(
+    pool: PgPool,
+    shutdown: tokio_util::sync::CancellationToken,
+    losses: Arc<LossLedger>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                losses.report(&pool).await;
+                return;
+            }
+            _ = tokio::time::sleep(LOSS_REPORT_INTERVAL) => {}
+        }
+        losses.report(&pool).await;
+    }
+}
+
+/// The stores one audit task works with.
+struct Tiers {
+    stats: Arc<WriterStats>,
+    redis: Option<StoreConn>,
+    wal: Option<Arc<AuditWal>>,
+    custody: Arc<Custody>,
+    losses: Arc<LossLedger>,
+    shutdown: tokio_util::sync::CancellationToken,
+    keys: Arc<crate::services::usage_spool::SpoolKeys>,
+    /// The hand-off to the network sightings writer: every row that lands is
+    /// sighted (`network_sightings::observe`), whichever path landed it.
+    sightings: crate::services::network_sightings::Handoff,
+    /// What a batch's rows are stamped with ([`flush_logs`]).
+    classification: crate::services::source_network::Classification,
+    /// The rows this replica holds not yet in Postgres.
+    watermark: Arc<WatermarkTracker>,
+    /// Where the watermark is published, when it is.
+    publisher: Option<Arc<WatermarkPublisher>>,
+    /// Each tenant's PII placeholder key comes from here (`store_bodies`).
+    placeholder_keys: Option<crate::services::encryption::EncryptionService>,
+    /// A run closed by a step's marker waits for its other accepted steps.
+    run_barrier: Arc<crate::services::run_barrier::RunBarrier>,
+    run_end_wait: std::time::Duration,
+    /// The batches whose marked runs are being closed ([`MARKER_CLOSES`]).
+    marker_closes: Arc<tokio::sync::Semaphore>,
+}
+
+/// How many batches' marked runs may wait for their steps at once.
+const MARKER_CLOSES: usize = 256;
+
+impl Tiers {
+    /// This replica took custody of `rows`.
+    fn accepted<'a>(&self, rows: impl IntoIterator<Item = &'a ProxyLogInsert>) {
+        for r in rows {
+            self.watermark.accepted_in_run(
+                &r.id,
+                r.timestamp.unix_millis(),
+                r.root_task_id
+                    .as_deref()
+                    .map(|root| (r.tenant_id.as_str(), root)),
+            );
+        }
+    }
+
+    /// `rows` left this replica's custody: in Postgres, handed to the shared
+    /// spool, or lost.
+    fn released<'a>(&self, rows: impl IntoIterator<Item = &'a ProxyLogInsert>) {
+        for r in rows {
+            self.watermark.written(&r.id);
+        }
+    }
+
+    /// Publish the watermark now (a pin taken, or released). `false` when it
+    /// could not be.
+    async fn publish_watermark(&self) -> bool {
+        match &self.publisher {
+            Some(p) => match p.publish().await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "audit watermark: cannot be published");
+                    false
+                }
+            },
+            None => true,
+        }
+    }
+
+    /// Append to the spill, off the async threads.
+    async fn spill(&self, kind: RecordKind, payload: Vec<u8>) -> Result<(), String> {
+        let Some(wal) = self.wal.clone() else {
+            return Err("no local spill configured".into());
+        };
+        tokio::task::spawn_blocking(move || wal.append(kind, &payload))
+            .await
+            .map_err(|e| format!("spill task: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Wait before trying the stores again; `false` when the writer is
+    /// stopping (the caller makes its last attempt).
+    async fn hold(&self, attempt: u32) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let wait = HOLD_RETRY_FIRST
+            .saturating_mul(1 << attempt.min(5))
+            .min(HOLD_RETRY_MAX);
+        tokio::select! {
+            _ = self.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(wait) => true,
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // Consumers — one long-lived task per stream.
 // ---------------------------------------------------------------------------
@@ -553,18 +1560,60 @@ async fn collect_batch<T>(rx: &mut mpsc::Receiver<T>, batch: &mut Vec<T>) -> boo
     true
 }
 
+/// [`collect_batch`] for an unbounded queue.
+async fn collect_queued(
+    rx: &mut mpsc::UnboundedReceiver<Pending>,
+    batch: &mut Vec<Pending>,
+) -> bool {
+    match rx.recv().await {
+        Some(item) => batch.push(item),
+        None => return false,
+    }
+    while batch.len() < MAX_LOG_BATCH_ROWS {
+        match rx.try_recv() {
+            Ok(item) => batch.push(item),
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+/// Land one batch of queued audit rows and give back the custody units the
+/// fresh ones held. Returns once every row is durable (or, under `shed` or
+/// at the last attempt of a shutdown, counted lost).
+async fn flush_pending(pool: &PgPool, batch: &mut Vec<Pending>, tiers: &mut Tiers) {
+    if batch.is_empty() {
+        return;
+    }
+    let counted = batch.iter().filter(|p| p.counted).count();
+    let (rows, intents): (Vec<ProxyLogInsert>, Vec<_>) =
+        batch.drain(..).map(|p| (p.row, p.intent)).unzip();
+    let mut rows = rows;
+    // A loss during this flush leaves its calls' intents open: the next
+    // process then checks which of them landed (none is counted done
+    // that might not be).
+    let lost_before = tiers.stats.audit_lost.load(Ordering::Relaxed);
+    flush_logs(pool, &mut rows, tiers, false).await;
+    let durable = tiers.stats.audit_lost.load(Ordering::Relaxed) == lost_before;
+    for i in intents.into_iter().flatten() {
+        i.row_settled(durable);
+    }
+    tiers.custody.release(counted);
+}
+
 async fn log_consumer(
     pool: PgPool,
-    shutdown: tokio_util::sync::CancellationToken,
-    mut rx: mpsc::Receiver<ProxyLogInsert>,
-    stats: Arc<WriterStats>,
-    mut redis: Option<redis::aio::ConnectionManager>,
+    mut rx: mpsc::UnboundedReceiver<Pending>,
+    queued: Arc<AtomicUsize>,
+    mut tiers: Tiers,
 ) {
-    let mut batch: Vec<ProxyLogInsert> = Vec::with_capacity(MAX_BATCH_ROWS);
+    let shutdown = tiers.shutdown.clone();
+    let mut batch: Vec<Pending> = Vec::with_capacity(MAX_LOG_BATCH_ROWS);
     loop {
         tokio::select! {
-            more = collect_batch(&mut rx, &mut batch) => {
-                flush_logs(&pool, &mut batch, &stats, redis.as_mut()).await;
+            more = collect_queued(&mut rx, &mut batch) => {
+                queued.fetch_sub(batch.len(), Ordering::AcqRel);
+                flush_pending(&pool, &mut batch, &mut tiers).await;
                 if !more {
                     break;
                 }
@@ -576,18 +1625,19 @@ async fn log_consumer(
             // own and `recv()` would block forever here.
             _ = shutdown.cancelled() => {
                 while let Ok(item) = rx.try_recv() {
+                    queued.fetch_sub(1, Ordering::AcqRel);
                     batch.push(item);
-                    if batch.len() >= MAX_BATCH_ROWS {
-                        flush_logs(&pool, &mut batch, &stats, redis.as_mut()).await;
+                    if batch.len() >= MAX_LOG_BATCH_ROWS {
+                        flush_pending(&pool, &mut batch, &mut tiers).await;
                     }
                 }
-                flush_logs(&pool, &mut batch, &stats, redis.as_mut()).await;
+                flush_pending(&pool, &mut batch, &mut tiers).await;
                 break;
             }
         }
     }
     if !batch.is_empty() {
-        flush_logs(&pool, &mut batch, &stats, redis.as_mut()).await;
+        flush_pending(&pool, &mut batch, &mut tiers).await;
     }
 }
 
@@ -628,19 +1678,63 @@ async fn metric_consumer(
     }
 }
 
+/// What the usage tasks share.
+#[derive(Clone)]
+struct UsageCtx {
+    stats: Arc<WriterStats>,
+    redis: Option<StoreConn>,
+    keys: Arc<crate::services::usage_spool::SpoolKeys>,
+    gate: Arc<crate::services::usage_spool::UsageLedgerGate>,
+    losses: Arc<crate::services::usage_spool::UsageLosses>,
+    dead_policy: crate::services::usage_spool::DeadLetterPolicy,
+}
+
+/// How long a usage task that holds rows waits before it tries again to
+/// place them.
+const USAGE_HOLD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The holder names the usage ledger gate is told about.
+const HOLDER_WRITER: &str = "usage_writer";
+const HOLDER_OVERFLOW: &str = "usage_overflow";
+
+/// Rows lost at a stop: counted, logged and raised per tenant.
+fn lost_at_stop(ctx: &UsageCtx, rows: Vec<UsageLogInsert>) {
+    let mut by_tenant: HashMap<String, u64> = HashMap::new();
+    for r in rows {
+        *by_tenant.entry(r.tenant_id).or_insert(0) += 1;
+    }
+    for (tenant, n) in by_tenant {
+        ctx.stats.total_failed.fetch_add(n, Ordering::Relaxed);
+        ctx.losses
+            .lost(&tenant, n, crate::services::usage_spool::LOST_AT_STOP);
+    }
+}
+
 async fn usage_consumer(
     pool: PgPool,
     shutdown: tokio_util::sync::CancellationToken,
     mut rx: mpsc::Receiver<UsageLogInsert>,
-    stats: Arc<WriterStats>,
-    redis: Option<redis::aio::ConnectionManager>,
+    mut ctx: UsageCtx,
 ) {
-    let mut redis = redis;
     let mut batch: Vec<UsageLogInsert> = Vec::with_capacity(MAX_BATCH_ROWS);
+    // Rows neither the database nor the spool took: held, retried, and
+    // nothing more is taken from the channel until they are placed (the
+    // channel fills, then its overflow, while the gate refuses new calls).
+    let mut held: Vec<UsageLogInsert> = Vec::new();
     loop {
+        ctx.gate.report(HOLDER_WRITER, held.len());
+        if !held.is_empty() {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(USAGE_HOLD_RETRY) => {}
+            }
+            let mut rows = std::mem::take(&mut held);
+            held = flush_usage(&pool, &mut rows, &mut ctx).await;
+            continue;
+        }
         tokio::select! {
             more = collect_batch(&mut rx, &mut batch) => {
-                flush_usage(&pool, &mut batch, &stats, redis.as_mut()).await;
+                held = flush_usage(&pool, &mut batch, &mut ctx).await;
                 if !more {
                     break;
                 }
@@ -650,21 +1744,23 @@ async fn usage_consumer(
             // full. `try_recv` in a loop because the senders are still alive
             // (they live on `SharedState`), so the channel never closes on its
             // own and `recv()` would block forever here.
-            _ = shutdown.cancelled() => {
-                while let Ok(item) = rx.try_recv() {
-                    batch.push(item);
-                    if batch.len() >= MAX_BATCH_ROWS {
-                        flush_usage(&pool, &mut batch, &stats, redis.as_mut()).await;
-                    }
-                }
-                flush_usage(&pool, &mut batch, &stats, redis.as_mut()).await;
-                break;
-            }
+            _ = shutdown.cancelled() => break,
         }
     }
-    if !batch.is_empty() {
-        flush_usage(&pool, &mut batch, &stats, redis.as_mut()).await;
+    while let Ok(item) = rx.try_recv() {
+        batch.push(item);
+        if batch.len() >= MAX_BATCH_ROWS {
+            held.extend(flush_usage(&pool, &mut batch, &mut ctx).await);
+        }
     }
+    held.extend(flush_usage(&pool, &mut batch, &mut ctx).await);
+    if !held.is_empty() {
+        // One last try for what was held.
+        let mut rows = std::mem::take(&mut held);
+        held = flush_usage(&pool, &mut rows, &mut ctx).await;
+    }
+    lost_at_stop(&ctx, held);
+    ctx.gate.report(HOLDER_WRITER, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -707,14 +1803,47 @@ macro_rules! flush_with_fallback {
     }};
 }
 
+/// Prepare, stamp and land a batch of unstamped rows. With `replayed`
+/// (rows back from the spool or the spill) the rows already in `proxy_logs`
+/// are skipped first: a write that committed before its acknowledgement was
+/// lost must not be written, and stamped, twice. `false` only when that
+/// check could not be made (the database is not answering): nothing was
+/// stamped, and the caller keeps the rows where they are.
 async fn flush_logs(
     pool: &PgPool,
     batch: &mut Vec<ProxyLogInsert>,
-    stats: &WriterStats,
-    redis: Option<&mut redis::aio::ConnectionManager>,
-) {
+    tiers: &mut Tiers,
+    replayed: bool,
+) -> bool {
+    if replayed {
+        match already_landed(pool, batch).await {
+            Ok(present) => {
+                tiers.released(batch.iter().filter(|l| present.contains(&l.id)));
+                batch.retain(|l| !present.contains(&l.id));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, rows = batch.len(), "audit replay: cannot check proxy_logs; retrying later");
+                return false;
+            }
+        }
+    }
     if batch.is_empty() {
-        return;
+        return true;
+    }
+
+    // The client's network facts, from one snapshot of the classification
+    // for the whole batch: every row of it is classified alike, and a
+    // reload between two batches is seen by the next. A row already stamped
+    // (it never is here: rows reach this function unstamped) keeps its
+    // facts. Outside the chain, so the order against `stamp_batch` is free;
+    // before anything lands or is spooled stamped, so every path (the
+    // batch, the per-row retry, the stamped spool, the replay of the raw
+    // spool) carries them.
+    {
+        let snapshot = tiers.classification.snapshot();
+        for log in batch.iter_mut() {
+            snapshot.stamp(log);
+        }
     }
 
     // Compliance tag stamp. Done here so we don't have to
@@ -722,7 +1851,7 @@ async fn flush_logs(
     //
     // The per-flush memo that used to sit here is gone:
     // `load_for_audit` now owns a process-wide `(tenant, RG)` cache with the
-    // same 60 s TTL as its neighbour `load_store_bodies` below. A memo
+    // same 60 s TTL as its neighbour `load_body_policy` below. A memo
     // rebuilt for every batch meant a busy writer re-queried the same
     // handful of pairs thousands of times an hour inside the single-threaded
     // task the batching design exists to keep fast.
@@ -783,24 +1912,40 @@ async fn flush_logs(
     // captured value the content digests above do.
     let evidence = crate::services::evidence::writer::prepare(pool, batch).await;
 
-    // Apply each tenant's `store_bodies` before anything is written.
+    // Apply each tenant's body policy (`store_bodies`, and whether rows of
+    // skill traffic keep the skill's content at all) before anything is
+    // written.
     // One lookup per distinct tenant per flush; bodies are outside the hash
     // chain so this can run before stamping without affecting it.
     {
-        let mut modes: HashMap<String, crate::services::data_retention::StoreBodies> =
+        let mut modes: HashMap<String, crate::services::data_retention::BodyPolicy> =
+            HashMap::new();
+        let mut keys: HashMap<String, Option<crate::services::guardrails::pii::PlaceholderKey>> =
             HashMap::new();
         for log in batch.iter_mut() {
             let mode = match modes.get(&log.tenant_id) {
                 Some(m) => *m,
                 None => {
-                    let m =
-                        crate::services::data_retention::load_store_bodies(pool, &log.tenant_id)
-                            .await;
+                    let m = crate::services::data_retention::load_body_policy(pool, &log.tenant_id)
+                        .await;
                     modes.insert(log.tenant_id.clone(), m);
                     m
                 }
             };
-            crate::services::data_retention::apply_store_bodies(log, mode);
+            let key = keys
+                .entry(log.tenant_id.clone())
+                .or_insert_with(|| {
+                    crate::services::data_retention::placeholder_key(
+                        tiers.placeholder_keys.as_ref(),
+                        &log.tenant_id,
+                    )
+                })
+                .clone();
+            crate::services::data_retention::apply_body_policy(log, mode, key.as_ref());
+            // What the stored bodies cite: the key versions of the
+            // placeholders they keep (a version is not retired while a
+            // row cites it).
+            log.pii_placeholder_kids = crate::services::data_retention::cited_placeholder_kids(log);
         }
     }
 
@@ -816,7 +1961,31 @@ async fn flush_logs(
     // is the visible capture gap the compliance resolvers report.
     crate::services::evidence::writer::mint_and_store(pool, batch, Some(evidence)).await;
 
-    land_logs(pool, std::mem::take(batch), range, ended, stats, redis).await;
+    land_logs(
+        pool,
+        std::mem::take(batch),
+        range,
+        ended,
+        tiers,
+        Origin::Fresh,
+    )
+    .await
+}
+
+/// The ids of `rows` that are already in `proxy_logs`.
+async fn already_landed(
+    pool: &PgPool,
+    rows: &[ProxyLogInsert],
+) -> Result<HashSet<String>, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<&str> = rows.iter().map(|l| l.id.as_str()).collect();
+    let found: Vec<(String,)> = sqlx::query_as("SELECT id FROM proxy_logs WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(found.into_iter().map(|(id,)| id).collect())
 }
 
 /// Stamp each action row with the model that decided it.
@@ -833,12 +2002,7 @@ async fn flush_logs(
 /// from format v3 — the sibling it came from may be on another
 /// writer's chain or already pruned, so the row itself has to prove it.
 async fn resolve_deciding_models(pool: &PgPool, batch: &mut [ProxyLogInsert]) {
-    let llm_rows: Vec<(
-        String,
-        Option<String>,
-        chrono::DateTime<chrono::Utc>,
-        String,
-    )> = batch
+    let llm_rows: Vec<(String, Option<String>, brutor_time::UtcDateTime, String)> = batch
         .iter()
         .filter(|l| l.proxy_type == "llm")
         .filter_map(|l| {
@@ -903,7 +2067,7 @@ async fn resolve_deciding_models(pool: &PgPool, batch: &mut [ProxyLogInsert]) {
         return;
     };
     const LEDGER_CANDIDATE_LIMIT: i64 = 2_000;
-    let found: Vec<(String, String, chrono::DateTime<chrono::Utc>, String)> = match sqlx::query_as(
+    let found: Vec<(String, String, brutor_time::UtcDateTime, String)> = match sqlx::query_as(
         "SELECT tenant_id, root_task_id, timestamp, llm_model_used \
              FROM proxy_logs \
              WHERE tenant_id = ANY($1) AND root_task_id = ANY($2) \
@@ -957,76 +2121,180 @@ struct StampedBatch {
     rows: Vec<ProxyLogInsert>,
 }
 
-/// Land a stamped batch: insert it, declare any row the database refused,
-/// checkpoint the range, then close the runs whose end marker landed. Shared
-/// by the live flush and the spool replay.
+/// Where a stamped batch comes from, which decides how it is landed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Stamped just now by this writer.
+    Fresh,
+    /// Back from the Redis spool: its rows may already be in `proxy_logs`.
+    Replayed,
+    /// A record of the local spill: its rows may already be in
+    /// `proxy_logs`, and it stays in the spill (`false` is returned) unless
+    /// Postgres takes it.
+    Spilled,
+}
+
+/// Land a stamped batch: insert it, dead-letter and declare any row the
+/// database refused, checkpoint the range, then close the runs whose end
+/// marker landed. Shared by the live flush and the replays.
 ///
-/// When the database is not taking writes (a transient error on the
-/// whole batch), the batch is spooled whole instead: no declaration, no
-/// checkpoint, nothing finalized. The replay lands it later with its original
-/// sequence numbers, so the chain closes intact. The insert is idempotent
-/// (`ON CONFLICT (request_id) DO NOTHING`), so a timeout that did commit is
-/// harmless to replay. Without Redis, or when the spool push fails, the old
-/// path runs: per-row retry, and what still fails is declared `write_failed`.
+/// When the database is not taking writes, the batch goes whole to the
+/// Redis spool, else to the local spill: no declaration, no checkpoint,
+/// nothing finalized; the replay lands it later with its original sequence
+/// numbers, so the chain closes intact. When neither takes it, under
+/// `fail_closed` the batch is held and the stores retried (no governed call
+/// is admitted meanwhile); under `shed`, or at the last attempt of a
+/// shutdown, it is counted lost and its sequences declared, so the chain
+/// verifier reports the gap.
+///
+/// `false` only for a spilled batch Postgres did not take (it stays where
+/// it is).
 async fn land_logs(
     pool: &PgPool,
-    rows: Vec<ProxyLogInsert>,
-    range: Option<crate::services::audit_chain::ChainRange>,
-    ended: Vec<(String, String, String)>,
-    stats: &WriterStats,
-    redis: Option<&mut redis::aio::ConnectionManager>,
-) {
+    mut rows: Vec<ProxyLogInsert>,
+    mut range: Option<crate::services::audit_chain::ChainRange>,
+    mut ended: Vec<(String, String, String)>,
+    tiers: &mut Tiers,
+    origin: Origin,
+) -> bool {
     if rows.is_empty() {
-        return;
+        return true;
     }
-    let first = insert_logs(pool, &rows).await.map(|_| ());
-    let (range, ended, mut rows) = match (first.as_ref().err(), redis) {
-        (Some(e), Some(r)) if crate::services::usage_spool::is_transient(e) => {
+    if origin != Origin::Fresh {
+        match already_landed(pool, &rows).await {
+            Ok(present) if !present.is_empty() => {
+                tiers.released(rows.iter().filter(|l| present.contains(&l.id)));
+                rows.retain(|l| !present.contains(&l.id));
+                tracing::info!(
+                    skipped = present.len(),
+                    "audit replay: rows already in proxy_logs skipped"
+                );
+                if rows.is_empty() {
+                    // Landed before; the checkpoint and the run ends went
+                    // with it.
+                    return true;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if origin == Origin::Spilled => {
+                tracing::warn!(error = %e, "audit replay: cannot check proxy_logs; retrying later");
+                return false;
+            }
+            // From the spool, the batch is in memory now: the cascade below
+            // keeps it.
+            Err(_) => {}
+        }
+    }
+    let mut attempt: u32 = 0;
+    // Set when the writer is stopping: one more try of every store, then the
+    // batch is counted lost.
+    let mut last_try = false;
+    loop {
+        let err = match insert_logs(pool, &rows).await {
+            Ok(_) => {
+                tiers
+                    .stats
+                    .total_completed
+                    .fetch_add(rows.len() as u64, Ordering::Relaxed);
+                tiers.custody.set_failing(false);
+                tiers.released(&rows);
+                // Sighted only once landed: a row the database refused was
+                // never a call on the record, and a parked batch is sighted
+                // when it is replayed.
+                crate::services::network_sightings::observe(pool, &tiers.sightings, &rows).await;
+                break;
+            }
+            Err(e) => e,
+        };
+        if not_taking_writes(&err) {
+            if origin == Origin::Spilled {
+                return false;
+            }
             let n = rows.len();
             let item = StampedBatch { range, ended, rows };
-            match crate::services::usage_spool::push(
-                r,
-                crate::services::usage_spool::AUDIT_STAMPED_KEY,
-                std::slice::from_ref(&item),
-            )
-            .await
-            {
-                Ok(()) => {
-                    stats.audit_spooled.fetch_add(n as u64, Ordering::Relaxed);
-                    tracing::warn!(rows = n, error = %e, "proxy_logs batch not written; spooled with its chain range");
-                    return;
+            match park_stamped(&item, tiers).await {
+                Ok(parked) => {
+                    if parked == Parked::Spool {
+                        // On the shared spool: the day close reads it there.
+                        tiers.released(&item.rows);
+                    }
+                    tracing::warn!(rows = n, error = %err, "proxy_logs batch not written; spooled with its chain range");
+                    tiers.custody.set_failing(false);
+                    return true;
                 }
-                Err(pe) => {
-                    tracing::error!(rows = n, error = %pe, "proxy_logs batch could not be spooled; retrying per row");
-                    (item.range, item.ended, item.rows)
+                Err(why) => {
+                    let StampedBatch {
+                        range: r,
+                        ended: e,
+                        rows: back,
+                    } = item;
+                    let shed = tiers.custody.policy() == LossPolicy::Shed;
+                    if shed || last_try {
+                        let reason = if tiers.custody.policy() == LossPolicy::Shed {
+                            LossReason::ShedNoStore
+                        } else {
+                            LossReason::Shutdown
+                        };
+                        lose_stamped(pool, &back, r.as_ref(), reason, tiers).await;
+                        return true;
+                    }
+                    if attempt == 0 {
+                        tracing::error!(rows = n, error = %err, spool = %why, "proxy_logs batch: no store takes it; holding it and retrying");
+                    }
+                    tiers.custody.set_failing(true);
+                    if !tiers.hold(attempt).await {
+                        last_try = true;
+                    }
+                    attempt += 1;
+                    range = r;
+                    ended = e;
+                    rows = back;
+                    continue;
                 }
             }
         }
-        _ => (range, ended, rows),
-    };
-
-    // A row that never lands still consumed its sequence
-    // number.
-    //
-    // Sequences are reserved and the head advanced BEFORE the insert, which is
-    // what makes the chain tamper-evident: a shed row must not be able to
-    // renumber the ones after it. But it also means a failed insert leaves a
-    // hole, and the verifier cannot tell a hole from a deletion — so a
-    // transient database blip made `verify_chain` report `gap`, i.e. "rows were
-    // removed by something other than a policy", which is the one verdict an
-    // auditor is meant to escalate on. Retention already solved this shape:
-    // deletions are DECLARED, and a declared span reads as `pruned`. A write
-    // that never happened is declared the same way, with `write_failed` as the
-    // reason so it is never confused with a retention deletion. (A
-    // batch the database could not take at all is spooled above instead; this
-    // covers rows it refused, and the no-Redis path.)
-    let stamped: Vec<(i64, String, String)> = rows
-        .iter()
-        .filter_map(|l| Some((l.chain_seq?, l.row_hash.clone()?, l.tenant_id.clone())))
-        .collect();
-    let landed = flush_logs_recording_failures(pool, &mut rows, first, stats).await;
-    if let Some(range) = range.as_ref() {
-        declare_unwritten(pool, range, &stamped, &landed).await;
+        // The database refused the batch: find the rows it refuses.
+        tracing::warn!(rows = rows.len(), error = %err, "proxy_logs batch refused; retrying per row");
+        let mut refused: Vec<ProxyLogInsert> = Vec::new();
+        let mut retry: Vec<ProxyLogInsert> = Vec::new();
+        let mut landed: Vec<ProxyLogInsert> = Vec::new();
+        for row in rows.drain(..) {
+            if !retry.is_empty() {
+                retry.push(row);
+                continue;
+            }
+            match insert_logs(pool, std::slice::from_ref(&row)).await {
+                Ok(_) => {
+                    tiers.stats.total_completed.fetch_add(1, Ordering::Relaxed);
+                    tiers.released(std::slice::from_ref(&row));
+                    landed.push(row);
+                }
+                Err(e) if not_taking_writes(&e) => retry.push(row),
+                Err(e) => {
+                    tracing::error!(error = %e, proxy_log_id = %row.id, "proxy_logs row refused by the database");
+                    tiers.stats.total_failed.fetch_add(1, Ordering::Relaxed);
+                    refused.push(row);
+                }
+            }
+        }
+        crate::services::network_sightings::observe(pool, &tiers.sightings, &landed).await;
+        drop(landed);
+        if !refused.is_empty() {
+            dead_letter(pool, &refused, range.as_ref(), tiers).await;
+            // Never to be in Postgres: they do not hold the watermark.
+            tiers.released(&refused);
+        }
+        if retry.is_empty() {
+            break;
+        }
+        // The database stopped taking writes part-way: the rest goes the
+        // way of a batch it could not take.
+        rows = retry;
+        if origin == Origin::Spilled {
+            // The record stays in the spill; the rows that did land are
+            // skipped when it is replayed again.
+            return false;
+        }
     }
 
     // Checkpoint after the rows land. If the INSERT failed, the rows are not
@@ -1037,69 +2305,155 @@ async fn land_logs(
     }
 
     if !ended.is_empty() {
-        finalize_marked_runs(pool, ended).await;
+        finalize_marked_runs(pool, ended, tiers).await;
+    }
+    true
+}
+
+/// Whether an INSERT failed because the database is not taking writes right
+/// now (the connection, the pool), so the rows wait for it, rather than
+/// because of the statement or the rows, which waiting does not change: those
+/// go row by row, and a row the database still refuses is dead-lettered. A
+/// deterministic failure taken for an outage would hold its rows (and, under
+/// fail_closed, every governed call) for ever.
+fn not_taking_writes(e: &sqlx::Error) -> bool {
+    matches!(
+        e,
+        sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::WorkerCrashed
+    )
+}
+
+/// Where a parked batch went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parked {
+    /// The shared Redis spool: any replica may land it.
+    Spool,
+    /// This replica's spill: this replica lands it.
+    Spill,
+}
+
+/// Put a stamped batch where a replay will find it: the Redis spool, else
+/// the local spill.
+async fn park_stamped(item: &StampedBatch, tiers: &mut Tiers) -> Result<Parked, String> {
+    let n = item.rows.len() as u64;
+    let mut why = String::from("no Redis spool");
+    if let Some(r) = tiers.redis.as_mut() {
+        match crate::services::usage_spool::push(
+            r,
+            &tiers.keys.audit_stamped,
+            std::slice::from_ref(item),
+            tiers.keys.max_items,
+        )
+        .await
+        {
+            Ok(()) => {
+                tiers.stats.audit_spooled.fetch_add(n, Ordering::Relaxed);
+                return Ok(Parked::Spool);
+            }
+            Err(e) => why = e.to_string(),
+        }
+    }
+    let payload = serde_json::to_vec(item).map_err(|e| format!("encode stamped batch: {e}"))?;
+    match tiers.spill(RecordKind::Stamped, payload).await {
+        Ok(()) => {
+            tiers.stats.audit_spilled.fetch_add(n, Ordering::Relaxed);
+            Ok(Parked::Spill)
+        }
+        Err(e) => Err(format!("{why}; {e}")),
     }
 }
 
-/// Insert a batch, returning the chain sequences that actually landed.
-///
-/// Mirrors `flush_with_fallback!` (batch attempt, then per-row) but reports
-/// which rows persisted, so the caller can declare the ones that did not.
-async fn flush_logs_recording_failures(
+/// Count a stamped batch lost, and declare its sequences so the chain
+/// verifier reports the hole for what it is (best effort: the database is
+/// probably the reason it is lost).
+async fn lose_stamped(
     pool: &PgPool,
-    batch: &mut Vec<ProxyLogInsert>,
-    first: Result<(), sqlx::Error>,
-    stats: &WriterStats,
-) -> std::collections::HashSet<i64> {
-    use std::collections::HashSet;
-    let n = batch.len() as u64;
-    let mut landed: HashSet<i64> = HashSet::new();
-    match first {
-        Ok(_) => {
-            stats.total_completed.fetch_add(n, Ordering::Relaxed);
-            landed.extend(batch.iter().filter_map(|l| l.chain_seq));
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Background proxy_log batch write failed ({n} rows): {e}; retrying per-row"
-            );
-            for row in batch.iter() {
-                match insert_logs(pool, std::slice::from_ref(row)).await {
-                    Ok(_) => {
-                        stats.total_completed.fetch_add(1, Ordering::Relaxed);
-                        if let Some(seq) = row.chain_seq {
-                            landed.insert(seq);
-                        }
-                    }
-                    Err(e2) => {
-                        tracing::warn!("Background proxy_log per-row write failed: {e2}");
-                        stats.total_failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
+    rows: &[ProxyLogInsert],
+    range: Option<&crate::services::audit_chain::ChainRange>,
+    reason: LossReason,
+    tiers: &Tiers,
+) {
+    tiers
+        .stats
+        .audit_lost
+        .fetch_add(rows.len() as u64, Ordering::Relaxed);
+    let mut by_tenant: HashMap<&str, u64> = HashMap::new();
+    for r in rows {
+        *by_tenant.entry(r.tenant_id.as_str()).or_insert(0) += 1;
+    }
+    for (tenant, n) in by_tenant {
+        tiers.losses.lost(tenant, n, reason);
+    }
+    // Lost, and reported as such: they do not hold the watermark.
+    tiers.released(rows);
+    if let Some(range) = range {
+        declare_unwritten(pool, range, rows, reason.as_str()).await;
+    }
+}
+
+/// Keep rows the database refused on a dead list (Redis, else the spill) for
+/// an operator, and declare their sequences `write_failed`, so the chain
+/// reads a declared gap and never an undeclared deletion.
+async fn dead_letter(
+    pool: &PgPool,
+    rows: &[ProxyLogInsert],
+    range: Option<&crate::services::audit_chain::ChainRange>,
+    tiers: &mut Tiers,
+) {
+    let n = rows.len() as u64;
+    let mut kept = false;
+    if let Some(r) = tiers.redis.as_mut() {
+        kept = crate::services::usage_spool::push(
+            r,
+            &tiers.keys.audit_dead,
+            rows,
+            tiers.keys.max_items,
+        )
+        .await
+        .is_ok();
+    }
+    if !kept && let Ok(payload) = serde_json::to_vec(rows) {
+        kept = tiers.spill(RecordKind::Dead, payload).await.is_ok();
+    }
+    if kept {
+        tiers
+            .stats
+            .audit_dead_lettered
+            .fetch_add(n, Ordering::Relaxed);
+    } else {
+        tiers.stats.audit_lost.fetch_add(n, Ordering::Relaxed);
+        for r in rows {
+            tiers.losses.lost(&r.tenant_id, 1, LossReason::Refused);
         }
     }
-    batch.clear();
-    landed
+    if let Some(range) = range {
+        declare_unwritten(pool, range, rows, "write_failed").await;
+    }
 }
 
 /// Declare the sequence numbers this flush burned without writing.
 ///
-/// Best-effort: the write that failed probably failed because the database is
-/// unreachable, so this one may fail too. That is no worse than today — an
-/// undeclared gap — and when the database is merely rejecting one row (a
-/// constraint, an oversized field) the declaration lands and the chain still
-/// verifies as `pruned` rather than `gap`.
+/// `reason` is `write_failed` for rows the database refused (kept on the
+/// dead list) and the loss reason for rows that were lost. Either way the
+/// verifier reports the hole as a gap the writer declared (`unwritten`), never
+/// as a retention prune and never as an undeclared deletion. Best-effort: the
+/// write that failed may have failed because the database is unreachable, so
+/// this one may fail too, and the hole then reads as an undeclared gap.
 async fn declare_unwritten(
     pool: &PgPool,
     range: &crate::services::audit_chain::ChainRange,
-    stamped: &[(i64, String, String)],
-    landed: &std::collections::HashSet<i64>,
+    unwritten: &[ProxyLogInsert],
+    reason: &str,
 ) {
-    let mut missing: Vec<&(i64, String, String)> = stamped
+    let stamped: Vec<(i64, String, String)> = unwritten
         .iter()
-        .filter(|(seq, _, _)| !landed.contains(seq))
+        .filter_map(|l| Some((l.chain_seq?, l.row_hash.clone()?, l.tenant_id.clone())))
         .collect();
+    let mut missing: Vec<&(i64, String, String)> = stamped.iter().collect();
     if missing.is_empty() {
         return;
     }
@@ -1108,44 +2462,53 @@ async fn declare_unwritten(
     // Contiguous runs, each carrying the hash of its last row so a survivor
     // can be checked against the declared tail exactly as with a retention
     // prune.
-    let mut runs: Vec<serde_json::Value> = Vec::new();
-    let mut start = missing[0].0;
-    let mut prev = missing[0].0;
-    let mut tail = missing[0].1.clone();
-    for (seq, hash, _) in missing.iter().skip(1) {
-        if *seq == prev + 1 {
-            prev = *seq;
-            tail = hash.clone();
-        } else {
-            runs.push(serde_json::json!({"from": start, "to": prev, "tail_hash": tail}));
-            start = *seq;
-            prev = *seq;
-            tail = hash.clone();
+    use brutor_verify::audit::{PruneRecord, PrunedRun, WRITER_ACTOR};
+    let mut runs: Vec<PrunedRun> = Vec::new();
+    for (seq, hash, _) in missing.iter() {
+        match runs.last_mut() {
+            Some(run) if *seq == run.to + 1 => {
+                run.to = *seq;
+                run.tail_hash = hash.clone();
+            }
+            _ => runs.push(PrunedRun {
+                from: *seq,
+                to: *seq,
+                tail_hash: hash.clone(),
+            }),
         }
     }
-    runs.push(serde_json::json!({"from": start, "to": prev, "tail_hash": tail}));
-
     let tenant = missing[0].2.clone();
     let row_count = missing.len() as i32;
-    let res = sqlx::query(
-        "INSERT INTO audit_chain_prunes \
-         (id, chain_id, tenant_id, seq_min, seq_max, row_count, runs, reason, actor, pruned_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'write_failed', 'background_writer', now())",
-    )
-    .bind(format!("prune-{}", ulid::Ulid::new()))
-    .bind(&range.chain_id)
-    .bind(&tenant)
-    .bind(missing.first().map(|m| m.0).unwrap_or(0))
-    .bind(missing.last().map(|m| m.0).unwrap_or(0))
-    .bind(row_count)
-    .bind(serde_json::Value::Array(runs).to_string())
-    .execute(pool)
-    .await;
+    let record = PruneRecord {
+        id: format!("prune-{}", ulid::Ulid::new()),
+        chain_id: range.chain_id.clone(),
+        tenant_id: Some(tenant),
+        seq_min: missing.first().map(|m| m.0).unwrap_or(0),
+        seq_max: missing.last().map(|m| m.0).unwrap_or(0),
+        row_count: i64::from(row_count),
+        runs,
+        reason: reason.to_owned(),
+        actor: WRITER_ACTOR.to_owned(),
+        pruned_at: crate::services::audit_chain::seal_time(brutor_time::UtcDateTime::now()),
+    };
+    // Sealed like every prune record: an unsealed declaration declares
+    // nothing, so the hole would read as undeclared. No key: unsealed, and
+    // the health report already says the chain is unsigned.
+    let seal = match crate::services::audit_chain::seal_prune(&record).await {
+        Ok(seal) => Some(seal),
+        Err(crate::services::audit_chain::SignError::NotConfigured) => None,
+        Err(e) => {
+            tracing::error!(error = %e, chain_id = %range.chain_id, "could not seal the declaration of unwritten audit rows; it is stored unsealed and reads as an undeclared gap");
+            None
+        }
+    };
+    let res = crate::services::audit_chain::insert_prune(pool, &record, seal.as_ref()).await;
     match res {
         Ok(_) => tracing::warn!(
             chain_id = %range.chain_id,
             rows = row_count,
-            "declared {row_count} unwritten audit row(s) so the chain verifies as pruned, not gapped"
+            reason,
+            "declared {row_count} unwritten audit row(s): the chain reports them as a gap the writer declared, not an undeclared deletion"
         ),
         Err(e) => tracing::error!(
             error = %e,
@@ -1155,15 +2518,68 @@ async fn declare_unwritten(
     }
 }
 
+/// The critical Inbox item of a chain nothing signs.
+pub fn unsigned_chain_alert(detail: &str) -> crate::services::system_alerts::SystemAlertInput {
+    crate::services::system_alerts::SystemAlertInput::internal_error(
+        None,
+        "audit_writer",
+        Some("audit_chain_unsigned".to_string()),
+        detail.to_string(),
+    )
+    .with_title("Audit chain unsigned")
+}
+
 /// Persist one signed checkpoint over a flushed range.
 ///
-/// Best-effort by design. A failure here costs attestation for one batch; the
-/// row hashes still chain, so modification remains detectable. Taking the
-/// request path down over an audit-metadata write would trade a much larger
-/// availability loss for a much smaller evidence gain.
+/// Off the request path: the rows have landed. A failure costs attestation
+/// for one batch; the row hashes still chain, the next checkpoint covers
+/// the chain's later rows, and the failure is counted
+/// (`brutor_audit_checkpoint_failures_total`) and logged. No key configured:
+/// nothing is signed, and the health report says the chain is unsigned.
 async fn write_checkpoint(pool: &PgPool, range: crate::services::audit_chain::ChainRange) {
-    let Some(cp) = crate::services::audit_chain::sign_range(&range) else {
-        return; // no signing key configured — hashes still chain
+    use crate::services::audit_chain::{SignError, sign_range};
+    let cp = match sign_range(&range).await {
+        Ok(cp) => cp,
+        Err(SignError::NotConfigured) => {
+            // Once per process: the Inbox item is deduplicated, and the
+            // health report carries the same critical on every read.
+            static RAISED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !RAISED.swap(true, Ordering::Relaxed) {
+                crate::services::system_alerts::spawn_raise(
+                    pool.clone(),
+                    unsigned_chain_alert(crate::services::audit_chain::signing_status().detail),
+                );
+            }
+            return;
+        }
+        Err(e) => {
+            metrics::counter!("brutor_audit_checkpoint_failures_total", "stage" => "sign")
+                .increment(1);
+            tracing::error!(
+                error = %e,
+                chain_id = %range.chain_id,
+                seq_start = range.seq_start,
+                seq_end = range.seq_end,
+                "audit checkpoint not signed; rows remain hash-chained but unattested",
+            );
+            crate::services::system_alerts::spawn_raise(
+                pool.clone(),
+                crate::services::system_alerts::SystemAlertInput::internal_error(
+                    None,
+                    "audit_writer",
+                    Some("audit_checkpoint_unsigned".to_string()),
+                    format!(
+                        "The audit key did not sign the checkpoint over rows {}..{} of chain \
+                         {}: {e}. Those rows are hash-chained and unattested until a later \
+                         checkpoint covers them.",
+                        range.seq_start, range.seq_end, range.chain_id
+                    ),
+                )
+                .with_title("Audit checkpoint not signed"),
+            );
+            return;
+        }
     };
     let res = sqlx::query(
         "INSERT INTO audit_chain_checkpoints \
@@ -1181,6 +2597,8 @@ async fn write_checkpoint(pool: &PgPool, range: crate::services::audit_chain::Ch
     .await;
 
     if let Err(e) = res {
+        metrics::counter!("brutor_audit_checkpoint_failures_total", "stage" => "write")
+            .increment(1);
         tracing::warn!(
             error = %e,
             chain_id = %cp.range.chain_id,
@@ -1199,12 +2617,12 @@ async fn write_checkpoint(pool: &PgPool, range: crate::services::audit_chain::Ch
 /// `reopened_count` bump on every well-behaved client, i.e. a data-quality
 /// signal fired by correct behaviour.
 ///
-/// Deliberately inline rather than spawned. The module removed per-write
-/// `tokio::spawn` because it let tasks pile up without bound under a slow
-/// database, and re-adding a spawn here would walk back into that. The cost is
-/// bounded by the *run completion* rate, not the step rate — orders of
-/// magnitude lower — and this function is already on a path that does a DB
-/// round trip per batch (see the compliance memo above).
+/// The module removed per-write `tokio::spawn` because it let tasks pile up
+/// without bound under a slow database. The marked runs of a batch are closed
+/// in one task, and at most [`MARKER_CLOSES`] such tasks wait at once: past
+/// that the batch's runs are closed inline, without the wait below (a step
+/// landing later reopens its run). The cost is bounded by the *run
+/// completion* rate, not the step rate.
 ///
 /// Failures are WARN, not ERROR: the idle sweeper is the backstop and will
 /// close the run on a later tick, still as `explicit`, because it reads the
@@ -1213,7 +2631,56 @@ async fn write_checkpoint(pool: &PgPool, range: crate::services::audit_chain::Ch
 /// No outcome is passed: the one the client reported is on the
 /// same durable row (`proxy_logs.outcome_id`) the aggregate reads, so this
 /// path and the sweeper backstop judge the run on exactly the same fact.
-async fn finalize_marked_runs(pool: &PgPool, ended: Vec<(String, String, String)>) {
+///
+/// The marked row is in Postgres, but other steps of the run accepted before
+/// it may not be (another batch, another replica, the spool): each run first
+/// waits for them (`services::run_barrier`), in a task of its own so that the
+/// writer is never held, and a wait that runs out closes the run with what
+/// is written (a step landing later reopens it, as any late step does).
+async fn finalize_marked_runs(pool: &PgPool, ended: Vec<(String, String, String)>, tiers: &Tiers) {
+    let pool = pool.clone();
+    let Ok(slot) = tiers.marker_closes.clone().try_acquire_owned() else {
+        tracing::warn!(
+            runs = ended.len(),
+            "run-end marker: too many runs waiting for their steps; closing with what is written"
+        );
+        finalize_marked_runs_after_barrier(&pool, ended, |_, _| async { Ok(()) }).await;
+        return;
+    };
+    let barrier = tiers.run_barrier.clone();
+    let tracker = tiers.watermark.clone();
+    let redis = tiers.redis.clone();
+    let keys = tiers.keys.clone();
+    let wait = tiers.run_end_wait;
+    tokio::spawn(async move {
+        finalize_marked_runs_after_barrier(&pool, ended, |tenant, root| {
+            let (barrier, tracker, redis, keys) = (&barrier, &tracker, &redis, &keys);
+            async move {
+                crate::services::run_barrier::await_run_steps(
+                    barrier,
+                    tracker,
+                    redis.as_ref(),
+                    keys,
+                    &tenant,
+                    &root,
+                    wait,
+                )
+                .await
+            }
+        })
+        .await;
+        drop(slot);
+    });
+}
+
+async fn finalize_marked_runs_after_barrier<F, Fut>(
+    pool: &PgPool,
+    ended: Vec<(String, String, String)>,
+    barrier: F,
+) where
+    F: Fn(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), crate::services::run_barrier::NotWritten>>,
+{
     // One batch can carry several steps of the same run (a retry, or a client
     // that set the header more than once). Closing it once is enough, and
     // repeating it would bump `reopened_count` for no reason.
@@ -1222,6 +2689,13 @@ async fn finalize_marked_runs(pool: &PgPool, ended: Vec<(String, String, String)
     for (tenant_id, root_task_id, state) in ended {
         if !seen.insert((tenant_id.clone(), root_task_id.clone())) {
             continue;
+        }
+        if let Err(why) = barrier(tenant_id.clone(), root_task_id.clone()).await {
+            tracing::warn!(
+                %root_task_id,
+                reason = %why,
+                "run-end marker: steps of the run are not all written; closing with what is"
+            );
         }
         match crate::services::run_ledger::finalize_run(
             pool,
@@ -1273,38 +2747,32 @@ async fn flush_metrics(pool: &PgPool, batch: &mut Vec<ProxyMetricInsert>, stats:
 /// * the database refused the batch: per-row inserts isolate the bad row,
 ///   which is dead-lettered (a transient failure mid-way spools the rest).
 ///
+/// Answers the rows it could place nowhere: the database did not take them
+/// and the spool (or the dead list) is full or Redis did not answer. The
+/// caller holds them and tries again.
+///
 /// Without Redis (tests, a misconfigured dev box) a row that cannot be
 /// written is counted as failed and logged, as before.
 async fn flush_usage(
     pool: &PgPool,
     batch: &mut Vec<UsageLogInsert>,
-    stats: &WriterStats,
-    mut redis: Option<&mut redis::aio::ConnectionManager>,
-) {
+    ctx: &mut UsageCtx,
+) -> Vec<UsageLogInsert> {
     if batch.is_empty() {
-        return;
+        return Vec::new();
     }
     let n = batch.len() as u64;
     let err = match insert_usage(pool, batch).await {
         Ok(_) => {
-            stats.total_completed.fetch_add(n, Ordering::Relaxed);
+            ctx.stats.total_completed.fetch_add(n, Ordering::Relaxed);
             batch.clear();
-            return;
+            return Vec::new();
         }
         Err(e) => e,
     };
     if crate::services::usage_spool::is_transient(&err) {
         tracing::warn!(rows = n, error = %err, "usage_logs batch not written; spooling");
-        spool_or_fail(
-            redis.as_deref_mut(),
-            Stream::Usage,
-            crate::services::usage_spool::SPOOL_KEY,
-            batch,
-            stats,
-        )
-        .await;
-        batch.clear();
-        return;
+        return spool_usage(ctx, std::mem::take(batch)).await;
     }
     tracing::warn!(rows = n, error = %err, "usage_logs batch refused; retrying per row");
     let rows = std::mem::take(batch);
@@ -1313,113 +2781,109 @@ async fn flush_usage(
     for row in rows {
         match insert_usage(pool, std::slice::from_ref(&row)).await {
             Ok(_) => {
-                stats.total_completed.fetch_add(1, Ordering::Relaxed);
+                ctx.stats.total_completed.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) if crate::services::usage_spool::is_transient(&e) => retry_later.push(row),
             Err(e) => {
                 tracing::error!(error = %e, request_id = %row.request_id, "usage_logs row refused by the database");
-                dead.push(row);
+                dead.push((row, e.to_string()));
             }
         }
     }
-    spool_or_fail(
-        redis.as_deref_mut(),
-        Stream::Usage,
-        crate::services::usage_spool::SPOOL_KEY,
-        &retry_later,
-        stats,
-    )
-    .await;
-    spool_or_fail(
-        redis,
-        Stream::Usage,
-        crate::services::usage_spool::DEAD_KEY,
-        &dead,
-        stats,
-    )
-    .await;
+    let mut held = spool_usage(ctx, retry_later).await;
+    held.extend(dead_letter_usage(ctx, dead).await);
+    held
 }
 
-/// The two durable streams: which counters a spool push moves.
-#[derive(Clone, Copy)]
-enum Stream {
-    /// usage_logs.
-    Usage,
-    /// proxy_logs.
-    Audit,
-}
-
-impl Stream {
-    fn name(self) -> &'static str {
-        match self {
-            Stream::Usage => "usage_logs",
-            Stream::Audit => "proxy_logs",
-        }
-    }
-    fn spool_key(self) -> &'static str {
-        match self {
-            Stream::Usage => crate::services::usage_spool::SPOOL_KEY,
-            Stream::Audit => crate::services::usage_spool::AUDIT_SPOOL_KEY,
-        }
-    }
-    fn spooled(self, s: &WriterStats) -> &AtomicU64 {
-        match self {
-            Stream::Usage => &s.total_spooled,
-            Stream::Audit => &s.audit_spooled,
-        }
-    }
-    fn lost(self, s: &WriterStats) -> &AtomicU64 {
-        match self {
-            Stream::Usage => &s.total_failed,
-            Stream::Audit => &s.audit_lost,
-        }
-    }
-}
-
-/// Push `rows` to `key`, counting them as spooled or dead-lettered; if that
-/// fails too (or there is no Redis) they are counted as lost and logged.
-async fn spool_or_fail<T: serde::Serialize>(
-    redis: Option<&mut redis::aio::ConnectionManager>,
-    stream: Stream,
-    key: &str,
-    rows: &[T],
-    stats: &WriterStats,
-) {
+/// Spool `rows`; answers those the spool did not take.
+async fn spool_usage(ctx: &mut UsageCtx, rows: Vec<UsageLogInsert>) -> Vec<UsageLogInsert> {
     if rows.is_empty() {
-        return;
+        return rows;
     }
     let n = rows.len() as u64;
-    let pushed = match redis {
-        Some(r) => crate::services::usage_spool::push(r, key, rows).await,
-        None => Err("no Redis to spool to".into()),
+    let Some(r) = ctx.redis.as_mut() else {
+        ctx.stats.total_failed.fetch_add(n, Ordering::Relaxed);
+        tracing::error!(
+            rows = n,
+            stream = "usage_logs",
+            "rows LOST: not written and no Redis to spool to"
+        );
+        return Vec::new();
     };
-    match pushed {
-        Ok(()) if key == crate::services::usage_spool::DEAD_KEY => {
-            stats.total_dead_lettered.fetch_add(n, Ordering::Relaxed);
-        }
-        Ok(()) => {
-            stream.spooled(stats).fetch_add(n, Ordering::Relaxed);
+    // As many as fit: the spool fills to its bound, and only the rest is held.
+    match crate::services::usage_spool::push_up_to(r, &ctx.keys.spool, &rows, ctx.keys.max_items)
+        .await
+    {
+        Ok(pushed) => {
+            ctx.stats
+                .total_spooled
+                .fetch_add(pushed as u64, Ordering::Relaxed);
+            let mut rows = rows;
+            let held = rows.split_off(pushed);
+            if !held.is_empty() {
+                tracing::error!(
+                    rows = held.len(),
+                    "usage_logs rows neither written nor spooled (the spool is full); held"
+                );
+            }
+            held
         }
         Err(e) => {
-            stream.lost(stats).fetch_add(n, Ordering::Relaxed);
-            tracing::error!(rows = n, error = %e, stream = stream.name(), "rows LOST: not written and not spooled");
+            tracing::error!(rows = n, error = %e, "usage_logs rows neither written nor spooled; held");
+            rows
         }
     }
 }
 
-/// Moves rows a channel had no room for to the spool (usage and audit).
+/// Put refused rows on the dead list; answers those it did not take.
+async fn dead_letter_usage(
+    ctx: &mut UsageCtx,
+    dead: Vec<(UsageLogInsert, String)>,
+) -> Vec<UsageLogInsert> {
+    if dead.is_empty() {
+        return Vec::new();
+    }
+    let n = dead.len() as u64;
+    let Some(r) = ctx.redis.as_mut() else {
+        ctx.stats.total_failed.fetch_add(n, Ordering::Relaxed);
+        tracing::error!(
+            rows = n,
+            stream = "usage_logs",
+            "refused rows LOST: no Redis to keep them on"
+        );
+        return Vec::new();
+    };
+    let entries: Vec<_> = dead
+        .iter()
+        .map(|(row, e)| crate::services::usage_spool::DeadEntry::refused(row, e, &ctx.dead_policy))
+        .collect();
+    match crate::services::usage_spool::push(r, &ctx.keys.dead, &entries, ctx.keys.max_items).await
+    {
+        Ok(()) => {
+            ctx.stats
+                .total_dead_lettered
+                .fetch_add(n, Ordering::Relaxed);
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::error!(rows = n, error = %e, "refused usage_logs rows not dead-lettered; held");
+            dead.into_iter().map(|(row, _)| row).collect()
+        }
+    }
+}
+
+/// Moves usage rows the channel had no room for to the spool.
 /// One task, one bounded channel: memory stays bounded however long
-/// the database stalls. Without Redis it waits for room in the stream's
-/// channel instead (still one task).
-async fn overflow_consumer<T: serde::Serialize>(
-    stream: Stream,
+/// the database stalls. What the spool does not take (full, or no Redis)
+/// waits for room in the usage channel, whose writer holds what no store
+/// takes (still one task).
+async fn usage_overflow_consumer(
     shutdown: tokio_util::sync::CancellationToken,
-    mut rx: mpsc::Receiver<T>,
-    tx: mpsc::Sender<T>,
-    stats: Arc<WriterStats>,
-    mut redis: Option<redis::aio::ConnectionManager>,
+    mut rx: mpsc::Receiver<UsageLogInsert>,
+    tx: mpsc::Sender<UsageLogInsert>,
+    mut ctx: UsageCtx,
 ) {
-    let mut batch: Vec<T> = Vec::with_capacity(MAX_BATCH_ROWS);
+    let mut batch: Vec<UsageLogInsert> = Vec::with_capacity(MAX_BATCH_ROWS);
     loop {
         let more = tokio::select! {
             more = collect_batch(&mut rx, &mut batch) => more,
@@ -1430,63 +2894,196 @@ async fn overflow_consumer<T: serde::Serialize>(
                 false
             }
         };
-        match redis.as_mut() {
-            Some(r) => {
-                spool_or_fail(Some(r), stream, stream.spool_key(), &batch, &stats).await;
-            }
-            None => {
-                for row in batch.drain(..) {
-                    if tx.send(row).await.is_err() {
-                        stream.lost(&stats).fetch_add(1, Ordering::Relaxed);
-                        tracing::error!(
-                            stream = stream.name(),
-                            "row LOST: writer stopped before it could be queued"
-                        );
-                    }
+        let rows = std::mem::take(&mut batch);
+        let rows = if ctx.redis.is_some() {
+            spool_usage(&mut ctx, rows).await
+        } else {
+            rows
+        };
+        if !rows.is_empty() {
+            ctx.gate.report(HOLDER_OVERFLOW, rows.len());
+            let mut stopped = Vec::new();
+            for row in rows {
+                if let Err(mpsc::error::SendError(row)) = tx.send(row).await {
+                    stopped.push(row);
                 }
             }
+            lost_at_stop(&ctx, stopped);
+            ctx.gate.report(HOLDER_OVERFLOW, 0);
         }
-        batch.clear();
         if !more || shutdown.is_cancelled() {
             break;
         }
     }
 }
 
-/// Writes spooled audit data back, from any replica (`LPOP` hands
-/// each item to exactly one).
+/// Moves audit rows the log queue had no room for to the Redis spool, else
+/// the local spill, and gives back their custody units once they are there.
+/// When neither takes them it lands them itself, the way the log consumer
+/// does (Postgres, holding what no store takes).
+async fn audit_overflow_consumer(
+    pool: PgPool,
+    mut rx: mpsc::UnboundedReceiver<Pending>,
+    mut tiers: Tiers,
+) {
+    let shutdown = tiers.shutdown.clone();
+    let mut batch: Vec<Pending> = Vec::with_capacity(MAX_LOG_BATCH_ROWS);
+    loop {
+        let more = tokio::select! {
+            more = collect_queued(&mut rx, &mut batch) => more,
+            _ = shutdown.cancelled() => {
+                while let Ok(item) = rx.try_recv() {
+                    batch.push(item);
+                }
+                false
+            }
+        };
+        if !batch.is_empty() {
+            let rows: Vec<&ProxyLogInsert> = batch.iter().map(|p| &p.row).collect();
+            let n = rows.len() as u64;
+            let mut parked = false;
+            if let Some(r) = tiers.redis.as_mut() {
+                parked = crate::services::usage_spool::push(
+                    r,
+                    &tiers.keys.audit_spool,
+                    &rows,
+                    tiers.keys.max_items,
+                )
+                .await
+                .is_ok();
+                if parked {
+                    tiers.stats.audit_spooled.fetch_add(n, Ordering::Relaxed);
+                    // On the shared spool: the day close reads it there.
+                    tiers.released(rows.iter().copied());
+                }
+            }
+            if !parked
+                && tiers.wal.is_some()
+                && let Ok(payload) = serde_json::to_vec(&rows)
+                && tiers.spill(RecordKind::Queued, payload).await.is_ok()
+            {
+                tiers.stats.audit_spilled.fetch_add(n, Ordering::Relaxed);
+                parked = true;
+            }
+            if parked {
+                for p in &batch {
+                    p.settle(true);
+                }
+                tiers
+                    .custody
+                    .release(batch.iter().filter(|p| p.counted).count());
+                batch.clear();
+            } else {
+                flush_pending(&pool, &mut batch, &mut tiers).await;
+            }
+        }
+        if !more || shutdown.is_cancelled() {
+            break;
+        }
+    }
+}
+
+/// Writes spooled audit data back, from any replica (a claim, `spool_claim`,
+/// hands each item to exactly one and keeps it in Redis until it is landed
+/// or spilled: a replica that stops in between leaves it claimed, and the
+/// reaper returns it).
+///
+/// With a local spill, an item taken from Redis is appended to the spill
+/// and the spill replayer lands it. Without a spill it is landed directly.
+/// Landing skips rows already in `proxy_logs`, so an item passed over twice
+/// lands once.
 ///
 /// Stamped batches first: they already hold chain sequence numbers, and they
 /// are the ones a still-failing database sent back. Queued rows only when no
-/// stamped batch is left, and only while this replica's log channel is more
+/// stamped batch is left, and only while this replica's log queue is more
 /// than half free: they go through the normal pipeline (stamped, sealed and
 /// checkpointed like any new row), so replay never competes with live
 /// traffic and never bypasses it.
 async fn audit_spool_replayer(
     pool: PgPool,
-    shutdown: tokio_util::sync::CancellationToken,
-    log_tx: mpsc::Sender<ProxyLogInsert>,
-    stats: Arc<WriterStats>,
-    mut redis: redis::aio::ConnectionManager,
+    worker: Arc<crate::services::spool_claim::SpoolWorker>,
+    queued: Arc<AtomicUsize>,
+    log_capacity: usize,
+    mut tiers: Tiers,
 ) {
-    use crate::services::usage_spool::{AUDIT_DEAD_KEY, AUDIT_SPOOL_KEY, AUDIT_STAMPED_KEY};
+    let keys = tiers.keys.clone();
+    let (spool_key, stamped_key) = (keys.audit_spool.as_str(), keys.audit_stamped.as_str());
+    let shutdown = tiers.shutdown.clone();
+    let Some(mut redis) = tiers.redis.clone() else {
+        return;
+    };
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(SPOOL_REPLAY_INTERVAL) => {}
         }
+        // Rows taken from the shared spool come into this replica's custody.
+        // The day close reads the spool and then the replicas' watermarks:
+        // so that a row in transit is always seen in one of them, the
+        // watermark is pinned (and published so) before anything is taken,
+        // and released once the rows taken are in the tracker.
+        let waiting = match (
+            crate::services::usage_spool::len(&mut redis, stamped_key).await,
+            crate::services::usage_spool::len(&mut redis, spool_key).await,
+        ) {
+            (Ok(a), Ok(b)) => a + b,
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "audit spool unreadable; retrying later");
+                continue;
+            }
+        };
+        if waiting == 0 {
+            continue;
+        }
+        let pin = tiers.watermark.pin();
+        if !tiers.publish_watermark().await {
+            // Not taken unless the pin is visible.
+            continue;
+        }
+        audit_spool_pass(
+            &pool,
+            &queued,
+            log_capacity,
+            &mut tiers,
+            &mut redis,
+            &worker,
+        )
+        .await;
+        drop(pin);
+        tiers.publish_watermark().await;
+    }
+}
+
+/// One pass of [`audit_spool_replayer`], under its pin.
+async fn audit_spool_pass(
+    pool: &PgPool,
+    queued: &AtomicUsize,
+    log_capacity: usize,
+    tiers: &mut Tiers,
+    redis: &mut StoreConn,
+    worker: &crate::services::spool_claim::SpoolWorker,
+) {
+    let keys = tiers.keys.clone();
+    let (dead_key, spool_key, stamped_key) = (
+        keys.audit_dead.as_str(),
+        keys.audit_spool.as_str(),
+        keys.audit_stamped.as_str(),
+    );
+    let shutdown = tiers.shutdown.clone();
+    {
         let mut stamped_left = false;
         while !shutdown.is_cancelled() {
-            let item = match crate::services::usage_spool::pop_from::<StampedBatch>(
-                &mut redis,
-                AUDIT_STAMPED_KEY,
-                AUDIT_DEAD_KEY,
+            let (claim, item) = match crate::services::usage_spool::pop_from::<StampedBatch>(
+                redis,
+                worker,
+                stamped_key,
+                dead_key,
                 1,
             )
             .await
             {
-                Ok(mut items) => match items.pop() {
-                    Some(item) => item,
+                Ok((claim, mut items)) => match items.pop() {
+                    Some(item) => (claim, item),
                     None => break,
                 },
                 Err(e) => {
@@ -1496,17 +3093,32 @@ async fn audit_spool_replayer(
                 }
             };
             let n = item.rows.len();
-            let before = stats.audit_spooled.load(Ordering::Relaxed);
+            tiers.accepted(&item.rows);
+            if tiers.wal.is_some()
+                && let Ok(payload) = serde_json::to_vec(&item)
+                && tiers.spill(RecordKind::Stamped, payload).await.is_ok()
+            {
+                tracing::info!(
+                    rows = n,
+                    "stamped audit batch moved from the spool to the spill"
+                );
+                ack_claim(redis, claim).await;
+                continue;
+            }
+            let before = tiers.stats.audit_spooled.load(Ordering::Relaxed);
             land_logs(
-                &pool,
+                pool,
                 item.rows,
                 item.range,
                 item.ended,
-                &stats,
-                Some(&mut redis),
+                tiers,
+                Origin::Replayed,
             )
             .await;
-            if stats.audit_spooled.load(Ordering::Relaxed) > before {
+            // Landed, spooled again or (past every store) counted lost: in
+            // each case the claimed copy is done.
+            ack_claim(redis, claim).await;
+            if tiers.stats.audit_spooled.load(Ordering::Relaxed) > before {
                 // Back on the spool: the database is still not taking writes.
                 stamped_left = true;
                 break;
@@ -1514,45 +3126,569 @@ async fn audit_spool_replayer(
             tracing::info!(rows = n, "stamped audit batch replayed");
         }
         if stamped_left {
-            continue;
+            return;
         }
-        while log_tx.capacity() * 2 >= log_tx.max_capacity() && !shutdown.is_cancelled() {
-            let rows = match crate::services::usage_spool::pop_from::<ProxyLogInsert>(
-                &mut redis,
-                AUDIT_SPOOL_KEY,
-                AUDIT_DEAD_KEY,
-                MAX_BATCH_ROWS,
+        while queued.load(Ordering::Acquire) * 2 < log_capacity && !shutdown.is_cancelled() {
+            let (claim, rows) = match crate::services::usage_spool::pop_from::<ProxyLogInsert>(
+                redis,
+                worker,
+                spool_key,
+                dead_key,
+                MAX_LOG_BATCH_ROWS,
             )
             .await
             {
-                Ok(rows) if rows.is_empty() => break,
-                Ok(rows) => rows,
+                Ok((claim, rows)) if rows.is_empty() => {
+                    ack_claim(redis, claim).await;
+                    break;
+                }
+                Ok(ok) => ok,
                 Err(e) => {
                     tracing::warn!(error = %e, "audit spool unreadable; retrying later");
                     break;
                 }
             };
             let n = rows.len();
-            for row in rows {
-                if log_tx.send(row).await.is_err() {
-                    stats.audit_lost.fetch_add(1, Ordering::Relaxed);
-                    tracing::error!("proxy_logs audit row LOST: writer stopped during replay");
-                }
+            tiers.accepted(&rows);
+            if tiers.wal.is_some()
+                && let Ok(payload) = serde_json::to_vec(&rows)
+                && tiers.spill(RecordKind::Queued, payload).await.is_ok()
+            {
+                tracing::info!(
+                    rows = n,
+                    "queued audit rows moved from the spool to the spill"
+                );
+                ack_claim(redis, claim).await;
+                continue;
             }
+            // Through the normal pipeline, checked against proxy_logs first.
+            let mut rows = rows;
+            if !flush_logs(pool, &mut rows, tiers, true).await {
+                // Not checked, so not stamped: back on the spool, in one step
+                // with the claim (never on no list), where the day close reads
+                // it again; then out of this replica's custody. If Redis does
+                // not take the step the rows stay claimed, and in custody,
+                // until this worker's next claim (or the reaper) returns them.
+                let back = claim.items().to_vec();
+                match claim.settle(redis, spool_key, &back).await {
+                    Ok(()) => tiers.released(&rows),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "audit rows not put back on the spool; they stay claimed")
+                    }
+                }
+                break;
+            }
+            ack_claim(redis, claim).await;
             tracing::info!(rows = n, "queued audit rows replayed");
         }
     }
 }
 
-/// Writes spooled usage rows back, from any replica: `LPOP` hands
-/// each row to exactly one. Waits while this replica's usage channel is
-/// more than half full, so replay never competes with live traffic.
+/// Publish the replica's audit watermark every interval until the writer
+/// stops. A failed publication is logged, never fatal: the key lapses and
+/// the day close waits, which is the safe direction.
+async fn watermark_publisher(
+    publisher: Arc<WatermarkPublisher>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut failing = false;
+    loop {
+        match publisher.publish().await {
+            Ok(()) => {
+                if failing {
+                    tracing::info!(
+                        instance = publisher.instance_id(),
+                        "audit watermark: published again"
+                    );
+                }
+                failing = false;
+            }
+            Err(e) => {
+                if !failing {
+                    tracing::warn!(error = %e, instance = publisher.instance_id(), "audit watermark: cannot be published; the cost roll-up's day close waits");
+                }
+                failing = true;
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(publisher.interval()) => {}
+        }
+    }
+}
+
+/// Lands the local spill into Postgres: this process's sealed segments, and
+/// the directories of processes that stopped (adopted: their lock is free).
+/// Runs at start, then every [`SPOOL_REPLAY_INTERVAL`]. A record leaves the
+/// spill only once Postgres has it (or, for an unstamped one, once it has
+/// been stamped and handed on); a segment is deleted once every record in it
+/// has. A process that stopped without draining is reported; bytes that are
+/// not a valid record are skipped and reported.
+async fn audit_spill_replayer(
+    pool: PgPool,
+    wal: Arc<AuditWal>,
+    mut tiers: Tiers,
+    mut startup_pin: Option<WatermarkPin>,
+) {
+    let shutdown = tiers.shutdown.clone();
+    let mut first = true;
+    loop {
+        if !first {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(SPOOL_REPLAY_INTERVAL) => {}
+            }
+        }
+        first = false;
+        wal.note_in_memory(tiers.custody.outstanding() as u64);
+        metrics::gauge!("brutor_audit_spill_bytes").set(wal.used_bytes() as f64);
+
+        let orphans = {
+            let w = wal.clone();
+            match tokio::task::spawn_blocking(move || w.adopt_orphans()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "audit spill: cannot read the spill root");
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            }
+        };
+        // A stopped process's rows are this replica's from adoption on: every
+        // one of them is in the tracker before any is replayed, and the
+        // watermark vouches for nothing until the spills present at start
+        // have all been read.
+        let mut all_read = true;
+        for orphan in &orphans {
+            all_read &= inventory_spill(orphan, &tiers).await;
+        }
+        if all_read && startup_pin.take().is_some() {
+            tiers.publish_watermark().await;
+        }
+        for orphan in orphans {
+            if !orphan.clean {
+                tiers.losses.system(SystemLoss::UncleanStop {
+                    dir: orphan.dir.display().to_string(),
+                    last_in_memory: orphan.last_in_memory,
+                });
+                if let Err(e) = orphan.mark_reported() {
+                    tracing::warn!(error = %e, "audit spill: cannot mark an adopted directory reported");
+                }
+            }
+            let segments = orphan.segments().unwrap_or_default();
+            let mut all = true;
+            for seg in segments {
+                if shutdown.is_cancelled() || !replay_segment(&pool, &seg, &mut tiers).await {
+                    all = false;
+                    break;
+                }
+                if let Err(e) = orphan.remove(&seg) {
+                    tracing::warn!(error = %e, "audit spill: cannot remove a replayed segment");
+                    all = false;
+                    break;
+                }
+            }
+            // Its calls that never completed: each becomes a row, outcome
+            // `interrupted`, once its own rows are known not to have landed.
+            if all && !shutdown.is_cancelled() {
+                all = recover_intents(&pool, &orphan.dir, &mut tiers).await;
+                if all && let Err(e) = crate::services::audit_wal::remove_intent_files(&orphan.dir)
+                {
+                    tracing::warn!(error = %e, "audit spill: cannot remove an adopted intent log");
+                    all = false;
+                }
+            }
+            if all && let Err(e) = orphan.retire() {
+                tracing::warn!(error = %e, "audit spill: cannot remove an adopted directory");
+            }
+        }
+
+        let own = {
+            let w = wal.clone();
+            match tokio::task::spawn_blocking(move || w.seal()).await {
+                Ok(Ok(s)) => s,
+                _ => Vec::new(),
+            }
+        };
+        for seg in own {
+            if shutdown.is_cancelled() || !replay_segment(&pool, &seg, &mut tiers).await {
+                break;
+            }
+            if let Err(e) = wal.remove(&seg) {
+                tracing::warn!(error = %e, "audit spill: cannot remove a replayed segment");
+                break;
+            }
+        }
+        metrics::gauge!("brutor_audit_spill_bytes").set(wal.used_bytes() as f64);
+    }
+}
+
+/// Put every row of an adopted spill directory in this replica's tracker.
+/// `false` when a segment could not be read (it is read again next pass).
+async fn inventory_spill(orphan: &crate::services::audit_wal::Orphan, tiers: &Tiers) -> bool {
+    let segments = match orphan.segments() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %orphan.dir.display(), "audit spill: cannot list an adopted directory");
+            return false;
+        }
+    };
+    for seg in segments {
+        let path = seg.path.clone();
+        let read = match tokio::task::spawn_blocking(move || {
+            crate::services::audit_wal::read_segment(&path)
+        })
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, segment = %seg.path.display(), "audit spill: cannot read a segment");
+                return false;
+            }
+            Err(_) => return false,
+        };
+        for (kind, payload) in &read.records {
+            match kind {
+                RecordKind::Queued => {
+                    if let Ok(rows) = serde_json::from_slice::<Vec<ProxyLogInsert>>(payload) {
+                        tiers.accepted(&rows);
+                    }
+                }
+                RecordKind::Stamped => {
+                    if let Ok(b) = serde_json::from_slice::<StampedBatch>(payload) {
+                        tiers.accepted(&b.rows);
+                    }
+                }
+                // Dead rows are never to be in Postgres; intents become rows
+                // when they are recovered (and are accepted then).
+                RecordKind::Dead
+                | RecordKind::Intent
+                | RecordKind::Done
+                | RecordKind::Classified => {}
+            }
+        }
+    }
+    true
+}
+
+/// Land every record of one segment. `false` when one could not be landed
+/// now (the database is not taking writes): the segment stays, and the
+/// records of it that did land are skipped next time.
+async fn replay_segment(
+    pool: &PgPool,
+    seg: &crate::services::audit_wal::Segment,
+    tiers: &mut Tiers,
+) -> bool {
+    let read = {
+        let path = seg.path.clone();
+        match tokio::task::spawn_blocking(move || crate::services::audit_wal::read_segment(&path))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, segment = %seg.path.display(), "audit spill: cannot read a segment");
+                return false;
+            }
+            Err(_) => return false,
+        }
+    };
+    if read.damaged_bytes > 0 {
+        tiers.losses.system(SystemLoss::DamagedSpill {
+            segment: seg.path.display().to_string(),
+            bytes: read.damaged_bytes,
+        });
+    }
+    for (kind, payload) in read.records {
+        let landed = match kind {
+            RecordKind::Queued => match serde_json::from_slice::<Vec<ProxyLogInsert>>(&payload) {
+                Ok(mut rows) => flush_logs(pool, &mut rows, tiers, true).await,
+                Err(e) => undecodable(seg, &e, tiers),
+            },
+            RecordKind::Stamped => match serde_json::from_slice::<StampedBatch>(&payload) {
+                Ok(b) => land_logs(pool, b.rows, b.range, b.ended, tiers, Origin::Spilled).await,
+                Err(e) => undecodable(seg, &e, tiers),
+            },
+            // In the intent log only; a stray one in a segment is skipped.
+            RecordKind::Intent | RecordKind::Done | RecordKind::Classified => true,
+            RecordKind::Dead => match serde_json::from_slice::<Vec<ProxyLogInsert>>(&payload) {
+                Ok(rows) => match tiers.redis.as_mut() {
+                    Some(r) => crate::services::usage_spool::push(
+                        r,
+                        &tiers.keys.audit_dead,
+                        &rows,
+                        tiers.keys.max_items,
+                    )
+                    .await
+                    .is_ok(),
+                    // No Redis to keep it on: it stays in the spill.
+                    None => false,
+                },
+                Err(e) => undecodable(seg, &e, tiers),
+            },
+        };
+        if !landed {
+            return false;
+        }
+    }
+    true
+}
+
+/// The `error_type` of the row a call gets when the gateway stopped while it
+/// was in flight.
+pub const INTERRUPTED: &str = "interrupted";
+
+/// Turn a stopped process's open intents into rows: one per call whose own
+/// rows did not land, outcome [`INTERRUPTED`]. `false` when the database
+/// could not be asked (the intents stay, for the next round).
+async fn recover_intents(pool: &PgPool, dir: &std::path::Path, tiers: &mut Tiers) -> bool {
+    let read = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::services::audit_wal::open_intents(&dir)).await
+    };
+    let (intents, damaged) = match read {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, dir = %dir.display(), "audit spill: cannot read an adopted intent log");
+            return false;
+        }
+        Err(_) => return false,
+    };
+    if damaged > 0 {
+        tiers.losses.system(SystemLoss::DamagedSpill {
+            segment: format!("{}/int-*", dir.display()),
+            bytes: damaged,
+        });
+    }
+    if intents.is_empty() {
+        return true;
+    }
+    // The calls whose own rows landed (a done marker can be lost in a crash).
+    let ids: Vec<&str> = intents.iter().map(|i| i.id.as_str()).collect();
+    let since = intents
+        .iter()
+        .map(|i| i.admitted_at)
+        .min()
+        .unwrap_or_else(UtcDateTime::now)
+        - brutor_time::SignedDuration::from_mins(5);
+    let landed: Vec<(Option<String>,)> = match sqlx::query_as(
+        "SELECT DISTINCT custom_metadata->>'audit_intent_id' FROM proxy_logs \
+         WHERE timestamp >= $1 AND custom_metadata->>'audit_intent_id' = ANY($2)",
+    )
+    .bind(since)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "audit spill: cannot check an adopted intent log; retrying later");
+            return false;
+        }
+    };
+    let landed: HashSet<String> = landed.into_iter().filter_map(|(i,)| i).collect();
+    let open: Vec<&crate::services::audit_wal::Intent> =
+        intents.iter().filter(|i| !landed.contains(&i.id)).collect();
+    if open.is_empty() {
+        return true;
+    }
+    // The caller's key, from the digest of what it presented.
+    let digests: Vec<&str> = open
+        .iter()
+        .filter_map(|i| i.credential_digest.as_deref())
+        .collect();
+    let keys: Vec<(String, String, Option<String>, String, Option<String>)> = match sqlx::query_as(
+        "SELECT key_hash, id, name, tenant_id, group_id FROM api_keys WHERE key_hash = ANY($1)",
+    )
+    .bind(&digests)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "audit spill: cannot resolve interrupted calls' keys; retrying later");
+            return false;
+        }
+    };
+    let keys: HashMap<String, InterruptedKey> = keys
+        .into_iter()
+        .map(|(hash, id, name, tenant_id, group_id)| {
+            (
+                hash,
+                InterruptedKey {
+                    id,
+                    name,
+                    tenant_id,
+                    group_id,
+                },
+            )
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for i in open {
+        let key = i.credential_digest.as_ref().and_then(|d| keys.get(d));
+        match interrupted_row(i, key) {
+            Some(r) => rows.push(r),
+            None => {
+                // No tenant to record it under: a system alert says so.
+                tiers.losses.system(SystemLoss::InterruptedWithoutTenant {
+                    intent: i.id.clone(),
+                    path: i.path.clone(),
+                });
+            }
+        }
+    }
+    let n = rows.len();
+    tiers.accepted(&rows);
+    for chunk in rows.chunks(MAX_LOG_BATCH_ROWS) {
+        let mut chunk = chunk.to_vec();
+        if !flush_logs(pool, &mut chunk, tiers, true).await {
+            return false;
+        }
+    }
+    metrics::counter!("brutor_audit_interrupted_calls_total").increment(n as u64);
+    tracing::warn!(
+        calls = n,
+        dir = %dir.display(),
+        "audit spill: calls in flight when a gateway process stopped are recorded as interrupted"
+    );
+    true
+}
+
+struct InterruptedKey {
+    id: String,
+    name: Option<String>,
+    tenant_id: String,
+    group_id: Option<String>,
+}
+
+/// The row of a call that was admitted (its intent is durable) and whose own
+/// row never landed: who called, with what, on which route and when; outcome
+/// [`INTERRUPTED`]. Its id is derived from the intent's, so a replay writes
+/// it once. `None` without a tenant to record it under.
+fn interrupted_row(
+    intent: &crate::services::audit_wal::Intent,
+    key: Option<&InterruptedKey>,
+) -> Option<ProxyLogInsert> {
+    use crate::models::auth::{AuthContext, AuthType, Credential};
+    let tenant = key
+        .map(|k| k.tenant_id.clone())
+        .or_else(|| intent.tenant_id.clone())?;
+    let (auth_type, credential) = match key {
+        Some(k) => (AuthType::ApiKey, Credential::api_key(&k.id, false)),
+        None => (AuthType::Anonymous, Credential::anonymous()),
+    };
+    let auth = AuthContext {
+        credential_kind: credential.kind,
+        credential_assurance: credential.assurance,
+        credential_ref: credential.reference,
+        credential_detail: Default::default(),
+        identity_verdict: None,
+        auth_type,
+        tenant_id: tenant,
+        gateway_user_id: None,
+        gateway_username: None,
+        gateway_tenant_id: None,
+        idp_user_id: None,
+        idp_username: None,
+        idp_email: None,
+        api_key_id: key.map(|k| k.id.clone()),
+        api_key_name: key.and_then(|k| k.name.clone()),
+        api_key_scope: None,
+        api_key_group_id: key.and_then(|k| k.group_id.clone()),
+        api_key_is_platform: false,
+        api_key_user_id: None,
+        allowed_skill_ids: None,
+        session_key: None,
+        client_ip: intent.client_ip.clone(),
+        resolved_group_id: key.and_then(|k| k.group_id.clone()),
+        actor_agent_id: None,
+        session_token_type: None,
+        agent_impl: Default::default(),
+        admission_hold: None,
+    };
+    let correlation = intent
+        .correlation_id
+        .clone()
+        .unwrap_or_else(|| intent.id.clone());
+    // The route's classification at admission, or the grant the call was
+    // classified by once its request was read (`audit_admission::classify_route`):
+    // an interrupted credential exchange is still a credential exchange.
+    let mut log = crate::services::proxy_logger::build_proxy_log(
+        &intent.proxy_type,
+        &auth,
+        &intent.method,
+        &intent.path,
+        None,
+        None,
+        0,
+        0.0,
+        false,
+        Some(
+            "The gateway stopped while this call was in flight: it was admitted (its \
+             record of intent was durable before it was sent) and its outcome was not \
+             recorded. It may have reached its upstream.",
+        ),
+        &correlation,
+    );
+    log.id = format!("intr-{}", intent.id);
+    log.timestamp = intent.admitted_at;
+    log.error_type = Some(INTERRUPTED.to_string());
+    if let Some(subtype) = &intent.proxy_subtype {
+        match crate::services::proxy_logger::CredentialGrant::from_subtype(subtype) {
+            Some(grant) => crate::services::proxy_logger::mark_credential_grant(&mut log, grant),
+            None => log.proxy_subtype = Some(subtype.clone()),
+        }
+    }
+    log.user_agent = intent.user_agent.clone();
+    let mut meta = serde_json::Map::new();
+    meta.insert("audit_intent_id".into(), serde_json::json!(intent.id));
+    meta.insert("interrupted".into(), serde_json::json!(true));
+    if let Some(k) = &intent.credential_kind {
+        meta.insert("credential_presented".into(), serde_json::json!(k));
+    }
+    if let Some(r) = &intent.run_id {
+        meta.insert("asserted_run_id".into(), serde_json::json!(r));
+    }
+    log.custom_metadata = Some(serde_json::Value::Object(meta));
+    Some(log)
+}
+
+/// A record whose checksum holds but whose content does not decode: written
+/// by a different version (there is no backwards compatibility). Reported as
+/// damage and skipped.
+fn undecodable(
+    seg: &crate::services::audit_wal::Segment,
+    e: &serde_json::Error,
+    tiers: &Tiers,
+) -> bool {
+    tracing::error!(error = %e, segment = %seg.path.display(), "audit spill: a record does not decode");
+    tiers.losses.system(SystemLoss::DamagedSpill {
+        segment: seg.path.display().to_string(),
+        bytes: 0,
+    });
+    true
+}
+
+/// Acknowledge a finished claim. If Redis does not take it the batch stays
+/// claimed, and is passed over again by this worker's next claim (or the
+/// reaper): replayed rows are written once.
+async fn ack_claim(redis: &mut StoreConn, claim: crate::services::spool_claim::Claim) {
+    if let Err(e) = claim.ack(redis).await {
+        tracing::warn!(error = %e, "spool claim not acknowledged; its batch is passed over again");
+    }
+}
+
+/// Writes spooled usage rows back, from any replica: a claim
+/// (`spool_claim`) hands each row to exactly one, and keeps it in Redis
+/// until it is written. Waits while this replica's usage channel is more
+/// than half full, so replay never competes with live traffic.
 async fn usage_spool_replayer(
     pool: PgPool,
     shutdown: tokio_util::sync::CancellationToken,
     usage_tx: mpsc::Sender<UsageLogInsert>,
-    stats: Arc<WriterStats>,
-    mut redis: redis::aio::ConnectionManager,
+    mut redis: StoreConn,
+    worker: Arc<crate::services::spool_claim::SpoolWorker>,
+    mut ctx: UsageCtx,
 ) {
     loop {
         tokio::select! {
@@ -1560,20 +3696,50 @@ async fn usage_spool_replayer(
             _ = tokio::time::sleep(SPOOL_REPLAY_INTERVAL) => {}
         }
         while usage_tx.capacity() * 2 >= usage_tx.max_capacity() && !shutdown.is_cancelled() {
-            let mut rows = match crate::services::usage_spool::pop(&mut redis, MAX_BATCH_ROWS).await
+            let (claim, mut rows) = match crate::services::usage_spool::pop(
+                &mut redis,
+                &worker,
+                &ctx.keys,
+                MAX_BATCH_ROWS,
+            )
+            .await
             {
-                Ok(rows) if rows.is_empty() => break,
-                Ok(rows) => rows,
+                Ok((claim, rows)) if rows.is_empty() => {
+                    ack_claim(&mut redis, claim).await;
+                    break;
+                }
+                Ok(ok) => ok,
                 Err(e) => {
                     tracing::warn!(error = %e, "usage spool unreadable; retrying later");
                     break;
                 }
             };
             let n = rows.len();
-            let before = stats.total_completed.load(Ordering::Relaxed);
-            flush_usage(&pool, &mut rows, &stats, Some(&mut redis)).await;
-            let written = stats.total_completed.load(Ordering::Relaxed) - before;
+            let before = ctx.stats.total_completed.load(Ordering::Relaxed);
+            let held = flush_usage(&pool, &mut rows, &mut ctx).await;
+            let written = ctx.stats.total_completed.load(Ordering::Relaxed) - before;
             tracing::info!(rows = n, written, "usage spool replayed");
+            // Written, spooled again or dead-lettered: the claimed copy is
+            // done. What no store took goes back on the spool in the same
+            // step, past the bound if other replicas filled it meanwhile. If
+            // Redis does not take that, nothing moved: the batch is still
+            // claimed, in Redis, and passed over again (a row written twice
+            // is written once).
+            let settled = match held
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(back) => claim.settle(&mut redis, &ctx.keys.spool, &back).await,
+                Err(e) => Err(format!("encode usage row: {e}")),
+            };
+            if let Err(e) = settled {
+                tracing::warn!(error = %e, rows = n, "usage spool claim not settled; its batch is passed over again");
+                break;
+            }
+            if !held.is_empty() {
+                break;
+            }
             if (written as usize) < n {
                 // Some went back to the spool: the database is still not
                 // taking writes. Try again next interval.
@@ -1638,7 +3804,7 @@ pub const PROXY_LOG_INSERT_COLUMNS: &str = "
             argument_policy_id,
             guardrail_config_id, guardrail_check, guardrail_action,
             guardrails_skipped,
-            guardrails_degraded,
+            guardrails_degraded, pii_placeholder_kids,
             autonomy_level, autonomy_provenance,
             consumed_approval_request_id, upstream_request_id,
             pre_action_state,
@@ -1649,7 +3815,12 @@ pub const PROXY_LOG_INSERT_COLUMNS: &str = "
             record_id, a2a_task_state,
             agent_impl_name, agent_impl_version, agent_impl_build, agent_impl_source,
             client_label,
-            credential_kind, credential_assurance, credential_ref, credential_policy_outcome
+            credential_kind, credential_assurance, credential_ref, credential_policy_outcome,
+            tool_cost_usd, tool_unpriced, priced_kind, tool_charge_waived,
+            tool_list_currency, tool_list_price, tool_fx_rate,
+            source_network, network_class, network_label,
+            outcome_basis, outcome_basis_clear, outcome_basis_conformance,
+            run_policy_decisions
 ";
 
 async fn insert_logs(
@@ -1777,6 +3948,7 @@ async fn insert_logs(
             .push_bind(&log.guardrail_action)
             .push_bind(&log.guardrails_skipped)
             .push_bind(&log.guardrails_degraded)
+            .push_bind(&log.pii_placeholder_kids)
             .push_bind(&log.autonomy_level)
             .push_bind(&log.autonomy_provenance)
             .push_bind(&log.consumed_approval_request_id)
@@ -1806,10 +3978,176 @@ async fn insert_logs(
             .push_bind(&log.credential_kind)
             .push_bind(&log.credential_assurance)
             .push_bind(&log.credential_ref)
-            .push_bind(&log.credential_policy_outcome);
+            .push_bind(&log.credential_policy_outcome)
+            // Declared tool prices (metering, outside the chain).
+            .push_bind(log.tool_cost_usd)
+            .push_bind(log.tool_unpriced)
+            .push_bind(&log.priced_kind)
+            .push_bind(log.tool_charge_waived)
+            // What the price was declared as: exact decimals, never a float.
+            .push_bind(&log.tool_list_currency)
+            .push("CAST(")
+            .push_bind_unseparated(&log.tool_list_price)
+            .push_unseparated(" AS NUMERIC)")
+            .push("CAST(")
+            .push_bind_unseparated(&log.tool_fx_rate)
+            .push_unseparated(" AS NUMERIC)")
+            // The client's network (outside the chain).
+            .push_bind(log.network.columns().0)
+            .push_bind(log.network.columns().1)
+            .push_bind(log.network.columns().2)
+            // What a delegate reported (sealed; the clear column is not).
+            .push_bind(&log.outcome_basis)
+            .push_bind(&log.outcome_basis_clear)
+            .push_bind(&log.outcome_basis_conformance)
+            // The run-policy decisions on this step (sealed).
+            .push_bind(&log.run_policy_decisions);
     });
 
-    qb.build().execute(pool).await
+    // The rows and the run history they carry land together or not at all:
+    // a replayed batch writes the same events and decisions again (the
+    // upsert and `ON CONFLICT DO NOTHING` make that a no-op).
+    let mut tx = pool.begin().await?;
+    let landed = qb.build().execute(&mut *tx).await?;
+    if rows.iter().any(|l| {
+        !l.run_events.is_empty()
+            || l.delegate_event.is_some()
+            || !l.run_policy_decision_records.is_empty()
+            || l.run_history_level.is_some()
+            || l.run_history_incomplete
+    }) {
+        // The audit rows never wait on the history they carry: a history
+        // the database refuses is rolled back alone (counted, and read as a
+        // lost row by the next cold read, fail closed), the rows commit. A
+        // database that stops taking writes fails the batch as before.
+        sqlx::query("SAVEPOINT run_history")
+            .execute(&mut *tx)
+            .await?;
+        match write_run_history(&mut tx, rows).await {
+            Ok(()) => {
+                sqlx::query("RELEASE SAVEPOINT run_history")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Err(e) if not_taking_writes(&e) => return Err(e),
+            Err(e) => {
+                metrics::counter!("brutor_run_history_write_failed_total").increment(1);
+                tracing::error!(error = %e, rows = rows.len(), "the run history of a proxy_logs batch was refused by the database; the rows are written without it");
+                sqlx::query("ROLLBACK TO SAVEPOINT run_history")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(landed)
+}
+
+/// The run history the rows carry, in the rows' transaction: each event
+/// upserted into `run_event_facts` (`durability = 'async'`; a row the
+/// synchronous append wrote keeps `sync`), each decision record into
+/// `run_policy_decisions`, and a run's history level and lost-row flag
+/// onto `ai_system_runs`.
+async fn write_run_history(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    rows: &[ProxyLogInsert],
+) -> Result<(), sqlx::Error> {
+    use crate::services::run_history_durable::{ASYNC, UPSERT_SQL, bind_upsert};
+    for log in rows {
+        for event in log.run_events.iter().chain(log.delegate_event.iter()) {
+            let r = bind_upsert(sqlx::query(UPSERT_SQL), event, ASYNC)
+                .execute(&mut **tx)
+                .await?;
+            if r.rows_affected() == 0 {
+                // The seq was taken by a newer step after a cold rebuild
+                // (a spooled row of an unnamed action arriving late): the
+                // newer event is kept.
+                metrics::counter!("brutor_run_history_seq_collision_total").increment(1);
+                tracing::warn!(proxy_log_id = %event.proxy_log_id, seq = event.seq, "a run event's seq belongs to another step; not written");
+            }
+        }
+    }
+    let decisions: Vec<(
+        &ProxyLogInsert,
+        &crate::services::run_policy::DecisionRecord,
+    )> = rows
+        .iter()
+        .flat_map(|log| {
+            log.run_policy_decision_records
+                .iter()
+                .map(move |d| (log, d))
+        })
+        .collect();
+    if !decisions.is_empty() {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "INSERT INTO run_policy_decisions (tenant_id, root_task_id, seq, proxy_log_id, \
+             ai_system_id, policy_id, policy_version, kind, verdict, mode, reason, relied_on_seqs, \
+             correlation_ref, decided_at) ",
+        );
+        qb.push_values(decisions.iter(), |mut b, (log, d)| {
+            // The run the decision's event is in.
+            let root = log
+                .run_events
+                .iter()
+                .find(|e| e.seq == d.seq as i32)
+                .map(|e| e.root_task_id.clone())
+                .or_else(|| log.root_task_id.clone())
+                .unwrap_or_default();
+            let decided_at =
+                brutor_time::UtcDateTime::parse_rfc3339(&d.decided_at).unwrap_or(log.timestamp);
+            let relied: Vec<i32> = d.relied_on_seqs.iter().map(|s| *s as i32).collect();
+            b.push_bind(log.tenant_id.clone())
+                .push_bind(root)
+                .push_bind(d.seq as i32)
+                .push_bind(log.id.clone())
+                .push_bind(d.ai_system_id.clone())
+                .push_bind(d.policy_id.clone())
+                .push_bind(d.policy_version)
+                .push_bind(d.kind.clone())
+                .push_bind(d.verdict.clone())
+                .push_bind(d.mode.clone())
+                .push_bind(d.reason.clone())
+                .push_bind(relied)
+                .push_bind(d.correlation_ref.clone())
+                .push_bind(decided_at);
+        });
+        qb.push(" ON CONFLICT DO NOTHING");
+        qb.build().execute(&mut **tx).await?;
+    }
+    for log in rows {
+        let Some(root) = log
+            .run_events
+            .first()
+            .map(|e| e.root_task_id.as_str())
+            .or(log.root_task_id.as_deref())
+        else {
+            continue;
+        };
+        if let Some(level) = log.run_history_level {
+            sqlx::query(
+                "UPDATE ai_system_runs SET run_history_level = GREATEST(run_history_level, $3), \
+                 run_history_events = GREATEST(run_history_events, LEAST($4, 100000)) \
+                 WHERE tenant_id = $1 AND root_task_id = $2",
+            )
+            .bind(&log.tenant_id)
+            .bind(root)
+            .bind(i16::from(level))
+            .bind(log.run_history_events.unwrap_or(0))
+            .execute(&mut **tx)
+            .await?;
+        }
+        if log.run_history_incomplete {
+            sqlx::query(
+                "UPDATE ai_system_runs SET run_history_incomplete = true \
+                 WHERE tenant_id = $1 AND root_task_id = $2 AND NOT run_history_incomplete",
+            )
+            .bind(&log.tenant_id)
+            .bind(root)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn insert_metrics(
@@ -2082,5 +4420,99 @@ mod skipped_guardrail_alert_tests {
     fn missing_tenant_is_carried_as_none_not_invented() {
         let alerts = build_skipped_guardrail_alerts(None, &json!([skip("c", "pii", "boom")]));
         assert!(alerts[0].tenant_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch_size_tests {
+    use super::*;
+
+    /// A full proxy_logs batch must fit in one statement. It did not once the
+    /// table passed 131 columns, and every full batch failed.
+    #[test]
+    fn a_full_audit_batch_fits_in_one_statement() {
+        let columns = column_count(PROXY_LOG_INSERT_COLUMNS);
+        let named = PROXY_LOG_INSERT_COLUMNS
+            .split(',')
+            .filter(|c| !c.trim().is_empty())
+            .count();
+        assert_eq!(columns, named);
+        assert!(MAX_LOG_BATCH_ROWS * columns <= MAX_BIND_PARAMETERS);
+        const { assert!(MAX_LOG_BATCH_ROWS >= 100, "batches stay worth batching") };
+    }
+
+    #[test]
+    fn only_an_outage_holds_audit_rows() {
+        assert!(not_taking_writes(&sqlx::Error::PoolTimedOut));
+        assert!(not_taking_writes(&sqlx::Error::PoolClosed));
+        assert!(not_taking_writes(&sqlx::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+        // The statement or the rows: waiting changes nothing.
+        assert!(!not_taking_writes(&sqlx::Error::Protocol(
+            "too many arguments for query: 68000".into()
+        )));
+        assert!(!not_taking_writes(&sqlx::Error::RowNotFound));
+    }
+}
+
+#[cfg(test)]
+mod interrupted_row_tests {
+    use super::*;
+
+    fn intent(
+        path: &str,
+        proxy_type: &str,
+        subtype: Option<&str>,
+    ) -> crate::services::audit_wal::Intent {
+        crate::services::audit_wal::Intent {
+            id: "intent-1".into(),
+            tenant_id: Some("t".into()),
+            method: "POST".into(),
+            path: path.into(),
+            client_ip: None,
+            user_agent: None,
+            credential_kind: None,
+            credential_digest: None,
+            run_id: None,
+            correlation_id: None,
+            admitted_at: UtcDateTime::now(),
+            proxy_type: proxy_type.into(),
+            proxy_subtype: subtype.map(str::to_string),
+        }
+    }
+
+    /// The row of an interrupted call carries the classification its intent
+    /// recorded: an interrupted credential exchange is typed by its subtype
+    /// (and a grant of the OAuth flow by its flow), so the identity views
+    /// leave it out of an AI System's calls; any other call keeps its
+    /// surface and no subtype.
+    #[test]
+    fn an_interrupted_exchange_keeps_its_classification() {
+        use crate::constants::proxy_subtype as st;
+        for (path, subtype, flow) in [
+            ("/v1/auth/token", st::TOKEN_EXCHANGE, None),
+            ("/v1/proxy/oauth/s/i/token", st::TOKEN_REQUEST, None),
+            (
+                "/v1/proxy/oauth/s/i/token",
+                st::REFRESH_TOKEN,
+                Some(st::REFRESH_TOKEN),
+            ),
+            (
+                "/v1/proxy/oauth/s/i/token",
+                st::AUTHORIZATION_CODE,
+                Some(st::AUTHORIZATION_CODE),
+            ),
+        ] {
+            let row = interrupted_row(&intent(path, "oauth", Some(subtype)), None).unwrap();
+            assert_eq!(row.proxy_type, "oauth", "{path}");
+            assert_eq!(row.proxy_subtype.as_deref(), Some(subtype), "{path}");
+            assert_eq!(row.oauth_flow_type.as_deref(), flow, "{path}");
+            assert_eq!(row.error_type.as_deref(), Some(INTERRUPTED));
+            assert!(!row.success);
+        }
+        let row = interrupted_row(&intent("/v1/proxy/mcp/s", "mcp", None), None).unwrap();
+        assert_eq!(row.proxy_type, "mcp");
+        assert_eq!(row.proxy_subtype, None);
     }
 }

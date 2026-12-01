@@ -539,18 +539,15 @@ async fn a_cloud_row_without_a_region_or_a_location_is_not_sent_anywhere(pool: P
 // A service account is parsed once per credential
 // ---------------------------------------------------------------------------
 
-/// `gcp_auth` parses a service account into a token provider with an HTTPS
-/// client of its own (measured: 73 ms each on the development machine, in a
-/// release build). A Vertex AI row's account was parsed at dispatch, to see
-/// that it is one, and again when its token was asked for: twice on every
-/// request, and the token provider that was already kept for the credential
-/// was not asked. The dispatch check of a credential that has been parsed
-/// is a lookup.
+/// Parsing a service account (its RSA key) is not free. A Vertex AI row's
+/// account was parsed at dispatch, to see that it is one, and again when
+/// its token was asked for: twice on every request, and the account that was
+/// already kept for the credential was not asked. The dispatch check of a
+/// credential that has been parsed is a lookup.
 #[tokio::test]
 async fn a_service_account_is_parsed_once_per_credential_not_per_request() {
     use brutor_gateway_core::models::db::LlmModel;
     use brutor_gateway_core::services::providers::{ProviderApi, dispatch_refusal};
-    use std::time::Instant;
 
     // A credential no other test of this process has parsed.
     let (_token_endpoint, account) = google_identity(
@@ -569,19 +566,13 @@ async fn a_service_account_is_parsed_once_per_credential_not_per_request() {
         ),
         ..Default::default()
     };
-    let started = Instant::now();
-    assert!(dispatch_refusal(&model, ProviderApi::GeminiNative).is_none());
-    let first = started.elapsed();
-    let started = Instant::now();
-    for _ in 0..20 {
+    // Checked again and again: the account parsed once is looked up (how many
+    // times it is parsed is counted by `anthropic_adapter::backend::vertex`'s
+    // unit test `a_service_account_is_parsed_once_per_credential_not_per_request`;
+    // parsing is too fast now to be told from a lookup by the clock).
+    for _ in 0..21 {
         assert!(dispatch_refusal(&model, ProviderApi::GeminiNative).is_none());
     }
-    let twenty_more = started.elapsed();
-    assert!(
-        twenty_more < first,
-        "the first check of the credential took {first:?} and the next twenty {twenty_more:?}: \
-         the account is parsed again on every check"
-    );
 
     // An account that is not one is still none, each time it is asked.
     let mut broken = model.clone();

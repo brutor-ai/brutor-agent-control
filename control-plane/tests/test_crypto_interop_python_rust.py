@@ -4,33 +4,24 @@
 """
 # Cross-language crypto interop — Python ↔ Rust
 
-Brutor's data plane writes encrypted secrets from Python (gateway-control)
-that the Rust proxy (gateway-core) reads at request time, and the reverse
-also happens (Rust writes delegation chain signatures that Python verifies
-when re-signing cards). Both sides reach the same wire format via different
-libraries:
+The control plane (Python) seals stored secrets that the core gateway (Rust)
+opens at request time, and the reverse (the gateway seals OAuth tokens the
+control plane opens), and the control plane verifies Ed25519 signatures the
+gateway makes. This file pins both:
 
-  * Python — pyca/cryptography (Fernet) + cryptography.ed25519
-  * Rust   — hand-rolled in src/services/encryption.rs (Fernet) + ed25519-dalek
+  * keyring envelopes (`bk1.`): each side opens what the other sealed under
+    the bootstrap version of the fixture's master secret, each envelope bound
+    to its case's row and refused under any other (fresh data keys and
+    nonces each time; the deterministic byte layout is pinned by the
+    keyring's published vectors, `tests/test_keyring_vectors.py`);
+  * Ed25519: RFC 8032 makes signatures deterministic, so both signers produce
+    the same bytes.
 
-The architectural claim — "same spec, same bytes" — would otherwise be a
-trust statement. This file pins it as a test: known-good ciphertexts
-produced by EACH side must decrypt cleanly on the OTHER side, and Ed25519
-signatures (which RFC 8032 makes deterministic) must be byte-identical
-across implementations.
-
-Fixture: `tests/fixtures/crypto_interop_v1.json`. The same file is read by
-the matching Rust test in `gateway-core/tests/crypto_interop_v1.rs`. If
-either side ever changes the Fernet wire format (or the Ed25519 spec stops
-being deterministic — for which see RFC 8032), one of those two test
-suites will fail before any user-visible regression escapes.
-
-When and how to regenerate the fixture:
-  * Run the Python helper inline at the bottom of this file (kept here so
-    a future contributor doesn't have to hunt).
-  * Run the Rust helper: `cargo run --example gen_interop_fixture` and
-    `cargo run --example gen_ed25519_interop` from gateway-core.
-  * Paste the outputs into the fixture. Re-run BOTH test suites.
+Fixture: `tests/fixtures/crypto_interop_v1.json`, read by the matching Rust
+test `core-gateway/tests/crypto_interop_v1.rs` too. To regenerate the
+envelopes after a change of the fixture's cases: `tokens_from_python` from
+`EncryptionService.seal_row` for each case's row, `tokens_from_rust` from the
+Rust test's ignored `print_rust_envelopes`.
 """
 
 from __future__ import annotations
@@ -47,6 +38,8 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
 from app.core.logging_system import BrutorLogger
+from app.services.keyring.context import Row
+from app.services.keyring.errors import NotOpened
 from app.services.oauth.encryption_service import EncryptionService
 
 # ---------------------------------------------------------------------------
@@ -60,7 +53,7 @@ FIXTURE_PATH = Path(__file__).parent / "fixtures" / "crypto_interop_v1.json"
 def fixture() -> Dict[str, Any]:
     with FIXTURE_PATH.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    assert data["format_version"] == 1, "Fixture version drift — update tests"
+    assert data["format_version"] == 3, "Fixture version drift — update tests"
     return data
 
 
@@ -81,61 +74,28 @@ def service(fixture: Dict[str, Any]) -> EncryptionService:
 
 
 # ---------------------------------------------------------------------------
-# Section A — Fernet: Python decrypts what Rust wrote
+# Sections A and B — keyring envelopes: Python opens what each side sealed
 # ---------------------------------------------------------------------------
 
+CASES = ["ascii_short", "oauth_token", "unicode", "json_blob", "newlines"]
 
-class TestFernetRustToPython:
-    """For each token in `tokens_from_rust`, Python must decrypt it back
-    to the recorded plaintext using the shared master key. This proves
-    Python's Fernet implementation reads what Rust's hand-rolled
-    Fernet writes."""
 
-    @pytest.mark.parametrize(
-        "case_name",
-        ["ascii_short", "oauth_token", "unicode", "json_blob", "newlines"],
+@pytest.mark.parametrize("section", ["tokens_from_rust", "tokens_from_python"])
+@pytest.mark.parametrize("case_name", CASES)
+def test_python_opens_every_recorded_envelope(fixture: Dict[str, Any], service: EncryptionService, section: str,
+                                              case_name: str):
+    entry = fixture[section][case_name]
+    assert entry["ciphertext"].startswith("bk1.")
+    row = Row(**fixture["rows"][case_name])
+    with pytest.raises(NotOpened):
+        service.open_row(Row(row.table, row.column, "another-row", row.tenant), entry["ciphertext"])
+    # Nor at a place inside the row's value: a whole value is not a field.
+    with pytest.raises(NotOpened):
+        service.open_row(row.at(""), entry["ciphertext"])
+    assert service.open_row(row, entry["ciphertext"]) == entry["plaintext"], (
+        f"Python did not open {section}/{case_name}: the two keyrings differ. Compare "
+        "app/services/keyring/ with the core's crates/brutor-keyring (their vectors pin both)."
     )
-    def test_decrypts_rust_produced_token(
-        self, fixture: Dict[str, Any], service: EncryptionService, case_name: str
-    ):
-        entry = fixture["tokens_from_rust"][case_name]
-        decrypted = service.decrypt(entry["ciphertext"])
-        assert decrypted == entry["plaintext"], (
-            f"Python failed to decrypt the Rust-produced token for case "
-            f"'{case_name}'. Expected plaintext: {entry['plaintext']!r}, got "
-            f"{decrypted!r}. This indicates wire-format drift between the "
-            f"two Fernet implementations — most often a difference in "
-            f"PBKDF2 params, base64 alphabet (URL_SAFE vs STANDARD), AES "
-            f"padding mode (PKCS7 vs other), HMAC key split, or version "
-            f"byte. Compare src/services/encryption.rs against the "
-            f"Python EncryptionService."
-        )
-
-
-# ---------------------------------------------------------------------------
-# Section B — Fernet: Python's own tokens still decrypt (self round-trip via
-# the fixture). This is the "we didn't accidentally regress our own format"
-# check — distinct from the encrypt/decrypt unit tests because the fixture
-# tokens are pinned at v0.7.95 production output. If we ever upgrade the
-# Python library and a backward-incompat fixture decode breaks, OAuth
-# tokens in production DBs would be stranded too.
-# ---------------------------------------------------------------------------
-
-
-class TestFernetPythonSelfRoundTrip:
-    """The fixture tokens were minted by Python v0.7.95. Any future
-    Python implementation MUST decrypt them — otherwise upgrading
-    Brutor leaves OAuth tokens in production unreachable."""
-
-    @pytest.mark.parametrize(
-        "case_name",
-        ["ascii_short", "oauth_token", "unicode", "json_blob", "newlines"],
-    )
-    def test_decrypts_legacy_python_token(
-        self, fixture: Dict[str, Any], service: EncryptionService, case_name: str
-    ):
-        entry = fixture["tokens_from_python"][case_name]
-        assert service.decrypt(entry["ciphertext"]) == entry["plaintext"]
 
 
 # ---------------------------------------------------------------------------
@@ -209,32 +169,21 @@ class TestEd25519Determinism:
 # Regeneration helper — kept inline so future contributors find it
 # ---------------------------------------------------------------------------
 #
-# If you change anything in the Python EncryptionService that affects the
-# wire format (PBKDF2 params, salt, version byte, base64 alphabet, AES
-# padding, HMAC key split), the fixture tokens become invalid. To
-# regenerate the Python side of the fixture:
+# The envelopes become invalid when the keyring's wire format or the row
+# context changes (the published vectors fail first). To regenerate the
+# Python side, seal each case's plaintext for its row under the fixture's
+# master secret:
 #
-#   import os; os.environ.update(
-#       DATABASE_URL='postgresql://test:test@127.0.0.1:1/test',
-#       JWT_SECRET='x',
-#       ENCRYPTION_KEY='a'*44 + '=',
-#   )
+#   from app.services.keyring.context import Row
+from app.services.keyring.errors import NotOpened
 #   from app.services.oauth.encryption_service import EncryptionService
-#   from app.core.logging_system import BrutorLogger
 #   class S:
-#       def __init__(self,k): self.k=k
+#       def __init__(self, k): self.k = k
 #       def get_encryption_key(self): return self.k
-#   svc = EncryptionService(config_manager=S("<master from fixture>"),
-#                           logger=BrutorLogger("regen"))
-#   for case_name, pt in [
-#       ("ascii_short", "sk_brutor_api_test_xyz"),
-#       ("oauth_token", "ya29.a0AfH6SMB-example-access-token"),
-#       ("unicode",     "汉字テスト中文"),
-#       ("json_blob",   '{"endpoint":"https://api.example.com","model":"gpt-4o-mini"}'),
-#       ("newlines",    "line1\nline2\tindented\r"),
-#   ]:
-#       print(case_name, svc.encrypt(pt))
+#   svc = EncryptionService(config_manager=S(fixture["master_key"]))
+#   for case_name, entry in fixture["tokens_from_python"].items():
+#       print(case_name, svc.seal_row(Row(**fixture["rows"][case_name]), entry["plaintext"]))
 #
-# Then regenerate the Rust side with
-#   `cargo run --example gen_interop_fixture` (gateway-core)
+# Then regenerate the Rust side with the core's ignored test
+#   `cargo test --features db-tests --test crypto_interop_v1 -- --ignored print_rust_envelopes --nocapture`
 # and paste both into `tests/fixtures/crypto_interop_v1.json`.

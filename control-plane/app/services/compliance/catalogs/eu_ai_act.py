@@ -43,6 +43,7 @@ from datetime import date, timedelta
 from types import MappingProxyType
 from typing import Dict, Optional
 
+from app.constants.risk_tier import HIGH_RISK_TIERS
 from app.database.models.ai_asset import RISK_TIER_LIMITED, RISK_TIER_MINIMAL, RISK_TIERS
 from app.database.models.resource_group import EU_AI_ACT_ROLES
 from app.services.compliance.catalogs import common as _common
@@ -76,7 +77,9 @@ DEPLOYER_SIDE = frozenset({"deployer", "provider_and_deployer"})
 #: provider under Art 25(3)); importers and distributors have no Art 50 duty.
 ART50_PROVIDERS = frozenset({"provider", "provider_and_deployer", "product_manufacturer"})
 
-HIGH = frozenset({"high"})
+#: The high-risk duties bind an unacceptable-risk system too: it is
+#: classified stricter, never more leniently.
+HIGH = frozenset(HIGH_RISK_TIERS)
 #: Art 6(3): an Annex III system the provider assessed as not high-risk.
 NOT_HIGH = frozenset({RISK_TIER_MINIMAL, RISK_TIER_LIMITED})
 #: Art 6(4) / 49(2) bind the provider or its authorised representative.
@@ -1542,7 +1545,7 @@ FRAMEWORK = Framework(
         "death": timedelta(days=10),
         "widespread": timedelta(days=2),
     }),
-    retention_floors=MappingProxyType({"high": 183}),
+    retention_floors=MappingProxyType({tier: 183 for tier in HIGH_RISK_TIERS}),
     # Every obligation cites the consolidated text (02024R1689-20260727),
     # checked 2026-10-16 (tests/test_compliance_catalog_provenance.py).
     verified_against_instrument=True,

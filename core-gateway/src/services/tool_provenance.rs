@@ -45,6 +45,26 @@ fn versions() -> &'static Cache<String, String> {
     })
 }
 
+/// Tool name → its risk as the upstream's last listing through this proxy
+/// described it, for one server (`services::tool_risk`).
+type RiskMap = Arc<HashMap<String, crate::services::agent_authz::ToolRisk>>;
+
+fn listed_risks() -> &'static Cache<String, RiskMap> {
+    static C: OnceLock<Cache<String, RiskMap>> = OnceLock::new();
+    C.get_or_init(|| {
+        Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(10 * 60))
+            .build()
+    })
+}
+
+/// The risk of `tool` as the last `tools/list` of `server_id` relayed by this
+/// proxy described it, if one listed it (within the last ten minutes).
+pub fn listed_risk(server_id: &str, tool: &str) -> Option<crate::services::agent_authz::ToolRisk> {
+    listed_risks().get(server_id)?.get(tool).cloned()
+}
+
 fn definitions() -> &'static Cache<String, DefMap> {
     static C: OnceLock<Cache<String, DefMap>> = OnceLock::new();
     C.get_or_init(|| {
@@ -129,6 +149,16 @@ pub fn record_initialize(server_id: &str, resp: &Value) {
 pub fn record_tools_list(server_id: &str, resp: &Value) {
     if let Some(tools) = tools_of(resp) {
         definitions().insert(server_id.to_owned(), Arc::new(index(tools)));
+        let risks: HashMap<String, crate::services::agent_authz::ToolRisk> = tools
+            .iter()
+            .filter_map(|t| {
+                Some((
+                    t.get("name")?.as_str()?.to_owned(),
+                    crate::services::agent_authz::ToolRisk::of_definition(t),
+                ))
+            })
+            .collect();
+        listed_risks().insert(server_id.to_owned(), Arc::new(risks));
     }
 }
 

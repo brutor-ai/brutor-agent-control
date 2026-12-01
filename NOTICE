@@ -4,7 +4,10 @@ Copyright 2026 Brutor AI Ltd.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes the Brutor Agent Control core gateway, control plane,
-Admin Console and skill runner, and the Community package that starts them.
+Admin Console and skill runner, the Community package that starts them, and
+the Python agent authentication SDK brutor-agent-auth
+(sdk/python/brutor-agent-auth/; its NOTICE names what its optional extras
+install).
 
 Trademarks
 
@@ -29,6 +32,26 @@ Third-party material in this repository
     Inc. BSD 3-Clause License; see LICENSE-upstream-BSD-3-Clause in that
     directory.
 
+Cloud IP ranges
+
+  Neither this repository nor any Brutor image contains a cloud provider's IP
+  range file. The core gateway's fetch (brutor-gateway-core
+  --fetch-cloud-ip-ranges, which the package's start scripts run) is a tool:
+  the tool downloads files published by AWS, Google and Microsoft under their
+  terms, on the operator's machine, into the directory it is given:
+
+    AWS     https://ip-ranges.amazonaws.com/ip-ranges.json
+    Google  https://www.gstatic.com/ipranges/cloud.json
+    Azure   only the Service Tags file the operator downloads from
+            Microsoft and gives with --azure-file
+
+  Those files are not part of this product and are not offered under its
+  license: each provider's terms apply to the operator's download.
+
+  No IP database (ASN or country) is in this repository or in any image: no
+  third-party IP database is distributed. The gateway reads one only if the
+  operator obtains it, under its own license, and configures it.
+
 Software started by the Community package (package/)
 
 The package is a Docker Compose file and the scripts around it. It starts
@@ -49,3 +72,11 @@ container images, each under its own license:
     Copyright (c) 2006-2020, Redis Ltd.
     BSD 3-Clause License.
     https://github.com/valkey-io/valkey/blob/unstable/COPYING
+
+  SPIRE Server, SPIRE Agent and the OIDC Discovery Provider, with the
+  spire profile (images ghcr.io/spiffe/spire-server,
+  ghcr.io/spiffe/spire-agent, ghcr.io/spiffe/oidc-discovery-provider)
+    Copyright The SPIFFE Authors. Apache License, Version 2.0.
+    https://github.com/spiffe/spire
+    deploy/compose/spire/NOTICE lists these and the packages of the
+    profile's sample agent.

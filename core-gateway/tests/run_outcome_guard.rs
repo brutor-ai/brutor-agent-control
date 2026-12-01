@@ -12,6 +12,11 @@
 //! an error cause derived anywhere else is a second, drifting definition of
 //! "why the run failed".
 //!
+//! The same holds for a delegate's outcome BASIS: its conformance (`none`,
+//! `ok`, `capped`, `missing`, `invalid`) is decided only in
+//! `services/outcome_basis.rs`, judged only where the outbound route and the
+//! segments call it, and only read elsewhere.
+//!
 //! A source scan, house style: the defect is a *shape*, and a second copy
 //! that happens to agree today passes every behavioural test.
 
@@ -44,6 +49,17 @@ const CLASS_READERS: &[&str] = &["src/services/drift/baseline.rs"];
 /// evidence renders, batch provider errors); its constant is still pinned
 /// by `the_module_exists_and_owns_the_vocabularies`.
 const NOT_SCANNED_INLINE: &[&str] = &["rate_limited"];
+
+/// The one module that decides a basis conformance.
+const BASIS_MODULE: &str = "src/services/outcome_basis.rs";
+
+/// The only callers of the basis judgement: the outbound route (call time)
+/// and the segments (re-judged at finalize).
+const BASIS_JUDGE_CALLERS: &[&str] = &["src/routes/a2a.rs", "src/services/run_segments.rs"];
+
+/// Files that may READ a basis conformance constant (never decide one): the
+/// ledger counts the run's basis deviations.
+const BASIS_READERS: &[&str] = &["src/services/run_ledger.rs"];
 
 const ERROR_CAUSES: &[&str] = &[
     "blocked_by_policy",
@@ -85,12 +101,38 @@ fn production(src: &str) -> String {
 /// Every violation in one file's production text.
 fn violations(path: &str, src: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if path == THE_MODULE || path.ends_with("_tests.rs") {
+    if path.ends_with("_tests.rs") {
         return out;
     }
     let prod = production(src);
     for (i, line) in prod.lines().enumerate() {
         let at = || format!("{path}:{}: {}", i + 1, line.trim());
+        // 3. Deciding a basis conformance.
+        if path != BASIS_MODULE && path != THE_MODULE {
+            if (line.contains("basis_conformance::") || line.contains("basis_conformance as"))
+                && !BASIS_READERS.contains(&path)
+            {
+                out.push(format!(
+                    "names a basis conformance outside outcome_basis — {}",
+                    at()
+                ));
+            }
+            for f in [
+                "outcome_basis::judge(",
+                "outcome_basis::unjudged(",
+                "outcome_basis::not_reported_conformance(",
+            ] {
+                if line.contains(f) && !BASIS_JUDGE_CALLERS.contains(&path) {
+                    out.push(format!("judges a basis — {}", at()));
+                }
+            }
+            if line.contains("\"capped\"") && line.contains("conformance") {
+                out.push(format!("types a basis conformance inline — {}", at()));
+            }
+        }
+        if path == THE_MODULE {
+            continue;
+        }
         // 1. Deciding success from the terminal state.
         if !TERMINAL_STATE_OWNERS.contains(&path)
             && (line.contains("COMPLETED_DEGRADED") || line.contains("\"completed_degraded\""))
@@ -182,6 +224,10 @@ fn the_guard_catches_each_forbidden_shape() {
         r#"let cause = derive_error_cause(ts, None, false);"#,
         r#"let cause = run_outcome::error_cause::MODEL_UNAVAILABLE;"#,
         r#"let cause = "model_unavailable";"#,
+        // A basis conformance decided outside outcome_basis.rs.
+        r#"let b = basis_conformance::OK;"#,
+        r#"let j = outcome_basis::judge(parsed, None);"#,
+        r#"if over_cap { conformance = "capped" }"#,
     ];
     for c in cases {
         assert!(!violations(p, c).is_empty(), "guard missed: {c}");
@@ -193,4 +239,39 @@ fn the_guard_catches_each_forbidden_shape() {
     assert!(violations("src/services/assurance_inbox.rs", cases[4]).is_empty());
     assert!(violations(p, "// \"model_unavailable\" in a comment").is_empty());
     assert!(violations(p, "#[cfg(test)]\nlet c = \"model_unavailable\";").is_empty());
+    // The basis judgement's own callers and readers.
+    assert!(violations(BASIS_MODULE, cases[6]).is_empty());
+    assert!(violations("src/routes/a2a.rs", cases[7]).is_empty());
+    assert!(violations("src/services/run_segments.rs", cases[7]).is_empty());
+    assert!(
+        violations(
+            "src/services/run_ledger.rs",
+            "use run_outcome::basis_conformance as bc;"
+        )
+        .is_empty()
+    );
+    assert!(violations(THE_MODULE, "pub mod basis_conformance {").is_empty());
+}
+
+#[test]
+fn the_basis_module_exists_and_decides_every_value() {
+    let src = fs::read_to_string(BASIS_MODULE).unwrap();
+    for needle in [
+        "pub fn parse(",
+        "pub fn judge(",
+        "pub fn seal(",
+        "pub fn from_stored(",
+        "fn sealed_object(",
+    ] {
+        assert!(src.contains(needle), "{BASIS_MODULE} lost `{needle}`");
+    }
+    for c in [
+        "bc::NONE",
+        "bc::OK",
+        "bc::CAPPED",
+        "bc::MISSING",
+        "bc::INVALID",
+    ] {
+        assert!(src.contains(c), "{c} is not decided in {BASIS_MODULE}");
+    }
 }

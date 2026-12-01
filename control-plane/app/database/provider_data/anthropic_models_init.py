@@ -34,11 +34,6 @@ def get_models():
         # =================================================================
         {
             "model_name": "claude-fable-5",
-            # Anthropic retired `temperature` / `top_p` on this model (400
-            # "`temperature` is deprecated for this model"); the proxy also
-            # knows this by version (providers::anthropic_sampling_params_retired),
-            # the seed states it so an operator sees it on the model.
-            "additional_drop_params": ["temperature", "top_p"],
             "parameters": 3000.0,
             "name": "Anthropic Claude Fable 5",
             "description": "Anthropic's most intelligent generally available model — the first of the Mythos-class tier above Opus. Thinking always on; 1M context.",
@@ -71,7 +66,6 @@ def get_models():
             "usage": "Hardest reasoning, research, long-running agents",
             "default_max_tokens": 8192,
             "timeout": 300.0,
-            "additional_drop_params": ["temperature", "top_p"],
             "cost_per_input_token": 10.0,
             "cost_per_output_token": 50.0,
             "supports_vision": True,
@@ -102,7 +96,6 @@ def get_models():
             "usage": "Hardest reasoning, research, long-running agents",
             "default_max_tokens": 8192,
             "timeout": 300.0,
-            "additional_drop_params": ["temperature", "top_p"],
             "cost_per_input_token": 8.0,
             "cost_per_output_token": 40.0,
             "supports_vision": True,
@@ -125,11 +118,6 @@ def get_models():
         },
         {
             "model_name": "claude-opus-5",
-            # Anthropic retired `temperature` / `top_p` on this model (400
-            # "`temperature` is deprecated for this model"); the proxy also
-            # knows this by version (providers::anthropic_sampling_params_retired),
-            # the seed states it so an operator sees it on the model.
-            "additional_drop_params": ["temperature", "top_p"],
             "parameters": 2000.0,
             "name": "Anthropic Claude Opus 5",
             "description": "Flagship Opus of the Claude 5 family. Deep analysis, nuanced writing, complex agentic work at half Fable's price.",
@@ -154,11 +142,6 @@ def get_models():
         },
         {
             "model_name": "claude-sonnet-5",
-            # Anthropic retired `temperature` / `top_p` on this model (400
-            # "`temperature` is deprecated for this model"); the proxy also
-            # knows this by version (providers::anthropic_sampling_params_retired),
-            # the seed states it so an operator sees it on the model.
-            "additional_drop_params": ["temperature", "top_p"],
             "parameters": 800.0,
             "name": "Anthropic Claude Sonnet 5",
             "description": "The Claude 5 workhorse: near-Opus capability at $2/$10 (introductory pricing made permanent). 1M context.",
@@ -194,7 +177,6 @@ def get_models():
             "usage": "High-volume chat, classification, extraction, sub-agents",
             "default_max_tokens": 8192,
             "timeout": 60.0,
-            "additional_drop_params": ["temperature", "top_p"],
             "cost_per_input_token": 0.1,
             "cost_per_output_token": 0.5,
             "supports_vision": True,
@@ -223,11 +205,6 @@ def get_models():
         # =================================================================
         {
             "model_name": "claude-opus-4-8",
-            # Anthropic retired `temperature` / `top_p` on this model (400
-            # "`temperature` is deprecated for this model"); the proxy also
-            # knows this by version (providers::anthropic_sampling_params_retired),
-            # the seed states it so an operator sees it on the model.
-            "additional_drop_params": ["temperature", "top_p"],
             "parameters": 1500.0,
             "name": "Anthropic Claude Opus 4.8",
             "description": "Final Claude 4.x Opus and the official replacement for retired Opus 4.1/4.0. Active until at least 2027-05-28.",
@@ -334,7 +311,6 @@ def get_models():
             "usage": "Deep analysis, complex agentic work, coding",
             "default_max_tokens": 8192,
             "timeout": 180.0,
-            "additional_drop_params": ["temperature", "top_p"],
             "cost_per_input_token": 4.0,
             "cost_per_output_token": 20.0,
             "supports_vision": True,
@@ -366,7 +342,6 @@ def get_models():
             "usage": "Production chat, coding, agents",
             "default_max_tokens": 8192,
             "timeout": 120.0,
-            "additional_drop_params": ["temperature", "top_p"],
             "cost_per_input_token": 2.0,
             "cost_per_output_token": 10.0,
             "supports_vision": True,

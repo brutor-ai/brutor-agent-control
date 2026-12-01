@@ -31,8 +31,12 @@ import { TABLE_TH_TYPE, TABLE_THEAD } from '../ui/tableStyles';
 import { errorMessage } from '../../lib/narrow';
 import type { TenantAdminSession } from '../../lib/gatewayApi/adminUsers';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import { Pagination } from '../ui/Pagination';
 
 type Session = TenantAdminSession;
+
+/** Sessions per page; the server pages the list (`limit` + `offset` against `total`). */
+const PAGE_SIZE = 50;
 
 const TenantAdminSessions: React.FC = () => {
     const { gatewayClient } = useGateway();
@@ -44,16 +48,21 @@ const TenantAdminSessions: React.FC = () => {
     const [revokingId, setRevokingId] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [includeInactive, setIncludeInactive] = useState(false);
+    const [offset, setOffset] = useState(0);
+    const [total, setTotal] = useState(0);
 
     const fetchSessions = async (silent = false) => {
         if (!gatewayClient) return;
         if (!silent) setLoading(true);
         setError(null);
         try {
-            const resp = await gatewayClient.listTenantAdminSessions(
-                includeInactive ? { include_inactive: true } : undefined,
-            );
+            const resp = await gatewayClient.listTenantAdminSessions({
+                ...(includeInactive ? { include_inactive: true } : {}),
+                offset,
+                limit: PAGE_SIZE,
+            });
             setSessions(resp?.sessions ?? []);
+            setTotal(resp?.total ?? 0);
         } catch (e) {
             setError(errorMessage(e, 'Failed to load sessions'));
         } finally {
@@ -64,7 +73,7 @@ const TenantAdminSessions: React.FC = () => {
     useEffect(() => {
         runBackground(fetchSessions(), 'sessions');
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [includeInactive]);
+    }, [includeInactive, offset]);
 
     const handleRevoke = async (s: Session) => {
         if (!gatewayClient) return;
@@ -154,7 +163,10 @@ const TenantAdminSessions: React.FC = () => {
                         <input
                             type="checkbox"
                             checked={includeInactive}
-                            onChange={(e) => setIncludeInactive(e.target.checked)}
+                            onChange={(e) => {
+                                setIncludeInactive(e.target.checked);
+                                setOffset(0);
+                            }}
                             className="rounded border-strong"
                         />
                         Include inactive
@@ -261,6 +273,17 @@ const TenantAdminSessions: React.FC = () => {
                         </tbody>
                     </table>
                 </div>
+            )}
+
+            {total > 0 && (
+                <Pagination
+                    offset={offset}
+                    pageSize={PAGE_SIZE}
+                    total={total}
+                    onChange={setOffset}
+                    testIdPrefix="admin-sessions"
+                    noun="sessions"
+                />
             )}
         </div>
     );

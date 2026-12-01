@@ -115,7 +115,7 @@ const DefaultAccessHelp: React.FC = () => (
         <div>
             <h3 className="text-lg font-semibold text-default mb-3">Default Access Overview</h3>
             <p className="text-secondary leading-relaxed">
-                Default access settings control the baseline access level for MCP server capabilities within this group. These global defaults apply to all MCP servers unless overridden by per-server capability filters. Each capability type can be set to one of three access levels.
+                Default access settings control the baseline access level for MCP server capabilities within this group. These defaults apply to every MCP server the group is granted (MCP servers are denied by default) unless overridden by per-server capability filters. Each capability type can be set to one of three access levels.
             </p>
         </div>
 
@@ -135,7 +135,7 @@ const DefaultAccessHelp: React.FC = () => (
                     Controls the default access level for MCP server tools. Tools are executable functions that MCP servers expose, such as running queries, creating resources, or performing actions.
                 </p>
                 <p className="text-sm text-secondary">
-                    <strong>Example:</strong> Setting this to <code className="bg-surface-inset px-1 rounded">approval_required</code> means any tool invocation across all MCP servers will require approval unless a per-server filter overrides it.
+                    <strong>Example:</strong> Setting this to <code className="bg-surface-inset px-1 rounded">approval_required</code> means any tool invocation on the group's MCP servers will require approval unless a per-server filter overrides it.
                 </p>
                 <p className="text-sm text-secondary mt-2">
                     <strong>Recommendation:</strong> Tools can have side effects (writing data, triggering actions), so <code className="bg-surface-inset px-1 rounded">approval_required</code> is a safe default for production environments.

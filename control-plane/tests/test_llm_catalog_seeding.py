@@ -14,8 +14,6 @@ import os
 from datetime import date, timedelta
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import pytest
@@ -163,14 +161,35 @@ class TestCatalogImportDefaults:
         assert with_res, "no video catalog entry carried supported_video_resolutions"
         assert any(r.cost_per_video_second is not None for r in rows)
 
-    def test_reasoning_model_carries_drop_params(self, db, logger):
-        """A reasoning model seed sets additional_drop_params (strips
-        temperature/top_p). The catalog must carry it forward."""
+    def test_no_model_is_seeded_with_a_drop_list(self, db, logger):
+        """A drop list removes a caller's parameter without a word; the gateway refuses a
+        parameter a model cannot take (chat and images alike), and leaves out only a value
+        it filled in itself. So the seed fills no model's list, of any mode: that is the
+        administrator's to set."""
         seed_llm_catalog(db, logger=logger)
         rows = db.execute(select(LlmCatalog)).scalars().all()
-        with_adp = [r for r in rows if r.additional_drop_params]
-        assert with_adp, "no catalog entry carried additional_drop_params"
-        assert isinstance(with_adp[0].additional_drop_params, list)
+        assert rows
+        assert [(r.mode, r.model_name) for r in rows if r.additional_drop_params] == []
+
+    def test_no_provider_is_seeded_with_a_drop_list(self):
+        """A provider's list applies to every model of it, before the adapter could refuse
+        the parameter: the seed fills none."""
+        from app.database.init_llm_providers import PROVIDER_SEED_CATALOG
+
+        assert [e["key"] for e in PROVIDER_SEED_CATALOG if e.get("additional_drop_params")] == []
+
+    def test_a_chat_model_carries_its_providers_batch_price(self, db, logger):
+        seed_llm_catalog(db, logger=logger)
+        rows = db.execute(select(LlmCatalog).where(LlmCatalog.mode == "chat")).scalars().all()
+        priced = [
+            r for r in rows
+            if r.provider_key in ("openai", "anthropic") and r.default_cost_per_input_token
+        ]
+        assert priced
+        for r in priced:
+            assert r.batch_cost_per_input_token == round(r.default_cost_per_input_token * 0.5, 6)
+        bedrock = [r for r in rows if r.provider_key == "bedrock"]
+        assert bedrock and all(r.batch_cost_per_input_token is None for r in bedrock)
 
     def test_parameters_and_tags_carried(self, db, logger):
         seed_llm_catalog(db, logger=logger)

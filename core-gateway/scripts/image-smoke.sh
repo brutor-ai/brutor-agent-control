@@ -19,7 +19,8 @@
 #       The image is labelled `ai.brutor.edition=community`. The Community
 #       gateway starts with no licence key, on a Postgres that holds the
 #       schema and a reachable Redis, `/health` answers 200 and
-#       `/v1/version` answers `"edition": "community"`. It runs as one
+#       `/v1/auth/info` (the edition, before a credential) answers
+#       `"edition": "community"`. It runs as one
 #       instance: a second container of the same image on the
 #       same Redis and database does not start. It exits non-zero and its
 #       output names the Enterprise Edition. The first keeps answering.
@@ -36,7 +37,7 @@
 #       The image is labelled `ai.brutor.edition=enterprise`. The Enterprise
 #       gateway refuses to start without a licence key: the process exits
 #       with code 1, before anything is connected (so it needs no database),
-#       and says why. (Its `/v1/version` answer is asserted by the Enterprise
+#       and says why. (Its `/v1/auth/info` answer is asserted by the Enterprise
 #       suite: an image without a key serves nothing to ask.)
 #
 # Exit code 0: the image behaves as stated. Anything else: it does not.
@@ -51,9 +52,11 @@ if [ -z "$edition" ] || [ -z "$image" ]; then
   exit 2
 fi
 
-# Values for the smoke only: 64 hex characters each, nothing a deployment uses.
-SMOKE_JWT_SECRET="5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0ke-5m0k"
+# A value for the smoke only: 64 hex characters, nothing a deployment uses.
 SMOKE_ENCRYPTION_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# BRUTOR_CORS_ORIGINS is required, with no default (every start without it is
+# refused before anything else is checked): the Admin Console origin of a smoke.
+SMOKE_CORS_ORIGINS="http://localhost:3002"
 
 name="image-smoke-$$"
 second="image-smoke-$$-second"
@@ -86,8 +89,9 @@ case "$edition" in
     docker run -d --name "$name" ${SMOKE_DOCKER_ARGS:-} \
       -e DATABASE_URL="$SMOKE_DATABASE_URL" \
       -e REDIS_URL="$SMOKE_REDIS_URL" \
-      -e JWT_SECRET="$SMOKE_JWT_SECRET" \
       -e ENCRYPTION_KEY="$SMOKE_ENCRYPTION_KEY" \
+      -e BRUTOR_CORS_ORIGINS="$SMOKE_CORS_ORIGINS" \
+      -e BRUTOR_AUDIT_WAL_DIR=/app/audit-wal \
       "$image" >/dev/null
 
     # Up to 60 s for the listener; the container must still be running.
@@ -102,12 +106,12 @@ case "$edition" in
         body="$(docker exec "$name" curl -s http://localhost:8100/health)"
         echo "OK: the Community gateway started with no licence key; /health answered 200: $body"
         # The binary states its edition itself, from what it is composed of.
-        version="$(docker exec "$name" curl -s http://localhost:8100/v1/version)"
-        if ! echo "$version" | grep -Eq '"edition"[[:space:]]*:[[:space:]]*"community"'; then
-          echo "FAIL: /v1/version does not answer edition \"community\": $version" >&2
+        edition="$(docker exec "$name" curl -s http://localhost:8100/v1/auth/info)"
+        if ! echo "$edition" | grep -Eq '"edition"[[:space:]]*:[[:space:]]*"community"'; then
+          echo "FAIL: /v1/auth/info does not answer edition \"community\": $edition" >&2
           exit 1
         fi
-        echo "OK: /v1/version answers edition \"community\""
+        echo "OK: /v1/auth/info answers edition \"community\""
 
         # One instance. A second container of the same image
         # on the same Redis and database finds the first one's lease, waits
@@ -117,8 +121,9 @@ case "$edition" in
         docker run -d --name "$second" ${SMOKE_DOCKER_ARGS:-} \
           -e DATABASE_URL="$SMOKE_DATABASE_URL" \
           -e REDIS_URL="$SMOKE_REDIS_URL" \
-          -e JWT_SECRET="$SMOKE_JWT_SECRET" \
           -e ENCRYPTION_KEY="$SMOKE_ENCRYPTION_KEY" \
+          -e BRUTOR_CORS_ORIGINS="$SMOKE_CORS_ORIGINS" \
+          -e BRUTOR_AUDIT_WAL_DIR=/app/audit-wal \
           "$image" >/dev/null
         state=""
         for _ in $(seq 1 60); do
@@ -138,8 +143,10 @@ case "$edition" in
           echo "$second_logs" >&2
           exit 1
         fi
-        if ! echo "$second_logs" | grep -q "Another Core Gateway instance is already running" \
-          || ! echo "$second_logs" | grep -q "Enterprise Edition"; then
+        # Here-strings, not pipes: grep -q stops at its first match, and under
+        # pipefail the writer's SIGPIPE would fail a log that matched.
+        if ! grep -qF -- "Another Core Gateway instance is already running" <<<"$second_logs" \
+          || ! grep -qF -- "Enterprise Edition" <<<"$second_logs"; then
           echo "FAIL: the second instance exited with code $second_code, but its output does not carry the single-instance refusal that names the Enterprise Edition:" >&2
           echo "$second_logs" >&2
           exit 1
@@ -169,8 +176,9 @@ case "$edition" in
     docker run --name "$name" \
       -e DATABASE_URL="postgres://nobody:nothing@127.0.0.1:1/nothing" \
       -e REDIS_URL="redis://127.0.0.1:1/0" \
-      -e JWT_SECRET="$SMOKE_JWT_SECRET" \
       -e ENCRYPTION_KEY="$SMOKE_ENCRYPTION_KEY" \
+      -e BRUTOR_CORS_ORIGINS="$SMOKE_CORS_ORIGINS" \
+      -e BRUTOR_AUDIT_WAL_DIR=/app/audit-wal \
       "$image" >/dev/null 2>&1 &
     runner=$!
     # The refusal is immediate; a gateway still running after 30 s started.
@@ -194,7 +202,7 @@ case "$edition" in
       echo "$logs" >&2
       exit 1
     fi
-    if ! echo "$logs" | grep -qi "licen[cs]e"; then
+    if ! grep -qi -- "licen[cs]e" <<<"$logs"; then
       echo "FAIL: exit code 1, but the output does not name the licence:" >&2
       echo "$logs" >&2
       exit 1

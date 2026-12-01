@@ -161,7 +161,7 @@ async fn provider(transcript: &str) -> MockServer {
     Mock::given(method("POST"))
         .and(wm_path("/v1/images/generations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "created": 1_700_000_000, "data": [{"b64_json": "aGVsbG8="}]
+            "created": 1_700_000_000, "data": [{"b64_json": "iVBORw0KGgo="}]
         })))
         .mount(&mock)
         .await;
@@ -220,7 +220,8 @@ async fn audit_row(pool: &PgPool, filter: &str) -> AuditRow {
            FROM proxy_logs WHERE tenant_id = $1 AND {filter} ORDER BY timestamp DESC LIMIT 1"
     );
     for _ in 0..120 {
-        if let Some(r) = sqlx::query_as::<_, AuditRow>(&sql)
+        // The test's own SQL text.
+        if let Some(r) = sqlx::query_as::<_, AuditRow>(sqlx::AssertSqlSafe(&*sql))
             .bind(T)
             .fetch_optional(pool)
             .await
@@ -325,12 +326,13 @@ async fn a_key_over_its_groups_quota_is_refused(pool: PgPool, family: Family) {
     let key = common::seed_api_key(&pool, T, RG, None, "mak-quota").await;
     // One call a day, and one already made today.
     common::set_rg_media_limits(&pool, RG, json!({family.mode(): {"daily_requests": 1}})).await;
-    sqlx::query(&format!(
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO proxy_logs (id, tenant_id, timestamp, proxy_type, end_user_session_id, \
          http_method, endpoint, success, resource_group_id, {}, llm_estimated_cost_usd, created_at) \
          VALUES ($1, $2, now(), 'llm', 'sess', 'POST', $3, true, $4, 1, 0.001, now())",
         family.unit_column()
-    ))
+    )))
     .bind(format!("pl-{}", uuid::Uuid::new_v4().simple()))
     .bind(T)
     .bind(family.path())
@@ -765,12 +767,13 @@ async fn a_key_follows_and_cancels_its_tenants_video_job_and_nobody_elses(pool: 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("pending"), "{body}");
 
-    // Another tenant's key: refused when it names this tenant, and a 404
-    // (no such job) on its own tenant. The job is untouched.
+    // Another tenant's key: refused when it names this tenant (by the
+    // tenant layer: a credential of another tenant than the request names),
+    // and a 404 (no such job) on its own tenant. The job is untouched.
     let (status, _) = send(app(&pool), job_request("GET", &job, &foreign, T)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = send(app(&pool), job_request("DELETE", &job, &foreign, T)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = send(app(&pool), job_request("GET", &job, &foreign, OTHER)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = send(app(&pool), job_request("DELETE", &job, &foreign, OTHER)).await;
@@ -1042,7 +1045,7 @@ async fn reads(app: &Router, id: &str, key: &str) -> Vec<StatusCode> {
     seen
 }
 
-async fn deleted_at(pool: &PgPool, id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+async fn deleted_at(pool: &PgPool, id: &str) -> Option<brutor_time::UtcDateTime> {
     sqlx::query_scalar("SELECT deleted_at FROM media_files WHERE id = $1")
         .bind(id)
         .fetch_one(pool)
@@ -1203,7 +1206,7 @@ async fn keys_that_do_not_stand_never_reach_a_tenants_files(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // Still there, still this tenant's, not deleted.
-    let deleted: Option<chrono::DateTime<chrono::Utc>> =
+    let deleted: Option<brutor_time::UtcDateTime> =
         sqlx::query_scalar("SELECT deleted_at FROM media_files WHERE id = $1 AND tenant_id = $2")
             .bind(&id)
             .bind(T)
@@ -1317,7 +1320,7 @@ struct Workload {
 
 impl Workload {
     fn token(&self, exp_from_now: i64) -> String {
-        let exp = (common::db_now().timestamp() + exp_from_now) as usize;
+        let exp = (common::db_now().unix_seconds() + exp_from_now) as usize;
         wl::mint_token(WL_ISSUER, WL_SUB, &self.kid, exp)
     }
 }
@@ -1436,7 +1439,7 @@ async fn workload_tokens_that_do_not_stand_are_refused(pool: PgPool, family: Fam
     let valid = workload.token(3600);
     let mut tampered = valid.clone();
     tampered.push('x');
-    let exp = (common::db_now().timestamp() + 3600) as usize;
+    let exp = (common::db_now().unix_seconds() + 3600) as usize;
     let cases = [
         ("expired", workload.token(-3600), T),
         ("tampered", tampered, T),

@@ -3,10 +3,15 @@
 
 //! # The credential-verifier hook
 //!
-//! One `JWT_SECRET` signs every session token of the platform: an
-//! administrator's (minted by the control plane), an end user's portal
-//! session (minted by the portal's sign-in, an Enterprise feature) and
-//! first-party service tokens. Each says which it is in its `typ` claim.
+//! Every session token of the platform is signed with an asymmetric key of
+//! its issuer (`services::session_issuer_keys`): an administrator's (minted
+//! by the control plane) and an end user's portal session (minted by the
+//! portal's sign-in, an Enterprise feature). Each says which it is in its
+//! `typ` claim, bound to its issuer. There is no other session token: a
+//! `gateway` type once named "first-party service tokens", which no
+//! component issued and which were exempt from identity judgement, so
+//! anyone holding the shared secret could mint one. It is gone: such a
+//! token is a type nobody registered, and refused.
 //! Before this hook `auth::authenticate_request` accepted any `typ` on a
 //! fixed list, and a token with none, and ran the administrator's and the
 //! end user's session checks on every one. It now asks a **registry**:
@@ -56,10 +61,9 @@
 //!
 //! [`RefuseUnregistered`] answers for every type that has no verifier.
 //! `AppState::new` builds [`CredentialVerifiers::community`]: an
-//! administrator's session ([`TOKEN_TYPE_ADMIN`]) and a service token
-//! ([`TOKEN_TYPE_GATEWAY`]). A portal session ([`TOKEN_TYPE_PORTAL`]) is
-//! then refused on every surface, like any other token the installation
-//! does not issue. That is the Community behaviour.
+//! administrator's session ([`TOKEN_TYPE_ADMIN`]) alone. A portal session
+//! ([`TOKEN_TYPE_PORTAL`]) is then refused on every surface, like any other
+//! token the installation does not issue. That is the Community behaviour.
 
 use std::sync::Arc;
 
@@ -68,11 +72,10 @@ use sqlx::PgPool;
 
 use crate::models::auth::GatewayJwtClaims;
 use crate::services::auth::{self, AuthError};
+use crate::services::session_issuer_keys::SessionIssuerKeys;
 
 /// An administrator's session, minted by the control plane.
 pub const TOKEN_TYPE_ADMIN: &str = "admin";
-/// A first-party service token.
-pub const TOKEN_TYPE_GATEWAY: &str = "gateway";
 /// An end user's portal session. Community has no verifier for it; the
 /// portal registers one. Named here because Community routes that act for
 /// an end user (`routes::request::extract_portal_user`) ask for this type.
@@ -92,6 +95,40 @@ pub trait CredentialVerifier: Send + Sync {
     /// not be read is an `Err` ([`AuthError::Unavailable`] or
     /// [`AuthError::Internal`]), never `Ok`.
     async fn verify(&self, db: &PgPool, claims: &GatewayJwtClaims) -> Result<(), AuthError>;
+
+    /// A verified session whose token names no tenant of its own, in a
+    /// request that names `tenant_id`: may it act on that tenant? Only a
+    /// principal that belongs to no tenant (an Enterprise system
+    /// administrator) may, and only where its verifier records the act
+    /// before the request goes on; a record that cannot be written is a
+    /// refusal. Every other kind of session is bound to its own tenant, so
+    /// one that names none acts for none: refused.
+    async fn act_for_tenant(
+        &self,
+        _db: &PgPool,
+        _claims: &GatewayJwtClaims,
+        _tenant_id: &str,
+        _client_ip: Option<&str>,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::TenantMismatch)
+    }
+}
+
+/// Whether a person's credential issued at `issued_at` still stands against
+/// the person's session cutoff (a password change, an administrator ending
+/// their sessions): the portal's rule, registered by the portal where it is
+/// composed, and asked of every credential that speaks for an end user
+/// without being a portal session (the OAuth facade's MCP access token).
+#[async_trait]
+pub trait PersonSessionCutoff: Send + Sync {
+    /// `Ok` only when the credential was issued at or after the cutoff (or
+    /// the person has none). A lookup that failed is an `Err`, never `Ok`.
+    async fn issued_after_cutoff(
+        &self,
+        db: &PgPool,
+        end_user_id: i32,
+        issued_at: i64,
+    ) -> Result<(), AuthError>;
 }
 
 /// The answer for a token type nobody registered: it is not a credential.
@@ -156,24 +193,6 @@ impl CredentialVerifier for TenantAdminSessionVerifier {
     }
 }
 
-/// A first-party service token: nothing beyond its signature, expiry and
-/// tenant. It names no administrator and no end user; one that claims to
-/// would escape that principal's session check, so it is refused.
-pub struct GatewayTokenVerifier;
-
-#[async_trait]
-impl CredentialVerifier for GatewayTokenVerifier {
-    async fn verify(&self, _db: &PgPool, claims: &GatewayJwtClaims) -> Result<(), AuthError> {
-        refuse_end_user_claims(claims, TOKEN_TYPE_GATEWAY)?;
-        if claims.admin_type.is_some() {
-            return Err(AuthError::InvalidJwt(
-                "a gateway token does not carry an administrator's identity".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Before the registry, a token that said `user_type: end_user` was held to
 /// the portal's revocation list whatever its `typ`. A token of another type
 /// that says so is now refused outright: no issuer mints one.
@@ -202,6 +221,15 @@ impl std::fmt::Display for TokenTypeTaken {
 
 impl std::error::Error for TokenTypeTaken {}
 
+/// A session cookie that cannot be registered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionCookieRefused {
+    #[error("a session cookie is already registered")]
+    Taken,
+    #[error("the session cookie's token type '{0}' has no credential verifier")]
+    Unverified(&'static str),
+}
+
 /// The token-type registry of an installation.
 pub struct CredentialVerifiers {
     /// A handful of entries, looked up once per session-token request: a
@@ -213,20 +241,89 @@ pub struct CredentialVerifiers {
     /// tenant administrators; a kind nobody registered is refused.
     admin_types: Vec<(&'static str, Arc<dyn CredentialVerifier>)>,
     unregistered: RefuseUnregistered,
+    /// The keys every session token is verified with. None until
+    /// [`CredentialVerifiers::with_session_keys`]: no session verifies.
+    session_keys: Arc<SessionIssuerKeys>,
+    /// The browser session cookie an extension registered: the credential
+    /// of a request that carries no credential header. None on a gateway
+    /// that registered none: it reads no cookie.
+    session_cookie: Option<crate::services::session_cookie::SessionCookie>,
+    /// The person's session cutoff, where the portal registered it. None in
+    /// a Community gateway, which has nothing that ends a person's sessions.
+    person_cutoff: Option<Arc<dyn PersonSessionCutoff>>,
 }
 
 impl CredentialVerifiers {
-    /// The Community registry: administrators' sessions and service tokens.
-    /// `unregistered` answers for every other type.
+    /// The Community registry: administrators' sessions. `unregistered`
+    /// answers for every other type.
     pub fn community(unregistered: RefuseUnregistered) -> Self {
         Self {
-            registered: vec![
-                (TOKEN_TYPE_ADMIN, Arc::new(AdminSessionVerifier)),
-                (TOKEN_TYPE_GATEWAY, Arc::new(GatewayTokenVerifier)),
-            ],
+            registered: vec![(TOKEN_TYPE_ADMIN, Arc::new(AdminSessionVerifier))],
             admin_types: vec![(ADMIN_TYPE_TENANT, Arc::new(TenantAdminSessionVerifier))],
             unregistered,
+            session_keys: Arc::new(SessionIssuerKeys::none()),
+            session_cookie: None,
+            person_cutoff: None,
         }
+    }
+
+    /// Register the person's session cutoff. Refused when one is registered.
+    pub fn register_person_cutoff(
+        &mut self,
+        cutoff: Arc<dyn PersonSessionCutoff>,
+    ) -> Result<(), TokenTypeTaken> {
+        if self.person_cutoff.is_some() {
+            return Err(TokenTypeTaken("person session cutoff"));
+        }
+        self.person_cutoff = Some(cutoff);
+        Ok(())
+    }
+
+    /// Whether a credential of end user `end_user_id` issued at `issued_at`
+    /// stands against the person's session cutoff ([`PersonSessionCutoff`]).
+    pub async fn person_credential_stands(
+        &self,
+        db: &PgPool,
+        end_user_id: i32,
+        issued_at: i64,
+    ) -> Result<(), AuthError> {
+        match &self.person_cutoff {
+            Some(cutoff) => cutoff.issued_after_cutoff(db, end_user_id, issued_at).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The registry, verifying session tokens with `keys`.
+    pub fn with_session_keys(mut self, keys: SessionIssuerKeys) -> Self {
+        self.session_keys = Arc::new(keys);
+        self
+    }
+
+    /// The keys every session token is verified with.
+    pub fn session_keys(&self) -> &SessionIssuerKeys {
+        &self.session_keys
+    }
+
+    /// Register the browser session cookie. Refused when one is registered
+    /// already, or when its token type has no verifier: a cookie nobody
+    /// verifies is an assembly nobody described.
+    pub fn set_session_cookie(
+        &mut self,
+        cookie: crate::services::session_cookie::SessionCookie,
+    ) -> Result<(), SessionCookieRefused> {
+        if self.session_cookie.is_some() {
+            return Err(SessionCookieRefused::Taken);
+        }
+        if self.lookup(Some(cookie.token_type())).is_none() {
+            return Err(SessionCookieRefused::Unverified(cookie.token_type()));
+        }
+        self.session_cookie = Some(cookie);
+        Ok(())
+    }
+
+    /// The browser session cookie, when an extension registered one.
+    pub fn session_cookie(&self) -> Option<&crate::services::session_cookie::SessionCookie> {
+        self.session_cookie.as_ref()
     }
 
     /// Register the verifier of a kind of administrator: the session check
@@ -319,6 +416,39 @@ impl CredentialVerifiers {
         }
         Ok(VerifiedCredential { token_type })
     }
+
+    /// A verified session whose token names no tenant, acting on the tenant
+    /// the request names: asked of the verifier of its kind of administrator
+    /// (or of its type, for any other session). Refused unless that verifier
+    /// lets it act across tenants and has recorded the act
+    /// ([`CredentialVerifier::act_for_tenant`]).
+    pub async fn act_for_tenant(
+        &self,
+        db: &PgPool,
+        claims: &GatewayJwtClaims,
+        tenant_id: &str,
+        client_ip: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let Some((token_type, verifier)) = self.lookup(claims.typ.as_deref()) else {
+            return Err(RefuseUnregistered::refusal(claims));
+        };
+        if *token_type == TOKEN_TYPE_ADMIN {
+            let admin_type = claims.admin_type.as_deref().unwrap_or_default();
+            let Some((_, kind)) = self
+                .admin_types
+                .iter()
+                .find(|(name, _)| *name == admin_type)
+            else {
+                return Err(AuthError::InvalidJwt(format!(
+                    "unknown admin_type '{admin_type}' on admin token"
+                )));
+            };
+            return kind.act_for_tenant(db, claims, tenant_id, client_ip).await;
+        }
+        verifier
+            .act_for_tenant(db, claims, tenant_id, client_ip)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -387,13 +517,110 @@ mod tests {
             registry.verify(&pool(), &admin_claims(None)).await,
             Err(AuthError::InvalidJwt(why)) if why.contains("admin_type")
         ));
-        // A tenant administrator's token reaches its session check, which
-        // cannot read here and so refuses: never `Ok` on an error.
+        // A tenant administrator's token that names no tenant is refused
+        // before anything is read: it is bound to no tenant.
         assert!(matches!(
             registry
                 .verify(&pool(), &admin_claims(Some("tenant")))
                 .await,
+            Err(AuthError::InvalidJwt(why)) if why.contains("names no tenant")
+        ));
+        // One that names its tenant reaches its session check, which
+        // cannot read here and so refuses: never `Ok` on an error.
+        let mut of_a_tenant = admin_claims(Some("tenant"));
+        of_a_tenant.tenant_id = Some("acme".into());
+        assert!(matches!(
+            registry.verify(&pool(), &of_a_tenant).await,
             Err(AuthError::Internal(_))
+        ));
+    }
+
+    /// A session whose token names no tenant acts on no tenant, unless the
+    /// verifier of its kind lets it (and records the act). Nothing in the
+    /// Community registry does: a tenant administrator's token without a
+    /// tenant, a portal or unknown type, an unknown kind: all refused.
+    #[tokio::test]
+    async fn a_session_without_a_tenant_acts_on_one_only_where_its_kind_allows() {
+        struct ActsRecorded;
+        #[async_trait]
+        impl CredentialVerifier for ActsRecorded {
+            async fn verify(&self, _: &PgPool, _: &GatewayJwtClaims) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn act_for_tenant(
+                &self,
+                _: &PgPool,
+                _: &GatewayJwtClaims,
+                tenant_id: &str,
+                _: Option<&str>,
+            ) -> Result<(), AuthError> {
+                assert_eq!(tenant_id, "acme");
+                Ok(())
+            }
+        }
+        struct CannotRecord;
+        #[async_trait]
+        impl CredentialVerifier for CannotRecord {
+            async fn verify(&self, _: &PgPool, _: &GatewayJwtClaims) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn act_for_tenant(
+                &self,
+                _: &PgPool,
+                _: &GatewayJwtClaims,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<(), AuthError> {
+                Err(AuthError::Unavailable("the audit log is down".into()))
+            }
+        }
+        let community = CredentialVerifiers::community(RefuseUnregistered);
+        for claims in [
+            admin_claims(Some("tenant")),
+            admin_claims(Some("system")),
+            admin_claims(None),
+            claims(Some(TOKEN_TYPE_PORTAL)),
+            claims(None),
+        ] {
+            assert!(
+                community
+                    .act_for_tenant(&pool(), &claims, "acme", None)
+                    .await
+                    .is_err(),
+                "{claims:?}"
+            );
+        }
+        assert!(matches!(
+            community
+                .act_for_tenant(&pool(), &admin_claims(Some("tenant")), "acme", None)
+                .await,
+            Err(AuthError::TenantMismatch)
+        ));
+
+        let mut registry = CredentialVerifiers::community(RefuseUnregistered);
+        registry
+            .register_admin_type("system", Arc::new(ActsRecorded))
+            .expect("registers");
+        registry
+            .act_for_tenant(&pool(), &admin_claims(Some("system")), "acme", None)
+            .await
+            .expect("a kind that records its acts acts");
+        assert!(
+            registry
+                .act_for_tenant(&pool(), &admin_claims(Some("tenant")), "acme", None)
+                .await
+                .is_err(),
+            "a tenant administrator is still bound to its tenant"
+        );
+        let mut registry = CredentialVerifiers::community(RefuseUnregistered);
+        registry
+            .register_admin_type("system", Arc::new(CannotRecord))
+            .expect("registers");
+        assert!(matches!(
+            registry
+                .act_for_tenant(&pool(), &admin_claims(Some("system")), "acme", None)
+                .await,
+            Err(AuthError::Unavailable(_))
         ));
     }
 
@@ -447,13 +674,28 @@ mod tests {
     }
 
     #[test]
-    fn community_registers_administrators_and_service_tokens_and_nothing_else() {
+    fn community_registers_administrators_and_nothing_else() {
         let registry = CredentialVerifiers::community(RefuseUnregistered);
-        assert_eq!(registry.token_types(), vec!["admin", "gateway"]);
+        assert_eq!(registry.token_types(), vec!["admin"]);
         assert!(registry.token_type_of(&claims(Some("admin"))).is_ok());
-        assert!(registry.token_type_of(&claims(Some("gateway"))).is_ok());
         assert!(matches!(
             registry.token_type_of(&claims(Some(TOKEN_TYPE_PORTAL))),
+            Err(AuthError::InvalidJwt(_))
+        ));
+    }
+
+    /// No issuer mints a `gateway` token: a token of that type, signed with
+    /// the shared secret by whoever holds it, is no credential (it used to
+    /// be the platform's own, exempt from identity judgement).
+    #[tokio::test]
+    async fn a_gateway_token_is_no_credential() {
+        let registry = CredentialVerifiers::community(RefuseUnregistered);
+        assert!(matches!(
+            registry.token_type_of(&claims(Some("gateway"))),
+            Err(AuthError::InvalidJwt(_))
+        ));
+        assert!(matches!(
+            registry.verify(&pool(), &claims(Some("gateway"))).await,
             Err(AuthError::InvalidJwt(_))
         ));
     }
@@ -462,7 +704,7 @@ mod tests {
     async fn a_type_nobody_registered_is_refused() {
         let registry = CredentialVerifiers::community(RefuseUnregistered);
         for typ in [
-            "portal", "registry", "service", "refresh", "Admin", "admin ", "",
+            "portal", "gateway", "registry", "service", "refresh", "Admin", "admin ", "",
         ] {
             assert!(
                 matches!(
@@ -506,7 +748,7 @@ mod tests {
         registry
             .register("portal", Arc::new(Accepts))
             .expect("register");
-        assert_eq!(registry.token_types(), vec!["admin", "gateway", "portal"]);
+        assert_eq!(registry.token_types(), vec!["admin", "portal"]);
         assert_eq!(
             registry
                 .verify(&pool(), &claims(Some("portal")))
@@ -515,14 +757,6 @@ mod tests {
             VerifiedCredential {
                 token_type: "portal"
             }
-        );
-        assert_eq!(
-            registry
-                .verify(&pool(), &claims(Some("gateway")))
-                .await
-                .expect("verified")
-                .token_type,
-            "gateway"
         );
     }
 
@@ -553,24 +787,7 @@ mod tests {
             TokenTypeTaken("portal")
         );
         assert!(registry.register("", Arc::new(Accepts)).is_err());
-        assert_eq!(registry.token_types(), vec!["admin", "gateway", "portal"]);
-    }
-
-    #[tokio::test]
-    async fn a_service_token_that_names_a_person_is_refused() {
-        let registry = CredentialVerifiers::community(RefuseUnregistered);
-        let plain = claims(Some("gateway"));
-        assert!(registry.verify(&pool(), &plain).await.is_ok());
-        let as_admin = GatewayJwtClaims {
-            admin_type: Some("system".into()),
-            ..claims(Some("gateway"))
-        };
-        assert!(registry.verify(&pool(), &as_admin).await.is_err());
-        let as_end_user = GatewayJwtClaims {
-            user_type: Some("end_user".into()),
-            ..claims(Some("gateway"))
-        };
-        assert!(registry.verify(&pool(), &as_end_user).await.is_err());
+        assert_eq!(registry.token_types(), vec!["admin", "portal"]);
     }
 
     #[tokio::test]

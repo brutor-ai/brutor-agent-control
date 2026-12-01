@@ -4,7 +4,9 @@
 //! Predicate evaluator.
 //!
 //! Given a parsed [`ArgFacts`] and a list of [`Rule`]s, return
-//! the first violation (or None if all rules pass). The predicate
+//! every rule that trips ([`evaluate_all`]), or the strictest of them
+//! ([`evaluate`]). No rule is skipped because another tripped first: a
+//! looser rule placed above a stricter one never masks it. The predicate
 //! registry is fixed — adding a predicate is one match arm here +
 //! the same name in the control-plane Pydantic catalogue.
 
@@ -18,6 +20,9 @@ use super::sql;
 #[derive(Debug, Clone)]
 pub struct Violation {
     pub policy_id: String,
+    /// The revision of the policy that tripped; `None` for the refusal of
+    /// policies that could not be loaded, which names no policy.
+    pub policy_revision: Option<i32>,
     pub policy_name: String,
     pub tool: String,
     pub argument_key: String,
@@ -95,14 +100,39 @@ struct Tripped {
     undecidable: bool,
 }
 
-/// Run all rules in `policy` against `facts`. Returns the first
-/// violation, or None if nothing tripped.
+/// Run all rules in `policy` against `facts`: the strictest violation
+/// (`deny` over `approval_required` over `warn`; the earliest rule of equal
+/// strictness), or None if nothing tripped.
 pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) -> Option<Violation> {
+    strictest(evaluate_all(policy, target_name, facts))
+}
+
+/// The strictest of `violations`; of equally strict ones, the first.
+pub fn strictest(violations: Vec<Violation>) -> Option<Violation> {
+    let mut decisive: Option<Violation> = None;
+    for v in violations {
+        if decisive
+            .as_ref()
+            .is_none_or(|d| v.severity.rank() > d.severity.rank())
+        {
+            decisive = Some(v);
+        }
+    }
+    decisive
+}
+
+/// Run every rule in `policy` against `facts`: each violation, in rule
+/// order. Every rule runs, whatever tripped before it.
+pub fn evaluate_all(
+    policy: &ArgumentPolicy,
+    target_name: &str,
+    facts: &ArgFacts,
+) -> Vec<Violation> {
     if !policy.enabled {
-        return None;
+        return Vec::new();
     }
     if !policy.matches_target(target_name) {
-        return None;
+        return Vec::new();
     }
     // A traversal cap was hit, so the facts are
     // incomplete: a field a rule compares may never have been reached while
@@ -110,8 +140,9 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
     // before `amount`). No rule can be trusted over such facts, so the call
     // is refused before any of them runs, whatever their severities.
     if facts.json_truncated {
-        return Some(Violation {
+        return vec![Violation {
             policy_id: policy.id.clone(),
+            policy_revision: Some(policy.revision),
             policy_name: policy.name.clone(),
             tool: target_name.to_string(),
             argument_key: policy.argument_key.clone(),
@@ -125,8 +156,9 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
             observed: None,
             threshold: None,
             facts: facts.clone(),
-        });
+        }];
     }
+    let mut violations = Vec::new();
     for rule in &policy.rules {
         if let Some(tripped) = check_rule(rule, facts) {
             let field = rule.field.clone();
@@ -142,7 +174,12 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
             // ("Transfers over 10,000 …"), which is not what happened when
             // the field could not be compared at all. Say so.
             if tripped.undecidable {
-                if let Some(path) = field.as_deref().filter(|p| ambiguous(p, facts)) {
+                if let Some(path) = field.as_deref().filter(|p| case_variant(p, facts)) {
+                    message.push_str(&format!(
+                        " (refused: field '{path}' is also given in another letter case, which \
+                         a case-insensitive server reads as the same field)"
+                    ));
+                } else if let Some(path) = field.as_deref().filter(|p| ambiguous(p, facts)) {
                     message.push_str(&format!(
                         " (refused: field '{path}' is given by more than one data part, so \
                          it has no one value this rule can compare)"
@@ -154,8 +191,9 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
                     ));
                 }
             }
-            return Some(Violation {
+            violations.push(Violation {
                 policy_id: policy.id.clone(),
+                policy_revision: Some(policy.revision),
                 policy_name: policy.name.clone(),
                 tool: target_name.to_string(),
                 argument_key: policy.argument_key.clone(),
@@ -163,10 +201,10 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
                 rule: tripped.predicate,
                 message,
                 // Per-rule severity is what makes a BAND expressible in one
-                // policy: rules run in order and the first match wins, so
-                // `> 10000 → deny` above `> 1000 → approval_required` reads
-                // as deny / hold / allow. Falling back to the policy's value
-                // keeps every existing policy behaving exactly as before.
+                // policy: every rule runs and the strictest that trips
+                // decides, so `> 10000 → deny` and `> 1000 →
+                // approval_required` read as deny / hold / allow in either
+                // order. A rule that states none takes the policy's.
                 severity: rule.severity.unwrap_or(policy.severity),
                 field,
                 observed,
@@ -175,7 +213,7 @@ pub fn evaluate(policy: &ArgumentPolicy, target_name: &str, facts: &ArgFacts) ->
             });
         }
     }
-    None
+    violations
 }
 
 fn check_rule(rule: &Rule, facts: &ArgFacts) -> Option<Tripped> {
@@ -218,6 +256,36 @@ fn path_present(target: &str, facts: &ArgFacts) -> bool {
 /// leaf, or as an object or array (which has no leaf of its own).
 fn field_present(path: &str, facts: &ArgFacts) -> bool {
     facts.json_container_paths.contains(path) || facts.json_leaf_paths.iter().any(|p| p == path)
+}
+
+/// Whether a JSON field rule names a path the arguments also give in
+/// another letter case (`Amount` for `amount`, `transfer.Amount`, the
+/// Kelvin sign for `k`), compared under `strict_json::fold_key`: Go's
+/// `encoding/json` and `System.Text.Json` with web defaults bind such a key
+/// to the field the rule names.
+fn names_a_case_variant(
+    predicate: &str,
+    values: Option<&[Value]>,
+    rule: &Rule,
+    facts: &ArgFacts,
+) -> bool {
+    let targets: Vec<String> = match predicate {
+        "field_present" | "field_not_present" => string_values(values),
+        p if p.starts_with("field_") => rule.field.iter().cloned().collect(),
+        _ => return false,
+    };
+    targets.iter().any(|t| case_variant(t, facts))
+}
+
+fn case_variant(path: &str, facts: &ArgFacts) -> bool {
+    use crate::services::strict_json::fold_key;
+    let folded = fold_key(path);
+    facts
+        .json_top_keys
+        .iter()
+        .chain(facts.json_leaf_paths.iter())
+        .chain(facts.json_container_paths.iter())
+        .any(|p| p != path && fold_key(p) == folded)
 }
 
 /// Whether a compared path is given by more than one part of an argument
@@ -303,20 +371,20 @@ fn leaf_equals(rule: &Rule, facts: &ArgFacts) -> Leaf {
     if ambiguous(path, facts) {
         return Leaf::Incomparable;
     }
-    if let Some(want) = operand.as_f64() {
-        if let Some(observed) = facts.json_numbers.get(path) {
-            return Leaf::Compared(*observed == want);
-        }
+    if let Some(want) = operand.as_f64()
+        && let Some(observed) = facts.json_numbers.get(path)
+    {
+        return Leaf::Compared(*observed == want);
     }
-    if let Some(want) = operand.as_str() {
-        if let Some(observed) = facts.json_strings.get(path) {
-            return Leaf::Compared(observed == want);
-        }
+    if let Some(want) = operand.as_str()
+        && let Some(observed) = facts.json_strings.get(path)
+    {
+        return Leaf::Compared(observed == want);
     }
-    if let Some(want) = operand.as_bool() {
-        if let Some(observed) = facts.json_bools.get(path) {
-            return Leaf::Compared(*observed == want);
-        }
+    if let Some(want) = operand.as_bool()
+        && let Some(observed) = facts.json_bools.get(path)
+    {
+        return Leaf::Compared(*observed == want);
     }
     if field_present(path, facts) {
         Leaf::Incomparable
@@ -349,10 +417,10 @@ fn leaf_in_values(rule: &Rule, facts: &ArgFacts) -> Leaf {
     }
     // A boolean is judged against a list that offers a boolean; against a
     // list of strings or numbers it is a reshaped value.
-    if let Some(observed) = facts.json_bools.get(path) {
-        if options.iter().any(Value::is_boolean) {
-            return Leaf::Compared(options.iter().any(|v| v.as_bool() == Some(*observed)));
-        }
+    if let Some(observed) = facts.json_bools.get(path)
+        && options.iter().any(Value::is_boolean)
+    {
+        return Leaf::Compared(options.iter().any(|v| v.as_bool() == Some(*observed)));
     }
     if field_present(path, facts) {
         Leaf::Incomparable
@@ -378,6 +446,12 @@ fn predicate_verdict(
     // More than one part offers the one value this analyzer reads: there is
     // no one value to have matched or not matched.
     if facts.ambiguous_input {
+        return Verdict::Undecidable;
+    }
+    // A field the rule names, given in another letter case: a
+    // case-insensitive upstream acts on it, so neither "absent" nor the
+    // exact field's value is what the upstream reads.
+    if names_a_case_variant(predicate, values, rule, facts) {
         return Verdict::Undecidable;
     }
     let holds: bool = match predicate {
@@ -590,6 +664,8 @@ mod tests {
             rules,
             enabled: true,
             severity: Severity::Deny,
+            revision: 1,
+            during_skill: None,
         }
     }
 
@@ -1074,6 +1150,55 @@ mod tests {
         assert!(check_rule(&r, &facts).is_none());
     }
 
+    /// R2-rv3-1. A case-insensitive upstream (Go `encoding/json`, under
+    /// Unicode simple folding) reads `"Amount"` as the `amount` a rule
+    /// names. A rule over a field the arguments give only in another case
+    /// cannot say what the upstream acts on: undecidable, so refused.
+    #[test]
+    fn a_compared_field_in_another_case_is_undecidable() {
+        for arguments in [
+            json!({"Amount": 20000}),
+            json!({"AMOUNT": 20000}),
+            json!({"amount": 1, "Amount": 20000}),
+        ] {
+            let facts = json_facts(arguments.clone());
+            for rule in [
+                rule_cmp("field_gt", "amount", json!(1000)),
+                rule_cmp("field_eq", "amount", json!(20000)),
+            ] {
+                let tripped = check_rule(&rule, &facts).unwrap_or_else(|| panic!("{arguments}"));
+                assert!(tripped.undecidable, "{arguments}");
+            }
+        }
+        let facts = json_facts(json!({"Transfer": {"Amount": 20000}}));
+        let tripped = check_rule(
+            &rule_cmp("field_gt", "transfer.amount", json!(1000)),
+            &facts,
+        )
+        .expect("a nested case variant is not an absent field");
+        assert!(tripped.undecidable);
+        let facts = json_facts(json!({"\u{212A}ind": "wire"}));
+        assert!(
+            check_rule(&rule_cmp("field_eq", "kind", json!("wire")), &facts).is_some(),
+            "the Kelvin sign folds to k"
+        );
+    }
+
+    /// A field a policy forbids, sent in another case, is not "absent".
+    #[test]
+    fn a_forbidden_field_in_another_case_is_not_absent() {
+        let facts = json_facts(json!({"Admin_Override": true}));
+        let deny = rule_deny("field_present", Some(vec![json!("admin_override")]));
+        assert!(check_rule(&deny, &facts).is_some());
+        let allow = rule_allow_only("field_not_present", Some(vec![json!("admin_override")]));
+        assert!(check_rule(&allow, &facts).is_some());
+        // The control: a field that is not a case variant is judged as before.
+        let facts = json_facts(json!({"amount": 5, "note": "x"}));
+        assert!(check_rule(&rule_cmp("field_gt", "amount", json!(1000)), &facts).is_none());
+        assert!(check_rule(&deny, &facts).is_none());
+        assert!(check_rule(&allow, &facts).is_none());
+    }
+
     // ---- The bypass, documented as a test rather than as a comment ------
 
     #[test]
@@ -1153,21 +1278,42 @@ mod tests {
     }
 
     #[test]
-    fn a_looser_band_placed_first_shadows_the_tighter_one() {
-        // The reason the form must warn about ordering: with the approval
-        // rule first, the deny rule is unreachable and a 50,000 transfer
-        // only ever asks for approval.
+    fn a_looser_band_placed_first_does_not_shadow_the_tighter_one() {
+        // Every rule runs and the strictest that trips decides: with the
+        // approval rule first, a 50,000 transfer is still refused, and every
+        // tripped rule is reported.
         let mut approve_mid = rule_cmp("field_gt", "amount", json!(1000));
         approve_mid.severity = Some(Severity::ApprovalRequired);
         let mut deny_high = rule_cmp("field_gt", "amount", json!(10000));
         deny_high.severity = Some(Severity::Deny);
         let p = policy("json", vec![approve_mid, deny_high]);
-        let v = evaluate(&p, "transfer_funds", &json_facts(json!({"amount": 50000})))
-            .expect("something must trip");
+        let facts = json_facts(json!({"amount": 50000}));
+        let v = evaluate(&p, "transfer_funds", &facts).expect("something must trip");
         assert!(
-            matches!(v.severity, Severity::ApprovalRequired),
-            "the shadowed deny never runs — this is what the UI warning is for"
+            matches!(v.severity, Severity::Deny),
+            "the stricter rule decides wherever it is placed"
         );
+        let all: Vec<Severity> = evaluate_all(&p, "transfer_funds", &facts)
+            .into_iter()
+            .map(|v| v.severity)
+            .collect();
+        assert_eq!(all, [Severity::ApprovalRequired, Severity::Deny]);
+        let mid = evaluate(&p, "transfer_funds", &json_facts(json!({"amount": 8000})))
+            .expect("mid band must trip");
+        assert!(matches!(mid.severity, Severity::ApprovalRequired));
+    }
+
+    /// Of equally strict rules the first is the one named.
+    #[test]
+    fn of_equally_strict_rules_the_first_is_named() {
+        let mut a = rule_cmp("field_gt", "amount", json!(1000));
+        a.message = Some("first".into());
+        let mut b = rule_cmp("field_gt", "amount", json!(2000));
+        b.message = Some("second".into());
+        let p = policy("json", vec![a, b]);
+        let v = evaluate(&p, "transfer_funds", &json_facts(json!({"amount": 5000})))
+            .expect("must trip");
+        assert_eq!(v.message, "first");
     }
 
     #[test]

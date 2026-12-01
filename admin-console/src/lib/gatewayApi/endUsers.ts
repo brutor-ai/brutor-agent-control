@@ -211,12 +211,7 @@ export class EndUsersApi extends GatewayApiBase {
     /**
      * Create a manual EndUserGroup.
      */
-    async createEndUserGroup(body: {
-        name: string;
-        display_name?: string;
-        description?: string;
-        initial_member_ids?: number[];
-    }): Promise<any> {
+    async createEndUserGroup<Sent>(body: ApiBodyExactly<'/v1/admin/end-user-groups', 'post', Sent>): Promise<any> {
         try {
             return await this.request(`/v1/admin/end-user-groups`, {
                 method: 'POST',
@@ -279,7 +274,7 @@ export class EndUsersApi extends GatewayApiBase {
         try {
             return await this.request(
                 `/v1/admin/end-user-groups/${encodeURIComponent(groupId)}/members`,
-                { method: 'POST', body: JSON.stringify({ end_user_ids: endUserIds }) }
+                { method: 'POST', body: JSON.stringify({ end_user_ids: endUserIds } satisfies ApiRequestBody<'/v1/admin/end-user-groups/{group_id}/members', 'post'>) }
             );
         } catch (error) {
             this.errorReporter(error, {
@@ -339,7 +334,7 @@ export class EndUsersApi extends GatewayApiBase {
         try {
             return await this.request(
                 `/v1/admin/end-user-groups/${encodeURIComponent(groupId)}/resource-groups`,
-                { method: 'POST', body: JSON.stringify({ resource_group_ids: resourceGroupIds }) }
+                { method: 'POST', body: JSON.stringify({ resource_group_ids: resourceGroupIds } satisfies ApiRequestBody<'/v1/admin/end-user-groups/{group_id}/resource-groups', 'post'>) }
             );
         } catch (error) {
             this.errorReporter(error, {
@@ -399,7 +394,7 @@ export class EndUsersApi extends GatewayApiBase {
         try {
             return await this.request(
                 `/v1/admin/resource-groups/${encodeURIComponent(resourceGroupId)}/end-user-groups`,
-                { method: 'POST', body: JSON.stringify({ end_user_group_ids: endUserGroupIds }) }
+                { method: 'POST', body: JSON.stringify({ end_user_group_ids: endUserGroupIds } satisfies ApiRequestBody<'/v1/admin/resource-groups/{group_id}/end-user-groups', 'post'>) }
             );
         } catch (error) {
             this.errorReporter(error, {
@@ -442,6 +437,34 @@ export class EndUsersApi extends GatewayApiBase {
             body: formData,
             headers: {}, // Let browser set Content-Type with boundary
         });
+    }
+
+    /**
+     * Link an identity provider subject to an end user: an MCP client's
+     * access token from the gateway's OAuth facade for that subject is then
+     * this person's credential. A conflicting link is refused 409.
+     * POST /v1/admin/end-users/{user_id}/federation-links
+     */
+    async addEndUserFederationLink(
+        userId: number,
+        body: { idp_server_id: string; idp_subject: string },
+    ): Promise<unknown> {
+        return this.request<unknown>(`/v1/admin/end-users/${encodeURIComponent(userId)}/federation-links`, {
+            method: 'POST',
+            body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/end-users/{user_id}/federation-links', 'post'>),
+        });
+    }
+
+    /**
+     * Remove one of an end user's federation links. An MCP client's token
+     * for that subject is refused from its next call on.
+     * DELETE /v1/admin/end-users/{user_id}/federation-links/{link_id}
+     */
+    async removeEndUserFederationLink(userId: number, linkId: string): Promise<unknown> {
+        return this.request<unknown>(
+            `/v1/admin/end-users/${encodeURIComponent(userId)}/federation-links/${encodeURIComponent(linkId)}`,
+            { method: 'DELETE' },
+        );
     }
 
     async deleteEndUserPhoto(userId: number) {

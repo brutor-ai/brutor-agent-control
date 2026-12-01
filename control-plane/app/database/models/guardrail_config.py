@@ -25,9 +25,8 @@ Association table:
     resource_group_guardrails  (resource_group_id, guardrail_config_id)
 """
 
-import json
 from sqlalchemy import (
-    Column, String, Boolean, DateTime, JSON, Float, Table,
+    CheckConstraint, Column, String, Boolean, DateTime, JSON, Float, Table,
     ForeignKey, Index, Integer, text
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -35,7 +34,9 @@ from sqlalchemy.sql import func
 from sqlalchemy.orm import validates, relationship
 from typing import Dict, Any, List
 
-from app.database import Base
+from app.composition.hooks import GUARDRAIL_SURFACES, vocabulary
+from app.database import Base, stored_json
+from app.services.policy_revisions import CK_REVISION
 
 
 # =============================================================================
@@ -196,12 +197,8 @@ class GuardrailConfig(Base):
             tenant_id=t, is_default=True
         ).first()
 
-        # Group-specific configs for a user:
-        from app.services.guardrails.guardrails_service import GuardrailsService
-        result = await service.check_input(
-            content=prompt, surface="chat_input", tenant_id=t,
-            user_id=u, db=db,
-        )
+        # Evaluated only in the Core Gateway; the admin Test runs a
+        # saved config there (`app.services.guardrails.core_test`).
     """
 
     __tablename__ = "guardrail_configs"
@@ -359,15 +356,6 @@ class GuardrailConfig(Base):
         comment="Check MCP tool call arguments")
     mcp_output_enabled = Column(Boolean, default=True, server_default=text("true"), nullable=False,
         comment="Check MCP tool call results")
-    mcp_registration_enabled = Column(Boolean, default=True, server_default=text("true"), nullable=False,
-        comment=(
-            "Scan tool descriptions from MCP servers' tools/list "
-            "responses for prompt-injection payloads at server "
-            "registration and on every catalog refresh. Triggers a "
-            "system_alert (resource_type=mcp_server, error_code="
-            "mcp_tool_description_poisoned) when a description "
-            "matches the prompt-injection detector."
-        ))
 
     skill_input_enabled = Column(Boolean, default=True, server_default=text("true"), nullable=False,
         comment="Check skill execution inputs")
@@ -389,7 +377,7 @@ class GuardrailConfig(Base):
         ))
 
     # =========================================================================
-    # BUILT-IN CHECKS (ContentFilter)
+    # BUILT-IN CHECKS (evaluated by the gateway)
     # =========================================================================
 
     pii_detection_enabled = Column(Boolean, default=True, server_default=text("true"), nullable=False)
@@ -479,7 +467,7 @@ class GuardrailConfig(Base):
             "generic_high_entropy is opt-in only)."
         ),
         # Mirrors the migration so fresh installs carry the same DB default.
-        server_default=text("'" + json.dumps(DEFAULT_SECRETS_CATEGORIES, separators=(",", ":")) + "'"),
+        server_default=text("'" + stored_json.dumps(DEFAULT_SECRETS_CATEGORIES, separators=(",", ":")) + "'"),
     )
     secrets_surfaces = Column(JSONB(none_as_null=True), nullable=True,
         comment="Subset of per-mode + MCP / Skill / A2A surface tokens on which secrets detection fires.",
@@ -614,18 +602,73 @@ class GuardrailConfig(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+    # The row's revision: 1 when created, one more on every write
+    # (`version_id_col` below; `app/services/policy_revisions.py`). The
+    # gateway names it as the version of the configuration a check ran.
+    revision = Column(Integer, nullable=False, default=1, server_default=text("1"))
+
     __table_args__ = (
         Index("ix_guardrail_configs_tenant", "tenant_id"),
         Index("ix_guardrail_configs_tenant_default", "tenant_id", "is_default"),
         Index("ix_guardrail_configs_tenant_name", "tenant_id", "name", unique=True),
+        CheckConstraint(CK_REVISION, name="ck_guardrail_configs_revision"),
         {"comment": "Guardrail configurations assignable to resource groups"},
     )
+    __mapper_args__ = {"version_id_col": revision}
 
     # =========================================================================
     # VALIDATION
     # =========================================================================
 
     VALID_ACTIONS = {"block", "redact", "warn", "allow"}
+
+    # Every column that names surfaces: a check's list (`*_surfaces`) and its
+    # per-surface overrides (`*_per_surface`, keyed by surface). The edition
+    # guard and the reset read the same columns
+    # (`GUARDRAIL_SURFACE_COLUMNS`); a test holds this list to the table.
+    SURFACE_LIST_COLUMNS = (
+        "pii_surfaces",
+        "prompt_injection_surfaces",
+        "jailbreak_surfaces",
+        "toxic_content_surfaces",
+        "banned_patterns_surfaces",
+        "banned_words_surfaces",
+        "secrets_surfaces",
+    )
+    PER_SURFACE_COLUMNS = (
+        "pii_per_surface",
+        "prompt_injection_per_surface",
+        "jailbreak_per_surface",
+        "toxic_content_per_surface",
+        "secrets_per_surface",
+        "banned_words_per_surface",
+        "banned_patterns_per_surface",
+    )
+
+    @validates(*SURFACE_LIST_COLUMNS, *PER_SURFACE_COLUMNS)
+    def validate_surfaces(self, key, value):
+        """A surface is a Community surface or one a composed feature
+        registered (the feature writes its own through the model). A list
+        names surfaces; an override map is keyed by them. NULL is the
+        gateway's default set."""
+        if value is None:
+            return value
+        if key.endswith("_per_surface"):
+            if not isinstance(value, dict):
+                raise ValueError(f"{key} must be an object keyed by surface, or null")
+            named = list(value)
+        else:
+            if not isinstance(value, list):
+                raise ValueError(f"{key} must be a list of surfaces, or null")
+            named = value
+        accepted = vocabulary(GUARDRAIL_SURFACES).all
+        unknown = [surface for surface in named if surface not in accepted]
+        if unknown:
+            raise ValueError(
+                f"{key}: unknown surfaces {', '.join(repr(s) for s in unknown)}; "
+                f"expected any of {', '.join(accepted)}"
+            )
+        return value
 
     @validates("pii_action", "prompt_injection_action", "jailbreak_action", "toxic_content_action")
     def validate_action(self, key, value):
@@ -642,41 +685,6 @@ class GuardrailConfig(Base):
         """Return list of associated resource group IDs."""
         return [g.id for g in (self.groups or [])]
 
-    def surface_flag(self, surface: str, direction: str) -> bool:
-        """The surface's own switch, regardless of the config's master switch."""
-        # A per-mode token (chat_input, a2a_outbound) already names its direction
-        # and is the column prefix; a bare kind (mcp, skill) takes the direction.
-        attr = f"{surface}_enabled"
-        if not hasattr(self, attr):
-            attr = f"{surface}_{direction}_enabled"
-        return bool(getattr(self, attr, False))
-
-    def get_active_providers(self, surface: str) -> List[Dict[str, Any]]:
-        """Get enabled external providers for a given surface."""
-        if not self.providers:
-            return []
-        return [
-            p for p in self.providers
-            if p.get("enabled", False) and surface in p.get("surfaces", [])
-        ]
-
-    def to_content_policy_kwargs(self) -> Dict[str, Any]:
-        """Map to ContentPolicy constructor kwargs."""
-        return {
-            "detect_email": self.pii_detection_enabled,
-            "detect_phone": self.pii_detection_enabled,
-            "detect_ssn": self.pii_detection_enabled,
-            "detect_credit_card": self.pii_detection_enabled,
-            "detect_api_keys": self.pii_detection_enabled,
-            "detect_prompt_injection": self.prompt_injection_enabled,
-            "prompt_injection_sensitivity": self.prompt_injection_sensitivity or 0.7,
-            "detect_toxic_content": self.toxic_content_enabled,
-            "toxic_threshold": self.toxic_content_threshold or 0.8,
-            "detect_jailbreak": self.jailbreak_detection_enabled,
-            "banned_words": self.banned_words or [],
-            "banned_patterns": self.banned_patterns or [],
-        }
-
     def to_dict(self) -> Dict[str, Any]:
         """Serialise for API responses."""
         return {
@@ -686,6 +694,7 @@ class GuardrailConfig(Base):
             "description": self.description,
             "is_default": self.is_default,
             "priority": self.priority,
+            "revision": self.revision,
             "enabled": self.enabled,
             "group_ids": self.group_ids,
             # Streaming output-guardrail posture.
@@ -717,7 +726,6 @@ class GuardrailConfig(Base):
                 "moderation_input": self.moderation_input_enabled,
                 "mcp_input": self.mcp_input_enabled,
                 "mcp_output": self.mcp_output_enabled,
-                "mcp_registration": self.mcp_registration_enabled,
                 "skill_input": self.skill_input_enabled,
                 "skill_output": self.skill_output_enabled,
                 "a2a_inbound": self.a2a_inbound_enabled,
@@ -819,3 +827,11 @@ class GuardrailConfig(Base):
             f"name={self.name!r}, enabled={self.enabled}, "
             f"is_default={self.is_default}, groups={len(self.groups or [])})>"
         )
+
+
+#: Every surface column of a guardrail configuration, by name. What the
+#: edition guard and the reset read, in this order (the core keeps the same
+#: list).
+GUARDRAIL_SURFACE_COLUMNS = tuple(
+    sorted(GuardrailConfig.SURFACE_LIST_COLUMNS + GuardrailConfig.PER_SURFACE_COLUMNS)
+)

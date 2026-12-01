@@ -51,6 +51,7 @@ const policy = (over: Partial<ArgumentPolicy> = {}): ArgumentPolicy => ({
     rules: [],
     enabled: true,
     severity: 'warn',
+    revision: 1,
     group_ids: ['rg-1'],
     ...over,
 });

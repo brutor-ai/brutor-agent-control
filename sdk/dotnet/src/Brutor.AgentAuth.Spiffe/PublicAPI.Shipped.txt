@@ -1,0 +1,5 @@
+#nullable enable
+Brutor.AgentAuth.Spiffe.SpiffeWorkloadApi
+Brutor.AgentAuth.Spiffe.SpiffeWorkloadApi.FetchJwtSvidAsync(string! endpoint, string! audience, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<string!>!
+Brutor.AgentAuth.Spiffe.SpiffeWorkloadApi.SpiffeWorkloadApi() -> void
+Brutor.AgentAuth.Spiffe.SpiffeWorkloadApi.WatchX509ContextAsync(string! endpoint, System.Action<Brutor.AgentAuth.Providers.X509SvidUpdate!>! onUpdate, System.Action<string!>! onProblem, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!

@@ -74,10 +74,10 @@ def _normalise_key(raw: Optional[str]) -> Optional[str]:
 
 def fetch_pinned_key(url: str, timeout: float = 5.0) -> Optional[str]:
     """The witness's raw Ed25519 public key (hex), or None if unreachable."""
-    import httpx
+    from app.services.first_party_http import first_party_request
 
     try:
-        resp = httpx.get(f"{url}{PUBKEY_PATH}", timeout=timeout)
+        resp = first_party_request("local-witness", "GET", f"{url}{PUBKEY_PATH}", timeout=timeout)
         if resp.status_code != 200:
             return None
         body = resp.json()

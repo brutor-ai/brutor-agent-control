@@ -31,6 +31,10 @@
  *   with the reason and the label of the Enterprise entry). Those are found
  *   as the Enterprise navigation entry, `id:"policies",label:"Policy as
  *   Code"`, and as a tab id a screen claims, `ids:["policies"]`.
+ * - A value only an Enterprise feature writes (`enterpriseValues`: a grant
+ *   action type, a surface, the feature's name) is found as a whole word,
+ *   wherever it is: `host_tool` in `"host_tool"` and in `{host_tool:1}`, not
+ *   in `host_tool_input` (which is listed itself) or `my_host_tool`.
  *
  * Exits 0 with nothing found, 1 with findings (each printed with its file
  * and what surrounds it), 2 when there is no build to scan.
@@ -73,8 +77,29 @@ export function scanText(text, denylist) {
             for (const match of text.matchAll(new RegExp(literal, 'g'))) findings.push({ kind: 'nav', what: id, index: match.index });
         }
     }
+    for (const value of denylist.enterpriseValues ?? []) {
+        const pattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(value)}(?![A-Za-z0-9_-])`, 'g');
+        for (const match of text.matchAll(pattern)) findings.push({ kind: 'value', what: value, index: match.index });
+    }
     return findings.sort((a, b) => a.index - b.index);
 }
+
+/**
+ * Where `version` (the product's, from package.json) is in `text`, as a whole
+ * version token: the public bundle does not carry it (the console asks the
+ * control plane after sign-in, `GET /version`). Each finding `{ kind, what, index }`.
+ */
+export function versionFindings(text, version) {
+    const pattern = new RegExp(`(?<![0-9A-Za-z_.-])${escapeRegExp(version)}(?![0-9A-Za-z_-]|\\.[0-9])`, 'g');
+    return [...text.matchAll(pattern)].map((match) => ({ kind: 'version', what: version, index: match.index }));
+}
+
+const KIND_LABEL = {
+    route: 'Enterprise route prefix',
+    nav: 'Enterprise navigation id',
+    value: 'Enterprise-only value',
+    version: 'The product version',
+};
 
 function filesUnder(dir) {
     return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -91,7 +116,8 @@ export function scanBuild(dist, denylist = readDenylist()) {
         if (!TEXT_FILE.test(file)) continue;
         const text = readFileSync(file, 'utf8');
         scanned += 1;
-        for (const finding of scanText(text, denylist)) {
+        const version = JSON.parse(readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version;
+        for (const finding of [...scanText(text, denylist), ...versionFindings(text, version)]) {
             findings.push({
                 ...finding,
                 file: path.relative(dist, file),
@@ -126,10 +152,10 @@ function main() {
         process.exit(2);
     }
     for (const finding of findings) {
-        console.error(`${finding.kind === 'route' ? 'Enterprise route prefix' : 'Enterprise navigation id'} ${finding.what} in ${finding.file}: …${finding.around}…`);
+        console.error(`${KIND_LABEL[finding.kind]} ${finding.what} in ${finding.file}: …${finding.around}…`);
     }
     console.log(
-        `${scanned} files scanned for ${denylist.routePrefixes.length} route prefixes, ${(denylist.sharedPrefixRoutes ?? []).length} Enterprise routes under shared prefixes and ${denylist.navIds.length} navigation ids: ${findings.length} found`,
+        `${scanned} files scanned for ${denylist.routePrefixes.length} route prefixes, ${(denylist.sharedPrefixRoutes ?? []).length} Enterprise routes under shared prefixes, ${denylist.navIds.length} navigation ids and ${(denylist.enterpriseValues ?? []).length} Enterprise-only values: ${findings.length} found`,
     );
     process.exit(findings.length === 0 ? 0 : 1);
 }

@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //
-// Tenant resolution middleware — extracts tenant_id from:
-//   1. X-Tenant-ID header (explicit)
-//   2. JWT token claim (verified)
-//   3. API key lookup (database)
+// Tenant resolution middleware. The request's tenant is its authenticated
+// principal's: a verified session token's tenant, else the X-Tenant-ID
+// header (an API key, a workload or Brutor token is then held to it by
+// authentication), else the API key's owner. A credential of another tenant
+// than the header names is refused; a suspended tenant is refused wherever a
+// tenant is resolved.
 
+use crate::services::err_response::ErrResponse;
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -44,6 +47,173 @@ impl TenantContext {
 // are installed. A path nobody registered gets the most restrictive rule.
 // This file names no path of its own:
 // `tests/tenant_paths_guard.rs`.
+
+/// The layer's refusal of a request whose credential belongs to another
+/// tenant than the one it names.
+/// The shape of authentication's own refusal of it (`code`:
+/// `tenant_mismatch`, the sentence in `error`).
+pub const TENANT_MISMATCH_BODY: &str = r#"{"error":"The credential belongs to another tenant than the one the request names.","code":"tenant_mismatch"}"#;
+
+/// The claims of the session token the request carries, verified as
+/// authentication verifies them (signature, registered type, expiry), from
+/// `X-Gateway-Authorization` first and `Authorization` after, as
+/// authentication reads them. `None` when it carries none that verifies:
+/// whether the session stands is authentication's question.
+fn verified_session(
+    headers: &axum::http::HeaderMap,
+    state: &SharedState,
+) -> Option<crate::models::auth::GatewayJwtClaims> {
+    let decode = |token: &str| {
+        crate::services::auth::decode_gateway_jwt(token, &state.credential_verifiers).ok()
+    };
+    let from_gateway = headers
+        .get(crate::constants::headers::X_GATEWAY_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(decode);
+    from_gateway.or_else(|| {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("Bearer: "))
+            })
+            .map(str::trim)
+            .filter(|v| !v.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX))
+            .and_then(decode)
+    })
+}
+
+/// The answer to a request that names no tenant where one is required: 401,
+/// a request without valid credentials for a protected resource, with the
+/// Bearer challenge. Also what a governed
+/// MCP route answers a call that carries a credential but names no tenant
+/// (`routes::mcp`).
+pub fn no_tenant_response() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header("content-type", "application/json")
+        .header(
+            axum::http::header::WWW_AUTHENTICATE,
+            crate::services::error_envelope::WWW_AUTHENTICATE_BEARER,
+        )
+        .body(Body::from(
+            r#"{"error":{"message":"Missing or invalid credentials. Provide X-Tenant-ID header or a valid bearer token / API key."}}"#,
+        ))
+        .unwrap()
+}
+
+/// The tenant of the OAuth facade's MCP access token the request carries in
+/// `Authorization`, once it verifies under one of that tenant's own token
+/// keys: a standard MCP client sends no `X-Tenant-ID`, and its token names
+/// its tenant as a session token does. Where the token may be used is
+/// authentication's question (`auth::authenticate_mcp_request`). `Err`: the
+/// keys could not be read, answered 503 (never a request without a tenant).
+async fn verified_mcp_token_tenant(
+    headers: &axum::http::HeaderMap,
+    state: &SharedState,
+) -> Result<Option<String>, ErrResponse> {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+    else {
+        return Ok(None);
+    };
+    crate::services::mcp_access_token::verified_tenant(
+        state.oauth_token_manager.mcp_token_keys(),
+        &state.config.public_url,
+        token,
+        brutor_time::UtcDateTime::now().unix_seconds(),
+    )
+    .await
+    .map_err(|_| {
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("content-type", "application/json")
+            .header("Retry-After", "5")
+            .body(Body::from(
+                r#"{"error":"the token signing keys could not be read; retry"}"#,
+            ))
+            .unwrap()
+    })
+    .map_err(Into::into)
+}
+
+/// The API key the request carries (`Authorization: Bearer sk_brutor_api_…`
+/// or `X-API-Key`). Some clients (e.g. Goose) send "Bearer: <key>" with a
+/// colon.
+fn api_key_of(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("Bearer: "))
+        })
+        .map(|v| v.trim())
+        .filter(|v| v.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX))
+        .map(String::from)
+        .or_else(|| {
+            headers
+                .get(crate::constants::headers::X_API_KEY)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("Bearer: "))
+                        .unwrap_or(v)
+                        .trim()
+                        .to_string()
+                })
+        })
+}
+
+/// Whose key this is: from the TTL cache (30 s; a revoked key still hits
+/// 401 within that window), else the database. `Ok(None)`: no such key
+/// that stands (cached too: the credential-stuffing mitigation, see
+/// `tenant_cache.rs`). A lookup that fails is the layer's 500, never cached.
+async fn key_owner(
+    state: &SharedState,
+    key: &str,
+) -> Result<Option<crate::services::tenant_cache::ApiKeyOwner>, ErrResponse> {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+    if let Some(cached) = state.tenant_cache.get_api_key(&hash) {
+        tracing::debug!(found = cached.is_some(), cache = "hit", "API key owner");
+        return Ok(cached);
+    }
+    let result = sqlx::query_as::<_, (String, bool)>(
+        "SELECT tenant_id, scope = 'global' FROM api_keys \
+         WHERE key_hash = $1 AND enabled = true AND revoked = false",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await;
+    let owner = match result {
+        Ok(row) => row.map(
+            |(tenant_id, shared)| crate::services::tenant_cache::ApiKeyOwner { tenant_id, shared },
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "API key DB lookup failed");
+            return Err(Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"Auth lookup failed"}"#))
+                .unwrap()
+                .into());
+        }
+    };
+    if owner.is_none() {
+        tracing::warn!(
+            key_prefix = &key[..key.len().min(20)],
+            "API key not found in database"
+        );
+    }
+    state.tenant_cache.insert_api_key(hash, owner.clone());
+    Ok(owner)
+}
 
 /// Tower layer for tenant resolution.
 #[derive(Clone)]
@@ -111,163 +281,91 @@ where
 
                 // The path's rule: registered, or the most restrictive one.
                 let rule = state.tenant_paths.rule_for(path);
-
                 // Paths that carry their own tenant, or need none (health
-                // probes, public discovery, the OAuth proxy).
-                if rule.skips_resolution() {
+                // probes, public documents, the OAuth proxy): listed, each
+                // with its reason, in `services::tenant_paths`.
+                let open = rule.skips_resolution();
+
+                // What the request carries that names a tenant: the
+                // `X-Tenant-ID` header, a verified session token (in
+                // `X-Gateway-Authorization` or `Authorization`), an API key.
+                let named = req
+                    .headers()
+                    .get(crate::constants::headers::X_TENANT_ID)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                let session = verified_session(req.headers(), &state);
+                let api_key = api_key_of(req.headers());
+
+                // The key's owner: needed to resolve a tenant, and to hold
+                // the key to the tenant the request names. A path that
+                // resolves no tenant asks for it only when a tenant is named.
+                let key_owner = match api_key.as_deref() {
+                    Some(key) if named.is_some() || !open => match key_owner(&state, key).await {
+                        Ok(owner) => owner,
+                        Err(resp) => return Ok(resp.into()),
+                    },
+                    _ => None,
+                };
+
+                // The authenticated principal's tenant is the request's.
+                // A session token names its tenant (a system
+                // administrator's names none: it acts on the tenant the
+                // request names, which authentication allows only where
+                // the installation has system administrators, and records);
+                // a key that is not shared belongs to its tenant. When any
+                // two of these and the header disagree, the request is
+                // refused here, on every path, before any route runs. It used
+                // to go on as the token's tenant, the header ignored, or to
+                // be refused, or not, by each route on its own.
+                let session_tenant = match session.as_ref().and_then(|c| c.tenant_id.clone()) {
+                    Some(tenant) => Some(tenant),
+                    None => match verified_mcp_token_tenant(req.headers(), &state).await {
+                        Ok(tenant) => tenant,
+                        Err(resp) => return Ok(resp.into()),
+                    },
+                };
+                let bound_key_tenant = key_owner
+                    .as_ref()
+                    .filter(|owner| !owner.shared)
+                    .map(|owner| owner.tenant_id.clone());
+                let disagree = {
+                    let mut stated = [
+                        named.as_deref(),
+                        session_tenant.as_deref(),
+                        bound_key_tenant.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten();
+                    stated
+                        .next()
+                        .is_some_and(|first| stated.any(|other| other != first))
+                };
+                if disagree {
+                    tracing::warn!(
+                        %path,
+                        named = ?named,
+                        session_tenant = ?session_tenant,
+                        key_tenant = ?bound_key_tenant,
+                        "Refusing request — its credential belongs to another tenant than the one it names"
+                    );
+                    return Ok(Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header("content-type", "application/json")
+                        .body(Body::from(TENANT_MISMATCH_BODY))
+                        .unwrap());
+                }
+
+                if open {
                     return inner.call(req).await;
                 }
 
-                // 1. From the Gateway JWT (X-Gateway-Authorization only — not
-                //    Authorization). The VERIFIED claim is preferred over the
-                //    unauthenticated X-Tenant-ID header: a cryptographically
-                //    signed tenant must win over one an attacker can type. (This
-                //    only sets the resolution string; `authenticate_request`
-                //    downstream still re-scopes credentials to this tenant, but
-                //    preferring the verified source keeps a spoofed header from
-                //    ever becoming the acting tenant for a JWT-bearing request.)
-                let tenant_id = req
-                    .headers()
-                    .get(crate::constants::headers::X_GATEWAY_AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .and_then(|token| {
-                        // Reuse the auth-service decoder so tenant resolution
-                        // honours the same expiry enforcement as authentication —
-                        // an expired token must not silently resolve a tenant.
-                        crate::services::auth::decode_gateway_jwt(
-                            token,
-                            &state.config.jwt_secret,
-                            &state.credential_verifiers,
-                        )
-                        .ok()
-                        .and_then(|claims| claims.tenant_id)
-                    });
-
-                tracing::debug!(?tenant_id, "Step 1: verified gateway JWT tenant");
-
-                // 2. Explicit X-Tenant-ID header — only when no verified JWT tenant
-                //    was present. Still required for API-key requests (the key
-                //    itself is re-scoped to this tenant in authenticate_request)
-                //    and for header-only tenant contexts.
-                let tenant_id = tenant_id.or_else(|| {
-                    req.headers()
-                        .get(crate::constants::headers::X_TENANT_ID)
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from)
-                });
-
-                tracing::debug!(?tenant_id, "Step 2: after X-Tenant-ID header");
-
-                // 3. From API key lookup (Authorization: Bearer sk_brutor_api_... or X-API-Key)
-                let tenant_id = if tenant_id.is_some() {
-                    tenant_id
-                } else {
-                    let raw_auth = req
-                        .headers()
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from);
-
-                    let raw_x_api_key = req
-                        .headers()
-                        .get(crate::constants::headers::X_API_KEY)
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from);
-
-                    tracing::debug!(
-                        auth_header_present = raw_auth.is_some(),
-                        x_api_key_present = raw_x_api_key.is_some(),
-                        auth_prefix = raw_auth.as_deref().map(|v| &v[..v.len().min(30)]),
-                        "Step 3: API key extraction"
-                    );
-
-                    // Extract the key value: strip "Bearer " or "Bearer: " if present.
-                    // Some clients (e.g. Goose) send "Bearer: <key>" with a colon.
-                    let api_key = raw_auth
-                        .as_deref()
-                        .and_then(|v| {
-                            v.strip_prefix("Bearer ")
-                                .or_else(|| v.strip_prefix("Bearer: "))
-                        })
-                        .map(|v| v.trim())
-                        .filter(|v| v.starts_with(crate::constants::headers::BEARER_API_KEY_PREFIX))
-                        .or_else(|| {
-                            raw_x_api_key.as_deref().map(|v| {
-                                v.strip_prefix("Bearer ")
-                                    .or_else(|| v.strip_prefix("Bearer: "))
-                                    .unwrap_or(v)
-                                    .trim()
-                            })
-                        });
-
-                    if let Some(key) = api_key {
-                        use sha2::{Digest, Sha256};
-                        let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-                        // Try the TTL cache before the DB.
-                        // 30 s cache window; revoked keys still hit 401
-                        // within that window.
-                        if let Some(cached) = state.tenant_cache.get_api_key(&hash) {
-                            match &cached {
-                                Some(tid) => tracing::debug!(
-                                    tenant_id = %tid,
-                                    cache = "hit",
-                                    "API key resolved from cache"
-                                ),
-                                None => tracing::debug!(
-                                    key_prefix = &key[..key.len().min(20)],
-                                    cache = "hit_negative",
-                                    "API key cached as not-found"
-                                ),
-                            }
-                            cached
-                        } else {
-                            tracing::debug!(
-                                key_prefix = &key[..key.len().min(20)],
-                                hash_prefix = &hash[..12],
-                                cache = "miss",
-                                "Looking up API key in database"
-                            );
-                            let result = sqlx::query_scalar::<_, String>(
-                            "SELECT tenant_id FROM api_keys WHERE key_hash = $1 AND enabled = true AND revoked = false"
-                        )
-                        .bind(&hash)
-                        .fetch_optional(&state.db)
-                        .await;
-                            let resolved: Option<String> = match &result {
-                                Ok(Some(tid)) => {
-                                    tracing::debug!(tenant_id = %tid, "API key resolved tenant");
-                                    Some(tid.clone())
-                                }
-                                Ok(None) => {
-                                    tracing::warn!(
-                                        key_prefix = &key[..key.len().min(20)],
-                                        "API key not found in database"
-                                    );
-                                    None
-                                }
-                                Err(e) => {
-                                    // DB error — DO NOT poison the cache
-                                    // with this transient failure.
-                                    tracing::error!(error = %e, "API key DB lookup failed");
-                                    return Ok(Response::builder()
-                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                        .header("content-type", "application/json")
-                                        .body(Body::from(r#"{"error":"Auth lookup failed"}"#))
-                                        .unwrap());
-                                }
-                            };
-                            // Cache the resolution (positive AND negative)
-                            // — the negative case is the credential-stuffing
-                            // mitigation, see tenant_cache.rs.
-                            state.tenant_cache.insert_api_key(hash, resolved.clone());
-                            resolved
-                        }
-                    } else {
-                        tracing::debug!("No API key found in headers");
-                        None
-                    }
-                };
+                // The tenant: the session's, else the header's, else the
+                // key's. (They agree wherever more than one is stated.)
+                let tenant_id = session_tenant
+                    .or(named)
+                    .or(key_owner.map(|owner| owner.tenant_id));
+                tracing::debug!(?tenant_id, "Tenant from session, header or key");
 
                 let tenant_id = match tenant_id {
                     Some(id) => {
@@ -292,18 +390,7 @@ where
                             // and prevents SDKs from invoking their refresh-
                             // and-retry logic. RFC 6750 §3 also requires
                             // WWW-Authenticate on a Bearer-protected 401.
-                            let resp = Response::builder()
-                            .status(StatusCode::UNAUTHORIZED)
-                            .header("content-type", "application/json")
-                            .header(
-                                axum::http::header::WWW_AUTHENTICATE,
-                                crate::services::error_envelope::WWW_AUTHENTICATE_BEARER,
-                            )
-                            .body(Body::from(
-                                r#"{"error":{"message":"Missing or invalid credentials. Provide X-Tenant-ID header or a valid bearer token / API key."}}"#,
-                            ))
-                            .unwrap();
-                            return Ok(resp);
+                            return Ok(no_tenant_response());
                         }
                         // Registered as "tenant optional": the route resolves
                         // its caller itself.

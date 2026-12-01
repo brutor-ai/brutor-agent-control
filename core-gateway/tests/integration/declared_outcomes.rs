@@ -12,7 +12,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Duration;
+use brutor_time::SignedDuration;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -77,7 +77,7 @@ impl<'a> Step<'a> {
 }
 
 async fn insert(pool: &PgPool, tenant: &str, s: Step<'_>) {
-    let ts = common::db_now() - Duration::seconds(s.seconds_ago);
+    let ts = common::db_now() - SignedDuration::from_secs(s.seconds_ago);
     sqlx::query(
         "INSERT INTO proxy_logs (
             id, tenant_id, timestamp, proxy_type, proxy_subtype, end_user_session_id,
@@ -408,17 +408,18 @@ async fn the_sweeper_backstop_keeps_the_outcome_the_client_reported(pool: PgPool
     // transient DB error. The sweeper finds the run later. The outcome
     // rides on the row, not beside it, so this close keeps it.
     screening(&pool).await;
-    let mut s = Step::new("s1", "r-swept", "llm", 400);
+    // Its last step is past the 24-hour idle window, inside the lookback.
+    let mut s = Step::new("s1", "r-swept", "llm", 86_400 + 400);
     s.group = Some(SYS);
     insert(&pool, T, s).await;
-    let mut s = Step::new("s2", "r-swept", "mcp", 390);
+    let mut s = Step::new("s2", "r-swept", "mcp", 86_400 + 390);
     s.group = Some(SYS);
     s.outcome_id = Some("application_processed.loan_rejected");
     s.run_end = Some("completed");
     insert(&pool, T, s).await;
 
     assert!(
-        sweep_idle_runs(&pool, 50).await >= 1,
+        sweep_idle_runs(&pool, 50, None).await >= 1,
         "the sweeper closed it"
     );
     let j = judged(&pool, T, "r-swept").await;
@@ -957,8 +958,8 @@ async fn a2a_topology(pool: &PgPool, upstream: &str) -> String {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
-         VALUES ('cap-screen', $1, 'screen', 'noop', true)",
+        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-screen', $1, 'screen', 'multi_turn_demo', 'demo', true)",
     )
     .bind(CARD)
     .execute(pool)

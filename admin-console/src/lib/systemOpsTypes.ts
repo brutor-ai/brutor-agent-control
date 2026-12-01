@@ -15,6 +15,9 @@
 
 // ─── Shared enums ────────────────────────────────────────────────
 
+import type { ReplicaAcknowledgement } from './replicaAcknowledgement';
+import type { ApiRequestBody } from './api/controlPlaneTypes';
+
 export type HealthStatus =
     | 'healthy'
     | 'degraded'
@@ -68,6 +71,23 @@ export interface SystemOverviewResponse {
     counters: OverviewCounters;
     maintenance: OverviewMaintenance;
     cards: HealthCard[];
+    warnings: OverviewWarning[];
+}
+
+export interface OverviewWarningItem {
+    id: string;
+    name: string;
+    target_route: string;
+}
+
+/** A readiness warning: not an outage, something to change before production. */
+export interface OverviewWarning {
+    code: string;
+    title: string;
+    detail: string;
+    count: number;
+    items: OverviewWarningItem[];
+    setting_route: string;
 }
 
 
@@ -88,6 +108,17 @@ export type CounterKind =
     | 'llm_spend'
     | 'mcp_tool_rate'
     | 'mcp_session_rate';
+
+/**
+ * The kinds a reset names (`limit_types`). The concurrent-request gauge and
+ * the MCP session rate are listed but cannot be reset by kind: a reset
+ * that names none resets every kind, which is not what a row's button says.
+ */
+export type ResettableCounterKind = NonNullable<NonNullable<ApiRequestBody<'/v1/admin/system/counters/reset', 'post'>>['limit_types']>[number];
+
+export function isResettableCounterKind(kind: CounterKind): kind is ResettableCounterKind {
+    return kind !== 'llm_concurrent' && kind !== 'mcp_session_rate';
+}
 
 // Stable wire enum shared with the backend Pydantic CounterScope.
 // Adding a value is a backward-compatible change; the values listed
@@ -319,9 +350,11 @@ export interface PoolRecycleRequest {
 
 export interface PoolRecycleResponse {
     kind: RecyclablePoolKind;
-    /** 'recycled' | 'noop' | 'error' */
+    /** `postgres`: 'recycled' | 'error'. `redis`: the replicas' outcome, 'applied' | 'partial' | 'not_applied'. */
     status: string;
     detail: string;
+    /** `redis`: how the live gateway replicas answered (each reopens its own connection). */
+    acknowledgement: ReplicaAcknowledgement | null;
 }
 
 
@@ -394,6 +427,10 @@ export interface SessionListResponse {
     kind: SessionKind;
     generated_at: string;
     items: SessionEntry[];
+    /** Every live session of the kind, not only this page's. */
+    total: number;
+    limit: number;
+    offset: number;
 }
 
 export interface SessionRevokeRequest {
@@ -503,3 +540,71 @@ export interface DbVacuumResponse {
     completed_at: string;
 }
 
+
+// ─── Usage dead letters ─────────────────────────────────────────────────────
+//
+// Usage records the database kept refusing, which the Core Gateway set aside
+// in `usage_log_dead_letters` instead of the usage ledger
+// (`/v1/admin/system/usage-dead-letters`).
+
+export type UsageDeadLetterStatus = 'open' | 'resolved' | 'all';
+export type UsageDeadLetterResolution = 'reinserted' | 'already_in_ledger';
+export type UsageDeadLetterReinsertOutcome =
+    | UsageDeadLetterResolution
+    | 'already_resolved'
+    | 'refused';
+
+export interface UsageDeadLetterSummary {
+    id: string;
+    tenant_id: string | null;
+    request_id: string | null;
+    resource_type: string | null;
+    resource_id: string | null;
+    model_name: string | null;
+    /** False when the record no longer decoded as a usage row. */
+    decodes: boolean;
+    /** The database's last refusal, as the gateway saw it. */
+    error: string;
+    attempts: number;
+    first_failed_at: string;
+    recorded_at: string;
+    resolution: UsageDeadLetterResolution | null;
+    resolved_at: string | null;
+    resolved_by: string | null;
+    last_reinsert_error: string | null;
+    last_reinsert_at: string | null;
+}
+
+export interface UsageDeadLetterDetail extends UsageDeadLetterSummary {
+    /** The record as spooled; a string when it no longer decoded. */
+    usage_row: Record<string, unknown> | string;
+    resolved_row: Record<string, unknown> | null;
+    /** Whether usage_logs holds a record with this request_id. */
+    in_ledger: boolean;
+}
+
+export interface UsageDeadLetterListResponse {
+    items: UsageDeadLetterSummary[];
+    total: number;
+    open: number;
+}
+
+export interface UsageDeadLetterFilter {
+    status?: UsageDeadLetterStatus;
+    /** Records of no known tenant (installation operator only). */
+    unattributed?: boolean;
+    limit?: number;
+    offset?: number;
+}
+
+export interface UsageDeadLetterReinsertRequest {
+    reason: string;
+    corrections: Record<string, unknown>;
+}
+
+export interface UsageDeadLetterReinsertResponse {
+    outcome: UsageDeadLetterReinsertOutcome;
+    /** The database's refusal, when refused. */
+    error?: string | null;
+    dead_letter: UsageDeadLetterDetail;
+}

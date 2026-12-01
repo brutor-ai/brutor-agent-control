@@ -148,24 +148,12 @@ class LlmProviderCatalog(Base):
         server_default=PROVIDER_CATALOG_SOURCE_BUILTIN,
     )
 
-    # Traffic Data Import — global capability descriptor. Tells the
-    # UI + worker whether this provider supports pulling usage/cost telemetry,
-    # which adapter realizes it, and what that vendor API can yield.
+    # Traffic Data Import: whether an import adapter serves this provider.
+    # Which adapters, and what each accepts, is the Enterprise Edition's
+    # adapter registry (stamped through the LLM_PROVIDER_CATALOG_ROW hook).
     supports_usage_import = Column(
         Boolean, nullable=False, server_default="false", default=False,
         comment="Whether a traffic-data-import adapter exists for this provider",
-    )
-    import_api = Column(
-        String(64), nullable=True,
-        comment="Adapter key (registry import_api), e.g. anthropic_enterprise_analytics",
-    )
-    import_endpoint_tmpl = Column(
-        String(512), nullable=True,
-        comment="Default base URL / path template for the import API",
-    )
-    import_capabilities = Column(
-        JSON, nullable=True,
-        comment="{cost,per_user,per_workspace,grain,surfaces,query_window_days,...}",
     )
 
     created_at = Column(
@@ -220,9 +208,6 @@ class LlmProviderCatalog(Base):
             "notes": self.notes,
             "source": self.source,
             "supports_usage_import": self.supports_usage_import,
-            "import_api": self.import_api,
-            "import_endpoint_tmpl": self.import_endpoint_tmpl,
-            "import_capabilities": self.import_capabilities,
             "created_at": (
                 self.created_at.isoformat() if self.created_at else None
             ),

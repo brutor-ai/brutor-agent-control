@@ -83,10 +83,10 @@ pub trait ClientAdapter: Send + Sync {
 /// are fragile and change between versions.
 pub fn detect_client(headers: &HeaderMap) -> &'static dyn ClientAdapter {
     // Primary: check anthropic-beta header for Claude Code-specific flags
-    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
-        if beta.contains("claude-code-") {
-            return &ClaudeCodeClient;
-        }
+    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
+        && beta.contains("claude-code-")
+    {
+        return &ClaudeCodeClient;
     }
 
     // Secondary: User-Agent fallback

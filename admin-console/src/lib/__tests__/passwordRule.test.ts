@@ -50,8 +50,8 @@ describe('passwordMeetsRule', () => {
 });
 
 describe('the rule is the Control Plane document\'s', () => {
-    // Skipped where the Control Plane is not beside this repository (as
-    // ../brutor-gateway-control or ../control-plane) and no directory of
+    // Skipped where the Control Plane is not beside the console (at
+    // ../control-plane) and no directory of
     // documents is named.
     const document = documentForTest('community', 'the password rule is the Control Plane document\'s');
     it.skipIf(document === null)('every password a request sets has the minimum length and the not-blank pattern applied here', () => {

@@ -29,10 +29,13 @@ async fn seeded(pool: &PgPool) {
 }
 
 async fn unreadable(pool: &PgPool, table: &str) {
-    sqlx::query(&format!("ALTER TABLE {table} RENAME TO {table}_unreadable"))
-        .execute(pool)
-        .await
-        .expect("rename");
+    // The test's own SQL text.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} RENAME TO {table}_unreadable"
+    )))
+    .execute(pool)
+    .await
+    .expect("rename");
 }
 
 async fn status(pool: &PgPool, req: Request<Body>) -> StatusCode {

@@ -29,8 +29,12 @@ pub fn create_stream_normalizer(provider: &str) -> Box<dyn StreamNormalizer> {
 }
 
 /// Normalize a non-streaming response body to OpenAI chat completion format.
-pub fn normalize_response(provider: &str, body: &mut Value) {
-    llm_adapter::get_adapter(provider).normalize_response(body);
+/// An answer the OpenAI shape cannot hold is an error, not a shortened answer.
+pub fn normalize_response(
+    provider: &str,
+    body: &mut Value,
+) -> Result<(), llm_adapter::UnmappableResponse> {
+    llm_adapter::get_adapter(provider).normalize_response(body)
 }
 
 /// Well-known provider base URLs for auto-discovery.
@@ -104,10 +108,10 @@ fn with_azure_api_version(url: String, model: &LlmModel) -> String {
     };
     // The endpoint already states a version in its own query: that one is
     // sent, once.
-    if let Some((_, query)) = url.split_once('?') {
-        if url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == "api-version") {
-            return url;
-        }
+    if let Some((_, query)) = url.split_once('?')
+        && url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == "api-version")
+    {
+        return url;
     }
     let version: String = url::form_urlencoded::byte_serialize(version.as_bytes()).collect();
     let separator = if url.contains('?') { '&' } else { '?' };
@@ -159,6 +163,9 @@ pub enum ProviderApi {
     Speech,
     Transcription,
     Video,
+    /// The provider's list of a model's video requests, where the video
+    /// pipeline finds a job whose submit answer was lost.
+    VideoJobs,
     /// The provider's batch API (Enterprise).
     Batch,
 }
@@ -203,6 +210,7 @@ impl ProviderApi {
             Self::Speech => "speech",
             Self::Transcription => "transcription",
             Self::Video => "video generation",
+            Self::VideoJobs => "video request list",
             Self::Batch => "batch",
         }
     }
@@ -245,8 +253,12 @@ fn known_base(provider: &str, api: ProviderApi) -> Option<&'static str> {
             _ => None,
         },
         Video => match provider.to_lowercase().as_str() {
-            "openai" => Some("https://api.openai.com/v1"),
             "fal" | "fal_ai" => Some("https://queue.fal.run"),
+            _ => None,
+        },
+        // fal's Platform API (`/v1/models/requests/by-endpoint`).
+        VideoJobs => match provider.to_lowercase().as_str() {
+            "fal" | "fal_ai" => Some("https://api.fal.ai"),
             _ => None,
         },
         Batch => match provider {
@@ -344,25 +356,28 @@ enum CloudBackend {
 ///
 /// | Row | Served on |
 /// |---|---|
-/// | Claude on Bedrock (`bedrock`, `bedrock_converse`) | chat, Messages |
-/// | Nova, Mistral, DeepSeek on Bedrock (Converse) | chat, and as a chat fallback or routing-group member |
+/// | Claude on Bedrock (`bedrock`, `bedrock_converse`) | chat, Messages, batch |
+/// | Nova, Mistral, DeepSeek on Bedrock (Converse) | chat, and as a chat fallback or routing-group member, batch |
 /// | Titan Text and Cohere Embed v3 on Bedrock | embeddings |
-/// | Claude on Vertex AI (`vertex_ai`, `vertex`) | chat, Messages |
-/// | Gemini on Vertex AI | chat, the Gemini route |
+/// | Claude on Vertex AI (`vertex_ai`, `vertex`) | chat, Messages, batch |
+/// | Gemini on Vertex AI | chat, the Gemini route, batch |
 /// | any other Vertex AI publisher model of Google | the Gemini route |
 ///
 /// Everything else has no backend: responses, text completions, a Claude or
-/// Gemini row as a chat fallback, the media routes, the batch API.
+/// Gemini row as a chat fallback, the media routes. On the batch API
+/// (Enterprise: Bedrock batch inference, Vertex AI batch prediction) a row
+/// also needs its staging configuration (`cloud_batch`).
 fn cloud_backend(model: &LlmModel, api: ProviderApi) -> Option<CloudBackend> {
     use ProviderApi::*;
     let claude = crate::services::anthropic_adapter::should_route_via_openai_surface(model);
     if is_bedrock(&model.provider) {
         use crate::services::bedrock_runtime::Family;
         if claude {
-            return matches!(api, Chat | AnthropicNative).then_some(CloudBackend::BedrockClaude);
+            return matches!(api, Chat | AnthropicNative | Batch)
+                .then_some(CloudBackend::BedrockClaude);
         }
         return match (crate::services::bedrock_runtime::family(model), api) {
-            (Some(Family::ConverseChat), Chat | ChatForward)
+            (Some(Family::ConverseChat), Chat | ChatForward | Batch)
             | (Some(Family::TitanEmbed | Family::CohereEmbed), Embeddings) => {
                 Some(CloudBackend::BedrockRuntime)
             }
@@ -371,10 +386,10 @@ fn cloud_backend(model: &LlmModel, api: ProviderApi) -> Option<CloudBackend> {
     }
     if is_vertex(&model.provider) {
         let served = if claude {
-            matches!(api, Chat | AnthropicNative)
+            matches!(api, Chat | AnthropicNative | Batch)
         } else {
             match api {
-                Chat => model.model_name.to_ascii_lowercase().contains("gemini"),
+                Chat | Batch => model.model_name.to_ascii_lowercase().contains("gemini"),
                 GeminiNative => true,
                 _ => false,
             }
@@ -422,6 +437,22 @@ pub fn dispatch_refusal(model: &LlmModel, api: ProviderApi) -> Option<DispatchRe
             // in a project the row names.
             Some(CloudBackend::Vertex) => vertex::VertexBackend::row_problem(model),
         };
+        // A batch job also needs where its input and output are staged
+        // (`cloud_batch`).
+        let problem = problem.or_else(|| {
+            (api == ProviderApi::Batch)
+                .then(|| {
+                    let checked = if is_bedrock(&model.provider) {
+                        crate::services::cloud_batch::bedrock_batch(model).map(drop)
+                    } else {
+                        crate::services::cloud_batch::vertex_batch(model).map(drop)
+                    };
+                    checked
+                        .err()
+                        .map(|reason| (crate::services::cloud_batch::BATCH_CONFIG_MISSING, reason))
+                })
+                .flatten()
+        });
         return problem.map(|(error_type, reason)| DispatchRefusal { error_type, reason });
     }
     // From here the row is sent by a forwarder that authenticates with the
@@ -429,7 +460,9 @@ pub fn dispatch_refusal(model: &LlmModel, api: ProviderApi) -> Option<DispatchRe
     // says its credential is one (that credential was copied into
     // `x-brutor-*` request headers, which the upstream received) is not
     // sent: the gateway has no way to authenticate it here.
-    if let Some(refusal) = cloud_auth_refusal(model) {
+    if let Some(refusal) = cloud_auth_refusal(model)
+        && !google_stt_service_account(model, api)
+    {
         return Some(refusal);
     }
     // The common case, without building the base (this runs on every
@@ -472,18 +505,41 @@ pub fn unreadable_credential_refusal(model: &LlmModel) -> Option<DispatchRefusal
 /// to cannot authenticate with.
 pub const PROVIDER_AUTH_UNSUPPORTED: &str = "provider_auth_unsupported";
 
+/// Google Cloud Speech-to-Text with the row's own service account: the
+/// transcription route authenticates with it (and needs it for audio it
+/// recognises from Cloud Storage).
+fn google_stt_service_account(model: &LlmModel, api: ProviderApi) -> bool {
+    api == ProviderApi::Transcription
+        && model.auth_type.as_deref() == Some("gcp_service_account")
+        && matches!(
+            model.provider.to_ascii_lowercase().as_str(),
+            "google" | "google_cloud" | "google-cloud"
+        )
+}
+
 /// Why a row with a cloud `auth_type` cannot be sent by a forwarder that
 /// authenticates with an API key; `None` for every other row.
 ///
 /// * `aws_iam`: SigV4 is implemented for Amazon Bedrock only (Claude,
 ///   Converse, embeddings), on the routes that serve it.
 /// * `gcp_service_account`: the Google access token is implemented for
-///   Vertex AI only (Claude and Gemini on the chat, Messages and Gemini
-///   routes).
-/// * `azure_ad`: the client-credentials flow is not implemented. A row that
-///   also carries the resource's API key is sent with that key.
+///   Vertex AI (Claude and Gemini on the chat, Messages and Gemini routes)
+///   and for Google Speech-to-Text on the transcription route
+///   ([`google_stt_service_account`], checked by `dispatch_refusal`).
+/// * `azure_ad`: Microsoft Entra ID sign-in (`azure_entra`) is implemented
+///   for Azure OpenAI and Azure AI Foundry rows; such a row is refused only
+///   when its Entra configuration cannot be used, and its `api_key` is never
+///   sent.
 fn cloud_auth_refusal(model: &LlmModel) -> Option<DispatchRefusal> {
     let auth_type = model.auth_type.as_deref()?;
+    if crate::services::azure_entra::applies(model) {
+        return crate::services::azure_entra::config(model)
+            .err()
+            .map(|reason| DispatchRefusal {
+                error_type: crate::services::azure_entra::MISCONFIGURED,
+                reason,
+            });
+    }
     let what = match auth_type {
         "aws_iam" => {
             "AWS IAM authentication (SigV4) is implemented for Amazon Bedrock models on the \
@@ -494,15 +550,8 @@ fn cloud_auth_refusal(model: &LlmModel) -> Option<DispatchRefusal> {
              chat, Messages and Gemini routes, not here"
         }
         "azure_ad" => {
-            if model
-                .api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty())
-            {
-                return None;
-            }
-            "Azure AD (client credentials) authentication is not implemented; give the model \
-             the resource's API key"
+            "Microsoft Entra ID sign-in is implemented for Azure OpenAI and Azure AI Foundry \
+             models, not here"
         }
         _ => return None,
     };
@@ -675,17 +724,31 @@ pub fn build_headers_for(model: &LlmModel, endpoint: &str) -> Vec<(String, Strin
     // (Azure's `api-version` is a query parameter, not a header: `build_url`.)
 
     // Extra headers from model config
-    if let Some(ref extra) = model.extra_headers {
-        if let Some(obj) = extra.as_object() {
-            for (k, v) in obj {
-                if let Some(s) = v.as_str() {
-                    headers.push((k.clone(), s.to_string()));
-                }
+    if let Some(ref extra) = model.extra_headers
+        && let Some(obj) = extra.as_object()
+    {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                headers.push((k.clone(), s.to_string()));
             }
         }
     }
 
     headers
+}
+
+/// Make the credential the headers of `model` carry ready, for a request
+/// about to be sent: a Microsoft Entra ID row signs in (or reuses its cached
+/// token, `azure_entra`). Every other row needs nothing. Called at every send
+/// site of the generic forwarder, after [`dispatch_refusal`] and before
+/// [`build_headers`]; `Err` is the refusal, and nothing is sent.
+pub async fn authorize(http: &reqwest::Client, model: &LlmModel) -> Result<(), DispatchRefusal> {
+    if !crate::services::azure_entra::applies(model) {
+        return Ok(());
+    }
+    crate::services::azure_entra::ensure_token(http, model)
+        .await
+        .map_err(|(error_type, reason)| DispatchRefusal { error_type, reason })
 }
 
 /// Apply parameter dropping to the request body.
@@ -832,47 +895,65 @@ fn is_anthropic(model: &LlmModel) -> bool {
     model.provider.eq_ignore_ascii_case("anthropic")
 }
 
+/// The paths an administrator has the gateway remove for `model`: the
+/// provider's list (when the model's `drop_params` is on, the default) and
+/// the model's own. Each entry is a path of the drop-path grammar
+/// ([`llm_adapter::drop_paths`]): a top-level parameter, a field of a nested
+/// object, a field of every element of an array. The Control Plane refuses
+/// to save any other; an entry that is not one anyway (written past it) is
+/// named in an error log and removes nothing, as it names no field.
+pub fn operator_dropped_params(model: &LlmModel) -> Vec<llm_adapter::drop_paths::DropPath> {
+    use llm_adapter::drop_paths::DropPath;
+    let mut paths: Vec<DropPath> = Vec::new();
+    let mut add = |source: Option<&Value>, list: &'static str| {
+        for entry in source.and_then(Value::as_array).into_iter().flatten() {
+            let parsed = entry
+                .as_str()
+                .ok_or_else(|| "an entry is not a string".to_string())
+                .and_then(DropPath::parse);
+            match parsed {
+                Ok(path) => {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+                Err(why) => tracing::error!(
+                    model = %model.model_name,
+                    provider = %model.provider,
+                    list,
+                    entry = %entry,
+                    "a dropped-parameters entry is not a path and removes nothing: {why}"
+                ),
+            }
+        }
+    };
+    if model.drop_params.unwrap_or(true) {
+        add(model.provider_additional_drop_params.as_ref(), "provider");
+    }
+    add(model.additional_drop_params.as_ref(), "model");
+    paths
+}
+
+/// Remove the administrator's dropped paths from a request object; the
+/// paths that removed anything.
+pub fn remove_operator_dropped(
+    obj: &mut serde_json::Map<String, Value>,
+    model: &LlmModel,
+) -> Vec<String> {
+    operator_dropped_params(model)
+        .into_iter()
+        .filter(|path| path.remove_from(obj))
+        .map(|path| path.as_str().to_string())
+        .collect()
+}
+
 pub fn drop_unsupported_params(body: &mut Value, model: &LlmModel) {
     let obj = match body.as_object_mut() {
         Some(o) => o,
         None => return,
     };
 
-    let should_drop_provider = model.drop_params.unwrap_or(true);
-
-    let mut dropped: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    let mut apply = |source: Option<&Value>,
-                     dropped: &mut Vec<String>,
-                     seen: &mut std::collections::HashSet<String>| {
-        let Some(arr) = source.and_then(|v| v.as_array()) else {
-            return;
-        };
-        for item in arr {
-            if let Some(name) = item.as_str() {
-                if !seen.insert(name.to_string()) {
-                    continue;
-                }
-                if obj.remove(name).is_some() {
-                    dropped.push(name.to_string());
-                }
-            }
-        }
-    };
-
-    if should_drop_provider {
-        apply(
-            model.provider_additional_drop_params.as_ref(),
-            &mut dropped,
-            &mut seen,
-        );
-    }
-    apply(
-        model.additional_drop_params.as_ref(),
-        &mut dropped,
-        &mut seen,
-    );
+    let dropped = remove_operator_dropped(obj, model);
 
     if !dropped.is_empty() {
         tracing::debug!(
@@ -910,18 +991,17 @@ pub fn drop_unsupported_params(body: &mut Value, model: &LlmModel) {
             .get("temperature_locked")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
+            && obj.remove("temperature").is_some()
         {
-            if obj.remove("temperature").is_some() {
-                // `debug!`, not `warn!` — deterministic capability-based
-                // scrub on every request to a temperature-locked model.
-                // Operators don't need to react; they just need to know
-                // it's correctly happening when they go looking.
-                tracing::debug!(
-                    provider = %model.provider,
-                    model = %model.model_name,
-                    "Dropped `temperature` (model has capabilities.temperature_locked=true)"
-                );
-            }
+            // `debug!`, not `warn!` — deterministic capability-based
+            // scrub on every request to a temperature-locked model.
+            // Operators don't need to react; they just need to know
+            // it's correctly happening when they go looking.
+            tracing::debug!(
+                provider = %model.provider,
+                model = %model.model_name,
+                "Dropped `temperature` (model has capabilities.temperature_locked=true)"
+            );
         }
 
         // Capability flag: ``supports_function_calling=false``. Some
@@ -993,126 +1073,126 @@ pub fn inject_model_defaults(body: &mut Value, model: &LlmModel) {
         is_anthropic(model) && anthropic_sampling_params_retired(&model.model_name);
 
     // Temperature
-    if !sampling_retired && !obj.contains_key("temperature") {
-        if let Some(temp) = model.default_temperature {
-            obj.insert("temperature".into(), Value::from(temp));
-        }
+    if !sampling_retired
+        && !obj.contains_key("temperature")
+        && let Some(temp) = model.default_temperature
+    {
+        obj.insert("temperature".into(), Value::from(temp));
     }
 
     // Max tokens
-    if !obj.contains_key("max_tokens") && !obj.contains_key("max_completion_tokens") {
-        if let Some(mt) = model.default_max_tokens {
-            obj.insert("max_tokens".into(), Value::from(mt));
-        }
+    if !obj.contains_key("max_tokens")
+        && !obj.contains_key("max_completion_tokens")
+        && let Some(mt) = model.default_max_tokens
+    {
+        obj.insert("max_tokens".into(), Value::from(mt));
     }
 
     // Top-p
-    if !sampling_retired && !obj.contains_key("top_p") {
-        if let Some(tp) = model.top_p {
-            obj.insert("top_p".into(), Value::from(tp));
-        }
+    if !sampling_retired
+        && !obj.contains_key("top_p")
+        && let Some(tp) = model.top_p
+    {
+        obj.insert("top_p".into(), Value::from(tp));
     }
 
     // Penalties
-    if !obj.contains_key("presence_penalty") {
-        if let Some(pp) = model.presence_penalty {
-            obj.insert("presence_penalty".into(), Value::from(pp));
-        }
+    if !obj.contains_key("presence_penalty")
+        && let Some(pp) = model.presence_penalty
+    {
+        obj.insert("presence_penalty".into(), Value::from(pp));
     }
-    if !obj.contains_key("frequency_penalty") {
-        if let Some(fp) = model.frequency_penalty {
-            obj.insert("frequency_penalty".into(), Value::from(fp));
-        }
+    if !obj.contains_key("frequency_penalty")
+        && let Some(fp) = model.frequency_penalty
+    {
+        obj.insert("frequency_penalty".into(), Value::from(fp));
     }
 
     // Seed
-    if !obj.contains_key("seed") {
-        if let Some(s) = model.seed {
-            obj.insert("seed".into(), Value::from(s));
-        }
+    if !obj.contains_key("seed")
+        && let Some(s) = model.seed
+    {
+        obj.insert("seed".into(), Value::from(s));
     }
 
     // Response format
-    if !obj.contains_key("response_format") {
-        if let Some(ref rf) = model.response_format {
-            obj.insert("response_format".into(), rf.clone());
-        }
+    if !obj.contains_key("response_format")
+        && let Some(ref rf) = model.response_format
+    {
+        obj.insert("response_format".into(), rf.clone());
     }
 
     // N (number of completions) — only if > 1
-    if !obj.contains_key("n") {
-        if let Some(n) = model.n {
-            if n > 1 {
-                obj.insert("n".into(), Value::from(n));
-            }
-        }
+    if !obj.contains_key("n")
+        && let Some(n) = model.n
+        && n > 1
+    {
+        obj.insert("n".into(), Value::from(n));
     }
 
     // Stop sequences
-    if !obj.contains_key("stop") {
-        if let Some(ref ss) = model.stop_sequences {
-            obj.insert("stop".into(), ss.clone());
-        }
+    if !obj.contains_key("stop")
+        && let Some(ref ss) = model.stop_sequences
+    {
+        obj.insert("stop".into(), ss.clone());
     }
 
     // Logit bias
-    if !obj.contains_key("logit_bias") {
-        if let Some(ref lb) = model.logit_bias {
-            obj.insert("logit_bias".into(), lb.clone());
-        }
+    if !obj.contains_key("logit_bias")
+        && let Some(ref lb) = model.logit_bias
+    {
+        obj.insert("logit_bias".into(), lb.clone());
     }
 
     // Logprobs
-    if !obj.contains_key("logprobs") {
-        if let Some(lp) = model.logprobs {
-            if lp {
-                obj.insert("logprobs".into(), Value::Bool(true));
-            }
-        }
+    if !obj.contains_key("logprobs")
+        && let Some(lp) = model.logprobs
+        && lp
+    {
+        obj.insert("logprobs".into(), Value::Bool(true));
     }
 
     // Top logprobs
-    if !obj.contains_key("top_logprobs") {
-        if let Some(tlp) = model.top_logprobs {
-            obj.insert("top_logprobs".into(), Value::from(tlp));
-        }
+    if !obj.contains_key("top_logprobs")
+        && let Some(tlp) = model.top_logprobs
+    {
+        obj.insert("top_logprobs".into(), Value::from(tlp));
     }
 
     // Stream options
-    if !obj.contains_key("stream_options") {
-        if let Some(ref so) = model.stream_options {
-            obj.insert("stream_options".into(), so.clone());
-        }
+    if !obj.contains_key("stream_options")
+        && let Some(ref so) = model.stream_options
+    {
+        obj.insert("stream_options".into(), so.clone());
     }
 
     // Tools (model-level default tools)
-    if !obj.contains_key("tools") {
-        if let Some(ref tools) = model.tools {
-            obj.insert("tools".into(), tools.clone());
-        }
+    if !obj.contains_key("tools")
+        && let Some(ref tools) = model.tools
+    {
+        obj.insert("tools".into(), tools.clone());
     }
 
     // Tool choice
-    if !obj.contains_key("tool_choice") {
-        if let Some(ref tc) = model.tool_choice {
-            obj.insert("tool_choice".into(), Value::String(tc.clone()));
-        }
+    if !obj.contains_key("tool_choice")
+        && let Some(ref tc) = model.tool_choice
+    {
+        obj.insert("tool_choice".into(), Value::String(tc.clone()));
     }
 
     // Parallel tool calls — only inject if explicitly disabled
-    if !obj.contains_key("parallel_tool_calls") {
-        if let Some(ptc) = model.parallel_tool_calls {
-            if !ptc {
-                obj.insert("parallel_tool_calls".into(), Value::Bool(false));
-            }
-        }
+    if !obj.contains_key("parallel_tool_calls")
+        && let Some(ptc) = model.parallel_tool_calls
+        && !ptc
+    {
+        obj.insert("parallel_tool_calls".into(), Value::Bool(false));
     }
 
     // User identifier for abuse monitoring
-    if !obj.contains_key("user") {
-        if let Some(ref uid) = model.user_identifier {
-            obj.insert("user".into(), Value::String(uid.clone()));
-        }
+    if !obj.contains_key("user")
+        && let Some(ref uid) = model.user_identifier
+    {
+        obj.insert("user".into(), Value::String(uid.clone()));
     }
 }
 
@@ -1165,15 +1245,106 @@ pub fn inject_system_prompt(body: &mut Value, model: &LlmModel) {
 }
 
 /// Apply provider-specific parameter transformations via the adapter.
-/// Maps OpenAI-format parameters to each provider's native format.
-pub fn transform_for_provider(body: &mut Value, model: &LlmModel) {
+/// Maps OpenAI-format parameters to each provider's native format; a
+/// parameter the provider cannot take is refused, never dropped silently.
+pub fn transform_for_provider(
+    body: &mut Value,
+    model: &LlmModel,
+) -> Result<(), llm_adapter::UnsupportedParameter> {
     let obj = match body.as_object_mut() {
         Some(o) => o,
-        None => return,
+        None => return Ok(()),
     };
 
     let adapter = llm_adapter::get_adapter(&model.provider);
-    adapter.transform_request(obj, model);
+    let result = adapter.transform_request(obj, model);
+    obj.remove(llm_adapter::INJECTED_PARAMS_MARKER);
+    result
+}
+
+/// What the model's row says the model cannot take — `temperature` on a model
+/// with `capabilities.temperature_locked`, tools on one with
+/// `capabilities.supports_function_calling: false` — refused when the caller
+/// sent it, left out when it has no effect or the row's own defaults put it
+/// there. Runs before the adapter, while the defaults are still noted
+/// ([`llm_adapter::INJECTED_PARAMS_MARKER`]); `drop_unsupported_params`
+/// removes anything left after the adapter.
+pub fn refuse_what_the_row_rules_out(
+    body: &mut Value,
+    model: &LlmModel,
+) -> Result<(), llm_adapter::UnsupportedParameter> {
+    use llm_adapter::{drop_or_refuse, inert};
+    let Some(caps) = model.capabilities.as_ref().and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(());
+    };
+    if caps.get("temperature_locked").and_then(Value::as_bool) == Some(true) {
+        drop_or_refuse(
+            obj,
+            "temperature",
+            inert::never,
+            model,
+            "the model fixes its own temperature",
+        )?;
+    }
+    if caps
+        .get("supports_function_calling")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        let no_choice = |v: &Value| matches!(v.as_str(), Some("none" | "auto"));
+        for (param, is_inert) in [
+            ("tools", inert::is_empty as fn(&Value) -> bool),
+            ("functions", inert::is_empty),
+            ("tool_choice", no_choice),
+            ("function_call", no_choice),
+        ] {
+            drop_or_refuse(
+                obj,
+                param,
+                is_inert,
+                model,
+                "the model takes no caller tools",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill the model's defaults into `body` and note, for the adapter, which
+/// top-level parameters the gateway (not the caller) put there
+/// ([`llm_adapter::INJECTED_PARAMS_MARKER`]): a default the model cannot take
+/// is left out, a caller's value it cannot take is refused. Then remove the
+/// parameters an administrator has the gateway drop for this model, before
+/// the adapter sees them (and again after it, `drop_unsupported_params`,
+/// for names the adapter produces).
+fn inject_defaults_noting_them(body: &mut Value, model: &LlmModel) {
+    let before: std::collections::HashSet<String> = body
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    inject_model_defaults(body, model);
+    if let Some(obj) = body.as_object_mut() {
+        remove_operator_dropped(obj, model);
+        let injected: Vec<Value> = obj
+            .keys()
+            .filter(|k| !before.contains(*k))
+            .map(|k| Value::String(k.clone()))
+            .collect();
+        if !injected.is_empty() {
+            obj.insert(
+                llm_adapter::INJECTED_PARAMS_MARKER.into(),
+                Value::Array(injected),
+            );
+        }
+    }
 }
 
 /// The output-limit spelling `model`'s provider takes, as its adapter
@@ -1188,7 +1359,13 @@ pub fn native_output_limit_key(model: &LlmModel) -> &'static str {
         Value::String(wire_model_name(model).to_string()),
     );
     probe.insert("max_tokens".into(), serde_json::json!(1));
-    llm_adapter::get_adapter(&model.provider).transform_request(&mut probe, model);
+    // A probe the adapter refuses has no limit spelling of its own.
+    if llm_adapter::get_adapter(&model.provider)
+        .transform_request(&mut probe, model)
+        .is_err()
+    {
+        return "max_tokens";
+    }
     crate::services::llm_governance::OUTPUT_LIMIT_KEYS
         .into_iter()
         .find(|k| probe.contains_key(*k))
@@ -1207,7 +1384,12 @@ pub fn apply_output_ceiling_for_model(body: &mut Value, model: &LlmModel, ceilin
 
 /// Full request preparation pipeline for chat completions:
 /// inject defaults, system prompt, transform, drop params, strip nulls.
-pub fn prepare_request(body: &mut Value, model: &LlmModel) {
+/// `Err` when the caller asked for a parameter the provider cannot take: the
+/// request is answered `400 unsupported_parameter`, not sent without it.
+pub fn prepare_request(
+    body: &mut Value,
+    model: &LlmModel,
+) -> Result<(), llm_adapter::UnsupportedParameter> {
     // 1. Override model name with provider's expected name
     if let Some(obj) = body.as_object_mut() {
         obj.insert(
@@ -1218,14 +1400,18 @@ pub fn prepare_request(body: &mut Value, model: &LlmModel) {
         obj.remove("extra");
     }
 
-    // 2. Inject model defaults for missing params
-    inject_model_defaults(body, model);
+    // 2. Inject model defaults for missing params (noted for the adapter),
+    // and remove what an administrator has the gateway drop.
+    inject_defaults_noting_them(body, model);
 
     // 3. Inject system prompt
     inject_system_prompt(body, model);
 
+    // 3a. What the row says the model cannot take.
+    refuse_what_the_row_rules_out(body, model)?;
+
     // 4. Provider-specific transformations
-    transform_for_provider(body, model);
+    transform_for_provider(body, model)?;
 
     // 4a. The route's "omit reasoning" note is read by the Anthropic adapter
     // in step 4 and goes to no provider.
@@ -1240,6 +1426,10 @@ pub fn prepare_request(body: &mut Value, model: &LlmModel) {
     if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for msg in msgs.iter_mut().filter_map(|m| m.as_object_mut()) {
             msg.remove("thinking_blocks");
+            // Likewise the blocks of Anthropic's own tools and the citations
+            // over them, which no other provider takes.
+            msg.remove("server_tool_blocks");
+            msg.remove("annotations");
         }
     }
 
@@ -1295,13 +1485,17 @@ pub fn prepare_request(body: &mut Value, model: &LlmModel) {
             obj.remove(&k);
         }
     }
+    Ok(())
 }
 
 /// Prepare a text completion request.
 /// Text completions are converted to chat format for non-OpenAI providers and
 /// converted back: for non-OpenAI, convert prompt → messages
 /// and route through the chat completion pipeline.
-pub fn prepare_text_completion(body: &mut Value, model: &LlmModel) -> bool {
+pub fn prepare_text_completion(
+    body: &mut Value,
+    model: &LlmModel,
+) -> Result<bool, llm_adapter::UnsupportedParameter> {
     if let Some(obj) = body.as_object_mut() {
         obj.insert(
             "model".into(),
@@ -1335,24 +1529,33 @@ pub fn prepare_text_completion(body: &mut Value, model: &LlmModel) -> bool {
                 ]);
                 obj.insert("messages".into(), messages);
             }
-            // Remove text-completion-only params
-            obj.remove("echo");
-            obj.remove("best_of");
-            obj.remove("suffix");
-            obj.remove("logprobs");
+            // Text-completion parameters chat has no field for: left out
+            // where their value has no effect, refused where the caller
+            // chose one.
+            use llm_adapter::{inert, unsupported_on_chat};
+            remove_operator_dropped(obj, model);
+            for (param, is_inert) in [
+                ("echo", inert::is_false as fn(&Value) -> bool),
+                ("best_of", inert::is_one),
+                ("suffix", inert::is_empty),
+                ("logprobs", inert::is_zero),
+            ] {
+                unsupported_on_chat(obj, param, is_inert, model)?;
+            }
         }
 
         // Run through the full chat preparation pipeline
-        inject_model_defaults(body, model);
+        inject_defaults_noting_them(body, model);
         inject_system_prompt(body, model);
-        transform_for_provider(body, model);
+        refuse_what_the_row_rules_out(body, model)?;
+        transform_for_provider(body, model)?;
         drop_unsupported_params(body, model);
     } else {
         // Text completion mode — just drop unsupported params
         drop_unsupported_params(body, model);
     }
 
-    use_chat_format
+    Ok(use_chat_format)
 }
 
 /// The provider's reply as JSON, never `null`.
@@ -1377,10 +1580,10 @@ pub async fn upstream_json(resp: reqwest::Response) -> Value {
 
 /// Pure half of [`upstream_json`], for tests.
 pub fn upstream_json_from_text(status: u16, text: &str) -> Value {
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        if !v.is_null() {
-            return v;
-        }
+    if let Ok(v) = serde_json::from_str::<Value>(text)
+        && !v.is_null()
+    {
+        return v;
     }
     let snippet: String = text.trim().chars().take(1000).collect();
     let message = if snippet.is_empty() {
@@ -1443,15 +1646,15 @@ pub fn prepare_embedding(body: &mut Value, model: &LlmModel) {
         }
         "cohere" => {
             // Cohere uses embedding_types instead
-            if let Some(ef) = obj.remove("encoding_format") {
-                if let Some(fmt) = ef.as_str() {
-                    let cohere_types = match fmt {
-                        "float" => serde_json::json!(["float"]),
-                        "base64" => serde_json::json!(["float"]), // Cohere doesn't support base64
-                        _ => serde_json::json!(["float"]),
-                    };
-                    obj.insert("embedding_types".into(), cohere_types);
-                }
+            if let Some(ef) = obj.remove("encoding_format")
+                && let Some(fmt) = ef.as_str()
+            {
+                let cohere_types = match fmt {
+                    "float" => serde_json::json!(["float"]),
+                    "base64" => serde_json::json!(["float"]), // Cohere doesn't support base64
+                    _ => serde_json::json!(["float"]),
+                };
+                obj.insert("embedding_types".into(), cohere_types);
             }
         }
         _ => {
@@ -1491,12 +1694,11 @@ pub fn prepare_responses(body: &mut Value, model: &LlmModel) {
     obj.remove("extra");
 
     // Inject system prompt as instructions if not already set
-    if !obj.contains_key("instructions") {
-        if let Some(ref sp) = model.system_prompt {
-            if !sp.is_empty() {
-                obj.insert("instructions".into(), Value::String(sp.clone()));
-            }
-        }
+    if !obj.contains_key("instructions")
+        && let Some(ref sp) = model.system_prompt
+        && !sp.is_empty()
+    {
+        obj.insert("instructions".into(), Value::String(sp.clone()));
     }
 
     // Reasoning-mode models reject `temperature` and `top_p` upstream
@@ -1530,15 +1732,15 @@ pub fn prepare_responses(body: &mut Value, model: &LlmModel) {
         is_anthropic(model) && anthropic_sampling_params_retired(&model.model_name);
 
     if !thinking_on && !sampling_retired {
-        if !obj.contains_key("temperature") {
-            if let Some(temp) = model.default_temperature {
-                obj.insert("temperature".into(), Value::from(temp));
-            }
+        if !obj.contains_key("temperature")
+            && let Some(temp) = model.default_temperature
+        {
+            obj.insert("temperature".into(), Value::from(temp));
         }
-        if !obj.contains_key("top_p") {
-            if let Some(tp) = model.top_p {
-                obj.insert("top_p".into(), Value::from(tp));
-            }
+        if !obj.contains_key("top_p")
+            && let Some(tp) = model.top_p
+        {
+            obj.insert("top_p".into(), Value::from(tp));
         }
     } else {
         // Strip if a caller (or the seed) snuck them in.
@@ -1546,17 +1748,17 @@ pub fn prepare_responses(body: &mut Value, model: &LlmModel) {
         obj.remove("top_p");
     }
 
-    if !obj.contains_key("max_output_tokens") {
-        if let Some(mt) = model.default_max_tokens {
-            obj.insert("max_output_tokens".into(), Value::from(mt));
-        }
+    if !obj.contains_key("max_output_tokens")
+        && let Some(mt) = model.default_max_tokens
+    {
+        obj.insert("max_output_tokens".into(), Value::from(mt));
     }
 
     // Default tools from model config
-    if !obj.contains_key("tools") {
-        if let Some(ref tools) = model.tools {
-            obj.insert("tools".into(), tools.clone());
-        }
+    if !obj.contains_key("tools")
+        && let Some(ref tools) = model.tools
+    {
+        obj.insert("tools".into(), tools.clone());
     }
 
     // Normalise function-tool shape. The Responses API expects
@@ -1572,40 +1774,38 @@ pub fn prepare_responses(body: &mut Value, model: &LlmModel) {
     //
     // `tool_choice` mirrors the same shape divergence when the
     // caller specifies a particular function — flatten there too.
-    if let Some(tools_val) = obj.get_mut("tools") {
-        if let Some(arr) = tools_val.as_array_mut() {
-            for tool in arr.iter_mut() {
-                if let Some(t_obj) = tool.as_object_mut() {
-                    let is_function = t_obj
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s == "function")
-                        .unwrap_or(false);
-                    if !is_function {
-                        continue;
-                    }
-                    if let Some(Value::Object(inner_obj)) = t_obj.remove("function") {
-                        for (k, v) in inner_obj {
-                            t_obj.entry(k).or_insert(v);
-                        }
+    if let Some(tools_val) = obj.get_mut("tools")
+        && let Some(arr) = tools_val.as_array_mut()
+    {
+        for tool in arr.iter_mut() {
+            if let Some(t_obj) = tool.as_object_mut() {
+                let is_function = t_obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == "function")
+                    .unwrap_or(false);
+                if !is_function {
+                    continue;
+                }
+                if let Some(Value::Object(inner_obj)) = t_obj.remove("function") {
+                    for (k, v) in inner_obj {
+                        t_obj.entry(k).or_insert(v);
                     }
                 }
             }
         }
     }
-    if let Some(choice) = obj.get_mut("tool_choice") {
-        if let Some(c_obj) = choice.as_object_mut() {
-            let is_function = c_obj
-                .get("type")
-                .and_then(|v| v.as_str())
-                .map(|s| s == "function")
-                .unwrap_or(false);
-            if is_function {
-                if let Some(Value::Object(inner_obj)) = c_obj.remove("function") {
-                    for (k, v) in inner_obj {
-                        c_obj.entry(k).or_insert(v);
-                    }
-                }
+    if let Some(choice) = obj.get_mut("tool_choice")
+        && let Some(c_obj) = choice.as_object_mut()
+    {
+        let is_function = c_obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s == "function")
+            .unwrap_or(false);
+        if is_function && let Some(Value::Object(inner_obj)) = c_obj.remove("function") {
+            for (k, v) in inner_obj {
+                c_obj.entry(k).or_insert(v);
             }
         }
     }
@@ -1705,12 +1905,18 @@ mod tests {
             for api in [Chat, ChatForward] {
                 assert_eq!(unsupported_provider_api(&m, api), None, "{name} {api:?}");
             }
+            // Served on the batch API too, and refused for the credential
+            // this row does not carry.
+            assert_eq!(
+                dispatch_refusal(&m, Batch).map(|r| r.error_type),
+                Some("provider_credential_missing"),
+                "{name}"
+            );
             for api in [
                 Llm,
                 Embeddings,
                 AnthropicNative,
                 GeminiNative,
-                Batch,
                 Images,
                 Speech,
             ] {
@@ -1784,8 +1990,8 @@ mod tests {
         assert!(dispatch_refusal(&signed, Llm).is_some());
         assert_eq!(ProviderApi::of_route("/v1/embeddings"), Embeddings);
         // Claude on Bedrock is the Claude backend's: the chat and Messages
-        // routes, and nowhere else (on the other APIs it went to the
-        // generic forwarder).
+        // routes, and batch inference (Enterprise), and nowhere else (on the
+        // other APIs it went to the generic forwarder).
         for (provider, name) in [
             ("bedrock", "bedrock/global.anthropic.claude-sonnet-5-5"),
             (
@@ -1794,10 +2000,10 @@ mod tests {
             ),
         ] {
             let m = crate::services::llm_adapter::make_test_model(provider, name);
-            for api in [Chat, AnthropicNative] {
+            for api in [Chat, AnthropicNative, Batch] {
                 assert_eq!(unsupported_provider_api(&m, api), None, "{provider}/{name}");
             }
-            for api in [Llm, ChatForward, Embeddings, GeminiNative, Images, Batch] {
+            for api in [Llm, ChatForward, Embeddings, GeminiNative, Images] {
                 assert!(
                     unsupported_provider_api(&m, api).is_some(),
                     "{provider}/{name} {api:?}"
@@ -1839,17 +2045,17 @@ mod tests {
             (
                 "bedrock",
                 "bedrock/global.anthropic.claude-sonnet-5-5",
-                &[Chat, AnthropicNative],
+                &[Chat, AnthropicNative, Batch],
             ),
             (
                 "bedrock_converse",
                 "bedrock/converse/us.anthropic.claude-haiku-5-5",
-                &[Chat, AnthropicNative],
+                &[Chat, AnthropicNative, Batch],
             ),
             (
                 "bedrock",
                 "bedrock/amazon.nova-pro-v1:0",
-                &[Chat, ChatForward],
+                &[Chat, ChatForward, Batch],
             ),
             (
                 "bedrock",
@@ -1860,17 +2066,17 @@ mod tests {
             (
                 "vertex_ai",
                 "vertex_ai/claude-sonnet-5-5",
-                &[Chat, AnthropicNative],
+                &[Chat, AnthropicNative, Batch],
             ),
             (
                 "vertex",
                 "vertex/claude-sonnet-5-5",
-                &[Chat, AnthropicNative],
+                &[Chat, AnthropicNative, Batch],
             ),
             (
                 "vertex_ai",
                 "vertex_ai/gemini-3.5-flash-lite",
-                &[Chat, GeminiNative],
+                &[Chat, GeminiNative, Batch],
             ),
             ("vertex_ai", "vertex_ai/text-embedding-005", &[GeminiNative]),
         ];
@@ -1926,9 +2132,18 @@ mod tests {
                 .to_string(),
             );
             for api in APIS {
+                // A batch job also needs its staging, which this row does
+                // not name.
+                let expected = if !served.contains(&api) {
+                    Some("unsupported_provider_api")
+                } else if api == Batch {
+                    Some(crate::services::cloud_batch::BATCH_CONFIG_MISSING)
+                } else {
+                    None
+                };
                 assert_eq!(
                     dispatch_refusal(&m, api).map(|r| r.error_type),
-                    (!served.contains(&api)).then_some("unsupported_provider_api"),
+                    expected,
                     "{provider} {name} on {api:?}"
                 );
             }
@@ -2090,7 +2305,7 @@ mod tests {
                 // request when no ceiling is in force.
                 let model = crate::services::llm_adapter::make_test_model(provider, name);
                 let mut oracle = json!({"model": name, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 500});
-                prepare_request(&mut oracle, &model);
+                prepare_request(&mut oracle, &model).unwrap();
                 let native: Vec<&str> = output_limits(&oracle).iter().map(|(k, _)| *k).collect();
                 assert_eq!(native.len(), 1, "{provider}/{name}: oracle {oracle}");
 
@@ -2119,7 +2334,7 @@ mod tests {
                         );
                     }
                     let mut body = serde_json::to_value(&req).unwrap();
-                    scoped(ceiling, || prepare_request(&mut body, &model));
+                    scoped(ceiling, || prepare_request(&mut body, &model).unwrap());
                     let got = output_limits(&body);
                     let case = format!(
                         "{provider}/{name} caller={caller:?} default={default:?} pre={pre}"
@@ -2135,6 +2350,54 @@ mod tests {
     }
 
     /// Create a minimal LlmModel with sensible defaults for testing.
+    #[test]
+    fn what_the_row_rules_out_is_refused_for_the_caller_and_left_out_for_a_default() {
+        let mut m = test_model();
+        m.capabilities =
+            Some(json!({"temperature_locked": true, "supports_function_calling": false}));
+        m.default_temperature = None;
+        let mut body = json!({"model": "x", "messages": [], "temperature": 0.2});
+        assert_eq!(
+            prepare_request(&mut body, &m).unwrap_err().param,
+            "temperature"
+        );
+        let mut body = json!({"model": "x", "messages": [], "tools": [{"type": "function", "function": {"name": "f"}}]});
+        assert_eq!(prepare_request(&mut body, &m).unwrap_err().param, "tools");
+        // No effect: an empty tool list and an `auto` choice.
+        let mut body = json!({"model": "x", "messages": [], "tools": [], "tool_choice": "auto"});
+        prepare_request(&mut body, &m).unwrap();
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+        // The row's own default temperature: left out.
+        m.default_temperature = Some(0.7);
+        let mut body = json!({"model": "x", "messages": []});
+        prepare_request(&mut body, &m).unwrap();
+        assert!(body.get("temperature").is_none());
+        assert!(
+            body.get(crate::services::llm_adapter::INJECTED_PARAMS_MARKER)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn google_speech_with_its_service_account_is_sent_on_transcription_only() {
+        let mut m = crate::services::llm_adapter::make_test_model("google", "latest_long");
+        m.api_url = Some("https://speech.googleapis.com".into());
+        m.auth_type = Some("gcp_service_account".into());
+        m.api_key = None;
+        assert!(dispatch_refusal(&m, ProviderApi::Transcription).is_none());
+        let refused = dispatch_refusal(&m, ProviderApi::Llm).map(|r| r.error_type);
+        assert_eq!(
+            refused,
+            Some(PROVIDER_AUTH_UNSUPPORTED),
+            "elsewhere it is still refused"
+        );
+        m.provider = "openai".into();
+        assert!(
+            dispatch_refusal(&m, ProviderApi::Transcription).is_some(),
+            "Google only"
+        );
+    }
+
     fn test_model() -> LlmModel {
         LlmModel {
             id: "test-id".into(),
@@ -2456,12 +2719,16 @@ mod tests {
             (&claude, Chat, SERVED),
             (&claude, AnthropicNative, SERVED),
             (&claude, Llm, NOT_HERE),
-            (&claude, Batch, NOT_HERE),
+            (
+                &claude,
+                Batch,
+                Some(crate::services::cloud_batch::BATCH_CONFIG_MISSING),
+            ),
             (&vertex_gemini, Chat, NO_CREDENTIAL),
             (&vertex_gemini, GeminiNative, NO_CREDENTIAL),
             (&vertex_gemini, Llm, NOT_HERE),
             (&vertex_gemini, Images, NOT_HERE),
-            (&vertex_gemini, Batch, NOT_HERE),
+            (&vertex_gemini, Batch, NO_CREDENTIAL),
             (&vertex_claude, Chat, NO_CREDENTIAL),
             (&vertex_claude, AnthropicNative, NO_CREDENTIAL),
             (&vertex_claude, Llm, NOT_HERE),
@@ -2479,7 +2746,7 @@ mod tests {
             ("openai", Images, true),
             ("openai", Speech, true),
             ("openai", Transcription, true),
-            ("openai", Video, true),
+            ("openai", Video, false),
             ("openai", Batch, true),
             ("deepgram", Transcription, true),
             ("deepgram", Speech, false),
@@ -2633,6 +2900,39 @@ mod tests {
     // -----------------------------------------------------------------------
     // 4. drop_unsupported_params
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_nested_drop_path_removes_the_field_in_every_element() {
+        // The model's and the provider's lists name nested fields too:
+        // `tools[*].input_examples`, `metadata.trace`.
+        let mut m = test_model();
+        m.provider = "openai".into();
+        m.provider_additional_drop_params = Some(json!(["metadata.trace"]));
+        m.additional_drop_params = Some(json!(["tools[*].input_examples"]));
+        let mut body = json!({
+            "model": "gpt-4.1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"trace": "t", "keep": "k"},
+            "tools": [
+                {"type": "function", "function": {"name": "a"}, "input_examples": [{}]},
+                {"type": "function", "function": {"name": "b"}}
+            ],
+        });
+        prepare_request(&mut body, &m).unwrap();
+        assert_eq!(body["metadata"], json!({"keep": "k"}));
+        assert_eq!(
+            body["tools"],
+            json!([
+                {"type": "function", "function": {"name": "a"}},
+                {"type": "function", "function": {"name": "b"}}
+            ])
+        );
+        // And on the path that does not run the adapter.
+        let mut body = json!({"metadata": {"trace": "t"},
+                              "tools": [{"input_examples": [], "name": "x"}]});
+        drop_unsupported_params(&mut body, &m);
+        assert_eq!(body, json!({"metadata": {}, "tools": [{"name": "x"}]}));
+    }
 
     #[test]
     fn drop_unsupported_params_default_drop_true_strips_inherited_provider_list() {
@@ -3286,7 +3586,7 @@ mod tests {
             "extra": "also-remove",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         assert_eq!(body["model"], "gpt-4");
         assert!(body.get("model_id").is_none());
         assert!(body.get("extra").is_none());
@@ -3301,7 +3601,7 @@ mod tests {
             OMIT_REASONING_MARKER: true,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         assert!(body.get(OMIT_REASONING_MARKER).is_none());
     }
 
@@ -3313,7 +3613,7 @@ mod tests {
         let mut body = json!({
             "messages": [{"role": "user", "content": "hi"}]
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         assert_eq!(body["temperature"], json!(0.3));
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["role"], "system");
@@ -3335,7 +3635,7 @@ mod tests {
             "messages": [{"role": "user", "content": "test"}],
             "custom_field": "should be dropped"
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
 
         assert_eq!(body["model"], "gpt-4");
         assert!(body.get("model_id").is_none());
@@ -3373,7 +3673,7 @@ mod tests {
             "tool_choice": null,
             "stream": null,
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         let obj = body.as_object().expect("body must remain an object");
         for null_key in [
             "top_p",
@@ -3412,7 +3712,7 @@ mod tests {
                 {"role": "user", "content": "ping", "name": null},
             ],
         });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         let msg = &body["messages"][0];
         assert_eq!(msg["name"], json!(null), "nested null must survive");
     }
@@ -3430,7 +3730,7 @@ mod tests {
             "echo": true,
             "best_of": 2,
         });
-        let use_chat = prepare_text_completion(&mut body, &m);
+        let use_chat = prepare_text_completion(&mut body, &m).unwrap();
         assert!(!use_chat, "OpenAI should keep text format");
         assert_eq!(body["model"], "gpt-4");
         // prompt should still be present for OpenAI
@@ -3442,14 +3742,16 @@ mod tests {
         let mut m = test_model();
         m.provider = "anthropic".into();
         m.model_name = "claude-3-sonnet".into();
+        // The text-completion parameters chat has no field for, at values
+        // that have no effect: left out.
         let mut body = json!({
             "model": "alias",
             "prompt": "Once upon a time",
-            "echo": true,
-            "best_of": 2,
-            "suffix": ".end",
+            "echo": false,
+            "best_of": 1,
+            "suffix": "",
         });
-        let use_chat = prepare_text_completion(&mut body, &m);
+        let use_chat = prepare_text_completion(&mut body, &m).unwrap();
         assert!(use_chat, "Non-OpenAI should convert to chat format");
         assert_eq!(body["model"], "claude-3-sonnet");
         // prompt should be converted to messages
@@ -3461,6 +3763,23 @@ mod tests {
         assert!(body.get("echo").is_none());
         assert!(body.get("best_of").is_none());
         assert!(body.get("suffix").is_none());
+
+        // At a value the caller chose: refused, not dropped.
+        for (param, value) in [
+            ("echo", json!(true)),
+            ("best_of", json!(2)),
+            ("suffix", json!(".end")),
+        ] {
+            let mut body = json!({"model": "alias", "prompt": "Once"});
+            body[param] = value;
+            let err = prepare_text_completion(&mut body, &m).unwrap_err();
+            assert_eq!(err.param, param);
+        }
+        // Unless an administrator has the gateway drop it for this model.
+        m.additional_drop_params = Some(json!(["echo"]));
+        let mut body = json!({"model": "alias", "prompt": "Once", "echo": true});
+        assert!(prepare_text_completion(&mut body, &m).unwrap());
+        assert!(body.get("echo").is_none());
     }
 
     #[test]
@@ -3471,7 +3790,7 @@ mod tests {
         let mut body = json!({
             "prompt": ["Hello ", "world"],
         });
-        let use_chat = prepare_text_completion(&mut body, &m);
+        let use_chat = prepare_text_completion(&mut body, &m).unwrap();
         assert!(use_chat);
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["content"], "Hello world");
@@ -3482,7 +3801,7 @@ mod tests {
         let mut m = test_model();
         m.provider = "azure".into();
         let mut body = json!({"prompt": "test"});
-        let use_chat = prepare_text_completion(&mut body, &m);
+        let use_chat = prepare_text_completion(&mut body, &m).unwrap();
         assert!(!use_chat);
     }
 
@@ -3830,7 +4149,7 @@ mod tests {
         let mut body = json!({ "messages": [], "model": "gpt-4" });
         crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
             .scope(caps, async {
-                prepare_request(&mut body, &m);
+                prepare_request(&mut body, &m).unwrap();
             })
             .await;
         assert_eq!(body["max_tokens"], json!(2000));
@@ -3860,7 +4179,7 @@ mod tests {
         });
         crate::services::llm_governance::EFFECTIVE_PARAM_CAPS
             .scope(caps, async {
-                prepare_request(&mut body, &m);
+                prepare_request(&mut body, &m).unwrap();
             })
             .await;
         // Anthropic keeps the `max_tokens` key; it must be clamped to 512.
@@ -3879,7 +4198,7 @@ mod tests {
         let mut m = test_model();
         m.default_max_tokens = Some(4096);
         let mut body = json!({ "messages": [], "model": "gpt-4" });
-        prepare_request(&mut body, &m);
+        prepare_request(&mut body, &m).unwrap();
         assert_eq!(body["max_tokens"], json!(4096));
     }
 }

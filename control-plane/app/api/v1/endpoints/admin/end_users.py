@@ -8,7 +8,11 @@ Allows administrators to view and manage end users with tenant isolation
 
 import io
 import csv
-from typing import Optional, Dict, Any, Union
+from typing import Any, Dict, List, Optional, Union
+
+from app.core.model_base import BrutorModel
+
+from app.api.v1.models.admin.pagination import PageInfo
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
@@ -31,11 +35,29 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.end_user.services.authentication import EndUserAuthentication
-from app.api.v1.models.admin.end_user import UserDetailResponse, UserStatusUpdate, CreateEndUserRequest
+from app.api.v1.models.admin.end_user import (
+    CreateEndUserRequest,
+    CreateFederationLinkRequest,
+    DeleteFederationLinkResponse,
+    FederationLink,
+    FederationLinkList,
+    UserDetailResponse,
+    UserStatusUpdate,
+)
 from app.api.v1.models.admin.resource_group import SetPrimaryGroupRequest
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import Refusal
 from app.middleware.trusted_proxies import client_ip
+from app.services import admin_audit
 
+
+
+class EndUserListPage(BrutorModel):
+    """One page of the end users, with where it sits in the whole list."""
+
+    users: List[Dict[str, Any]]
+    pagination: PageInfo
+    filters: Dict[str, Any]
 
 def create_end_user_router(
     end_user_auth: EndUserAuthentication,
@@ -55,7 +77,7 @@ def create_end_user_router(
 
     @router.get(
         "",
-        response_model=Dict[str, Any],
+        response_model=EndUserListPage,
         summary="List all end users",
         description="""
         List end users.
@@ -68,7 +90,7 @@ def create_end_user_router(
     def list_end_users(
         request: Request,
         tenant_id: Optional[str] = Query(None, description="Filter by tenant (system admins only)"),
-        search: Optional[str] = Query(None, description="Search by username or email"),
+        search: Optional[str] = Query(None, description="Case-insensitive substring of the username, email or display name"),
         active_only: bool = Query(False, description="Filter active users only"),
         verified_only: bool = Query(False, description="Filter verified users only"),
         limit: int = Query(100, ge=1, le=1000, description="Max users to return"),
@@ -169,20 +191,26 @@ def create_end_user_router(
         # Check tenant quota
         TenantService.check_quota(db, effective_tenant_id, TenantResourceTypes.END_USERS)
 
-        # Check duplicate username/email
-        existing = db.query(EndUser).filter(
-            EndUser.tenant_id == effective_tenant_id,
-            (EndUser.username == req.username) | (EndUser.email == req.email)
-        ).first()
-        if existing:
-            if existing.username == req.username:
-                raise HTTPException(409, f"Username '{req.username}' already exists")
+        # Check duplicate username/email. Both are unique per tenant without
+        # regard to case (unique indexes on the lower-cased values), so the
+        # check is too; the index is what holds against a concurrent insert.
+        from app.database.names import same_name
+
+        if db.query(EndUser.id).filter(
+            EndUser.tenant_id == effective_tenant_id, same_name(EndUser.username, req.username)
+        ).first():
+            raise HTTPException(409, f"Username '{req.username}' already exists")
+        if req.email and db.query(EndUser.id).filter(
+            EndUser.tenant_id == effective_tenant_id, same_name(EndUser.email, req.email)
+        ).first():
             raise HTTPException(409, f"Email '{req.email}' already exists")
 
         # Hash password. bcrypt (cost 12) is ~80ms of pure CPU; this is a
         # threadpool handler, so it stays off the event loop.
+        from app.core.password_rule import check_password
+
         password_hash = (
-            bcrypt.hashpw(req.password.encode('utf-8'), bcrypt.gensalt())
+            bcrypt.hashpw(check_password(req.password).encode('utf-8'), bcrypt.gensalt())
         ).decode("utf-8")
 
         # Resolve default role if not specified
@@ -918,6 +946,202 @@ def create_end_user_router(
         )
 
         return {"success": True}
+
+    # ------------------------------------------------------------------
+    # Federation links: the identity provider subjects a person is. An MCP
+    # client's access token from the gateway's OAuth facade for a linked
+    # subject is that person's credential. The person makes a link by
+    # connecting an OAuth MCP server in the Portal; an administrator makes
+    # one here (the way in a Community gateway, which has no Portal).
+    # ------------------------------------------------------------------
+
+    def _tenant_person(request: Request, db: Session, admin_obj, admin_type, user_id: int, *, lock: bool):
+        from app.database.models.end_user import EndUser
+
+        if admin_type == "system":
+            raise HTTPException(400, "Use tenant-specific endpoint")
+        tenant_id = acting_tenant_id(request, admin_obj)
+        q = db.query(EndUser).filter(EndUser.id == user_id, EndUser.tenant_id == tenant_id)
+        user = (q.with_for_update() if lock else q).first()
+        if not user:
+            raise HTTPException(404, "User not found")
+        return tenant_id, user
+
+    def _link_conflict(db: Session, tenant_id: str, user_id: int, idp_server_id: str, subject: str) -> Optional[str]:
+        """Why linking `subject` of `idp_server_id` to `user_id` conflicts
+        with a link that exists, or None."""
+        from app.database.models.end_user_idp_link import EndUserIdpLink
+
+        holder = (
+            db.query(EndUserIdpLink.end_user_id)
+            .filter(EndUserIdpLink.tenant_id == tenant_id, EndUserIdpLink.idp_server_id == idp_server_id,
+                    EndUserIdpLink.idp_subject == subject)
+            .scalar()
+        )
+        if holder is not None and holder != user_id:
+            return "federation_link_subject_taken"
+        own = (
+            db.query(EndUserIdpLink.id)
+            .filter(EndUserIdpLink.end_user_id == user_id, EndUserIdpLink.idp_server_id == idp_server_id)
+            .first()
+        )
+        return "federation_link_exists" if own is not None else None
+
+    _CONFLICT_MESSAGES = {
+        "federation_link_subject_taken": (
+            "This subject of the identity provider is already linked to another person of the tenant. "
+            "Remove that link first."
+        ),
+        "federation_link_exists": (
+            "The person already has a link to this identity provider. Remove it first to link another subject."
+        ),
+    }
+
+    @router.get(
+        "/{user_id}/federation-links",
+        response_model=FederationLinkList,
+        summary="List an end user's federation links",
+        description=(
+            "The identity provider subjects linked to the end user, oldest first: an MCP client's access "
+            "token from the gateway's OAuth facade for one of them is this person's credential."
+        ),
+    )
+    def list_end_user_federation_links(
+        user_id: int,
+        request: Request,
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_READ)),
+    ):
+        admin_obj, admin_type = admin_and_type
+        _, user = _tenant_person(request, db, admin_obj, admin_type, user_id, lock=False)
+        return {"links": [link.to_dict() for link in user.federation_links]}
+
+    @router.post(
+        "/{user_id}/federation-links",
+        response_model=FederationLink,
+        status_code=201,
+        summary="Link an identity provider subject to an end user",
+        description=(
+            "Link the subject an identity provider of the tenant knows the person as. From then on an MCP "
+            "client's access token from the gateway's OAuth facade for that subject is this person's "
+            "credential. A person links several identity providers, one subject each; a subject is one "
+            "person's. A conflicting link is refused 409 (`federation_link_subject_taken`: another person "
+            "has the subject; `federation_link_exists`: this person already has a link to the provider) and "
+            "nothing is written. An identity provider of another tenant, or none, is 404. Audited, "
+            "refusals included."
+        ),
+        responses={404: {"description": "No such person or identity provider in the tenant"},
+                   409: {"description": "A conflicting link exists"}},
+    )
+    def create_end_user_federation_link(
+        user_id: int,
+        body: CreateFederationLinkRequest,
+        request: Request,
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_UPDATE)),
+    ):
+        from sqlalchemy.exc import IntegrityError
+        from app.database.models.end_user_idp_link import EndUserIdpLink, LINKED_BY_ADMINISTRATOR
+        from app.database.models.idp_server import IdPServer
+
+        admin_obj, admin_type = admin_and_type
+        tenant_id, user = _tenant_person(request, db, admin_obj, admin_type, user_id, lock=True)
+        idp = (
+            db.query(IdPServer.id)
+            .filter(IdPServer.id == body.idp_server_id, IdPServer.tenant_id == tenant_id)
+            .first()
+        )
+        if idp is None:
+            db.rollback()
+            raise HTTPException(404, "Identity provider not found")
+
+        def refuse(code: str):
+            db.rollback()
+            admin_audit.record(
+                request, db, admin_obj, admin_type,
+                action="end_user_federation_link_create",
+                resource_type=TenantResourceTypes.END_USERS.value,
+                before=None, after=None,
+                resource_id=str(user_id), tenant_id=tenant_id,
+                details={"reason": code, "idp_server_id": body.idp_server_id, "idp_subject": body.idp_subject},
+                outcome=admin_audit.FAILED,
+            )
+            db.commit()
+            raise Refusal(409, code, _CONFLICT_MESSAGES[code])
+
+        conflict = _link_conflict(db, tenant_id, user_id, body.idp_server_id, body.idp_subject)
+        if conflict:
+            refuse(conflict)
+        link = EndUserIdpLink(
+            tenant_id=tenant_id, end_user_id=user.id, idp_server_id=body.idp_server_id,
+            idp_subject=body.idp_subject, linked_by=LINKED_BY_ADMINISTRATOR,
+            linked_by_admin=admin_obj.username,
+        )
+        db.add(link)
+        try:
+            db.flush()
+        except IntegrityError:
+            # A link made between the check and the insert (by the person in
+            # the Portal, or another administrator): the unique keys decided.
+            db.rollback()
+            refuse(_link_conflict(db, tenant_id, user_id, body.idp_server_id, body.idp_subject)
+                   or "federation_link_subject_taken")
+        db.refresh(link)
+        admin_audit.record(
+            request, db, admin_obj, admin_type,
+            action="end_user_federation_link_create",
+            resource_type=TenantResourceTypes.END_USERS.value,
+            before=None, after=link.to_dict(),
+            resource_id=str(user_id), tenant_id=tenant_id,
+        )
+        db.commit()
+        return link.to_dict()
+
+    @router.delete(
+        "/{user_id}/federation-links/{link_id}",
+        response_model=DeleteFederationLinkResponse,
+        summary="Remove an end user's federation link",
+        description=(
+            "Remove one identity provider subject linked to the end user, whoever made the link. An MCP "
+            "client's access token for that subject is refused from its next call on. Audited. A link that "
+            "is not this person's, or none, is 404."
+        ),
+    )
+    def delete_end_user_federation_link(
+        user_id: int,
+        link_id: str,
+        request: Request,
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        admin: AdminPrincipal = Depends(require_permission(Permission.END_USER_UPDATE)),
+    ):
+        from app.database.models.end_user_idp_link import EndUserIdpLink
+
+        admin_obj, admin_type = admin_and_type
+        tenant_id, _ = _tenant_person(request, db, admin_obj, admin_type, user_id, lock=False)
+        link = (
+            db.query(EndUserIdpLink)
+            .filter(EndUserIdpLink.id == link_id, EndUserIdpLink.end_user_id == user_id,
+                    EndUserIdpLink.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if link is None:
+            db.rollback()
+            raise HTTPException(404, "Federation link not found")
+        removed = link.to_dict()
+        db.delete(link)
+        admin_audit.record(
+            request, db, admin_obj, admin_type,
+            action="end_user_federation_link_delete",
+            resource_type=TenantResourceTypes.END_USERS.value,
+            before=removed, after=None,
+            resource_id=str(user_id), tenant_id=tenant_id,
+        )
+        db.commit()
+        return {"success": True, "removed": removed}
 
     @router.get(
         "/{user_id}/photo",

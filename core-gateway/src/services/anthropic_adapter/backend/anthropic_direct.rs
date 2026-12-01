@@ -22,10 +22,10 @@ pub struct AnthropicDirectBackend;
 impl AnthropicDirectBackend {
     /// Resolve the base URL for an Anthropic model.
     fn base_url(model: &LlmModel) -> String {
-        if let Some(ref url) = model.api_url {
-            if !url.is_empty() {
-                return url.trim_end_matches('/').to_string();
-            }
+        if let Some(ref url) = model.api_url
+            && !url.is_empty()
+        {
+            return url.trim_end_matches('/').to_string();
         }
         "https://api.anthropic.com/v1".to_string()
     }

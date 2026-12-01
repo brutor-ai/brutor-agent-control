@@ -19,19 +19,20 @@ Writes:
   between `{/* BEGIN generated:<name> ... */}` and
   `{/* END generated:<name> */}` (block names: see `BLOCKS`).
 
-Usage (from brutor-gateway-control):
+Usage (from control-plane/):
 
     .venv-test/bin/python scripts/gen_framework_docs.py            # write
     .venv-test/bin/python scripts/gen_framework_docs.py --check    # exit 1 on drift
     .venv-test/bin/python scripts/gen_framework_docs.py --docs /path/to/brutor-ai-docs
 
-The default docs checkout is the sibling `../brutor-ai-docs`. Output is
+The default docs checkout is `brutor-ai-docs` beside the repository this
+directory is in (`../../brutor-ai-docs`). Output is
 deterministic (no timestamps; catalog order). Licensed texts (`licensed_text`
 or `instrument_status == "licensed"`) are never quoted: their sources render
 as provision, link, check date and passage fingerprint only.
 
 `tests/test_framework_docs_in_sync.py` runs `--check` when the docs checkout
-exists next to the control plane.
+is there (`BRUTOR_DOCS_REPO` names another place).
 """
 
 from __future__ import annotations
@@ -50,7 +51,6 @@ from app import env_vars  # noqa: E402
 
 # The application is imported, not run: its models want these to exist.
 env_vars.DATABASE_URL.set_default("postgresql://docs:docs@localhost/docs")
-env_vars.JWT_SECRET.set_default("gen-framework-docs-not-a-real-secret-00000")
 env_vars.ENCRYPTION_KEY.set_default("a" * 43 + "=")
 
 from app.services.compliance import offering  # noqa: E402
@@ -65,7 +65,7 @@ from app.services.compliance.catalogs.base import (  # noqa: E402
     Source,
 )
 
-DEFAULT_DOCS = ROOT.parent / "brutor-ai-docs"
+DEFAULT_DOCS = ROOT.parent.parent / "brutor-ai-docs"
 PAGES_DIR = Path("src/content/docs/compliance/frameworks")
 CONTENT_DIR = Path("src/content/docs")
 CHECK_PAGE = "/compliance/how-frameworks-are-checked/"
@@ -281,7 +281,11 @@ PROSE: Dict[str, Dict[str, str]] = {
             "Enforcement Decree: advance notice of high-impact and generative AI, labelling of "
             "generative outputs, the advance high-impact review, safety and reliability measures "
             "for high-impact AI, and the domestic agent of a foreign operator. Classification is "
-            "declared in the profile's `frameworks.korea.classification` field.\n\n"
+            "declared in the profile's `frameworks.korea.classification` field. A system declared "
+            "`high_impact` is a high-risk AI System everywhere the platform decides one, the same "
+            "as an EU AI Act `high` or `unacceptable` tier: the lifecycle gate's floor, the identity "
+            "policy's high-risk floors, the evidence options' default, the assurance findings' "
+            "severities ([what high risk changes](/ai-systems/identity-policy/#the-high-risk-floor)).\n\n"
             "Not catalogued: the Art 35(1) fundamental-rights impact assessment (a duty to "
             "endeavour, not a mandatory duty) and the Art 32 safety duties (frontier-model duties). "
             "The Korean text on law.go.kr is authoritative; English excerpts are from KLRI's "

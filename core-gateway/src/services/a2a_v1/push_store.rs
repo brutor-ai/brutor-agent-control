@@ -30,6 +30,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use brutor_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
@@ -81,7 +82,6 @@ impl From<sqlx::Error> for PushStoreError {
 
 #[derive(Debug, Clone, FromRow)]
 struct PushRow {
-    #[allow(dead_code)]
     id: String,
     #[allow(dead_code)]
     tenant_id: String,
@@ -210,7 +210,7 @@ pub async fn list(
         // We don't have the created_at on the row struct; re-fetch
         // just for the last row's created_at. Cheap single-row lookup.
         let last = &visible[visible.len() - 1];
-        let created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        let created_at: UtcDateTime = sqlx::query_scalar(
             "SELECT created_at FROM a2a_push_notification_configs WHERE id = $1",
         )
         .bind(&last.id)
@@ -261,7 +261,7 @@ pub async fn delete(
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Cursor {
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: UtcDateTime,
     id: String,
 }
 
@@ -284,12 +284,12 @@ fn decode_page_token(s: &str) -> Result<Cursor, PushStoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use brutor_time::UtcDateTime;
 
     #[test]
     fn page_token_round_trip() {
         let c = Cursor {
-            created_at: Utc.with_ymd_and_hms(2026, 4, 24, 10, 0, 0).unwrap(),
+            created_at: UtcDateTime::from_ymd_hms(2026, 4, 24, 10, 0, 0).unwrap(),
             id: "config-1".into(),
         };
         let token = encode_page_token(&c);

@@ -148,7 +148,8 @@ def test_create_app_mounts_exactly_the_registry_in_order(real_app):
         assert composed == ROUTERS
     mount_routers(only_registry, build_services(setup_logging("INFO", use_json=False)), composed)
 
-    builtin = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
-    mounted = [row for row in _route_table(real_app) if row[1] not in builtin]
+    # FastAPI's own pages are switched off: `/openapi.json` and `/docs` are
+    # routes of the registry like any other.
+    mounted = _route_table(real_app)
     assert mounted == _route_table(only_registry)
     assert len(mounted) > 600

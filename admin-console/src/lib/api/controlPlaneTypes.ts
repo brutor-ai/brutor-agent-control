@@ -227,7 +227,7 @@ export type ApiQuery<P extends ApiPath, M extends keyof paths[P]> = ApiQueryOf<p
  *
  *   async updateThing<Sent>(id: string, body: ApiBodyExactly<'/v1/admin/things/{thing_id}', 'patch', Sent>)
  *
- * `src/lib/__tests__/updateBodyTyping.test.ts` holds every PATCH and PUT of
+ * `src/lib/__tests__/updateBodyTyping.test.ts` holds every PATCH, PUT and POST of
  * the console to it.
  */
 export type ApiBodyExactly<P extends ApiPath, M extends keyof paths[P], Sent> = BodyExactly<ApiRequestBody<P, M>, Sent>;

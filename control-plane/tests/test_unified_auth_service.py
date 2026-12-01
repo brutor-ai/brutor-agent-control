@@ -17,7 +17,7 @@ Covers:
   - logout: deactivates session, works without exp check
   - create_system_admin / create_tenant_admin: happy path +
     uniqueness conflicts + tenant role resolution
-  - unlock_admin: both admin types
+  - clear_failed_sign_ins: both admin types
 
 Run: pytest tests/test_unified_auth_service.py -v
 """
@@ -25,7 +25,6 @@ Run: pytest tests/test_unified_auth_service.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -36,6 +35,9 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.database.models.issuer_signing_key import IssuerSigningKey
+from app.services.issuer_keys import ensure_active_keys
+from tests.issuer_tokens import read_session, read_sign_in, reissue_session, session_token
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantDefaultRole
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
@@ -51,7 +53,6 @@ from app.database.models.admin import (
 from app.database.models.tenant import Tenant
 
 
-JWT_SECRET = "test-jwt-secret-not-for-production"
 
 
 # =============================================================================
@@ -75,10 +76,12 @@ def db() -> Session:
         TenantAdmin.__table__,
         SystemAdminSession.__table__,
         TenantAdminSession.__table__,
+        IssuerSigningKey.__table__,
     ]
     Base.metadata.create_all(bind=engine, tables=tables)
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     session = SessionLocal()
+    ensure_active_keys(session)
     try:
         yield session
     finally:
@@ -88,7 +91,7 @@ def db() -> Session:
 
 @pytest.fixture()
 def svc() -> UnifiedAuthService:
-    return UnifiedAuthService(jwt_secret=JWT_SECRET, jwt_expiry_hours=8)
+    return UnifiedAuthService()
 
 
 def _mk_tenant(db: Session, tenant_id: str = "t1", display_name: str = "Tenant One") -> Tenant:
@@ -305,7 +308,7 @@ class TestLoginTenantAdmin:
         assert result["is_trial"] is False
         assert result["suspended"] is False
 
-        payload = jwt.decode(result["access_token"], JWT_SECRET, algorithms=["HS256"])
+        payload = read_session(db, result["access_token"])
         assert payload["tenant_id"] == tenant.id
         assert payload["role_name"] == TenantDefaultRole.ADMIN_USER.value
         assert "tenant:admin" in payload["permissions"]
@@ -393,11 +396,14 @@ class TestLoginTenantAdmin:
         assert "access_token" not in result  # Full token is withheld until 2FA is completed.
 
         # Temp token has a 2fa_challenge type and short expiry.
-        payload = jwt.decode(result["temp_token"], JWT_SECRET, algorithms=["HS256"])
+        payload = read_sign_in(db, result["temp_token"])
         assert payload["type"] == "2fa_challenge"
+        assert payload["exp"] - payload["iat"] == 300
+        # Signed by the sign-in issuer, never with the shared secret.
+        assert jwt.get_unverified_header(result["temp_token"])["alg"] == "ES256"
         assert payload["admin_id"] == admin.id
 
-    def test_locked_tenant_admin_cannot_log_in(
+    def test_deactivated_tenant_admin_cannot_log_in(
         self, db: Session, svc: UnifiedAuthService
     ):
         tenant = _mk_tenant(db)
@@ -409,7 +415,7 @@ class TestLoginTenantAdmin:
             tenant_id=tenant.id,
             db=db,
         )
-        admin.is_locked = True
+        admin.is_active = False
         db.commit()
 
         assert (
@@ -533,21 +539,16 @@ class TestVerifyToken:
     # --- a token says what it is, or it is refused ------------------------------
     #
     # `verify_token` read `admin_type` with a default of *system admin*: a
-    # token signed with JWT_SECRET that did not carry the claim was treated as
+    # session token that did not carry the claim was treated as
     # the most privileged principal and then looked up by its `jti`. The core
     # signs portal sessions with the same secret. Nothing that issuer mints
     # could reach a live admin session — but "unknown means most privileged"
     # is the wrong direction, and these pin the right one: the claim must be
     # present and known, and the token must be an admin token (`typ`).
 
-    def _resign(self, token: str, **changes) -> str:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-        for key, value in changes.items():
-            if value is None:
-                payload.pop(key, None)
-            else:
-                payload[key] = value
-        return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+    def _resign(self, db: Session, token: str, **changes) -> str:
+        """The session's claims, changed, signed again with the issuer's real key."""
+        return reissue_session(db, token, **changes)
 
 
     def test_token_signed_with_other_secret_rejected(
@@ -581,7 +582,7 @@ class TestVerifyToken:
             "exp": datetime.now(timezone.utc) + timedelta(hours=1),
             "jti": "jti-x",
         }
-        token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+        token = session_token(db, payload)
         assert svc.verify_token(token, db=db) is None
 
     def test_unknown_admin_type_rejected(self, db: Session, svc: UnifiedAuthService):
@@ -594,7 +595,7 @@ class TestVerifyToken:
             "exp": datetime.now(timezone.utc) + timedelta(hours=1),
             "jti": "jti-x",
         }
-        token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+        token = session_token(db, payload)
         assert svc.verify_token(token, db=db) is None
 
     @pytest.mark.parametrize("changes", [
@@ -610,7 +611,7 @@ class TestVerifyToken:
     ):
         # Same signature key, same live session id, same user id: only the
         # claims that say what the token is are changed.
-        token = self._resign(self._live_session(db, svc), **changes)
+        token = self._resign(db, self._live_session(db, svc), **changes)
         assert svc.verify_token(token, db=db) is None
 
     @pytest.mark.parametrize("changes", [
@@ -622,7 +623,7 @@ class TestVerifyToken:
         self, db: Session, svc: UnifiedAuthService, changes
     ):
         good = self._live_session(db, svc)
-        assert svc.logout(self._resign(good, **changes), db=db) is False
+        assert svc.logout(self._resign(db, good, **changes), db=db) is False
         db.commit()
         assert svc.verify_token(good, db=db) is not None, "the session is still active"
 
@@ -639,7 +640,7 @@ class TestVerifyToken:
     ):
         r = {"access_token": self._signed_in(db, svc)}
 
-        payload = jwt.decode(r["access_token"], JWT_SECRET, algorithms=["HS256"])
+        payload = read_session(db, r["access_token"])
         session = db.query(self.SESSION_MODEL).filter_by(id=payload["jti"]).one()
         session.is_active = False
         db.commit()
@@ -653,7 +654,7 @@ class TestVerifyToken:
         r = {"access_token": self._signed_in(db, svc)}
 
         # Make the session itself expired server-side while JWT is still nominally valid.
-        payload = jwt.decode(r["access_token"], JWT_SECRET, algorithms=["HS256"])
+        payload = read_session(db, r["access_token"])
         session = db.query(self.SESSION_MODEL).filter_by(id=payload["jti"]).one()
         session.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         db.commit()
@@ -695,7 +696,7 @@ class TestLogout:
         assert svc.logout(r["access_token"], db=db) is True
         db.commit()
 
-        payload = jwt.decode(r["access_token"], JWT_SECRET, algorithms=["HS256"])
+        payload = read_session(db, r["access_token"])
         session = db.query(TenantAdminSession).filter_by(id=payload["jti"]).one()
         assert session.is_active is False
 
@@ -708,22 +709,20 @@ class TestLogout:
         r = {"access_token": self._signed_in(db, svc)}
 
         # Mint a replacement JWT with exp in the past, same jti as the real session.
-        payload = jwt.decode(r["access_token"], JWT_SECRET, algorithms=["HS256"])
-        expired_payload = dict(payload)
-        expired_payload["exp"] = datetime.now(timezone.utc) - timedelta(hours=1)
-        expired_token = jwt.encode(expired_payload, JWT_SECRET, algorithm="HS256")
+        payload = read_session(db, r["access_token"])
+        expired_token = session_token(db, payload, expired=True)
 
         assert svc.logout(expired_token, db=db) is True
 
 
 # =============================================================================
-# unlock_admin
+# clear_failed_sign_ins
 # =============================================================================
 
 
-class TestUnlockAdmin:
+class TestClearFailedSignIns:
 
-    def test_unlock_tenant_admin_requires_tenant_id(
+    def test_a_tenant_admin_needs_its_tenant(
         self, db: Session, svc: UnifiedAuthService
     ):
         tenant = _mk_tenant(db)
@@ -735,44 +734,28 @@ class TestUnlockAdmin:
             tenant_id=tenant.id,
             db=db,
         )
-        admin.is_locked = True
+        admin.failed_login_attempts = 7
         db.commit()
 
-        # Missing tenant_id → refuses (prevents cross-tenant unlock).
-        assert (
-            svc.unlock_admin(
-                admin.id,
-                admin_type=AdminType.TENANT_ADMIN_TYPE,
-                tenant_id=None,
-                db=db,
-            )
-            is False
-        )
+        # Missing tenant_id → refuses (prevents a cross-tenant clear).
+        assert svc.clear_failed_sign_ins(
+            admin.id, admin_type=AdminType.TENANT_ADMIN_TYPE, tenant_id=None, db=db
+        ) is None
 
-        # With tenant_id → works.
-        ok = svc.unlock_admin(
-            admin.id,
-            admin_type=AdminType.TENANT_ADMIN_TYPE,
-            tenant_id=tenant.id,
-            db=db,
+        cleared = svc.clear_failed_sign_ins(
+            admin.id, admin_type=AdminType.TENANT_ADMIN_TYPE, tenant_id=tenant.id, db=db
         )
-        assert ok is True
+        assert cleared is not None
         db.commit()
         db.refresh(admin)
-        assert admin.is_locked is False
+        assert admin.failed_login_attempts == 0
 
-    def test_unlock_unknown_admin_returns_false(
+    def test_an_unknown_admin_is_none(
         self, db: Session, svc: UnifiedAuthService
     ):
-        assert (
-            svc.unlock_admin(
-                "does-not-exist",
-                admin_type=AdminType.SYSTEM_ADMIN_TYPE,
-                tenant_id=None,
-                db=db,
-            )
-            is False
-        )
+        assert svc.clear_failed_sign_ins(
+            "does-not-exist", admin_type=AdminType.SYSTEM_ADMIN_TYPE, tenant_id=None, db=db
+        ) is None
 
 
 # =============================================================================
@@ -800,32 +783,10 @@ class TestCreateAdminJWT:
         )
         db.commit()
 
-        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        payload = read_session(db, token)
         assert payload["tenant_id"] == tenant.id
         assert payload["admin_type"] == AdminType.TENANT_ADMIN_TYPE.value
 
         session = db.query(TenantAdminSession).filter_by(id=payload["jti"]).one()
         assert session.is_active is True
         assert session.ip_address == "1.2.3.4"
-
-    def test_without_db_mints_token_but_skips_session(
-        self, db: Session, svc: UnifiedAuthService
-    ):
-        # Documented footgun — callers who pass db=None are responsible
-        # for creating their own session row. We just verify the contract
-        # holds: a token is returned and no session is persisted.
-        tenant = _mk_tenant(db)
-        _mk_tenant_admin_role(db, tenant.id)
-        admin = svc.create_tenant_admin(
-            username="bob",
-            email="bob@t1.example",
-            password="Secret123!",
-            tenant_id=tenant.id,
-            db=db,
-        )
-        db.commit()
-        before = db.query(TenantAdminSession).count()
-
-        token = svc.create_admin_jwt(admin=admin, tenant_id=tenant.id, db=None)
-        assert isinstance(token, str)
-        assert db.query(TenantAdminSession).count() == before

@@ -464,6 +464,7 @@ async fn load_provider_config(
 
     let row_result: Result<
         Option<(
+            i32,
             String,
             Option<String>,
             Option<String>,
@@ -474,7 +475,7 @@ async fn load_provider_config(
         )>,
         sqlx::Error,
     > = sqlx::query_as(
-        r#"SELECT provider, api_key_encrypted, google_cx_id, searxng_base_url,
+        r#"SELECT id, provider, api_key_encrypted, google_cx_id, searxng_base_url,
                   safe_search, allowed_domains, blocked_domains
            FROM search_provider_configs
            WHERE tenant_id = $1 AND enabled = true
@@ -501,15 +502,21 @@ async fn load_provider_config(
     };
 
     match row {
-        Some((provider, api_key, cx_id, searxng_url, safe, allowed, blocked)) => {
-            // The column is `api_key_encrypted` — Fernet-at-rest.
-            // Decrypt to plaintext before forwarding to Google /
-            // Brave; sending the ciphertext would 401 as "invalid
-            // API key" even when the operator's stored key was
-            // valid. See `EncryptionService::decrypt_optional` for
-            // the shared boundary helper.
-            let api_key = encryption
-                .decrypt_optional(api_key.as_deref(), "search_server:provider_config.api_key");
+        Some((id, provider, api_key, cx_id, searxng_url, safe, allowed, blocked)) => {
+            // The column holds an envelope sealed for this row: opened
+            // before it is sent to Google / Brave. One that does not open is
+            // never sent (the ciphertext would go out as the API key): the
+            // provider is configured without a key, as the log line says.
+            let id = id.to_string();
+            let api_key = encryption.decrypt_row_optional(
+                crate::services::encryption::Row::new(
+                    "search_provider_configs",
+                    "api_key_encrypted",
+                    &id,
+                    Some(tenant_id),
+                ),
+                api_key.as_deref(),
+            );
             SearchProviderConfig {
                 provider,
                 api_key,

@@ -11,11 +11,13 @@
  * not this.
  */
 
+import type { MetadataReview } from '../../lib/toolMetadataReview';
 import { useCallback } from 'react';
 import { MCPServerConfig, VirtualServerConfig } from '../../lib/types';
 import type { GatewayCore } from './core';
 import { isHttpError } from './core';
 import type { ApiBodyExactly } from '../../lib/api/controlPlaneTypes';
+import type { VirtualServerCreateBody } from '../../lib/gatewayApi/mcpServers';
 import { errorKind } from '../../lib/narrow';
 
 
@@ -68,9 +70,9 @@ export function useMcpServersGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewa
     // MCP Server Management Operations
     // =============================================================================
 
-    const createServer = useCallback(async (server: Omit<MCPServerConfig, 'id'>) => {
+    const createServer = useCallback(async (server: Omit<MCPServerConfig, 'id'>, metadataReview?: MetadataReview) => {
         try {
-            const result = await gatewayClient.createServer(server);
+            const result = await gatewayClient.createServer(server, true, metadataReview);
             return result;
         } catch (error) {
             addError({
@@ -98,9 +100,9 @@ export function useMcpServersGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewa
         }
     }, [gatewayClient, addError]);
 
-    const refreshServerCapabilities = useCallback(async (id: string) => {
+    const refreshServerCapabilities = useCallback(async (id: string, metadataReview?: MetadataReview) => {
         try {
-            return await gatewayClient.refreshServerCapabilities(id);
+            return await gatewayClient.refreshServerCapabilities(id, metadataReview);
         } catch (error) {
             addError({
                 message: error instanceof Error ? error.message : 'Failed to refresh capabilities',
@@ -167,7 +169,7 @@ export function useMcpServersGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewa
     // Virtual Server Management Operations
     // =============================================================================
 
-    const createVirtualServer = useCallback(async (virtualServer: Omit<VirtualServerConfig, 'created_at'>) => {
+    const createVirtualServer = useCallback(async (virtualServer: VirtualServerCreateBody) => {
         try {
             const result = await gatewayClient.createVirtualServer(virtualServer);
             return result;
@@ -253,7 +255,7 @@ export function useMcpServersGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewa
         }
     }, [gatewayClient, addError]);
 
-    const createServerConfig = useCallback(async (configData: any): Promise<any> => {
+    const createServerConfig = useCallback(async <Sent>(configData: ApiBodyExactly<'/v1/admin/server-configs', 'post', Sent>): Promise<any> => {
         try {
             return await gatewayClient.createServerConfig(configData);
         } catch (error) {

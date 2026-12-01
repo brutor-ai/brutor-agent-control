@@ -126,6 +126,9 @@ pub async fn forward_native_streaming(
     // run's, so per-run ceilings read zero forever and the gate
     // that exists to stop a runaway loop has nothing to compare against.
     run: crate::services::llm_refusal::RunAttribution,
+    // The step the policy attachments judge the response of (`None` on a
+    // gateway whose seam asks nothing).
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
     // 1. Detect client and select backend
     let client_adapter = client::detect_client(headers);
@@ -174,10 +177,10 @@ pub async fn forward_native_streaming(
     }
 
     // Filter and forward anthropic-beta headers
-    if let Some(ref beta) = metadata.anthropic_beta {
-        if let Some(filtered) = backend.filter_beta_headers(beta) {
-            req_headers.push(("anthropic-beta".into(), filtered));
-        }
+    if let Some(ref beta) = metadata.anthropic_beta
+        && let Some(filtered) = backend.filter_beta_headers(beta)
+    {
+        req_headers.push(("anthropic-beta".into(), filtered));
     }
 
     // Force stream=true in body
@@ -249,7 +252,7 @@ pub async fn forward_native_streaming(
         Ok(guard) => guard,
         Err(resp) => {
             state.router_state.end_request(&model.id);
-            return resp;
+            return resp.into();
         }
     };
 
@@ -366,7 +369,16 @@ pub async fn forward_native_streaming(
         backend.create_stream_converter()
     };
 
-    tokio::spawn(async move {
+    // Whether the policy attachments hold this stream whole until judged;
+    // a backend with its own framing is decoded by a second converter.
+    let held_bg =
+        crate::services::stream_guard::hold::HeldResponse::of(state, attachments.as_ref());
+    let mut hold_converter = if held_bg.is_some() && converter.is_some() {
+        backend.create_stream_converter()
+    } else {
+        None
+    };
+    crate::services::audit_admission::spawn_in_call(async move {
         // Hold the RG concurrency slot for the whole stream.
         let _stream_conc_guard = stream_conc_guard;
         let mut buffer = String::with_capacity(4096);
@@ -394,7 +406,8 @@ pub async fn forward_native_streaming(
             stream_guardrail_configs.into_vec(),
             state_bg.http_client.clone(),
         )
-        .for_run(tenant_id_bg.clone(), run_bg.root_task_id());
+        .for_run(tenant_id_bg.clone(), run_bg.root_task_id())
+        .held(held_bg);
         let mut guardrail_blocked = false;
         // Accumulate emitted tool_use blocks across the stream so
         // post-response governance can scan them at stream end. Anthropic
@@ -415,6 +428,31 @@ pub async fn forward_native_streaming(
             tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(HELD_TURN_END_FRAMES);
         let mut holding = false;
 
+        // Held whole until judged, where the attachments say so; frames
+        // rebuilt from a transformed response are Anthropic SSE frames.
+        let passed = stream_guard
+            .hold_or_pass(
+                byte_stream,
+                crate::services::stream_guard::hold::HoldShape::AnthropicMessages,
+                move || match hold_converter.take() {
+                    Some(mut c) => crate::services::stream_guard::hold::Decode::Converted(
+                        Box::new(move |raw: &[u8]| c.convert(raw)),
+                    ),
+                    None => crate::services::stream_guard::hold::Decode::Sse,
+                },
+                if force_openai_normalization {
+                    crate::services::refusal_envelope::StreamFamily::OpenAiChat
+                } else {
+                    crate::services::refusal_envelope::StreamFamily::Anthropic
+                },
+                &tx,
+            )
+            .await;
+        if passed.rebuilt {
+            converter = None;
+        }
+        guardrail_blocked |= passed.refused;
+        let byte_stream = passed.stream;
         futures::pin_mut!(byte_stream);
         'outer: while let Some(chunk_result) = byte_stream.next().await {
             match chunk_result {
@@ -720,7 +758,7 @@ pub async fn forward_native_streaming(
                 "chunks": total_chunks,
                 "finish_reason": finish_reason,
                 "content_preview": if accumulated_content.len() > 200 {
-                    format!("{}...", &accumulated_content[..200])
+                    format!("{}...", &accumulated_content[..accumulated_content.floor_char_boundary(200)])
                 } else {
                     accumulated_content.clone()
                 },
@@ -930,6 +968,9 @@ pub async fn forward_native_non_streaming(
     // run's, so per-run ceilings read zero forever and the gate
     // that exists to stop a runaway loop has nothing to compare against.
     run: crate::services::llm_refusal::RunAttribution,
+    // The step the policy attachments judge the response of (`None` on a
+    // gateway whose seam asks nothing).
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
     // 1. Detect client and select backend
     let client_adapter = client::detect_client(headers);
@@ -988,10 +1029,10 @@ pub async fn forward_native_non_streaming(
         req_headers.push(("anthropic-version".into(), "2023-06-01".into()));
     }
 
-    if let Some(ref beta) = metadata.anthropic_beta {
-        if let Some(filtered) = backend.filter_beta_headers(beta) {
-            req_headers.push(("anthropic-beta".into(), filtered));
-        }
+    if let Some(ref beta) = metadata.anthropic_beta
+        && let Some(filtered) = backend.filter_beta_headers(beta)
+    {
+        req_headers.push(("anthropic-beta".into(), filtered));
     }
 
     // Ensure stream=false
@@ -1033,7 +1074,7 @@ pub async fn forward_native_non_streaming(
     .await
     {
         Ok(guard) => guard,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     // 5. Track + send
@@ -1185,9 +1226,32 @@ pub async fn forward_native_non_streaming(
     // deferred success write (single-audit-row contract).
     let mut guardrail_block: Option<Response> = None;
 
+    // The policy attachments judge the response first; every later step
+    // judges what they let through.
+    if success
+        && let Err(resp) = crate::services::llm_preflight::judge_model_response(
+            state,
+            &crate::services::llm_refusal::RefusalScope::new(
+                auth_ctx,
+                headers,
+                correlation_id,
+                "/v1/messages",
+                &run,
+            )
+            .started(start),
+            attachments.as_ref(),
+            crate::services::llm_preflight::chat_view::ResponseFormat::AnthropicMessages,
+            &mut resp_body,
+            anthropic_error,
+        )
+        .await
+    {
+        guardrail_block = Some(resp.into());
+    }
+
     // Tool-call governance. Normalize native `content[].tool_use`
     // blocks into the chat tool-call view the helper expects.
-    if success {
+    if success && guardrail_block.is_none() {
         let tool_view = native_anthropic_response_to_chat_tool_view(&resp_body);
         if let Err(resp) = crate::services::llm_preflight::apply_response_governance(
             state,
@@ -1206,7 +1270,7 @@ pub async fn forward_native_non_streaming(
         )
         .await
         {
-            guardrail_block = Some(resp);
+            guardrail_block = Some(resp.into());
         }
     }
 
@@ -1234,7 +1298,7 @@ pub async fn forward_native_non_streaming(
             .await
             {
                 Err(resp) => {
-                    guardrail_block = Some(resp);
+                    guardrail_block = Some(resp.into());
                     break 'guard;
                 }
                 Ok(crate::services::llm_preflight::OutputCheckResult::Pass) => {}
@@ -1250,6 +1314,32 @@ pub async fn forward_native_non_streaming(
                     }
                 }
             }
+        }
+    }
+
+    // The `tool_use` / `server_tool_use` / `mcp_tool_use` inputs, judged as
+    // a streamed answer's are.
+    if success && guardrail_block.is_none() {
+        match crate::services::llm_preflight::apply_tool_argument_guardrails(
+            state,
+            tenant_id,
+            &crate::services::llm_refusal::RefusalScope::new(
+                auth_ctx,
+                headers,
+                correlation_id,
+                "/v1/messages",
+                &run,
+            )
+            .started(start),
+            &mut resp_body,
+            crate::constants::guardrail_surface::CHAT_OUTPUT,
+            Some(crate::services::llm_preflight::anthropic_guardrail_violation_response),
+        )
+        .await
+        {
+            Err(resp) => guardrail_block = Some(resp.into()),
+            Ok(true) => proxy_logger::apply_pii_detected(&mut log),
+            Ok(false) => {}
         }
     }
 
@@ -1288,7 +1378,7 @@ pub async fn forward_native_non_streaming(
                 blank_native_thinking(&mut resp_body);
             }
             Ok(false) => {}
-            Err(resp) => guardrail_block = Some(resp),
+            Err(resp) => guardrail_block = Some(resp.into()),
         }
     }
 
@@ -1299,6 +1389,8 @@ pub async fn forward_native_non_streaming(
         let final_body_str = serde_json::to_string(&resp_body).unwrap_or_default();
         log.response_size_bytes = Some(final_body_str.len() as i32);
         log.response_body_preview = Some(body_preview(&final_body_str));
+        // The call's row carries its response's tool calls' decisions too.
+        crate::services::run_controls::restamp_model_row(&mut log);
         state
             .background_writer
             .write_proxy_log(state.db.clone(), log);
@@ -1534,7 +1626,7 @@ async fn redact_and_emit_anthropic_event(
     wire_content: &mut String,
     corr_id: &str,
 ) -> bool {
-    use crate::services::stream_guard::TextAction;
+    use crate::services::stream_guard::{NativeEventAction, TextAction};
 
     let parsed: Value = serde_json::from_str(event_data).unwrap_or(Value::Null);
     let etype = parsed
@@ -1548,20 +1640,62 @@ async fn redact_and_emit_anthropic_event(
         return false;
     }
 
+    // A tool-use block is held until its input is complete and checked.
+    match stream_guard
+        .process_anthropic_tool_event(etype, &parsed)
+        .await
+    {
+        NativeEventAction::NotToolCall => {}
+        NativeEventAction::Held => return false,
+        NativeEventAction::Emit(frames) => {
+            for (frame_type, frame_data) in frames {
+                if send_anthropic_verbatim(tx, &frame_type, &frame_data, total_chunks).await {
+                    return true;
+                }
+            }
+            return false;
+        }
+        NativeEventAction::Block(reason) => {
+            return emit_anthropic_text_action(
+                tx,
+                TextAction::Block(reason),
+                total_chunks,
+                guardrail_blocked,
+                wire_content,
+                corr_id,
+                0,
+            )
+            .await;
+        }
+    }
+
     // Text-bearing delta → run through the output guard.
-    if etype == "content_block_delta" {
-        if let Some(text) = parsed
+    if etype == "content_block_delta"
+        && let Some(text) = parsed
             .get("delta")
             .and_then(|d| d.get("text"))
             .and_then(|t| t.as_str())
-        {
-            let idx = parsed.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-            if stream_guard.is_sync() {
-                // Sync: re-inject redacted segments (or hold back).
-                let action = stream_guard.process_text(text).await;
+    {
+        let idx = parsed.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
+        if stream_guard.is_sync() {
+            // Sync: re-inject redacted segments (or hold back).
+            let action = stream_guard.process_text(text).await;
+            return emit_anthropic_text_action(
+                tx,
+                action,
+                total_chunks,
+                guardrail_blocked,
+                wire_content,
+                corr_id,
+                idx,
+            )
+            .await;
+        } else {
+            // Async: forward verbatim, scan to decide Block.
+            if let TextAction::Block(reason) = stream_guard.process_text(text).await {
                 return emit_anthropic_text_action(
                     tx,
-                    action,
+                    TextAction::Block(reason),
                     total_chunks,
                     guardrail_blocked,
                     wire_content,
@@ -1569,23 +1703,9 @@ async fn redact_and_emit_anthropic_event(
                     idx,
                 )
                 .await;
-            } else {
-                // Async: forward verbatim, scan to decide Block.
-                if let TextAction::Block(reason) = stream_guard.process_text(text).await {
-                    return emit_anthropic_text_action(
-                        tx,
-                        TextAction::Block(reason),
-                        total_chunks,
-                        guardrail_blocked,
-                        wire_content,
-                        corr_id,
-                        idx,
-                    )
-                    .await;
-                }
-                wire_content.push_str(text);
-                return send_anthropic_verbatim(tx, event_type, event_data, total_chunks).await;
             }
+            wire_content.push_str(text);
+            return send_anthropic_verbatim(tx, event_type, event_data, total_chunks).await;
         }
     }
 
@@ -1596,6 +1716,8 @@ async fn redact_and_emit_anthropic_event(
             "content_block_stop" | "message_delta" | "message_stop"
         )
     {
+        // The held-back text belongs to the block that is stopping.
+        let block_index = parsed.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
         let action = stream_guard.finish_text().await;
         if emit_anthropic_text_action(
             tx,
@@ -1604,7 +1726,7 @@ async fn redact_and_emit_anthropic_event(
             guardrail_blocked,
             wire_content,
             corr_id,
-            0,
+            block_index,
         )
         .await
         {
@@ -1721,20 +1843,20 @@ fn observe_anthropic_tool_use(
     match parsed.get("type").and_then(|t| t.as_str()) {
         Some("content_block_start") => {
             let idx = parsed.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-            if let Some(cb) = parsed.get("content_block") {
-                if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                    let id = cb
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let name = cb
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    tool_blocks.insert(idx, (id, name, String::new()));
-                }
+            if let Some(cb) = parsed.get("content_block")
+                && cb.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+            {
+                let id = cb
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = cb
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                tool_blocks.insert(idx, (id, name, String::new()));
             }
         }
         Some("content_block_delta") => {
@@ -1744,10 +1866,9 @@ fn observe_anthropic_tool_use(
                 .filter(|d| d.get("type").and_then(|t| t.as_str()) == Some("input_json_delta"))
                 .and_then(|d| d.get("partial_json"))
                 .and_then(|p| p.as_str())
+                && let Some(entry) = tool_blocks.get_mut(&idx)
             {
-                if let Some(entry) = tool_blocks.get_mut(&idx) {
-                    entry.2.push_str(frag);
-                }
+                entry.2.push_str(frag);
             }
         }
         _ => {}
@@ -1801,12 +1922,11 @@ fn extract_native_anthropic_output_text(resp_body: &Value) -> Vec<(usize, String
     let mut out = Vec::new();
     if let Some(blocks) = resp_body.get("content").and_then(|c| c.as_array()) {
         for (i, block) in blocks.iter().enumerate() {
-            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
-                    if !txt.is_empty() {
-                        out.push((i, txt.to_string()));
-                    }
-                }
+            if block.get("type").and_then(|t| t.as_str()) == Some("text")
+                && let Some(txt) = block.get("text").and_then(|t| t.as_str())
+                && !txt.is_empty()
+            {
+                out.push((i, txt.to_string()));
             }
         }
     }
@@ -1890,86 +2010,47 @@ pub fn extract_input_text(body: &Value) -> String {
     parts.join("\n")
 }
 
-/// Inverse of [`extract_input_text`]. Walks `body` in the SAME
-/// order as the extractor (system → messages → content blocks)
-/// and overwrites each string slot with the next `\n`-separated
-/// segment of `redacted`. Returns `false` (no mutation) when
-/// the split count drifts from the extracted-leaf count — caller
-/// then forwards the original body.
-///
-/// Used by routes/anthropic.rs when the input guardrail's
-/// Redacted outcome carries a rewritten prompt.
+/// Inverse of [`extract_input_text`]: writes the redaction back into the
+/// same slots (the system prompt, then each message's content: a string, or
+/// the `text` of each content block), through the shared
+/// [`write_back::splice`](crate::services::guardrails::write_back::splice).
+/// `false`, and nothing written, when it cannot be mapped back: the caller
+/// refuses the request, never forwards the original.
+#[must_use = "a redaction that is not written back leaves the original content in place"]
 pub fn apply_redactions_to_input(body: &mut Value, redacted: &str) -> bool {
-    fn count(v: &Value) -> usize {
+    use crate::services::guardrails::write_back::{json_str_mut, splice};
+    fn slots<'v>(v: &'v mut Value, out: &mut Vec<&'v mut String>) {
         match v {
-            Value::String(_) => 1,
-            Value::Array(blocks) => blocks
-                .iter()
-                .filter(|b| b.get("text").and_then(|t| t.as_str()).is_some())
-                .count(),
-            _ => 0,
-        }
-    }
-    let mut expected = 0usize;
-    if let Some(system) = body.get("system") {
-        expected += count(system);
-    }
-    if let Some(messages) = body.get("messages").and_then(|m| m.as_array()) {
-        for msg in messages {
-            if let Some(content) = msg.get("content") {
-                expected += count(content);
-            }
-        }
-    }
-    if expected == 0 {
-        return false;
-    }
-    let parts: Vec<&str> = redacted.split('\n').collect();
-    if parts.len() != expected {
-        tracing::warn!(
-            target: "guardrails",
-            surface = "llm",
-            "Anthropic redaction split-count mismatch (got {}, expected {}); forwarding original",
-            parts.len(),
-            expected,
-        );
-        return false;
-    }
-    let mut idx = 0usize;
-    fn replace(v: &mut Value, parts: &[&str], idx: &mut usize) {
-        match v {
-            Value::String(s) => {
-                if let Some(p) = parts.get(*idx) {
-                    *s = (*p).to_string();
-                }
-                *idx += 1;
-            }
-            Value::Array(blocks) => {
-                for block in blocks.iter_mut() {
-                    if let Some(obj) = block.as_object_mut() {
-                        if obj.get("text").and_then(|t| t.as_str()).is_some() {
-                            if let Some(p) = parts.get(*idx) {
-                                obj.insert("text".to_string(), Value::String((*p).to_string()));
-                            }
-                            *idx += 1;
-                        }
-                    }
-                }
-            }
+            Value::String(s) => out.push(s),
+            Value::Array(blocks) => out.extend(
+                blocks
+                    .iter_mut()
+                    .filter_map(|b| b.get_mut("text").and_then(json_str_mut)),
+            ),
             _ => {}
         }
     }
-    if let Some(system) = body.get_mut("system") {
-        replace(system, &parts, &mut idx);
-    }
-    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for msg in messages.iter_mut() {
-            if let Some(content) = msg.get_mut("content") {
-                replace(content, &parts, &mut idx);
-            }
+    let mut out = Vec::new();
+    let Some(obj) = body.as_object_mut() else {
+        return false;
+    };
+    let (mut system, mut messages) = (None, None);
+    for (k, v) in obj.iter_mut() {
+        match k.as_str() {
+            "system" => system = Some(v),
+            "messages" => messages = Some(v),
+            _ => {}
         }
     }
-    true
+    if let Some(system) = system {
+        slots(system, &mut out);
+    }
+    if let Some(Value::Array(messages)) = messages {
+        for content in messages.iter_mut().filter_map(|m| m.get_mut("content")) {
+            slots(content, &mut out);
+        }
+    }
+    splice(out, redacted, "llm")
 }
 
 // ---------------------------------------------------------------------------
@@ -2071,11 +2152,19 @@ pub async fn forward_via_openai_surface_non_streaming(
     // run's, so per-run ceilings read zero forever and the gate
     // that exists to stop a runaway loop has nothing to compare against.
     run: crate::services::llm_refusal::RunAttribution,
+    // The step the policy attachments judge the response of (`None` on a
+    // gateway whose seam asks nothing).
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
     // Translate OpenAI body → Anthropic native using the same
     // AnthropicAdapter logic that `prepare_request` would have called
     // if `get_adapter` had returned AnthropicAdapter for this provider.
-    let body = translate_openai_to_anthropic(openai_body, model);
+    let body = match translate_openai_to_anthropic(openai_body, model) {
+        Ok(body) => body,
+        Err(unsupported) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(unsupported.body())).into_response();
+        }
+    };
 
     // The native pipeline does the rest: backend detection, SigV4 /
     // the Google access token, prompt-cache markers, upstream call, proxy_log.
@@ -2095,6 +2184,7 @@ pub async fn forward_via_openai_surface_non_streaming(
         None,
         None,
         run,
+        attachments,
     )
     .await;
 
@@ -2131,8 +2221,16 @@ pub async fn forward_via_openai_surface_streaming(
     // run's, so per-run ceilings read zero forever and the gate
     // that exists to stop a runaway loop has nothing to compare against.
     run: crate::services::llm_refusal::RunAttribution,
+    // The step the policy attachments judge the response of (`None` on a
+    // gateway whose seam asks nothing).
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 ) -> Response {
-    let body = translate_openai_to_anthropic(openai_body, model);
+    let body = match translate_openai_to_anthropic(openai_body, model) {
+        Ok(body) => body,
+        Err(unsupported) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(unsupported.body())).into_response();
+        }
+    };
 
     // `force_openai_normalization=true` is the single bit that swaps
     // verbatim Anthropic SSE for OpenAI-shape chunks. Everything else
@@ -2155,14 +2253,24 @@ pub async fn forward_via_openai_surface_streaming(
         None,
         None,
         run,
+        attachments,
     )
     .await
 }
 
-fn translate_openai_to_anthropic(mut body: Value, model: &LlmModel) -> Value {
+pub(crate) fn translate_openai_to_anthropic(
+    mut body: Value,
+    model: &LlmModel,
+) -> Result<Value, crate::services::llm_adapter::UnsupportedParameter> {
     use crate::services::llm_adapter::AnthropicAdapter;
     use crate::services::llm_adapter::LlmAdapter;
 
+    // What an administrator has the gateway drop goes before anything reads
+    // it, and what the row rules out is refused, as on the direct path.
+    if let Some(obj) = body.as_object_mut() {
+        crate::services::providers::remove_operator_dropped(obj, model);
+    }
+    crate::services::providers::refuse_what_the_row_rules_out(&mut body, model)?;
     if let Some(obj) = body.as_object_mut() {
         // `reasoning_effort` is the OpenAI surface's parameter; Messages has
         // none of that name, and it must not reach Bedrock as it is.
@@ -2194,7 +2302,7 @@ fn translate_openai_to_anthropic(mut body: Value, model: &LlmModel) -> Value {
             }
         }
         let adapter = AnthropicAdapter;
-        adapter.transform_request(obj, model);
+        adapter.transform_request(obj, model)?;
         // The OpenAI surface attaches `stream` here too — Anthropic
         // accepts it but the native pipeline forces it false (or true
         // for streaming) below, so strip to avoid confusion.
@@ -2202,17 +2310,17 @@ fn translate_openai_to_anthropic(mut body: Value, model: &LlmModel) -> Value {
         obj.remove("model_id");
         // OpenAI shape sometimes includes `max_completion_tokens`
         // instead of `max_tokens`. Anthropic uses `max_tokens` only.
-        if !obj.contains_key("max_tokens") {
-            if let Some(mct) = obj.remove("max_completion_tokens") {
-                obj.insert("max_tokens".into(), mct);
-            }
+        if !obj.contains_key("max_tokens")
+            && let Some(mct) = obj.remove("max_completion_tokens")
+        {
+            obj.insert("max_tokens".into(), mct);
         }
     }
     // What the catalog row (and its provider) says the upstream refuses, as
     // `prepare_request` applies it after the adapter on the direct path: the
     // row decides where it says so.
     crate::services::providers::drop_unsupported_params(&mut body, model);
-    body
+    Ok(body)
 }
 
 async fn translate_anthropic_response_to_openai(resp: Response) -> Response {
@@ -2247,7 +2355,9 @@ async fn translate_anthropic_response_to_openai(resp: Response) -> Response {
     // The native pipeline returned a body in Anthropic shape on
     // success; translate to OpenAI shape via the same
     // `normalize_response` the standard Anthropic adapter path uses.
-    AnthropicAdapter.normalize_response(&mut json);
+    if let Err(unmappable) = AnthropicAdapter.normalize_response(&mut json) {
+        return anthropic_error(StatusCode::BAD_GATEWAY, &unmappable.to_string());
+    }
 
     let new_bytes = serde_json::to_vec(&json).unwrap_or_default();
     // Force Content-Type to application/json — the native pipeline
@@ -2454,6 +2564,30 @@ mod tests {
 
     // ── apply_redactions_to_input ───────────────────────────────────
 
+    /// A multi-line or empty slot keeps its place in a redaction.
+    #[test]
+    fn a_multi_line_anthropic_message_is_redacted_in_place() {
+        let mut body = json!({
+            "system": "",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "line one\nmail a@b.io"},
+                {"type": "image", "source": {}},
+                {"type": "text", "text": "end"},
+            ]}]
+        });
+        let redacted = extract_input_text(&body).replace("a@b.io", "[R]");
+        assert!(apply_redactions_to_input(&mut body, &redacted));
+        assert_eq!(body["system"], "");
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "line one\nmail [R]"
+        );
+        assert_eq!(body["messages"][0]["content"][2]["text"], "end");
+        let before = body.clone();
+        assert!(!apply_redactions_to_input(&mut body, "[R]"));
+        assert_eq!(body, before);
+    }
+
     #[test]
     fn anthropic_redact_string_system_and_string_content() {
         let mut body = json!({
@@ -2517,5 +2651,76 @@ mod tests {
         let original = body.clone();
         assert!(!apply_redactions_to_input(&mut body, "anything"));
         assert_eq!(body, original);
+    }
+
+    /// The events a native stream sent, as their debug rendering (axum's
+    /// `Event` has no accessor; the rendering carries the data bytes).
+    fn sent(rx: &mut tokio::sync::mpsc::Receiver<Result<Event, axum::Error>>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(Ok(e)) = rx.try_recv() {
+            out.push(format!("{e:?}"));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_streamed_tool_use_input_is_redacted_before_it_reaches_the_client() {
+        let cfg = crate::models::db::GuardrailConfig {
+            chat_output_enabled: Some(true),
+            pii_detection_enabled: true,
+            pii_action: Some("redact".into()),
+            placeholder_key: Some(crate::services::guardrails::pii::test_placeholder_key()),
+            ..Default::default()
+        };
+        let mut guard =
+            crate::services::stream_guard::StreamGuard::new(vec![cfg], reqwest::Client::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (mut total, mut blocked, mut wire) = (0u32, false, String::new());
+        let events = [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"send_email","input":{}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"to\": \"alice@exa"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"mple.com\"}"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+            ),
+        ];
+        for (event_type, data) in events {
+            let stop = redact_and_emit_anthropic_event(
+                &tx,
+                event_type,
+                data,
+                &mut guard,
+                &mut total,
+                &mut blocked,
+                &mut wire,
+                "corr",
+            )
+            .await;
+            assert!(!stop && !blocked);
+        }
+        let out = sent(&mut rx);
+        let all = out.join("\n");
+        assert!(
+            !all.contains("alice@exa"),
+            "raw input reached the client: {all}"
+        );
+        assert!(
+            all.contains("REDACTED-EMAIL"),
+            "the redacted input is sent: {all}"
+        );
+        assert!(
+            all.contains("toolu_1") && all.contains("content_block_stop"),
+            "{all}"
+        );
     }
 }

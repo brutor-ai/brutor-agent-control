@@ -43,7 +43,10 @@ import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationM
 import { useGateway } from '../../hooks/useGateway';
 import { formatGroupLabel } from '../../lib/groupTypes';
 import { TABLE_TH_TYPE, TABLE_THEAD } from '../ui/tableStyles';
-import { errorMessage } from '../../lib/narrow';
+import { errorMessage, getNumber, getString } from '../../lib/narrow';
+import { useEndUserSearch, type EndUserQuery } from '../../hooks/useEndUserSearch';
+import EndUserMatchesNote from './EndUserMatchesNote';
+import { refusalCode, refusalMessage } from '../../lib/serverRefusal';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
 
 // -----------------------------------------------------------------------------
@@ -466,16 +469,11 @@ const CreateGroupModal: React.FC<{
                 description: description.trim() || undefined,
             });
             onCreated(created.id);
-        } catch (e: any) {
-            // Server returns {detail: {code, message}} for known errors;
-            // GatewayAPIError carries that parsed body as `details`.
-            const detail = e?.details?.detail;
-            if (detail?.code === 'name_conflict') {
+        } catch (e: unknown) {
+            if (refusalCode(e) === 'name_conflict') {
                 setError(`A group named "${name.trim()}" already exists.`);
-            } else if (detail?.message) {
-                setError(detail.message);
             } else {
-                setError(e?.message || 'Failed to create group');
+                setError(refusalMessage(e, 'Failed to create group'));
             }
         } finally {
             setSaving(false);
@@ -585,8 +583,15 @@ const GroupDetailPanel: React.FC<{
 
     // Add-member UI state.
     const [showAddMember, setShowAddMember] = useState(false);
-    const [allUsers, setAllUsers] = useState<EndUserOption[]>([]);
     const [memberSearch, setMemberSearch] = useState('');
+    // Searched on the server (username or email): one page filtered here
+    // would hide every user past it.
+    const fetchEndUsers = useCallback(
+        (params: EndUserQuery) => gatewayClient.fetchEndUsers(params),
+        [gatewayClient],
+    );
+    const userMatches = useEndUserSearch(fetchEndUsers, { enabled: showAddMember, search: memberSearch });
+    const usersError = userMatches.error ? errorMessage(userMatches.error, 'Failed to load end-users') : null;
     const [pickedUserIds, setPickedUserIds] = useState<Set<number>>(new Set());
 
     // Add-RG UI state.
@@ -613,19 +618,18 @@ const GroupDetailPanel: React.FC<{
 
     const isReadOnly = detail?.source !== 'manual';
 
-    const availableUsers = useMemo(() => {
-        if (!allUsers || !detail) return [];
+    const matchedUsers = userMatches.users;
+    const availableUsers = useMemo((): EndUserOption[] => {
+        if (!detail) return [];
         const memberIds = new Set(detail.members.map((m) => m.id));
-        const needle = memberSearch.trim().toLowerCase();
-        return allUsers
-            .filter((u) => !memberIds.has(u.id))
-            .filter(
-                (u) =>
-                    !needle ||
-                    u.username.toLowerCase().includes(needle) ||
-                    (u.email || '').toLowerCase().includes(needle)
-            );
-    }, [allUsers, detail, memberSearch]);
+        return matchedUsers
+            .map((u) => ({
+                id: getNumber(u, 'id') ?? 0,
+                username: getString(u, 'username') ?? '',
+                email: getString(u, 'email'),
+            }))
+            .filter((u) => u.id > 0 && !memberIds.has(u.id));
+    }, [matchedUsers, detail]);
 
     const availableRgs = useMemo(() => {
         if (!allRgs || !detail) return [];
@@ -633,26 +637,10 @@ const GroupDetailPanel: React.FC<{
         return allRgs.filter((r) => !bound.has(r.id));
     }, [allRgs, detail]);
 
-    const openAddMember = async () => {
+    const openAddMember = () => {
         setError(null);
         setShowAddMember(true);
         setPickedUserIds(new Set());
-        if (allUsers.length === 0) {
-            try {
-                const res = await gatewayClient.fetchEndUsers({
-                    limit: 500,
-                });
-                setAllUsers(
-                    (res.users || []).map((u: any) => ({
-                        id: u.id,
-                        username: u.username,
-                        email: u.email,
-                    }))
-                );
-            } catch (e) {
-                setError(errorMessage(e, 'Failed to load end-users'));
-            }
-        }
     };
 
     const handleAddMembers = async () => {
@@ -827,7 +815,7 @@ const GroupDetailPanel: React.FC<{
                                     Members ({detail.members.length})
                                 </h4>
                                 <button
-                                    onClick={asyncHandler(openAddMember, 'click')}
+                                    onClick={openAddMember}
                                     disabled={isReadOnly}
                                     title={
                                         isReadOnly
@@ -947,6 +935,11 @@ const GroupDetailPanel: React.FC<{
                             </div>
                             <div className="p-4 space-y-3">
                                 {pickerError}
+                                {usersError && (
+                                    <div className="p-2 bg-red-50 border border-red-200 rounded text-sm text-red-700">
+                                        {usersError}
+                                    </div>
+                                )}
                                 <input
                                     type="text"
                                     value={memberSearch}
@@ -1000,6 +993,7 @@ const GroupDetailPanel: React.FC<{
                                         ))
                                     )}
                                 </div>
+                                <EndUserMatchesNote shown={userMatches.users.length} total={userMatches.total} />
                             </div>
                             <div className="px-4 py-3 border-t flex justify-end space-x-2">
                                 <button

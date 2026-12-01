@@ -57,7 +57,6 @@ def _env(url: str) -> dict:
     env = {
         **os.environ,
         "DATABASE_URL": url,
-        "JWT_SECRET": os.environ.get("JWT_SECRET", "x" * 48),
         "ENCRYPTION_KEY": os.environ.get("ENCRYPTION_KEY", "a" * 44 + "="),
         # A private temp dir: `init_database` skips a second pass under the
         # same parent PID (its sibling-worker sentinel lives there).
@@ -202,3 +201,100 @@ class TestACommunityInstall:
         assert proc.returncode == 0, _output(proc)
         assert "Nothing to reset" in proc.stdout
         assert _counts(community_url, COMMUNITY_TABLES + ("tenant_admin_audit_logs",)) == before
+
+
+# ---------------------------------------------------------------------------
+# A value only an Enterprise feature writes, on a Community install
+# ---------------------------------------------------------------------------
+
+
+def _write(url: str, sql: str) -> None:
+    engine = create_engine(url, future=True)
+    try:
+        with engine.begin() as conn:
+            # What the feature writes, without the rows it would write beside
+            # it: foreign keys not checked.
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
+            conn.execute(text(sql))
+    finally:
+        engine.dispose()
+
+
+def _rows(url: str, sql: str) -> list:
+    engine = create_engine(url, future=True)
+    try:
+        with engine.connect() as conn:
+            return [tuple(row) for row in conn.execute(text(sql)).all()]
+    finally:
+        engine.dispose()
+
+
+# subject -> (what the feature writes, what is left after the reset, as a query and its answer)
+HOST_VALUE_CASES = {
+    "agent_grants.action_type": (
+        "INSERT INTO agent_grants (id, tenant_id, agent_id, action_type, effect) "
+        "VALUES ('grant-host', 'default', 'agent-host', 'host_tool', 'allow')",
+        "SELECT id FROM agent_grants WHERE id = 'grant-host'",
+        [],
+    ),
+    "argument_policies.surface": (
+        "INSERT INTO argument_policies (id, tenant_id, name, surface, target, argument_key, analyzer) "
+        "VALUES ('ap-host', 'default', 'host policy', 'host_tool_input', '*', '*', 'json')",
+        "SELECT id FROM argument_policies WHERE id = 'ap-host'",
+        [],
+    ),
+    "guardrail_configs.surfaces": (
+        "UPDATE guardrail_configs SET "
+        "pii_surfaces = '[\"chat_input\", \"host_input\"]'::jsonb, "
+        "toxic_content_per_surface = '{\"host_output\": {\"action\": \"block\"}, \"chat_output\": {\"action\": \"warn\"}}'::jsonb "
+        "WHERE tenant_id = 'default'",
+        "SELECT DISTINCT pii_surfaces::text, toxic_content_per_surface::text FROM guardrail_configs "
+        "WHERE tenant_id = 'default'",
+        [('["chat_input"]', '{"chat_output": {"action": "warn"}}')],
+    ),
+}
+
+
+class TestAHostValueOnACommunityInstall:
+    """A Community install where a row holds a value only the runtime hooks
+    feature writes: the Community start is refused and names it; the reset
+    command clears it (a grant or a policy is deleted, a guardrail
+    configuration loses the surfaces and stays), and the Community Edition
+    starts again."""
+
+    @pytest.fixture(scope="class")
+    def community_url(self):
+        with scratch_pg_database() as url:
+            proc = _python(COMMUNITY_START, url)
+            assert _started(proc), _output(proc)
+            yield url
+
+    @pytest.mark.parametrize("subject", list(HOST_VALUE_CASES))
+    def test_the_start_is_refused_until_the_reset(self, community_url, subject):
+        write, left, expected = HOST_VALUE_CASES[subject]
+        kept = _counts(community_url, COMMUNITY_TABLES)
+        _write(community_url, write)
+
+        refused = _python(COMMUNITY_START, community_url)
+        assert not _started(refused), _output(refused)
+        assert f"value {subject}: " in refused.stderr + refused.stdout, _output(refused)
+        assert "an Enterprise-only value (feature runtime_hooks)" in refused.stderr + refused.stdout
+
+        dry = _command(community_url)
+        assert dry.returncode == 0, _output(dry)
+        assert subject in dry.stdout, _output(dry)
+        assert _rows(community_url, left) != expected  # the dry run changed nothing
+
+        reset = _command(community_url, "--confirm-delete-enterprise-data")
+        assert reset.returncode == 0, _output(reset)
+        assert _rows(community_url, left) == expected
+
+        started = _python(COMMUNITY_START, community_url)
+        assert _started(started), _output(started)
+        assert _counts(community_url, COMMUNITY_TABLES) == kept
+        audit = _rows(
+            community_url,
+            "SELECT details::text FROM tenant_admin_audit_logs WHERE action = 'edition_reset' "
+            "ORDER BY timestamp DESC LIMIT 1",
+        )
+        assert f'"{subject}": ' in audit[0][0]

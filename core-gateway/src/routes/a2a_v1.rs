@@ -29,15 +29,17 @@
 //! (section 11.6) via [`A2aError::into_response`] — never the proxy's OpenAI
 //! `{"error": "..."}` shape. Routes never leak v0.3 dialect.
 
+use crate::services::err_response::ErrResponse;
+use crate::services::strict_json::StrictJson;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use chrono::{DateTime, Utc};
+use brutor_time::UtcDateTime;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -60,6 +62,7 @@ use crate::services::a2a_v1::{
     TaskStatus, TaskStatusUpdateEvent, push_store, task_store, version,
 };
 use crate::services::run_controls::RunScope;
+use crate::services::url_params::{Path, Query};
 use crate::services::{
     SharedState, a2a_governance, agent_approval, auth, call_chain, proxy_logger, skill_orchestrator,
 };
@@ -139,7 +142,7 @@ fn split_task_ref(raw: &str) -> (String, Option<String>) {
 /// Any other suffix surfaces a spec `UNSUPPORTED_OPERATION`.
 pub(crate) async fn tasks_get_dispatch(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_ref)): Path<(String, String, String)>,
     Query(q): Query<GetTaskQuery>,
     headers: HeaderMap,
@@ -182,7 +185,7 @@ pub(crate) async fn tasks_get_dispatch(
 /// surfaces `UNSUPPORTED_OPERATION`.
 pub(crate) async fn tasks_post_dispatch(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_ref)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
@@ -219,13 +222,13 @@ struct AgentCardRow {
     pub id: String,
     #[allow(dead_code)]
     pub tenant_id: String,
-    #[allow(dead_code)]
     pub name: String,
-    #[allow(dead_code)]
     pub card_json: Value,
     pub trust_tier: String,
     pub enabled: bool,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<UtcDateTime>,
+    /// The card's effective rule for an unsigned card (`card_trust`).
+    pub require_signed: bool,
     pub extended_card_json: Option<Value>,
     /// The card's own A2A limits: one aggregate for the card, whatever
     /// route reaches it.
@@ -235,6 +238,8 @@ struct AgentCardRow {
     pub tenant_governance: Option<Value>,
     /// The card's capabilities, in name order (off the card cache).
     pub capabilities: Vec<crate::services::cache::AgentCardCapability>,
+    /// The declared price of a task created at the card.
+    pub task_pricing: std::sync::Arc<crate::services::tool_pricing::CompiledTaskPricing>,
 }
 
 // ---------------------------------------------------------------------------
@@ -250,15 +255,18 @@ struct RequestCtx {
     card: AgentCardRow,
     correlation_id: String,
     resolved_group_id: Option<String>,
-    /// Root derived from a client-asserted `x-brutor-run-id`, when the caller
-    /// supplied one and no signed chain was present.
+    /// The run the caller presented (a verified delegation chain, a run
+    /// handle, an asserted run id), when it presented one.
     ///
-    /// Computed in `resolve_request` because that is where the headers are;
-    /// consumed in `log_and_finalise_with_path`, which only sees the context.
-    /// Without it an A2A step stamps the task id as its own root and drops out
-    /// of the run its caller is building — the agent's escalation would show
-    /// up as a separate run from the task that triggered it.
-    asserted_run_root: Option<Ulid>,
+    /// Resolved in `resolve_request` once the caller is judged; consumed in
+    /// `log_and_finalise_with_path`, which only sees the context. Without it
+    /// an A2A step stamps the task id as its own root and drops out of the
+    /// run its caller is building — the agent's escalation would show up as
+    /// a separate run from the task that triggered it.
+    presented_run: Option<PresentedRun>,
+    /// The call's run resolution: its principal, its depth, and the handle
+    /// every response carries.
+    run: crate::services::run_identity::RunResolution,
     /// The run this call is a step of, decided BEFORE any gate (see
     /// [`V1Target`]): the asserted run, else the task the call lands on.
     /// The run controls check it, an approval hold names it, and every row
@@ -274,6 +282,13 @@ struct RequestCtx {
     /// context is dropped before that (a later gate refused or held the
     /// message). Empty for a verb that is no step.
     step: std::sync::Mutex<Option<crate::services::run_controls::StepAdmitted>>,
+    /// The message's event in its run's history and its record (the action
+    /// gate's): the event is completed with the task the caller receives,
+    /// the record goes on the message's rows.
+    dispatched: std::sync::Mutex<crate::services::action_gate::Dispatched>,
+    /// The message's task price once its handler is dispatched, settled on
+    /// the answer the caller receives ([`RequestCtx::settle_price`]).
+    charge: std::sync::Mutex<crate::services::run_controls::StepCharge>,
     /// The capability a message is dispatched to, decided once, before the
     /// gates: the A2A policy judges its data classification, its hourly
     /// rate is admitted, and the handler that runs is its handler. `None`
@@ -285,15 +300,128 @@ struct RequestCtx {
     /// the skill the message is dispatched to.
     approvals: std::sync::Arc<agent_approval::RequestApprovals>,
     start: Instant,
+    /// The message as the policy attachments transformed it: what the
+    /// handler is dispatched with in place of the request's
+    /// ([`RequestCtx::take_transformed_message`]).
+    transformed_message: std::sync::Mutex<Option<Message>>,
+    /// The message the policy attachments judge the reply events of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
 }
 
 impl RequestCtx {
+    /// The message's event, to complete it (once).
+    fn take_event(&self) -> Option<crate::services::run_history::StepEvent> {
+        self.dispatched.lock().ok().and_then(|mut d| d.event.take())
+    }
+
+    /// The message's step completed (its records, for its rows).
+    fn add_run_events(&self, records: Vec<crate::services::run_history_durable::RunEventRecord>) {
+        if let Ok(mut d) = self.dispatched.lock() {
+            d.record.run_events.extend(records);
+        }
+    }
+
+    /// The record of a step that rides on the message's rows (the skill
+    /// execution its handler ran): see [`StepRecord::fold`].
+    ///
+    /// [`StepRecord::fold`]: crate::services::action_gate::StepRecord::fold
+    fn fold_record(&self, record: crate::services::action_gate::StepRecord) {
+        if let Ok(mut d) = self.dispatched.lock() {
+            d.record.fold(record);
+        }
+    }
+
+    /// The enforced `warn` policies that judged the message.
+    fn warning_header(&self) -> Option<String> {
+        self.dispatched
+            .lock()
+            .ok()
+            .and_then(|d| d.record.warning_header())
+    }
+
+    /// Complete the message's event with the task the caller receives
+    /// (final at a terminal state, else parked until one), before the
+    /// answer. A caller's request is no fact source.
+    async fn complete_step(&self, state: &SharedState, task_body: &[u8]) {
+        let Some(step) = self.take_event() else {
+            return;
+        };
+        let records = crate::services::run_history::complete_a2a(
+            state,
+            Some(step),
+            &self.auth.tenant_id,
+            task_body,
+            None,
+        )
+        .await;
+        self.add_run_events(records);
+    }
+
+    /// The message's handler answered nothing the caller receives (its
+    /// output blocked): its event is an `error`.
+    async fn fail_step(&self, state: &SharedState) {
+        let Some(step) = self.take_event() else {
+            return;
+        };
+        let record = crate::services::run_history::complete(
+            state,
+            step,
+            crate::services::run_history::Answer::failed(),
+        )
+        .await;
+        self.add_run_events(vec![record]);
+    }
+
+    /// The message as the policy attachments transformed it, once.
+    fn take_transformed_message(&self) -> Option<Message> {
+        self.transformed_message
+            .lock()
+            .ok()
+            .and_then(|mut m| m.take())
+    }
+
     /// The message's handler is dispatched: its run's action stays counted.
     async fn step_dispatched(&self) {
+        if let Ok(mut d) = self.dispatched.lock()
+            && let Some(event) = d.event.as_mut()
+        {
+            event.mark_sent();
+        }
         let step = self.step.lock().ok().and_then(|mut s| s.take());
         if let Some(step) = step {
-            step.commit().await;
+            let (hold, charge) = step.split();
+            if let Some(hold) = hold {
+                hold.commit().await;
+            }
+            charge.dispatched();
+            if let Ok(mut slot) = self.charge.lock() {
+                *slot = charge;
+            }
         }
+    }
+
+    /// The task price is settled on the answer the caller receives to the
+    /// message (the task it returns, the stream's opening task): the price
+    /// columns every row of the call records from now on.
+    async fn settle_price(
+        &self,
+        answer: crate::services::tool_pricing::Answer,
+    ) -> crate::services::tool_pricing::PriceColumns {
+        let mut charge = self
+            .charge
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        let columns = charge.answered(answer).await;
+        if let Ok(mut slot) = self.charge.lock() {
+            *slot = charge;
+        }
+        columns
+    }
+
+    /// The price columns of a row the call writes now.
+    fn price(&self) -> crate::services::tool_pricing::PriceColumns {
+        self.charge.lock().map(|c| c.columns()).unwrap_or_default()
     }
 }
 
@@ -334,6 +462,26 @@ impl V1Target<'_> {
 /// that task will adopt. A named task the caller may not see is `NotFound`
 /// here, before any gate reads or writes the run it belongs to — the same
 /// answer the verb itself would give (no existence leak).
+/// What a call presented of its run: the root, how it joined it, the
+/// depth it acts at. A call that presented nothing belongs to the task it
+/// lands on.
+#[derive(Debug, Clone, Copy)]
+struct PresentedRun {
+    root: Ulid,
+    continuity: call_chain::TraceContinuity,
+}
+
+impl PresentedRun {
+    /// What `run` presented: `None` for a new root (nothing usable was
+    /// presented).
+    fn of(run: &crate::services::run_identity::RunResolution) -> Option<Self> {
+        (run.continuity() != crate::services::run_identity::Continuity::Minted).then_some(Self {
+            root: run.chain.root_task_id,
+            continuity: run.trace_continuity,
+        })
+    }
+}
+
 async fn resolve_v1_run(
     state: &SharedState,
     tenant_id: &str,
@@ -448,18 +596,26 @@ fn a2a_auth_error(e: &auth::AuthError) -> A2aError {
         auth::AuthError::CredentialAssuranceInsufficient(requirement) => {
             error.with_credential_requirement((**requirement).clone())
         }
+        auth::AuthError::NetworkPolicyRefused(refusal) => error.with_refusal((**refusal).clone()),
         _ => error,
     }
 }
 
+/// The per-request setup of every v1.0 verb, answered: a refusal once the
+/// call's run is resolved carries the run (a fresh handle), as every other
+/// response of the call does.
 async fn resolve_request(
     state: &SharedState,
     headers: &HeaderMap,
-    client_ip: Option<String>,
+    caller: &crate::routes::request::Caller,
     tenant_id: &str,
     card_name: &str,
     target: V1Target<'_>,
-) -> Result<RequestCtx, A2aError> {
+) -> Result<RequestCtx, ErrResponse> {
+    // The call's run (and the group it is attributed to), as soon as it is
+    // resolved: a refusal after that point is answered with it.
+    let mut resolved: Option<(crate::services::run_identity::RunResolution, Option<String>)> = None;
+    let setup: Result<RequestCtx, A2aError> = async {
     let start = Instant::now();
     let correlation_id = route_helpers::extract_correlation_id(headers);
 
@@ -506,10 +662,9 @@ async fn resolve_request(
     let mut auth_ctx = auth::authenticate_request(
         headers,
         tenant_id,
-        &state.config.jwt_secret,
         &state.db,
         &state.credential_verifiers,
-        client_ip,
+        caller,
         true,
     )
     .await
@@ -517,9 +672,24 @@ async fn resolve_request(
     crate::services::identity_policy::judge_call(state, &mut auth_ctx)
         .await
         .map_err(|e| a2a_auth_error(&e))?;
+    // The run this call belongs to, resolved now that the caller is
+    // authenticated and judged: a verified delegation chain, a run handle,
+    // an asserted run id, or a new one. A handle issued to another caller
+    // is refused here (its row is written by the resolution).
+    let mut run = crate::services::run_identity::resolve(state, &auth_ctx, headers, tenant_id)
+        .await
+        .map_err(|refused| {
+            A2aError::new(
+                A2aErrorKind::for_auth_status(refused.status()),
+                refused.message(),
+            )
+            .with_metadata("code", refused.status().as_u16().to_string())
+            .with_run_refusal(refused.refusal())
+        })?;
+    resolved = Some((run.clone(), auth_ctx.bound_group_id().map(str::to_owned)));
 
     // Card lookup.
-    let card = load_agent_card_by_name(&state, tenant_id, card_name)
+    let card = load_agent_card_by_name(state, tenant_id, card_name)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "a2a_v1: card lookup failed");
@@ -530,9 +700,24 @@ async fn resolve_request(
                 .with_metadata("cardName", card_name)
         })?;
 
-    // Group access — same rules as the v0.3 inbound route.
-    let target_group =
-        crate::services::usage::resolve_target_group(&state.db, &auth_ctx, tenant_id).await;
+    // Group access — same rules as the v0.3 inbound route. A lookup that
+    // failed is refused as unavailable, never read as "no group".
+    let target_group = match crate::services::usage::resolve_target_group_checked(
+        &state.db, &auth_ctx, tenant_id,
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, tenant_id = %tenant_id, "A2A v1: caller group lookup failed; refusing (fail closed)");
+            return Err(A2aError::new(
+                A2aErrorKind::InvalidAgentResponse,
+                "The caller's resource group cannot be read right now; try again",
+            )
+            .with_metadata("code", "503")
+            .with_metadata("check", "group_unavailable"));
+        }
+    };
     // The checks below run only for a loaded group, so a failed load
     // refuses rather than skipping them.
     let group_data = match &target_group {
@@ -554,6 +739,11 @@ async fn resolve_request(
         None => None,
     };
     let resolved_group_id = target_group.as_ref().map(|g| g.id.clone());
+    if let Some((_, group)) = resolved.as_mut()
+        && resolved_group_id.is_some()
+    {
+        group.clone_from(&resolved_group_id);
+    }
 
     // Every refusal from here on is a governance verdict
     // and writes a row, so the writer seals it (`denied` / `blocked` /
@@ -569,22 +759,43 @@ async fn resolve_request(
     // counted by the auth/HTTP metrics instead. A disabled or revoked card
     // is different: the caller is authenticated and the card is the
     // tenant's, so that refusal is a verdict and is written below.
-    let asserted_run_root = asserted_root_from_headers(state, tenant_id, headers);
-    // The run this call is a step of, decided before any gate (V1Target).
+    let presented_run = PresentedRun::of(&run);
+    // The run this call is a step of, decided before any gate (V1Target):
+    // the run it presented, else the task it lands on, else the new run
+    // its resolution started. Every v1 call has a run.
     let (run_root, new_task_id) = resolve_v1_run(
         state,
         tenant_id,
         resolved_group_id.as_deref(),
-        asserted_run_root,
+        presented_run.map(|p| p.root),
         &target,
     )
     .await?;
+    let run_root = match run_root {
+        Some(root) => {
+            // A task the call lands on is its own run: the resolution adopts
+            // it, so the handle the response carries names it.
+            if presented_run.is_none()
+                && let Ok(task_run) = Ulid::from_string(&root)
+            {
+                run.adopt_task_run(task_run);
+            }
+            root
+        }
+        None => run.root_task_id(),
+    };
+    let run_id = run_root;
+    let run_root = Some(run_id.clone());
     // The step: the task the call works on, when it is known now.
     let step_task_id = match &target {
         V1Target::Message(m) => m.task_id.clone().or_else(|| new_task_id.clone()),
         V1Target::Task(id) => Some(id.to_string()),
         V1Target::NoTask => None,
     };
+    // The gate's record of a step it refused after the run step (its id,
+    // decisions and refused event), for the refusal's row.
+    let gate_record: std::sync::Mutex<Option<crate::services::action_gate::StepRecord>> =
+        std::sync::Mutex::new(None);
     let refuse = |err: A2aError, stamp: &dyn Fn(&mut crate::models::db::ProxyLogInsert)| {
         let parts = RowParts {
             auth: &auth_ctx,
@@ -592,9 +803,12 @@ async fn resolve_request(
             card_name: &card.name,
             correlation_id: &correlation_id,
             resolved_group_id: resolved_group_id.as_deref(),
-            asserted_run_root,
+            presented_run,
+            depth: run.depth(),
             run_root: run_root.as_deref(),
             start,
+            price: Default::default(),
+            record: None,
         };
         write_v1_row(
             state,
@@ -604,7 +818,12 @@ async fn resolve_request(
             None,
             LogBodies::default(),
             "v1",
-            |log| stamp(log),
+            |log| {
+                stamp(log);
+                if let Some(record) = gate_record.lock().ok().as_ref().and_then(|g| g.as_ref()) {
+                    record.apply_to_row(log);
+                }
+            },
         );
         err
     };
@@ -621,27 +840,35 @@ async fn resolve_request(
             &access_denied,
         ));
     }
-    if card.revoked_at.is_some() || card.trust_tier == "revoked" {
+    if let Some(refused) = crate::services::a2a_v1::card_trust::refusal(
+        &card.trust_tier,
+        card.revoked_at.is_some(),
+        card.require_signed,
+    ) {
         return Err(refuse(
-            A2aError::new(A2aErrorKind::UnsupportedOperation, "Agent card is revoked")
-                .with_metadata("cardId", &card.id),
+            A2aError::new(A2aErrorKind::UnsupportedOperation, refused.message())
+                .with_metadata("cardId", &card.id)
+                .with_metadata("check", refused.check()),
             &access_denied,
         ));
     }
 
-    if let Some(ref gd) = group_data {
-        if !gd.effective_agent_card_ids.is_empty()
-            && !gd.effective_agent_card_ids.contains(&card.id)
-        {
-            return Err(refuse(
-                A2aError::new(
-                    A2aErrorKind::UnsupportedOperation,
-                    "Agent card is not bound to the caller's resource group",
-                )
-                .with_metadata("cardId", &card.id),
-                &access_denied,
-            ));
-        }
+    // Agent cards are denied by default: the card must be bound to the
+    // caller's group or to an ancestor it inherits from. A caller with no
+    // group, or a group with no card binding, reaches no card.
+    let card_bound = group_data
+        .as_ref()
+        .is_some_and(|gd| gd.effective_agent_card_ids.contains(&card.id));
+    if !card_bound {
+        return Err(refuse(
+            A2aError::new(
+                A2aErrorKind::PolicyBlocked,
+                "Agent card is not bound to the caller's resource group",
+            )
+            .with_metadata("cardId", &card.id)
+            .with_metadata("check", "card_not_bound"),
+            &access_denied,
+        ));
     }
 
     // This card may be a Brutor-hosted shared service that
@@ -693,125 +920,34 @@ async fn resolve_request(
         }
     }
 
-    // Run-scoped controls — the run budget and an operator's
-    // abort — for EVERY caller, before either authorization plane, so a
-    // stopped run cannot even queue an approval. They used to sit in the
-    // non-agent branch beside the autonomy gate, so an agent-keyed A2A v1
-    // call skipped both. The run is the one this call's rows carry — the
-    // asserted run, else the task the call lands on, minted above for a
-    // message that starts one. Checked for the verbs that take a step
-    // (`V1Target::is_step`); every verb's hold names the run.
-    let run_scope = run_root.as_ref().map(|root| RunScope {
+    // The run this call's rows carry — the asserted run, else the task the
+    // call lands on, minted above for a message that starts one. The action
+    // gate below judges it for the verbs that take a step
+    // (`V1Target::is_step`); every verb's hold names it.
+    let run_scope = RunScope {
+        run_id,
         parent_task_id: step_task_id.clone(),
-        ..RunScope::for_run(root.clone())
-    });
-    //
-    // A message is one action of its run, whatever its handler does (a
-    // skill it runs is part of it). Held from here; see `RequestCtx::step`.
-    let mut step = None;
-    if let Some(run) = run_scope.as_ref().filter(|_| target.is_step()) {
-        // This surface reads no delegation chain: a message's run is the
-        // one its caller asserts, else the task it lands on. Either is a run
-        // its credential starts if it is new.
-        let starter = crate::services::run_controls::run_starter(&auth_ctx, false);
-        match crate::services::run_controls::check(
-            state,
-            crate::services::run_controls::Step {
-                tenant_id,
-                group_id: resolved_group_id.as_deref(),
-                run_id: &run.run_id,
-                depth: run.depth,
-                kind: crate::services::run_controls::StepKind::Action,
-                starter: starter.as_deref(),
-            },
-        )
-        .await
-        {
-            Ok(admitted) => step = Some(admitted),
-            Err(refusal) => {
-                let subtype = refusal.subtype();
-                // One run too many for the credential is a rate refusal:
-                // the 429 with `Retry-After` this surface answers a rate
-                // limit with.
-                let err = match refusal.rate_block() {
-                    Some(block) => rate_limited(block),
-                    None => A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message())
-                        .with_metadata("reason", refusal.reason()),
-                };
-                return Err(refuse(err, &|log| {
-                    log.proxy_subtype = Some(subtype.to_string())
-                }));
-            }
+        ..run.run_scope(None)
+    };
+    // A message that creates a task is charged the card's task price,
+    // unless it continues a verified delegation chain (the sending gateway
+    // charged that hop when it left).
+    let task_price = match &target {
+        V1Target::Message(msg) => crate::services::a2a_governance::task_price(
+            &card.task_pricing,
+            &card.card_json,
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.get("skill_id"))
+                .and_then(Value::as_str),
+            msg.task_id.is_none()
+                && run.trace_continuity != call_chain::TraceContinuity::Verified,
+        ),
+        V1Target::Task(_) | V1Target::NoTask => {
+            crate::services::a2a_governance::TaskPrice::not_priceable()
         }
-    }
+    };
 
-    // Run data scope on the message. The caller's AI System
-    // judges its run's messages to this agent (rule `a2a:<card name>`) by
-    // the message's data parts, as it judges tool calls; a refusal is a
-    // record-level access refusal. Only for a message, which does work: a
-    // read of a task names no record.
-    if let (V1Target::Message(msg), Some(run), Some(tg)) =
-        (&target, run_scope.as_ref(), target_group.as_ref())
-    {
-        use crate::services::data_scope as ds;
-        let conflicts = ds::capture(
-            &state.db,
-            &tg.tenant_id,
-            &run.run_id,
-            headers.get(ds::SCOPE_HEADER).and_then(|v| v.to_str().ok()),
-        )
-        .await;
-        let tool = format!("{}{}", ds::surface::A2A, card.name);
-        let arguments: Vec<&serde_json::Value> = msg
-            .parts
-            .iter()
-            .filter_map(|p| match &p.content {
-                crate::services::a2a_v1::PartContent::Data(v) => Some(v),
-                _ => None,
-            })
-            .collect();
-        if let Some(r) = ds::gate(
-            &state.db,
-            ds::Call {
-                tenant_id: &tg.tenant_id,
-                ai_system_id: &tg.id,
-                tool: &tool,
-                arguments: &arguments,
-                root_task_id: &run.run_id,
-                conflicts: &conflicts,
-                auth_ctx: &auth_ctx,
-                correlation_id: &correlation_id,
-            },
-        )
-        .await
-        {
-            let subtype = r.subtype();
-            let verdict = r.detail["verdict"].as_str().unwrap_or("").to_string();
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, r.message)
-                    .with_metadata("cardId", &card.id)
-                    .with_metadata("reason", "data_scope")
-                    .with_metadata("dataScopeVerdict", verdict),
-                &|log| {
-                    log.proxy_subtype = Some(subtype.to_string());
-                    crate::services::proxy_logger::apply_policy_deny(log);
-                },
-            ));
-        }
-    }
-
-    // The caller's own plane (`a2a_governance::authorize_actor`) on the
-    // INBOUND call: an agent's `a2a_call` grants for this card alongside the
-    // RG card-binding above, or, for any other caller, its AI System's
-    // autonomy. The inbound surface is spec-constrained (responses
-    // must be A2A-shaped), so Deny and ApprovalRequired both surface as
-    // `PolicyBlocked` (canonical PERMISSION_DENIED / 403); for approval the
-    // request is enqueued and the poll metadata is attached so an agent caller
-    // can obtain approval and retry with `X-Approval-Token`. Fails closed.
-    // Whether a person already approved this call to this card: the agent's
-    // grant asked for the approval and its token was redeemed below. The
-    // card's and the group's A2A policy ask the same question, so they do
-    // not ask it twice (`a2a_governance::Call::approved`).
     // The capability a message is dispatched to, decided once: what the
     // policy judges and the rate admits is what runs.
     let capability = match &target {
@@ -838,8 +974,8 @@ async fn resolve_request(
     // for both (`agent_approval::RequestApprovals`).
     let approvals = std::sync::Arc::new(agent_approval::RequestApprovals::from_headers(headers));
     // A message always has a run (the one asserted, else its task's).
-    let skill_gates = match (&target, capability.as_ref(), run_scope.as_ref()) {
-        (V1Target::Message(message), Some(capability), Some(run)) => Some(GuardedSkillGates {
+    let skill_gates = match (&target, capability.as_ref()) {
+        (V1Target::Message(message), Some(capability)) => Some(GuardedSkillGates {
             state,
             auth: &auth_ctx,
             tenant_id,
@@ -848,143 +984,13 @@ async fn resolve_request(
             correlation_id: &correlation_id,
             resolved_group_id: resolved_group_id.as_deref(),
             approvals: &approvals,
-            run,
+            run: &run_scope,
         }),
         _ => None,
     };
     let downstream = skill_gates
         .as_ref()
         .map(|gates| gates as &dyn agent_approval::Downstream);
-    let approved = match a2a_governance::authorize_actor(
-        state,
-        a2a_governance::ActorCall {
-            tenant_id,
-            auth_ctx: &auth_ctx,
-            card_id: &card.id,
-            // A caller that is not an agent is judged by its group's AI
-            // System: a suspended or read-only system must refuse inbound
-            // work too — accepting a task it is suspended from performing
-            // would be the same failure one step later.
-            group_id: resolved_group_id
-                .as_deref()
-                .or(auth_ctx.api_key_group_id.as_deref()),
-            run: run_scope.clone(),
-            approvals: &approvals,
-            downstream,
-        },
-    )
-    .await
-    {
-        a2a_governance::ActorOutcome::Proceed { approved, shadow } => {
-            // dry_run: record the would-block (shadow) and proceed.
-            if let Some(o) = shadow {
-                let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-                let mut log = proxy_logger::build_proxy_log(
-                    "a2a",
-                    &auth_ctx,
-                    "POST",
-                    "/a2a/message:send",
-                    None,
-                    Some(card.id.as_str()),
-                    200,
-                    duration_ms,
-                    true,
-                    Some(&o.reason),
-                    &correlation_id,
-                );
-                proxy_logger::apply_agent_authz_decision(&mut log, &o, false);
-                log.proxy_subtype =
-                    Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
-                state
-                    .background_writer
-                    .write_proxy_log(state.db.clone(), log);
-            }
-            approved
-        }
-        a2a_governance::ActorOutcome::Denied(o) => {
-            let mut err = A2aError::new(
-                A2aErrorKind::PolicyBlocked,
-                format!("agent_not_authorized: {}", o.reason),
-            )
-            .with_metadata("cardId", &card.id);
-            if let Some(agent_id) = auth_ctx.actor_agent_id.as_deref() {
-                err = err.with_metadata("agentId", agent_id);
-            }
-            return Err(refuse(err, &|log| {
-                proxy_logger::apply_agent_authz_decision(log, &o, true)
-            }));
-        }
-        a2a_governance::ActorOutcome::Held {
-            envelope, decision, ..
-        } => {
-            // The `awaiting_human` row; the enqueue recorded its request id
-            // in the request scope, so the row names it.
-            let err = held_for_approval(&card.id, new_task_id.as_deref(), Some(&envelope));
-            return Err(refuse(err, &|log| {
-                proxy_logger::apply_agent_authz_decision(log, &decision, false);
-                log.proxy_subtype =
-                    Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
-            }));
-        }
-        a2a_governance::ActorOutcome::HoldFailed { decision, .. } => {
-            let err = held_for_approval(&card.id, new_task_id.as_deref(), None);
-            return Err(refuse(err, &|log| {
-                proxy_logger::apply_agent_authz_decision(log, &decision, false);
-                log.proxy_subtype =
-                    Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
-            }));
-        }
-        a2a_governance::ActorOutcome::TokenRefused(answer) => {
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, answer),
-                &|log| {
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::APPROVAL_TOKEN_INVALID.to_string());
-                },
-            ));
-        }
-        a2a_governance::ActorOutcome::Unavailable => {
-            // Fail-closed because the engine could not decide: sealed as
-            // `engine_failure`, not as a policy denial it never made.
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, "agent_authz_unavailable")
-                    .with_metadata("cardId", &card.id),
-                &|log| {
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::ENGINE_FAILURE.to_string());
-                },
-            ));
-        }
-        a2a_governance::ActorOutcome::RefusedLater(refusal) => {
-            // The skill the message is dispatched to would refuse it:
-            // refused here with that answer, nothing held, no token spent.
-            let verdict = DispatchRefusal::of_later_gate(&refusal);
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message)
-                    .with_metadata("cardId", &card.id)
-                    .with_metadata("reason", "skill"),
-                &|log| verdict.stamp(log),
-            ));
-        }
-        a2a_governance::ActorOutcome::AutonomyDenied { reason, resolution } => {
-            tracing::warn!(
-                tenant_id = %tenant_id,
-                card = %card.id,
-                level = %resolution.level.as_str(),
-                provenance = %resolution.provenance.as_str(),
-                "autonomy block on a non-agent inbound caller — refusing",
-            );
-            return Err(refuse(
-                A2aError::new(
-                    A2aErrorKind::PolicyBlocked,
-                    format!("autonomy_denied: {reason}"),
-                )
-                .with_metadata("cardId", &card.id),
-                &|log| proxy_logger::apply_autonomy(log, &resolution, true),
-            ));
-        }
-    };
-
     // The A2A policy of the caller's group chain (the tenant's roots for a
     // caller with no group) and of the card: the one evaluation every A2A
     // route uses (`services::a2a_governance`), here for every v1.0 verb.
@@ -1032,78 +1038,513 @@ async fn resolve_request(
             .collect(),
         _ => Vec::new(),
     };
-    match a2a_governance::enforce(
-        state,
-        &policy,
-        a2a_governance::Call {
-            tenant_id,
-            auth_ctx: &auth_ctx,
-            card_id: &card.id,
-            subject: a2a_governance::Subject {
-                direction: a2a_governance::Direction::Inbound,
-                classifications,
-                work: target.is_step(),
-            },
-            run: run_scope.clone(),
-            approvals: &approvals,
-            downstream,
-            approved,
-        },
-    )
-    .await
-    {
-        a2a_governance::Outcome::Proceed => {}
-        a2a_governance::Outcome::Refused(reason) => {
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, reason)
-                    .with_metadata("cardId", &card.id)
-                    .with_metadata("reason", "a2a_policy"),
-                &access_denied,
-            ));
+    // The action gate (`services::action_gate`) for every v1.0 verb: the
+    // run's controls for the verbs that take a step (`V1Target::is_step`: a
+    // message is one action of its run, whatever its handler does; held
+    // from here, see `RequestCtx::step`), the caller's own plane (an agent's
+    // `a2a_call` grants for this card, or, for any other caller, its AI
+    // System's autonomy: a suspended or read-only system refuses inbound work
+    // too) with the A2A policy, the run's data scope on a message's data
+    // parts, and one hold for everything that asks, raised with the skill's
+    // own when a skill handles the message. The surface is spec-constrained
+    // (responses must be A2A-shaped), so a refusal and a hold both answer as
+    // `PolicyBlocked`; a hold names the approval to poll.
+    let scope_conflicts = match (&target, target_group.as_ref()) {
+        (V1Target::Message(_), Some(tg)) => {
+            crate::services::data_scope::capture(
+                &state.db,
+                &tg.tenant_id,
+                &run_scope.run_id,
+                headers
+                    .get(crate::services::data_scope::SCOPE_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+            )
+            .await
         }
-        a2a_governance::Outcome::Held(_, envelope) => {
-            return Err(refuse(
-                held_for_approval(&card.id, new_task_id.as_deref(), Some(&envelope)),
-                &|log| {
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
-                },
-            ));
+        _ => Vec::new(),
+    };
+    let scope_arguments: Vec<&serde_json::Value> = match &target {
+        V1Target::Message(msg) => msg
+            .parts
+            .iter()
+            .filter_map(|p| match &p.content {
+                crate::services::a2a_v1::PartContent::Data(v) => Some(v),
+                _ => None,
+            })
+            .collect(),
+        V1Target::Task(_) | V1Target::NoTask => Vec::new(),
+    };
+    // The policy attachments judge an incoming message's text.
+    let attachment_messages = match &target {
+        V1Target::Message(msg) => Some(
+            serde_json::to_value(msg)
+                .map(|v| crate::services::policy_attachments::external_messages(&v))
+                .unwrap_or_else(|_| crate::services::policy_attachments::external_messages(&serde_json::Value::Null)),
+        ),
+        V1Target::Task(_) | V1Target::NoTask => None,
+    };
+    let action = crate::services::run_budget::canonical_action(
+        crate::services::run_budget::BookingSurface::A2a,
+        &card.id,
+        None,
+    );
+    let action_name = crate::services::run_budget::display_action(
+        crate::services::run_budget::BookingSurface::A2a,
+        &card.name,
+        None,
+    );
+    let data_scope_name = format!("{}{}", crate::services::data_scope::surface::A2A, card.name);
+    // The approval of a message is for that message; a verb on a task
+    // carries no content and asks no person (it does no work).
+    let approval_subject = match &target {
+        V1Target::Message(msg) => serde_json::to_value(msg).ok().map(|message| {
+            crate::services::a2a_governance::approval_subject(
+                &state.encryption,
+                &card.id,
+                capability.as_ref().map(|c| c.capability_name.as_str()),
+                &message,
+            )
+        }),
+        V1Target::Task(_) | V1Target::NoTask => None,
+    };
+    // A message that cannot be read back as JSON is bound to nothing any
+    // retry can repeat (fail closed).
+    let unbound = crate::services::agent_approval::unmatched_binding("unbound");
+    let approval_binding = match (&target, approval_subject.as_ref()) {
+        (_, Some(subject)) => Some(&subject.binding),
+        (V1Target::Message(_), None) => Some(&unbound),
+        _ => None,
+    };
+    // The skill activation the call presents (the header).
+    let presented = crate::services::skill_activation::presented(None, None, Some(headers));
+    let outcome = {
+        use crate::services::action_gate::{
+            self, Access, GateInput, GateOutcome, GateSurface, GrantAsk, HoldSpec, Judged, Pass,
+            ScopeAsk,
+        };
+        match Judged::of(&auth_ctx) {
+            Err(e) => GateOutcome::not_judged(e),
+            Ok(auth) => {
+                action_gate::decide(GateInput {
+                    state,
+                    auth,
+                    activation: &presented,
+                    run: Some(&run_scope),
+                    // A message continues the run its chain or handle names
+                    // (it starts none); one that asserts a run, or lands on a
+                    // task with nothing presented, starts its run for its
+                    // principal if the run is new.
+                    step: target
+                        .is_step()
+                        .then_some(crate::services::run_controls::StepKind::Action),
+                    tenant_id,
+                    group_id: resolved_group_id.as_deref(),
+                    surface: GateSurface::A2a,
+                    price: task_price.step_price(&card.id, &card.name),
+                    action: &action,
+                    action_name: &action_name,
+                    data_scope_name: Some(&data_scope_name),
+                    // The message's data, as the data scope reads it.
+                    policy_args: scope_arguments.first().copied(),
+                    delegates: false,
+                    call_kind: crate::services::autonomy::classify(a2a_governance::ACTION, &[]),
+                    grant: Some(GrantAsk {
+                        action_type: a2a_governance::ACTION,
+                        target: &card.id,
+                        server_id: None,
+                        // The declared risk classes of the card capability
+                        // the call reaches.
+                        tool_risk: &crate::services::tool_risk::card_capability(),
+                        autonomy_group: resolved_group_id
+                            .as_deref()
+                            .or(auth_ctx.api_key_group_id.as_deref()),
+                    }),
+                    access: Access::A2aPolicy {
+                        policy: &policy,
+                        subject: a2a_governance::Subject {
+                            direction: a2a_governance::Direction::Inbound,
+                            classifications,
+                            work: target.is_step(),
+                        },
+                    },
+                    attachment: attachment_messages.as_ref().map(|messages| {
+                        crate::services::policy_attachments::AttachmentAsk {
+                            point: crate::services::policy_attachments::AttachmentPoint::Input,
+                            arguments: None,
+                            messages: Some(messages),
+                            model: None,
+                            can_transform: true,
+                        }
+                    }),
+                    argument: None,
+                    // Only a message does work: a read of a task names no
+                    // record.
+                    scope: match (&target, target_group.as_ref()) {
+                        (V1Target::Message(_), Some(tg)) => Some(ScopeAsk {
+                            group_id: &tg.id,
+                            arguments: &scope_arguments,
+                            conflicts: &scope_conflicts,
+                        }),
+                        _ => None,
+                    },
+                    approvals: &approvals,
+                    hold: HoldSpec {
+                        scope_ref: &card.id,
+                        capability_type: a2a_governance::ACTION,
+                        capability_name: &card.id,
+                        groups: &[],
+                        // An inbound message is never stored on the hold
+                        // (`ApprovalSubject::shown`); the token is bound to it.
+                        call_arguments: None,
+                        binding: approval_binding,
+                        subject: None,
+                        run: run_scope.clone(),
+                        downstream,
+                    },
+                    extension_hold: None,
+                    extension_refusal: None,
+                    pass: Pass::Execute,
+                    correlation_id: &correlation_id,
+                    provenance: crate::services::run_history::Provenance::GatewayObserved,
+                    effect: action_gate::GateEffect::Enforce,
+                })
+                .await
+            }
         }
-        a2a_governance::Outcome::RefusedLater(refusal) => {
-            // The skill the message is dispatched to would refuse it:
-            // refused here with that answer, nothing held, no token spent.
-            let verdict = DispatchRefusal::of_later_gate(&refusal);
-            return Err(refuse(
-                A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message)
-                    .with_metadata("cardId", &card.id)
-                    .with_metadata("reason", "skill"),
-                &|log| verdict.stamp(log),
-            ));
-        }
-        a2a_governance::Outcome::TokenRefused(reason) => {
-            return Err(refuse(
-                A2aError::new(
-                    A2aErrorKind::PolicyBlocked,
-                    format!("Approval token invalid: {reason}"),
-                ),
-                &|log| {
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::APPROVAL_TOKEN_INVALID.to_string());
-                },
-            ));
-        }
-        a2a_governance::Outcome::HoldFailed(e) => {
-            tracing::error!(error = %e, "a2a_v1: policy approval enqueue failed");
-            return Err(refuse(
-                held_for_approval(&card.id, new_task_id.as_deref(), None),
-                &|log| {
-                    log.proxy_subtype =
-                        Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
-                },
-            ));
-        }
+    };
+    // dry_run: the would-block of an observed agent is recorded, whatever
+    // became of the call.
+    if let Some(o) = outcome.shadow() {
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut log = proxy_logger::build_proxy_log(
+            "a2a",
+            &auth_ctx,
+            "POST",
+            "/a2a/message:send",
+            None,
+            Some(card.id.as_str()),
+            200,
+            duration_ms,
+            true,
+            Some(&o.reason),
+            &correlation_id,
+        );
+        proxy_logger::apply_agent_authz_decision(&mut log, o, false);
+        log.proxy_subtype = Some(crate::constants::proxy_subtype::AGENT_AUTHZ_SHADOW.to_string());
+        state
+            .background_writer
+            .write_proxy_log(state.db.clone(), log);
     }
+    // What the policy attachments transformed the message into, written
+    // back in its format.
+    let mut transformed_message: Option<Message> = None;
+    // The dispatched step's event and record: its outcome completes the
+    // event on the response path (`Dispatched`).
+    let (step, dispatched) = {
+        use crate::services::action_gate::{ApprovalRefusal, GateOutcome, GateRefusal, GrantRefusal};
+        let subtype_only = |subtype: &'static str| {
+            move |log: &mut crate::models::db::ProxyLogInsert| {
+                log.proxy_subtype = Some(subtype.to_string());
+            }
+        };
+        match outcome {
+            GateOutcome::Proceed(proceed) => {
+                let dispatched = crate::services::action_gate::Dispatched {
+                    event: proceed.event,
+                    record: proceed.record,
+                    delegate: proceed.delegate,
+                };
+                // The message is handled with what the policy attachments
+                // passed on: their text written back into its text parts.
+                if let (Some(view), V1Target::Message(msg)) =
+                    (proceed.transformed_arguments, &target)
+                {
+                    let mut value = serde_json::to_value(msg).unwrap_or(Value::Null);
+                    let written = crate::services::policy_attachments::write_external_text(
+                        &mut value,
+                        &view,
+                        Some("external"),
+                    )
+                    .and_then(|()| {
+                        serde_json::from_value::<Message>(value)
+                            .map_err(|_| "the written message is not a message")
+                    });
+                    match written {
+                        Ok(m) => {
+                            transformed_message = Some(m);
+                            crate::services::policy_attachments::name_transform(
+                                &proceed.transformed_by,
+                            );
+                        }
+                        Err(detail) => {
+                            let r = crate::services::policy_attachments::inexpressible(
+                                state,
+                                crate::services::action_gate::GateSurface::A2a,
+                                crate::services::policy_attachments::AttachmentPoint::Input
+                                    .as_str(),
+                                "message",
+                                detail,
+                            );
+                            // A refused step of its run: its event is
+                            // completed `refused`, and its row takes the id
+                            // the event names.
+                            let record = crate::services::policy_attachments::refused_after_gate(
+                                state,
+                                dispatched,
+                                &r,
+                                &proceed.transformed_by,
+                            )
+                            .await;
+                            if let Ok(mut g) = gate_record.lock() {
+                                *g = Some(record);
+                            }
+                            return Err(refuse(
+                                A2aError::new(A2aErrorKind::PolicyBlocked, r.message())
+                                    .with_metadata("cardId", &card.id)
+                                    .with_metadata("code", r.code)
+                                    .with_attachment_refusal(&r),
+                                &|log| r.apply_to_row(log),
+                            ));
+                        }
+                    }
+                }
+                (target.is_step().then_some(proceed.admitted), dispatched)
+            }
+            GateOutcome::Held { hold, record, .. } => {
+                // The `awaiting_human` row; the enqueue recorded its request
+                // id in the request scope, so the row names it.
+                let err = held_for_approval(&card.id, new_task_id.as_deref(), Some(&hold.envelope));
+                return Err(refuse(err, &|log| {
+                    record.apply_to_row(log);
+                    if let Some(o) = hold.grant.as_ref() {
+                        proxy_logger::apply_agent_authz_decision(log, o, false);
+                    }
+                    log.proxy_subtype =
+                        Some(crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string());
+                }));
+            }
+            GateOutcome::Refused {
+                refusal, record, ..
+            } => {
+                // A run-policy refusal carries the same record itself.
+                if !matches!(refusal, GateRefusal::RunPolicy(_))
+                    && let Ok(mut g) = gate_record.lock() {
+                        *g = Some(record);
+                    }
+                return Err(match refusal {
+                    GateRefusal::Run(refusal) => {
+                        // One run too many for the credential is a rate
+                        // refusal: the 429 with `Retry-After` this surface
+                        // answers a rate limit with; a run-context refusal
+                        // states its code and member.
+                        let err = match (refusal.rate_block(), refusal.context()) {
+                            (Some(block), _) => rate_limited(block),
+                            (None, Some(context)) => A2aError::new(
+                                A2aErrorKind::for_auth_status(refusal.status()),
+                                refusal.message(),
+                            )
+                            .with_run_refusal(context),
+                            (None, None) => match refusal.coded() {
+                                // The coded refusal: its code and price members.
+                                Some(_) => A2aError::new(
+                                    A2aErrorKind::for_auth_status(refusal.status()),
+                                    refusal.message(),
+                                )
+                                .with_coded_refusal(refusal.coded()),
+                                // A run limit that cannot be checked (its
+                                // counters cannot be reached) is the limits
+                                // store's outage, never a policy's refusal.
+                                None if refusal.status()
+                                    == axum::http::StatusCode::SERVICE_UNAVAILABLE =>
+                                {
+                                    A2aError::new(A2aErrorKind::LimitsUnavailable, refusal.message())
+                                        .with_metadata(
+                                            "reason",
+                                            crate::services::run_budget::TERM_RUN_USAGE_UNAVAILABLE,
+                                        )
+                                }
+                                None => {
+                                    A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message())
+                                        .with_metadata("reason", refusal.reason())
+                                }
+                            },
+                        };
+                        refuse(err, &|log| refusal.apply_to_row(log))
+                    }
+                    GateRefusal::Grants(GrantRefusal::Denied(o)) => {
+                        let mut err = A2aError::new(
+                            A2aErrorKind::PolicyBlocked,
+                            format!("agent_not_authorized: {}", o.reason),
+                        )
+                        .with_metadata("cardId", &card.id);
+                        if let Some(agent_id) = auth_ctx.actor_agent_id.as_deref() {
+                            err = err.with_metadata("agentId", agent_id);
+                        }
+                        refuse(err, &|log| {
+                            proxy_logger::apply_agent_authz_decision(log, &o, true)
+                        })
+                    }
+                    // Fail closed because the engine could not decide: sealed
+                    // as `engine_failure`, not as a policy denial it never
+                    // made.
+                    GateRefusal::Grants(GrantRefusal::Unavailable) => refuse(
+                        A2aError::new(A2aErrorKind::PolicyBlocked, "agent_authz_unavailable")
+                            .with_metadata("cardId", &card.id),
+                        &subtype_only(crate::constants::proxy_subtype::ENGINE_FAILURE),
+                    ),
+                    GateRefusal::Grants(GrantRefusal::Autonomy { reason, resolution }) => refuse(
+                        A2aError::new(
+                            A2aErrorKind::PolicyBlocked,
+                            format!("autonomy_denied: {reason}"),
+                        )
+                        .with_metadata("cardId", &card.id),
+                        &|log| proxy_logger::apply_autonomy(log, &resolution, true),
+                    ),
+                    GateRefusal::Grants(
+                        GrantRefusal::A2aPolicy(reason)
+                        | GrantRefusal::CapabilityDisabled { message: reason },
+                    ) => refuse(
+                        A2aError::new(A2aErrorKind::PolicyBlocked, reason)
+                            .with_metadata("cardId", &card.id)
+                            .with_metadata("reason", "a2a_policy"),
+                        &access_denied,
+                    ),
+                    GateRefusal::RunPolicy(r) => {
+                        let status = axum::http::StatusCode::from_u16(r.refusal.status)
+                            .unwrap_or(axum::http::StatusCode::FORBIDDEN);
+                        let err = A2aError::new(
+                            A2aErrorKind::for_auth_status(status),
+                            r.refusal.message(),
+                        )
+                        .with_coded_refusal(Some(r.coded()));
+                        let err = match r.refusal.retry_after {
+                            Some(secs) => err.with_retry_after(u64::from(secs)),
+                            None => err,
+                        };
+                        refuse(err, &|log| r.apply_to_row(log))
+                    }
+                    GateRefusal::DataScope(r) => {
+                        let subtype = r.subtype();
+                        let verdict = r.detail["verdict"].as_str().unwrap_or("").to_string();
+                        refuse(
+                            A2aError::new(A2aErrorKind::PolicyBlocked, r.message)
+                                .with_metadata("cardId", &card.id)
+                                .with_metadata("reason", "data_scope")
+                                .with_metadata("dataScopeVerdict", verdict),
+                            &|log| {
+                                log.proxy_subtype = Some(subtype.to_string());
+                                crate::services::proxy_logger::apply_policy_deny(log);
+                            },
+                        )
+                    }
+                    GateRefusal::Approval(ApprovalRefusal::TokenRefused(reason)) => refuse(
+                        A2aError::new(
+                            A2aErrorKind::PolicyBlocked,
+                            format!("Approval token invalid: {reason}"),
+                        ),
+                        &subtype_only(crate::constants::proxy_subtype::APPROVAL_TOKEN_INVALID),
+                    ),
+                    GateRefusal::Approval(ApprovalRefusal::HoldFailed { grant, .. }) => refuse(
+                        held_for_approval(&card.id, new_task_id.as_deref(), None),
+                        &|log| {
+                            if let Some(o) = grant.as_ref() {
+                                proxy_logger::apply_agent_authz_decision(log, o, false);
+                            }
+                            log.proxy_subtype = Some(
+                                crate::constants::proxy_subtype::APPROVAL_REQUIRED.to_string(),
+                            );
+                        },
+                    ),
+                    // The skill the message is dispatched to would refuse it:
+                    // refused here with that answer, nothing held, no token
+                    // spent.
+                    GateRefusal::Approval(ApprovalRefusal::RefusedLater(refusal)) => {
+                        let verdict = DispatchRefusal::of_later_gate(&refusal);
+                        refuse(
+                            A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message)
+                                .with_metadata("cardId", &card.id)
+                                .with_metadata("reason", "skill"),
+                            &|log| verdict.stamp(log),
+                        )
+                    }
+                    GateRefusal::Identity(e) => refuse(
+                        A2aError::new(A2aErrorKind::PolicyBlocked, e.message())
+                            .with_metadata("cardId", &card.id),
+                        &access_denied,
+                    ),
+                    GateRefusal::PolicyAttachment(r) => refuse(
+                        A2aError::new(A2aErrorKind::PolicyBlocked, r.message())
+                            .with_metadata("cardId", &card.id)
+                            .with_metadata("code", r.code)
+                            .with_attachment_refusal(&r),
+                        &|log| r.apply_to_row(log),
+                    ),
+                    // No argument policy judges an A2A message.
+                    GateRefusal::ArgumentPolicy(_) => refuse(
+                        A2aError::new(
+                            A2aErrorKind::PolicyBlocked,
+                            "the action gate answered a question it was not asked",
+                        ),
+                        &subtype_only(crate::constants::proxy_subtype::ENGINE_FAILURE),
+                    ),
+                });
+            }
+            GateOutcome::WouldHold(_) | GateOutcome::Evaluated(_) => {
+                return Err(refuse(
+                    A2aError::new(
+                        A2aErrorKind::PolicyBlocked,
+                        "the action gate returned a preview for a call",
+                    ),
+                    &subtype_only(crate::constants::proxy_subtype::ENGINE_FAILURE),
+                ));
+            }
+        }
+    };
+
+    // The reply events relayed back are judged on the message as handled.
+    let attachments = match (&target, state.policy_attachments.asks()) {
+        (V1Target::Message(msg), true) => {
+            let handled = match &transformed_message {
+                Some(m) => serde_json::to_value(m).unwrap_or(Value::Null),
+                None => serde_json::to_value(msg).unwrap_or(Value::Null),
+            };
+            crate::services::policy_attachments::StepScope::of(
+                state,
+                crate::services::policy_attachments::StepAsk {
+                    tenant_id,
+                    group_id: resolved_group_id.as_deref(),
+                    auth: &auth_ctx,
+                    run: Some(&run_scope),
+                    surface: crate::services::action_gate::GateSurface::A2a,
+                    point: crate::services::policy_attachments::AttachmentPoint::Input,
+                    action: &action,
+                    arguments: None,
+                    messages: Some(&crate::services::policy_attachments::external_messages(
+                        &handled,
+                    )),
+                    model: None,
+                    effect: crate::services::action_gate::GateEffect::Enforce,
+                },
+            )
+            .await
+        }
+        _ => None,
+    };
+
+    // A message runs on its capability's handler. One that no handler of
+    // this gateway runs (no capability, `noop`, a type this gateway does not
+    // dispatch, a demonstration handler the installation did not enable) is
+    // refused once every gate of the call has judged it (a caller the gates
+    // refuse learns that, not what the card binds), before a task exists: a
+    // task nothing will ever work on would only be left `submitted`.
+    if let V1Target::Message(_) = &target
+        && let Err(why) = runnable(capability.as_ref(), state.config.a2a_demo_handlers_enabled) {
+            return Err(refuse(
+                A2aError::new(A2aErrorKind::UnsupportedOperation, why)
+                    .with_metadata("cardId", &card.id),
+                &|_| {},
+            ));
+        }
 
     Ok(RequestCtx {
         tenant,
@@ -1111,14 +1552,37 @@ async fn resolve_request(
         card,
         correlation_id,
         resolved_group_id,
-        asserted_run_root,
+        presented_run,
+        run,
         run_root,
         new_task_id,
         step: std::sync::Mutex::new(step),
+        dispatched: std::sync::Mutex::new(dispatched),
+        charge: Default::default(),
         capability,
         approvals,
         start,
+        transformed_message: std::sync::Mutex::new(transformed_message),
+        attachments,
     })
+    }
+    .await;
+    match setup {
+        Ok(ctx) => Ok(ctx),
+        Err(error) => {
+            let mut response = error.into_response();
+            if let Some((run, group)) = resolved {
+                crate::services::run_identity::stamp(
+                    state,
+                    response.headers_mut(),
+                    &run,
+                    group.as_deref(),
+                )
+                .await;
+            }
+            Err(response.into())
+        }
+    }
 }
 
 /// The answer to a v1.0 call that is held for a person: the surface's
@@ -1184,8 +1648,8 @@ fn held_approvals(envelope: &Value) -> Option<(String, String, String)> {
 /// The run a v1.0 step belongs to: the caller's asserted run, else the task
 /// (the same rule `write_v1_row` stamps as `root_task_id`).
 fn run_root_for(ctx: &RequestCtx, task_id: &str) -> String {
-    ctx.asserted_run_root
-        .map(|r| r.to_string())
+    ctx.presented_run
+        .map(|p| p.root.to_string())
         .unwrap_or_else(|| task_id.to_string())
 }
 
@@ -1193,30 +1657,10 @@ fn run_root_for(ctx: &RequestCtx, task_id: &str) -> String {
 /// [`run_root_for`]) with the task as the step.
 fn run_scope_for(ctx: &RequestCtx, task_id: &str) -> RunScope {
     RunScope {
+        run_id: run_root_for(ctx, task_id),
         parent_task_id: Some(task_id.to_string()),
-        ..RunScope::for_run(run_root_for(ctx, task_id))
+        ..ctx.run.run_scope(None)
     }
-}
-
-/// Resolve a client-asserted run root from the request headers, if any.
-///
-/// Mirrors `parse_or_mint`'s precedence: a signed delegation chain outranks an
-/// assertion, so this returns `None` the moment any chain header is present —
-/// a step that belongs to someone else's delegation must not re-root itself.
-fn asserted_root_from_headers(
-    state: &SharedState,
-    tenant_id: &str,
-    headers: &HeaderMap,
-) -> Option<Ulid> {
-    let get = |n: &str| {
-        headers
-            .get(n)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-    };
-    let tenant_key =
-        call_chain::derive_tenant_key(state.config.encryption_key.as_bytes(), tenant_id);
-    call_chain::asserted_root(&get, &tenant_key)
 }
 
 async fn load_tenant_context(db: &PgPool, tenant_id: &str) -> Result<TenantContext, A2aError> {
@@ -1281,10 +1725,12 @@ async fn load_agent_card_by_name(
             trust_tier: cached.trust_tier.clone(),
             enabled: cached.enabled,
             revoked_at: cached.revoked_at,
+            require_signed: cached.require_signed,
             extended_card_json: cached.extended_card_json.clone(),
             tenant_limits: cached.tenant_limits.clone(),
             tenant_governance: cached.tenant_governance.clone(),
             capabilities: cached.capabilities.values().cloned().collect(),
+            task_pricing: cached.task_pricing.clone(),
         }))
 }
 
@@ -1308,7 +1754,7 @@ async fn enforce_a2a_semantic_policy(
     tenant_id: &str,
     message: &crate::services::a2a_v1::Message,
     endpoint: &str,
-) -> Result<(), Response> {
+) -> Result<(), ErrResponse> {
     use crate::services::semantic_policy::{self, PolicyContext, PolicyDecision};
     let content = a2a_guardrail::message_text(message);
     if content.is_empty() {
@@ -1323,7 +1769,7 @@ async fn enforce_a2a_semantic_policy(
     };
     // The judge's call is a step of this message's run.
     // A v1.0 step is the task the message lands on, in the run
-    // `run_root_for` names: the caller's asserted run, else the task. A task
+    // `run_root_for` names: the run the caller presented, else the task. A task
     // id that is not a ULID (a caller may name any task it can see) has
     // nothing to fork from; the judge's call then carries the credential
     // alone, as before.
@@ -1333,14 +1779,15 @@ async fn enforce_a2a_semantic_policy(
         .or(ctx.new_task_id.as_deref())
         .and_then(|task| Ulid::from_string(task).ok())
         .and_then(|step| {
-            call_chain::CallChain::root(ctx.asserted_run_root.unwrap_or(step))
-                .fork_child(step)
+            ctx.run
+                .child_chain_in(ctx.presented_run.map_or(step, |p| p.root), step)
                 .ok()
         });
     let auth_headers = crate::routes::llm_helpers::judge_self_call_headers_for_child(
+        state,
         headers,
+        &ctx.run,
         child.as_ref(),
-        &call_chain::derive_tenant_key(state.config.encryption_key.as_bytes(), tenant_id),
     );
     let outcome = semantic_policy::load_and_evaluate(
         &state.semantic_policy_cache,
@@ -1384,22 +1831,23 @@ async fn enforce_a2a_semantic_policy(
             format!("semantic_policy_blocked: {reason}"),
         )
         .with_metadata("surface", "a2a_inbound")
-        .into_response());
+        .into_response()
+        .into());
     }
     Ok(())
 }
 
 pub(crate) async fn send_message(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(mut req): Json<SendMessageRequest>,
+    StrictJson(mut req): StrictJson<SendMessageRequest>,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Message(&req.message),
@@ -1407,188 +1855,68 @@ pub(crate) async fn send_message(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
-
-    if let Err(e) = reject_wrong_version(&headers, "/message:send") {
-        return e.into_response();
+    // The message is handled as the policy attachments passed it on.
+    if let Some(message) = ctx.take_transformed_message() {
+        req.message = message;
     }
-
-    // A2A request-count rate limits (per resource group).
-    let a2a_hold = match admit_v1_a2a_limits(&state, &tenant_id, &ctx).await {
-        Ok(hold) => hold,
-        Err(resp) => return resp,
-    };
-    // The message as the caller sent it: what an approval of the skill it
-    // is dispatched to is bound to, whatever the guardrail below removes.
-    let message_as_sent = req.message.clone();
-
-    // NOTE (G8 residency): v1.0 inbound dispatches to a LOCAL bound
-    // handler (skill / multi_turn_demo) — there is no external
-    // provider/region the call routes to, so data-residency has nothing
-    // to evaluate on this surface. Residency is enforced on the v0.3
-    // OUTBOUND route, where the call leaves our tenant for a remote
-    // agent at a resolvable target URL.
-
-    // Either resume an existing task (multi-turn continuation) or
-    // create a new one. resolve_or_create_task appends the inbound
-    // message to history when the caller supplied a known task_id
-    // — matches the spec's "send another message on the same task"
-    // semantics.
-    // Serialise the inbound request once so the same Value is
-    // available both to the success-path log call below and to any
-    // error-path log call. Lets the proxy_logs row carry the
-    // request body the operator submitted, regardless of which
-    // branch we exit on.
-    let request_body_value = serde_json::to_value(&req).ok();
-
-    let created = match resolve_or_create_task(&state, &tenant_id, &ctx, &req.message).await {
-        Ok(t) => t,
-        Err(err) => {
-            return log_and_finalise_with_path(
-                &state,
-                &ctx,
-                err.kind().http_status(),
-                Some(err.message()),
-                None,
-                LogBodies {
-                    request: request_body_value.as_ref(),
-                    response: None,
-                },
-                "message:send",
-            )
-            .await
-            .unwrap_or_else(|| err.into_response());
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        if let Err(e) = reject_wrong_version(&headers, "/message:send") {
+            return e.into_response();
         }
-    };
 
-    // Guardrails on inbound A2A. The Agent Card's bound
-    // user/group resolves the same `guardrail_user_id` /
-    // `guardrail_group_id` selectors the LLM and MCP paths use, so a
-    // policy operators configure once applies uniformly across all
-    // four surfaces. Block translates into a v1.0 PolicyBlocked
-    // structured error with `surface=a2a_inbound` metadata.
-    match a2a_guardrail::check(
-        &state,
-        &ctx.auth,
-        &tenant_id,
-        &a2a_guardrail::message_text(&req.message),
-        "a2a_inbound",
-    )
-    .await
-    {
-        Err(err) => {
-            return log_guardrail_block(
-                &state,
-                &ctx,
-                err,
-                // The task exists (created above): the block names its step.
-                Some(created.id.as_str()),
-                LogBodies {
-                    request: request_body_value.as_ref(),
-                    response: None,
-                },
-                "message:send",
-            );
-        }
-        Ok(a2a_guardrail::CheckResult::Redacted(new_text)) => {
-            // Splice the redacted text back into the message
-            // BEFORE the synchronous handler dispatch below runs
-            // — otherwise the handler sees the original PII /
-            // banned content and the redaction is just a log line.
-            a2a_guardrail::apply_message_redactions(&mut req.message, &new_text);
-        }
-        Ok(a2a_guardrail::CheckResult::Pass) => {}
-    }
+        // A2A request-count rate limits (per resource group).
+        let a2a_hold = match admit_v1_a2a_limits(&state, &tenant_id, &ctx).await {
+            Ok(hold) => hold,
+            Err(resp) => return resp.into(),
+        };
+        // The message as the caller sent it: what an approval of the skill it
+        // is dispatched to is bound to, whatever the guardrail below removes.
+        let message_as_sent = req.message.clone();
 
-    // Semantic policy, shared with `message:stream`.
-    if let Err(resp) = enforce_a2a_semantic_policy(
-        &state,
-        &ctx,
-        &headers,
-        &tenant_id,
-        &req.message,
-        "/a2a/message:send",
-    )
-    .await
-    {
-        return resp;
-    }
+        // NOTE (G8 residency): v1.0 inbound dispatches to a LOCAL bound
+        // handler (skill / multi_turn_demo) — there is no external
+        // provider/region the call routes to, so data-residency has nothing
+        // to evaluate on this surface. Residency is enforced on the v0.3
+        // OUTBOUND route, where the call leaves our tenant for a remote
+        // agent at a resolvable target URL.
 
-    // Synchronous handler dispatch.
-    //
-    // We just persisted (or appended to) the task. Now look up the
-    // bound capability handler on the card and run it. The outcome
-    // (artifact + new state) is applied to the task before we
-    // return the envelope, so callers see the final state on the
-    // first response — no need to poll.
-    //
-    // If the card has no bound handler the task stays `submitted`,
-    // matching the pre-dispatch behaviour. Multi-turn handlers can
-    // return `input-required` to pause for more input; the next
-    // call carrying the same task_id resumes via the
-    // resolve_or_create_task path above.
-    let dispatch_history = task_store::get(&state.db, &tenant_id, &created.id)
+        // Serialise the inbound request once so the same Value is
+        // available both to the success-path log call below and to any
+        // error-path log call. Lets the proxy_logs row carry the
+        // request body the operator submitted, regardless of which
+        // branch we exit on.
+        let request_body_value = serde_json::to_value(&req).ok();
+
+        // Guardrails on inbound A2A. The Agent Card's bound
+        // user/group resolves the same `guardrail_user_id` /
+        // `guardrail_group_id` selectors the LLM and MCP paths use, so a
+        // policy operators configure once applies uniformly across all
+        // four surfaces. Block translates into a v1.0 PolicyBlocked
+        // structured error with `surface=a2a_inbound` metadata.
+        match a2a_guardrail::check(
+            &state,
+            &ctx.auth,
+            &tenant_id,
+            &a2a_guardrail::message_text(&req.message),
+            "a2a_inbound",
+        )
         .await
-        .map(|t| t.history)
-        .unwrap_or_else(|_| created.history.clone());
-    // A handler that failed must say so.
-    //
-    // `if let Ok(Some(..))` discarded the Err arm, so a dispatch failure
-    // returned 200 with the task stuck in `submitted` forever, no reason
-    // recorded anywhere, and — on the streaming verb — a client waiting out
-    // the 300-second cap for an answer that was never coming. Marking the task
-    // failed is what turns a hang into an error the caller can act on.
-    // Every gate has passed; for a two-phase system the
-    // `planned` record is sealed now, before the handler runs.
-    ctx.step_dispatched().await;
-    a2a_hold.dispatched().await;
-    crate::services::evidence::planned::dispatching(
-        &state.db,
-        &tenant_id,
-        ctx.resolved_group_id.as_deref(),
-        constants::proxy::A2A,
-        "a2a:message",
-        Some(run_root_for(&ctx, &created.id)),
-    );
-    // What a gate said about the handler, when one refused or held it.
-    let mut dispatch_refusal: Option<DispatchRefusal> = None;
-    match dispatch_bound_handler(
-        &state,
-        &ctx.auth,
-        &ctx.card.id,
-        ctx.capability.as_ref(),
-        &ctx.correlation_id,
-        ctx.resolved_group_id.as_deref(),
-        Some(&req.message),
-        Some(&message_as_sent),
-        &dispatch_history,
-        &run_scope_for(&ctx, &created.id),
-        &ctx.approvals,
-    )
-    .await
-    {
-        Ok(Some(mut outcome)) => {
-            dispatch_refusal = outcome.refusal.take();
-            apply_dispatch_outcome(&state.db, &tenant_id, &created.id, outcome).await;
-        }
-        Ok(None) => {} // no bound handler — the task stays as submitted by design
-        Err(e) => {
-            tracing::error!(error = %e, task_id = %created.id, "A2A dispatch failed");
-            let _ = task_store::update_status(
-                &state.db,
-                &tenant_id,
-                &created.id,
-                TaskState::TaskStateFailed,
-                None,
-            )
-            .await;
-            if e.kind().engine_failure() {
+        {
+            Err(err) => {
+                // Judged before any task holds it: a refused message is
+                // never stored, so no read of a task ever serves it.
                 return log_guardrail_block(
                     &state,
                     &ctx,
-                    e,
-                    Some(created.id.as_str()),
+                    err,
+                    None,
                     LogBodies {
                         request: request_body_value.as_ref(),
                         response: None,
@@ -1596,75 +1924,276 @@ pub(crate) async fn send_message(
                     "message:send",
                 );
             }
-        }
-    }
-
-    // Re-read so the response carries the final state + artifact
-    // rather than the pre-dispatch shape.
-    let mut final_task = task_store::get(&state.db, &tenant_id, &created.id)
-        .await
-        .unwrap_or(created);
-
-    // OUTPUT guardrails on the dispatch RESULT we return to the
-    // (external) caller. Surface is `a2a_outbound` (the artifact /
-    // status text LEAVES our tenant). On block → PolicyBlocked error
-    // frame (the handler output never reaches the caller); on redact →
-    // splice the rewritten text into the task's artifacts / status
-    // message before returning.
-    match a2a_guardrail::check_output(
-        &state,
-        &ctx.auth,
-        &tenant_id,
-        &a2a_guardrail::task_output_text(&final_task),
-        "a2a_outbound",
-    )
-    .await
-    {
-        Err(err) => {
-            return log_guardrail_block(
-                &state,
-                &ctx,
-                err,
-                Some(final_task.id.as_str()),
-                LogBodies {
-                    request: request_body_value.as_ref(),
-                    response: None,
-                },
-                "message:send",
-            );
-        }
-        Ok(a2a_guardrail::CheckResult::Redacted(new_text)) => {
-            a2a_guardrail::apply_task_output_redactions(&mut final_task, &new_text);
-        }
-        Ok(a2a_guardrail::CheckResult::Pass) => {}
-    }
-
-    let payload = SendMessageResponse::Task(final_task.clone());
-    let response_body_value = serde_json::to_value(&payload).ok();
-    // The answer is the task either way. When a gate refused or held the
-    // handler, the row records that verdict (a policy denial flagged as
-    // one, a hold as a hold), not a successful step.
-    write_v1_row(
-        &state,
-        &ctx.parts(),
-        dispatch_refusal
-            .as_ref()
-            .map_or(StatusCode::OK, |r| r.status),
-        dispatch_refusal.as_ref().map(|r| r.message.as_str()),
-        Some(final_task.id.as_str()),
-        LogBodies {
-            request: request_body_value.as_ref(),
-            response: response_body_value.as_ref(),
-        },
-        "message:send",
-        |log| {
-            if let Some(refusal) = dispatch_refusal.as_ref() {
-                refusal.stamp(log);
+            Ok(a2a_guardrail::CheckResult::Redacted(new_text)) => {
+                // Splice the redacted text back into the message BEFORE it
+                // is stored and dispatched: the task, the handler and every
+                // later read hold the redacted message. A redaction that
+                // cannot be written back refuses the message.
+                if !a2a_guardrail::apply_message_redactions(&mut req.message, &new_text) {
+                    return log_guardrail_block(
+                        &state,
+                        &ctx,
+                        a2a_guardrail::redaction_unwritable("a2a_inbound"),
+                        None,
+                        LogBodies {
+                            request: request_body_value.as_ref(),
+                            response: None,
+                        },
+                        "message:send",
+                    );
+                }
             }
-        },
-    );
+            Ok(a2a_guardrail::CheckResult::Pass) => {}
+        }
 
-    Json(payload).into_response()
+        // Semantic policy, shared with `message:stream`.
+        if let Err(resp) = enforce_a2a_semantic_policy(
+            &state,
+            &ctx,
+            &headers,
+            &tenant_id,
+            &req.message,
+            "/a2a/message:send",
+        )
+        .await
+        {
+            return resp.into();
+        }
+
+        // Either resume an existing task (multi-turn continuation) or
+        // create a new one, with the message as the guardrails and the
+        // semantic policy passed it (as `message:stream` does).
+        // resolve_or_create_task appends the inbound message to history
+        // when the caller supplied a known task_id — matches the spec's
+        // "send another message on the same task" semantics.
+        let created = match resolve_or_create_task(&state, &tenant_id, &ctx, &req.message).await {
+            Ok(t) => t,
+            Err(err) => {
+                return log_and_finalise_with_path(
+                    &state,
+                    &ctx,
+                    err.kind().http_status(),
+                    Some(err.message()),
+                    None,
+                    LogBodies {
+                        request: request_body_value.as_ref(),
+                        response: None,
+                    },
+                    "message:send",
+                )
+                .await
+                .unwrap_or_else(|| err.into_response());
+            }
+        };
+
+        // Synchronous handler dispatch.
+        //
+        // We just persisted (or appended to) the task. Now look up the
+        // bound capability handler on the card and run it. The outcome
+        // (artifact + new state) is applied to the task before we
+        // return the envelope, so callers see the final state on the
+        // first response — no need to poll.
+        //
+        // If the card has no bound handler the task stays `submitted`,
+        // matching the pre-dispatch behaviour. Multi-turn handlers can
+        // return `input-required` to pause for more input; the next
+        // call carrying the same task_id resumes via the
+        // resolve_or_create_task path above.
+        let dispatch_history = task_store::get(&state.db, &tenant_id, &created.id)
+            .await
+            .map(|t| t.history)
+            .unwrap_or_else(|_| created.history.clone());
+        // A handler that failed must say so.
+        //
+        // `if let Ok(Some(..))` discarded the Err arm, so a dispatch failure
+        // returned 200 with the task stuck in `submitted` forever, no reason
+        // recorded anywhere, and — on the streaming verb — a client waiting out
+        // the 300-second cap for an answer that was never coming. Marking the task
+        // failed is what turns a hang into an error the caller can act on.
+        // Every gate has passed; for a two-phase system the
+        // `planned` record is sealed now, before the handler runs.
+        ctx.step_dispatched().await;
+        a2a_hold.dispatched().await;
+        crate::services::evidence::planned::dispatching(
+            &state.db,
+            &tenant_id,
+            ctx.resolved_group_id.as_deref(),
+            constants::proxy::A2A,
+            "a2a:message",
+            Some(run_root_for(&ctx, &created.id)),
+        );
+        // What a gate said about the handler, when one refused or held it.
+        let mut dispatch_refusal: Option<DispatchRefusal> = None;
+        // What the outbound checks refused of the handler's answer.
+        let mut output_refusal: Option<OutputRefusal> = None;
+        let (dispatched, skill_record) = dispatch_bound_handler(
+            &state,
+            &ctx.auth,
+            &ctx.card.id,
+            ctx.capability.as_ref(),
+            &ctx.correlation_id,
+            ctx.resolved_group_id.as_deref(),
+            Some(&req.message),
+            Some(&message_as_sent),
+            &dispatch_history,
+            &run_scope_for(&ctx, &created.id),
+            &ctx.approvals,
+        )
+        .await;
+        // The skill's step (its refused step, or its execution's event)
+        // rides on the message's row, whichever row that is.
+        ctx.fold_record(skill_record);
+        match dispatched {
+            Ok(Some(mut outcome)) => {
+                dispatch_refusal = outcome.refusal.take();
+                // Judged before it is stored: the task holds only what may
+                // leave.
+                let (outcome, refused) = judge_outcome(
+                    &state,
+                    &ctx.auth,
+                    &tenant_id,
+                    ctx.attachments.as_ref(),
+                    &created.id,
+                    outcome,
+                )
+                .await;
+                output_refusal = refused;
+                apply_dispatch_outcome(&state.db, &tenant_id, &created.id, outcome).await;
+            }
+            // A message no handler runs was refused when it was resolved.
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, task_id = %created.id, "A2A dispatch failed");
+                let _ = task_store::update_status(
+                    &state.db,
+                    &tenant_id,
+                    &created.id,
+                    TaskState::TaskStateFailed,
+                    None,
+                )
+                .await;
+                if e.kind().engine_failure() {
+                    ctx.fail_step(&state).await;
+                    return log_guardrail_block(
+                        &state,
+                        &ctx,
+                        e,
+                        Some(created.id.as_str()),
+                        LogBodies {
+                            request: request_body_value.as_ref(),
+                            response: None,
+                        },
+                        "message:send",
+                    );
+                }
+            }
+        }
+
+        // Re-read so the response carries the final state + artifact
+        // rather than the pre-dispatch shape.
+        let created_id = created.id.clone();
+        let final_task = task_store::get(&state.db, &tenant_id, &created.id)
+            .await
+            .unwrap_or(created);
+
+        // The answer was judged before it was stored (`judge_outcome`): a
+        // refused answer is the call's refusal.
+        match output_refusal {
+            Some(OutputRefusal::Attachment(r)) => {
+                return log_attachment_refusal(
+                    &state,
+                    &ctx,
+                    &r,
+                    Some(final_task.id.as_str()),
+                    LogBodies {
+                        request: request_body_value.as_ref(),
+                        response: None,
+                    },
+                    "message:send",
+                )
+                .await;
+            }
+            Some(OutputRefusal::Guardrail(err)) => {
+                ctx.fail_step(&state).await;
+                return log_guardrail_block(
+                    &state,
+                    &ctx,
+                    err,
+                    Some(final_task.id.as_str()),
+                    LogBodies {
+                        request: request_body_value.as_ref(),
+                        response: None,
+                    },
+                    "message:send",
+                );
+            }
+            None => {}
+        }
+        // What leaves is the stored task as the guardrails in force judge
+        // it now, as every other read of it is.
+        let final_task = match served_task(&state, &ctx.auth, &tenant_id, final_task).await {
+            Ok(task) => task,
+            Err(err) => {
+                ctx.fail_step(&state).await;
+                return log_guardrail_block(
+                    &state,
+                    &ctx,
+                    err,
+                    Some(created_id.as_str()),
+                    LogBodies {
+                        request: request_body_value.as_ref(),
+                        response: None,
+                    },
+                    "message:send",
+                );
+            }
+        };
+
+        let payload = SendMessageResponse::Task(final_task.clone());
+        let response_body_value = serde_json::to_value(&payload).ok();
+        // The message's outcome before its answer: the task the caller
+        // receives (parked while it is not terminal).
+        ctx.complete_step(&state, &serde_json::to_vec(&payload).unwrap_or_default())
+            .await;
+        // The answer is the task either way. When a gate refused or held the
+        // handler, the row records that verdict (a policy denial flagged as
+        // one, a hold as a hold), not a successful step.
+        write_v1_row(
+            &state,
+            &ctx.parts(),
+            dispatch_refusal
+                .as_ref()
+                .map_or(StatusCode::OK, |r| r.status),
+            dispatch_refusal.as_ref().map(|r| r.message.as_str()),
+            Some(final_task.id.as_str()),
+            LogBodies {
+                request: request_body_value.as_ref(),
+                response: response_body_value.as_ref(),
+            },
+            "message:send",
+            |log| {
+                if let Some(refusal) = dispatch_refusal.as_ref() {
+                    refusal.stamp(log);
+                }
+            },
+        );
+
+        let mut response = Json(payload).into_response();
+        crate::services::run_policy::stamp_warning(
+            response.headers_mut(),
+            ctx.warning_header().as_deref(),
+        );
+        response
+    }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 /// Resolve the target Task for an inbound `message:send` /
@@ -1746,6 +2275,7 @@ async fn resolve_or_create_task(
         &state.db,
         tenant_id,
         ctx.resolved_group_id.as_deref(),
+        &task_store::TaskCaller::of(&ctx.auth),
         &task,
     )
     .await
@@ -1767,7 +2297,7 @@ fn build_task_from_message(msg: &Message, ctx: &RequestCtx) -> Task {
         .context_id
         .clone()
         .or_else(|| Some(Ulid::new().to_string()));
-    let now = Utc::now();
+    let now = UtcDateTime::now();
 
     let mut initial_message = msg.clone();
     initial_message.task_id = Some(task_id.clone());
@@ -1844,19 +2374,20 @@ async fn message_capability(
         .iter()
         .filter(|c| c.enabled && c.handler_type.is_some() && c.handler_ref.is_some())
         .count();
-    if hint.is_none() && bound > 1 {
-        if let Some(task_id) = msg.task_id.as_deref() {
-            match task_store::get(&state.db, tenant_id, task_id).await {
-                Ok(task) => {
-                    hint = task
-                        .history
-                        .iter()
-                        .find_map(|m| capability_hint_from_message(Some(m)));
-                }
-                // A message may name the id of a task it creates.
-                Err(task_store::TaskStoreError::NotFound) => {}
-                Err(e) => return Err(e),
+    if hint.is_none()
+        && bound > 1
+        && let Some(task_id) = msg.task_id.as_deref()
+    {
+        match task_store::get(&state.db, tenant_id, task_id).await {
+            Ok(task) => {
+                hint = task
+                    .history
+                    .iter()
+                    .find_map(|m| capability_hint_from_message(Some(m)));
             }
+            // A message may name the id of a task it creates.
+            Err(task_store::TaskStoreError::NotFound) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(bound_capability(&card.capabilities, hint.as_deref()))
@@ -1870,6 +2401,26 @@ fn capability_hint_from_message(msg: Option<&Message>) -> Option<String> {
         .and_then(|m| m.get("capability"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+/// Whether a handler of this gateway runs a message dispatched to `cap`:
+/// a skill, or the built-in demonstration handler where `demo_enabled`.
+/// `Err` says why not, for the caller's `UnsupportedOperationError`.
+fn runnable(cap: Option<&BoundCapability>, demo_enabled: bool) -> Result<(), String> {
+    match cap.map(|c| c.handler_type.as_str()) {
+        Some("skill") => Ok(()),
+        Some("multi_turn_demo") if demo_enabled => Ok(()),
+        Some("multi_turn_demo") => Err(
+            "The capability is bound to a demonstration handler, which this gateway does not run"
+                .to_string(),
+        ),
+        Some(other) => Err(format!(
+            "No handler of this gateway runs the capability's handler type `{other}`"
+        )),
+        None => Err(
+            "The agent binds no capability to a handler: nothing would run the message".to_string(),
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1921,8 +2472,12 @@ impl agent_approval::Downstream for GuardedSkillGates<'_> {
             .await
             {
                 Err(_) => return Ok(Vec::new()),
+                // A redaction that cannot be written back refuses the message
+                // on the request path; it names no hold.
                 Ok(a2a_guardrail::CheckResult::Redacted(redacted)) => {
-                    a2a_guardrail::apply_message_redactions(&mut message, &redacted);
+                    if !a2a_guardrail::apply_message_redactions(&mut message, &redacted) {
+                        return Ok(Vec::new());
+                    }
                 }
                 Ok(a2a_guardrail::CheckResult::Pass) => {}
             }
@@ -1987,6 +2542,9 @@ fn bound_skill_request(
         data_scope_conflicts: Vec::new(),
         input_as_sent: message_as_sent.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
         input_view: crate::models::proxy::SkillInputView::A2aMessage,
+        // An A2A capability runs the skill, not a named script.
+        script: None,
+        activation: None,
     })
 }
 
@@ -1994,11 +2552,21 @@ fn bound_skill_request(
 /// the result into a (state, artifact, status_message) triple the
 /// caller can use to update the persisted Task.
 ///
-/// Returns `Ok(None)` when the card has no bound capability — caller
-/// leaves the task in `submitted`. Returns an `Err` only on internal
+/// A capability no handler of this gateway runs is an
+/// `UnsupportedOperation` error (the request was refused for it when it was
+/// resolved). Returns an `Err` otherwise only on internal
 /// dispatch failure (sqlx error etc.); upstream skill failures are
 /// returned as `Ok(Some((TaskStateFailed, ...)))` so the caller can
 /// still mark the task and continue.
+///
+/// Beside it, on every path, the record of the skill execution the message
+/// ran ([`SkillError::record`]: the refused step its gate recorded, or the
+/// execution's completed event); empty when no skill ran. The execution
+/// has no row of its own: its record rides on the message's
+/// ([`StepRecord::fold`]), or on a streamed message's later row.
+///
+/// [`SkillError::record`]: skill_orchestrator::SkillError::record
+/// [`StepRecord::fold`]: crate::services::action_gate::StepRecord::fold
 async fn dispatch_bound_handler(
     state: &SharedState,
     auth_ctx: &AuthContext,
@@ -2011,25 +2579,29 @@ async fn dispatch_bound_handler(
     task_history: &[Message],
     run: &RunScope,
     approvals: &std::sync::Arc<agent_approval::RequestApprovals>,
-) -> Result<Option<DispatchOutcome>, A2aError> {
+) -> (
+    Result<Option<DispatchOutcome>, A2aError>,
+    crate::services::action_gate::StepRecord,
+) {
+    let no_skill = crate::services::action_gate::StepRecord::default;
     // The capability was decided when the request was resolved
     // (`message_capability`): the one the policy judged is the one that
     // runs.
+    // The request was refused when it was resolved unless a handler runs
+    // it (`runnable`); asked again here, so nothing reaches a handler the
+    // installation does not run.
+    if let Err(why) = runnable(capability, state.config.a2a_demo_handlers_enabled) {
+        return (
+            Err(A2aError::new(A2aErrorKind::UnsupportedOperation, why)),
+            no_skill(),
+        );
+    }
     let Some(cap) = capability else {
-        return Ok(None);
+        return (Ok(None), no_skill());
     };
 
     if cap.handler_type == "multi_turn_demo" {
-        return Ok(Some(dispatch_multi_turn_demo(task_history)));
-    }
-
-    if cap.handler_type != "skill" {
-        // Non-skill handlers (other than the multi_turn_demo above)
-        // are not yet wired into the v1.0 path; leave the task in
-        // submitted rather than failing the whole request — same
-        // forward-compatibility stance the legacy a2a route takes
-        // for unknown handler types.
-        return Ok(None);
+        return (Ok(Some(dispatch_multi_turn_demo(task_history))), no_skill());
     }
 
     let Some(req) = bound_skill_request(
@@ -2040,10 +2612,11 @@ async fn dispatch_bound_handler(
         resolved_group_id,
         approvals,
     ) else {
-        return Ok(None);
+        return (Ok(None), no_skill());
     };
 
-    // The message was admitted as the run's action when it was resolved.
+    // The message was admitted as the run's action when it was resolved. A
+    // refusal of the skill's gate carries the refused step's record.
     match skill_orchestrator::execute_skill(
         state,
         auth_ctx,
@@ -2067,6 +2640,11 @@ async fn dispatch_bound_handler(
                 req.input_params.as_ref(),
             )
             .await;
+            // The execution's event, completed by the settlement.
+            let mut record = std::mem::take(&mut result.dispatched.record);
+            // What the policy attachments refused of the output, for the
+            // message's row.
+            let mut refusal = None;
             // (task state, artifact text — None when nothing may leave, status text)
             let (final_state, artifact_text, status_text) = match settlement {
                 skill_orchestrator::Settlement::Ran { output, .. }
@@ -2092,17 +2670,31 @@ async fn dispatch_bound_handler(
                 skill_orchestrator::Settlement::OutputBlocked { message, .. } => {
                     (TaskState::TaskStateFailed, None, message)
                 }
+                // The policy attachments refused the output: nothing leaves.
+                skill_orchestrator::Settlement::Refused(r) => {
+                    record.name_refusing_policy(&r.policy_ref);
+                    refusal = Some(DispatchRefusal::of_attachments(&r));
+                    (TaskState::TaskStateFailed, None, r.message())
+                }
+                // Cancelled while it ran (a revocation of its version):
+                // nothing leaves.
+                skill_orchestrator::Settlement::Cancelled { message } => {
+                    (TaskState::TaskStateCanceled, None, message)
+                }
                 // The skill ran but its output cannot be checked: refused, not
                 // a failed run. Both callers fail the task and record the
                 // refusal sealed `engine_failure`.
                 skill_orchestrator::Settlement::GuardrailsUnavailable(e) => {
                     tracing::error!(error = %e, "guardrail configs unavailable for A2A skill output; refusing (fail closed)");
-                    return Err(A2aError::new(
-                        A2aErrorKind::GuardrailsUnavailable,
-                        "guardrails_unavailable: refusing to return an unchecked skill result",
-                    )
-                    .with_metadata("surface", "a2a_outbound")
-                    .with_metadata("check", "guardrails_unavailable"));
+                    return (
+                        Err(A2aError::new(
+                            A2aErrorKind::GuardrailsUnavailable,
+                            "guardrails_unavailable: refusing to return an unchecked skill result",
+                        )
+                        .with_metadata("surface", "a2a_outbound")
+                        .with_metadata("check", "guardrails_unavailable")),
+                        record,
+                    );
                 }
             };
             let mut metadata = serde_json::Map::new();
@@ -2158,14 +2750,17 @@ async fn dispatch_bound_handler(
                 extensions: Vec::new(),
                 reference_task_ids: Vec::new(),
             };
-            Ok(Some(DispatchOutcome {
-                state: final_state,
-                artifact,
-                status_message: Some(status_message),
-                refusal: None,
-            }))
+            (
+                Ok(Some(DispatchOutcome {
+                    state: final_state,
+                    artifact,
+                    status_message: Some(status_message),
+                    refusal,
+                })),
+                record,
+            )
         }
-        Err(e) => {
+        Err(mut e) => {
             tracing::warn!(
                 card_id = %card_id, capability = %cap.capability_name,
                 error = ?e, "a2a_v1.dispatch: skill execution failed",
@@ -2179,6 +2774,7 @@ async fn dispatch_bound_handler(
                     message: e.message.clone(),
                     subtype: e.refusal,
                     argument_policy_denied: e.argument_policy_denied,
+                    error_type: e.error_type,
                 });
             // Held for a person: the task waits for an authorisation
             // (`TASK_STATE_AUTH_REQUIRED`, the specification's state for an
@@ -2233,12 +2829,15 @@ async fn dispatch_bound_handler(
                 extensions: Vec::new(),
                 reference_task_ids: Vec::new(),
             };
-            Ok(Some(DispatchOutcome {
-                state,
-                artifact: None,
-                status_message: Some(status_message),
-                refusal,
-            }))
+            (
+                Ok(Some(DispatchOutcome {
+                    state,
+                    artifact: None,
+                    status_message: Some(status_message),
+                    refusal,
+                })),
+                std::mem::take(&mut *e.record),
+            )
         }
     }
 }
@@ -2373,6 +2972,9 @@ struct DispatchRefusal {
     subtype: Option<&'static str>,
     /// An argument policy on the skill's input denied the call.
     argument_policy_denied: bool,
+    /// The code the refusal names (a policy attachment's), for the row's
+    /// `error_type`.
+    error_type: Option<&'static str>,
 }
 
 impl DispatchRefusal {
@@ -2383,6 +2985,18 @@ impl DispatchRefusal {
             message: refusal.message.clone(),
             subtype: refusal.subtype,
             argument_policy_denied: refusal.argument_policy_denied,
+            error_type: refusal.error_type,
+        }
+    }
+
+    /// The policy attachments refused the skill's output.
+    fn of_attachments(refusal: &crate::services::policy_attachments::AttachmentRefusal) -> Self {
+        Self {
+            status: refusal.status(),
+            message: refusal.message(),
+            subtype: Some(refusal.row_subtype()),
+            argument_policy_denied: false,
+            error_type: Some(refusal.code),
         }
     }
 
@@ -2393,7 +3007,184 @@ impl DispatchRefusal {
         if self.argument_policy_denied {
             proxy_logger::apply_policy_deny(log);
         }
+        if let Some(code) = self.error_type {
+            log.error_type = Some(code.to_owned());
+        }
     }
+}
+
+/// What the outbound checks refused of a handler's answer.
+#[derive(Debug)]
+enum OutputRefusal {
+    /// The policy attachments refused the reply.
+    Attachment(crate::services::policy_attachments::AttachmentRefusal),
+    /// The `a2a_outbound` guardrail blocked it, or could not judge it
+    /// (an `engine_failure` kind).
+    Guardrail(A2aError),
+}
+
+impl OutputRefusal {
+    /// The status text the stored task keeps in place of the answer.
+    fn stored_text(&self) -> String {
+        match self {
+            Self::Attachment(r) => r.message(),
+            Self::Guardrail(e) if e.kind().engine_failure() => e.message().to_string(),
+            Self::Guardrail(_) => GUARDRAIL_BLOCKED_TEXT.to_string(),
+        }
+    }
+}
+
+/// An agent message of one text part.
+fn agent_text(text: impl Into<String>) -> Message {
+    Message {
+        message_id: Ulid::new().to_string(),
+        context_id: None,
+        task_id: None,
+        role: Role::RoleAgent,
+        parts: vec![Part {
+            content: PartContent::Text(text.into()),
+            metadata: None,
+            filename: None,
+            media_type: None,
+        }],
+        metadata: None,
+        extensions: Vec::new(),
+        reference_task_ids: Vec::new(),
+    }
+}
+
+/// Judge a handler's answer as it leaves the gateway, BEFORE it is stored:
+/// the policy attachments of the step (`scope`, the message as handled)
+/// first, then the `a2a_outbound` output guardrails on what they let
+/// through. The task stores only the judged answer: transformed and
+/// redacted, or, when refused, `failed` with the refusal's text and no
+/// artifact. Every way the answer leaves later (`message:send`'s reply,
+/// the stream frames, `GET tasks/{id}`, `GET tasks`, `:subscribe`,
+/// `:cancel`) serves that stored form, judged again by the guardrails in
+/// force when it is read ([`served_task`]). The attachments are asked
+/// once, here, with the step's own question: asking a reply judge again
+/// at a read, without that question, would be another judgement.
+async fn judge_outcome(
+    state: &SharedState,
+    auth: &AuthContext,
+    tenant_id: &str,
+    scope: Option<&crate::services::policy_attachments::StepScope>,
+    task_id: &str,
+    mut outcome: DispatchOutcome,
+) -> (DispatchOutcome, Option<OutputRefusal>) {
+    let mut answer = Task {
+        id: task_id.to_string(),
+        context_id: None,
+        status: crate::services::a2a_v1::TaskStatus {
+            state: outcome.state,
+            message: outcome.status_message.take(),
+            timestamp: None,
+        },
+        artifacts: outcome.artifact.take().into_iter().collect(),
+        history: Vec::new(),
+        metadata: None,
+    };
+    let verdict = async {
+        match judge_reply(state, scope, &answer).await {
+            Ok(None) => {}
+            Ok(Some(judged)) => answer = judged,
+            Err(r) => return Err(OutputRefusal::Attachment(r)),
+        }
+        match a2a_guardrail::check_output(
+            state,
+            auth,
+            tenant_id,
+            &a2a_guardrail::task_output_text(&answer),
+            "a2a_outbound",
+        )
+        .await
+        {
+            Err(e) => Err(OutputRefusal::Guardrail(e)),
+            Ok(a2a_guardrail::CheckResult::Redacted(text)) => {
+                if a2a_guardrail::apply_task_output_redactions(&mut answer, &text) {
+                    Ok(())
+                } else {
+                    Err(OutputRefusal::Guardrail(
+                        a2a_guardrail::redaction_unwritable("a2a_outbound"),
+                    ))
+                }
+            }
+            Ok(a2a_guardrail::CheckResult::Pass) => Ok(()),
+        }
+    }
+    .await;
+    match verdict {
+        Ok(()) => {
+            outcome.artifact = answer.artifacts.pop();
+            outcome.status_message = answer.status.message;
+            (outcome, None)
+        }
+        Err(refused) => {
+            outcome.state = TaskState::TaskStateFailed;
+            outcome.artifact = None;
+            outcome.status_message = Some(agent_text(refused.stored_text()));
+            (outcome, Some(refused))
+        }
+    }
+}
+
+/// The message a stored history serves in place of one today's inbound
+/// guardrail blocks.
+const HISTORY_WITHHELD_TEXT: &str = "Message withheld by tenant input guardrail";
+
+/// A stored task as it may leave the gateway at this read: its history
+/// judged by the `a2a_inbound` guardrails and its output (artifacts and
+/// status message) by the `a2a_outbound` guardrails in force now, as the
+/// live message and the live answer would be. A blocked message or output
+/// is withheld in the served copy (the output: no artifact, the status
+/// message [`GUARDRAIL_BLOCKED_TEXT`]); a redaction is written in, and one
+/// that cannot be is withheld too. `Err` only when the guardrails cannot
+/// judge (fail closed: the read is refused). The stored task is not
+/// changed.
+async fn served_task(
+    state: &SharedState,
+    auth: &AuthContext,
+    tenant_id: &str,
+    mut task: Task,
+) -> Result<Task, A2aError> {
+    for message in &mut task.history {
+        let text = a2a_guardrail::message_text(message);
+        let withhold =
+            match a2a_guardrail::check(state, auth, tenant_id, &text, "a2a_inbound").await {
+                Ok(a2a_guardrail::CheckResult::Pass) => false,
+                Ok(a2a_guardrail::CheckResult::Redacted(redacted)) => {
+                    !a2a_guardrail::apply_message_redactions(message, &redacted)
+                }
+                Err(e) if e.kind().engine_failure() => return Err(e),
+                Err(_) => true,
+            };
+        if withhold {
+            let kept = agent_text(HISTORY_WITHHELD_TEXT);
+            message.parts = kept.parts;
+            message.metadata = None;
+        }
+    }
+    let withhold = match a2a_guardrail::check_output(
+        state,
+        auth,
+        tenant_id,
+        &a2a_guardrail::task_output_text(&task),
+        "a2a_outbound",
+    )
+    .await
+    {
+        Ok(a2a_guardrail::CheckResult::Pass) => false,
+        Ok(a2a_guardrail::CheckResult::Redacted(redacted)) => {
+            !a2a_guardrail::apply_task_output_redactions(&mut task, &redacted)
+        }
+        Err(e) if e.kind().engine_failure() => return Err(e),
+        Err(_) => true,
+    };
+    if withhold {
+        task.artifacts.clear();
+        task.status.message = Some(agent_text(GUARDRAIL_BLOCKED_TEXT));
+    }
+    Ok(task)
 }
 
 /// Apply a [`DispatchOutcome`] to a persisted task: append the
@@ -2407,11 +3198,11 @@ async fn apply_dispatch_outcome(
     task_id: &str,
     outcome: DispatchOutcome,
 ) {
-    if let Some(artifact) = outcome.artifact {
-        if let Err(e) = task_store::append_artifact(db, tenant_id, task_id, artifact).await {
-            tracing::warn!(task_id = %task_id, error = %e,
+    if let Some(artifact) = outcome.artifact
+        && let Err(e) = task_store::append_artifact(db, tenant_id, task_id, artifact).await
+    {
+        tracing::warn!(task_id = %task_id, error = %e,
                 "a2a_v1.dispatch: append_artifact failed");
-        }
     }
     if let Err(e) = task_store::update_status(
         db,
@@ -2451,7 +3242,7 @@ async fn admit_v1_a2a_limits(
     state: &SharedState,
     tenant_id: &str,
     ctx: &RequestCtx,
-) -> Result<A2aRateHold, Response> {
+) -> Result<A2aRateHold, ErrResponse> {
     let gd = match ctx.resolved_group_id.as_deref() {
         // A failed load refuses: it used to skip the quota entirely.
         Some(rg_id) => match state
@@ -2467,7 +3258,7 @@ async fn admit_v1_a2a_limits(
                     crate::services::cache::ResourceGroupCache::UNAVAILABLE_MESSAGE,
                 )
                 .with_metadata("check", "group_unavailable");
-                return Err(err.into_response());
+                return Err(err.into_response().into());
             }
         },
         None => None,
@@ -2500,6 +3291,18 @@ async fn admit_v1_a2a_limits(
     .await;
     let hold = A2aRateHold(hold.held().map(|h| state.usage_state.adopt_hold(h)));
     let Some(block) = block else {
+        // The group's invocation caps and dollar budgets, judged for their
+        // alerts against the counters this call was admitted on.
+        if let Some(gd) = gd.as_ref() {
+            crate::services::usage::spawn_a2a_alert_evaluation(
+                state.db.clone(),
+                state.usage_state.clone(),
+                tenant_id.to_string(),
+                gd.group.clone(),
+                gd.effective_a2a_limits.clone(),
+                Some(ctx.correlation_id.to_string()),
+            );
+        }
         return Ok(hold);
     };
     tracing::warn!(
@@ -2516,14 +3319,14 @@ async fn admit_v1_a2a_limits(
     write_v1_row(
         state,
         &ctx.parts(),
-        StatusCode::TOO_MANY_REQUESTS,
+        crate::services::limits::refusal_status(Some(block.limit_type)),
         Some(block.message.as_str()),
         None,
         LogBodies::default(),
         "v1",
         |log| log.proxy_subtype = Some(format!("rate_limit_{scope}")),
     );
-    Err(rate_limited(&block).into_response())
+    Err(rate_limited(&block).into_response().into())
 }
 
 /// What the rate limits admitted for one message, until the message is
@@ -2543,7 +3346,12 @@ impl A2aRateHold {
 /// (UnsupportedOperation reason), answered as a 429 with `Retry-After` (the
 /// v1.0 error table has no 429 kind).
 fn rate_limited(block: &crate::services::usage::McpRateLimitBlock) -> A2aError {
-    A2aError::new(A2aErrorKind::UnsupportedOperation, block.message.clone())
+    let kind = if crate::services::limits::is_unavailable(block.limit_type) {
+        A2aErrorKind::LimitsUnavailable
+    } else {
+        A2aErrorKind::UnsupportedOperation
+    };
+    A2aError::new(kind, block.message.clone())
         .with_metadata("retryAfter", block.retry_after_secs.to_string())
         .too_many_requests(block.retry_after_secs)
 }
@@ -2571,15 +3379,15 @@ fn reject_wrong_version(headers: &HeaderMap, path: &str) -> Result<(), A2aError>
 
 pub(crate) async fn send_streaming_message(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(mut req): Json<SendMessageRequest>,
+    StrictJson(mut req): StrictJson<SendMessageRequest>,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Message(&req.message),
@@ -2587,8 +3395,18 @@ pub(crate) async fn send_streaming_message(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // The message is handled as the policy attachments passed it on.
+    if let Some(message) = ctx.take_transformed_message() {
+        req.message = message;
+    }
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
     if let Err(e) = reject_wrong_version(&headers, "/message:stream") {
         return e.into_response();
     }
@@ -2596,7 +3414,7 @@ pub(crate) async fn send_streaming_message(
     // A2A request-count rate limits (per resource group).
     let a2a_hold = match admit_v1_a2a_limits(&state, &tenant_id, &ctx).await {
         Ok(hold) => hold,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
     // The message as the caller sent it: what an approval of the skill it
     // is dispatched to is bound to, whatever the guardrail below removes.
@@ -2631,7 +3449,21 @@ pub(crate) async fn send_streaming_message(
             );
         }
         Ok(a2a_guardrail::CheckResult::Redacted(new_text)) => {
-            a2a_guardrail::apply_message_redactions(&mut req.message, &new_text);
+            // A redaction that cannot be written back refuses the message.
+            if !a2a_guardrail::apply_message_redactions(&mut req.message, &new_text) {
+                let request_body = serde_json::to_value(&req).ok();
+                return log_guardrail_block(
+                    &state,
+                    &ctx,
+                    a2a_guardrail::redaction_unwritable("a2a_inbound"),
+                    None,
+                    LogBodies {
+                        request: request_body.as_ref(),
+                        response: None,
+                    },
+                    "message:stream",
+                );
+            }
         }
         Ok(a2a_guardrail::CheckResult::Pass) => {}
     }
@@ -2650,7 +3482,7 @@ pub(crate) async fn send_streaming_message(
     )
     .await
     {
-        return resp;
+        return resp.into();
     }
 
     // Resume or create — same logic as the sync send_message path.
@@ -2717,10 +3549,14 @@ pub(crate) async fn send_streaming_message(
         let dispatch_run = run_scope_for(&ctx, &created.id);
         let dispatch_record = StreamGuardCtx::new(&state, &ctx, &tenant_id, "message:stream");
         let dispatch_approvals = ctx.approvals.clone();
-        tokio::spawn(async move {
+        // The message's event, completed with the task's state once its
+        // handler answers, before that state is written (and so before the
+        // stream's terminal frame).
+        let dispatch_event = ctx.take_event();
+        crate::services::audit_admission::spawn_in_call(async move {
             // See the sync path: a swallowed Err left the
             // streaming client waiting out the 300-second cap.
-            match dispatch_bound_handler(
+            let (dispatched, skill_record) = dispatch_bound_handler(
                 &dispatch_state,
                 &dispatch_auth,
                 &card_id,
@@ -2733,10 +3569,22 @@ pub(crate) async fn send_streaming_message(
                 &dispatch_run,
                 &dispatch_approvals,
             )
-            .await
-            {
+            .await;
+            // The stream's opening row was written before the skill ran:
+            // the skill's step is the step of the first row written after
+            // it (its refusal's), and is written on its own when none is.
+            let mut skill_record = Some(skill_record);
+            match dispatched {
                 Err(e) => {
                     tracing::error!(error = %e, task_id = %dispatch_task_id, "A2A dispatch failed");
+                    complete_streamed_step(
+                        &dispatch_state,
+                        dispatch_event,
+                        &dispatch_tenant,
+                        &dispatch_task_id,
+                        &TaskState::TaskStateFailed,
+                    )
+                    .await;
                     let _ = task_store::update_status(
                         &dispatch_state.db,
                         &dispatch_tenant,
@@ -2746,15 +3594,63 @@ pub(crate) async fn send_streaming_message(
                     )
                     .await;
                     if e.kind().engine_failure() {
-                        dispatch_record.record_block(&dispatch_task_id, &e);
+                        dispatch_record
+                            .carrying(skill_record.take())
+                            .record_block(&dispatch_task_id, &e);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // No bound handler: the task stays submitted (parked).
+                    complete_streamed_step(
+                        &dispatch_state,
+                        dispatch_event,
+                        &dispatch_tenant,
+                        &dispatch_task_id,
+                        &TaskState::TaskStateSubmitted,
+                    )
+                    .await;
+                }
                 Ok(Some(mut outcome)) => {
+                    let dispatch_refusal = outcome.refusal.take();
+                    // Judged before it is stored, as on `message:send`: the
+                    // task (and so every frame and every later read) holds
+                    // only what may leave.
+                    let (outcome, output_refusal) = judge_outcome(
+                        &dispatch_state,
+                        &dispatch_record.auth,
+                        &dispatch_tenant,
+                        dispatch_record.attachments.as_ref(),
+                        &dispatch_task_id,
+                        outcome,
+                    )
+                    .await;
+                    complete_streamed_step(
+                        &dispatch_state,
+                        dispatch_event,
+                        &dispatch_tenant,
+                        &dispatch_task_id,
+                        &outcome.state,
+                    )
+                    .await;
                     // The stream's opening row was written before the
                     // handler ran; a gate's verdict on it gets its own row.
-                    if let Some(refusal) = outcome.refusal.take() {
-                        dispatch_record.record_refusal(&dispatch_task_id, &refusal);
+                    if let Some(refusal) = dispatch_refusal {
+                        dispatch_record
+                            .carrying(skill_record.take())
+                            .record_refusal(&dispatch_task_id, &refusal);
+                    }
+                    match &output_refusal {
+                        Some(OutputRefusal::Attachment(r)) => {
+                            dispatch_record
+                                .carrying(skill_record.take())
+                                .record_attachment_refusal(&dispatch_task_id, r);
+                        }
+                        Some(OutputRefusal::Guardrail(e)) => {
+                            dispatch_record
+                                .carrying(skill_record.take())
+                                .record_block(&dispatch_task_id, e);
+                        }
+                        None => {}
                     }
                     apply_dispatch_outcome(
                         &dispatch_state.db,
@@ -2764,6 +3660,9 @@ pub(crate) async fn send_streaming_message(
                     )
                     .await;
                 }
+            }
+            if let Some(record) = skill_record {
+                write_events_durably(&dispatch_state, &dispatch_tenant, &record.run_events).await;
             }
         });
     }
@@ -2790,6 +3689,66 @@ pub(crate) async fn send_streaming_message(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+    }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
+}
+
+/// Complete a streamed message's event with its task's state: the stream's
+/// opening row was written before the handler ran, so the record is written
+/// on its own (synchronously for a named step, by `complete`).
+async fn complete_streamed_step(
+    state: &SharedState,
+    event: Option<crate::services::run_history::StepEvent>,
+    tenant_id: &str,
+    task_id: &str,
+    task_state: &TaskState,
+) {
+    let Some(event) = event else {
+        return;
+    };
+    let named = event.named();
+    let task = serde_json::json!({
+        "id": task_id,
+        "status": {"state": serde_json::to_value(task_state).unwrap_or_default()},
+    });
+    let records = crate::services::run_history::complete_a2a(
+        state,
+        Some(event),
+        tenant_id,
+        &serde_json::to_vec(&task).unwrap_or_default(),
+        None,
+    )
+    .await;
+    // The step's own record of a named step is already durable; a resumed
+    // one is written here like any other.
+    let skip = usize::from(named).min(records.len());
+    write_events_durably(state, tenant_id, &records[skip..]).await;
+}
+
+/// Write the events of a streamed message's step that no row carries (the
+/// stream's opening row was written before they were known), each on its
+/// own ([`upsert_async`]: never lowering a durable row).
+///
+/// [`upsert_async`]: crate::services::run_history_durable::upsert_async
+async fn write_events_durably(
+    state: &SharedState,
+    tenant_id: &str,
+    records: &[crate::services::run_history_durable::RunEventRecord],
+) {
+    for record in records {
+        if let Err(e) = crate::services::run_history_durable::upsert_async(&state.db, record).await
+        {
+            tracing::warn!(tenant_id, error = %e, "a streamed A2A step's event could not be written durably");
+        }
+    }
 }
 
 /// Guardrail context threaded into [`build_task_stream`] so the
@@ -2808,10 +3767,20 @@ struct StreamGuardCtx {
     card_name: String,
     correlation_id: String,
     resolved_group_id: Option<String>,
-    asserted_run_root: Option<Ulid>,
+    presented_run: Option<PresentedRun>,
+    depth: u32,
     run_root: Option<String>,
     start: Instant,
     verb: &'static str,
+    /// The message the policy attachments judge the reply events of.
+    attachments: Option<crate::services::policy_attachments::StepScope>,
+    /// The call's price columns when the stream opened (its price is
+    /// settled on the opening task).
+    price: crate::services::tool_pricing::PriceColumns,
+    /// The record of the step a row written after the opening one is the
+    /// row of (the skill execution the message ran); `None` for the
+    /// stream's own later rows, whose step is the opening row's.
+    record: Option<crate::services::action_gate::StepRecord>,
 }
 
 impl StreamGuardCtx {
@@ -2824,11 +3793,43 @@ impl StreamGuardCtx {
             card_name: ctx.card.name.clone(),
             correlation_id: ctx.correlation_id.clone(),
             resolved_group_id: ctx.resolved_group_id.clone(),
-            asserted_run_root: ctx.asserted_run_root,
+            presented_run: ctx.presented_run,
+            depth: ctx.run.depth(),
             run_root: ctx.run_root.clone(),
             start: ctx.start,
             verb,
+            attachments: ctx.attachments.clone(),
+            price: ctx.price(),
+            record: None,
         }
+    }
+
+    /// This context, its next row the row of the step `record` records
+    /// (see [`StreamGuardCtx::record`]).
+    fn carrying(&self, record: Option<crate::services::action_gate::StepRecord>) -> Self {
+        Self {
+            record,
+            ..self.clone()
+        }
+    }
+
+    /// A streamed reply the policy attachments refused writes its row, on
+    /// the task's run and step, with their code.
+    fn record_attachment_refusal(
+        &self,
+        task_id: &str,
+        refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    ) {
+        write_v1_row(
+            &self.state,
+            &self.parts(),
+            refusal.status(),
+            Some(&refusal.message()),
+            Some(task_id),
+            LogBodies::default(),
+            self.verb,
+            |log| refusal.apply_to_row(log),
+        );
     }
 
     fn parts(&self) -> RowParts<'_> {
@@ -2838,9 +3839,14 @@ impl StreamGuardCtx {
             card_name: &self.card_name,
             correlation_id: &self.correlation_id,
             resolved_group_id: self.resolved_group_id.as_deref(),
-            asserted_run_root: self.asserted_run_root,
+            presented_run: self.presented_run,
+            depth: self.depth,
             run_root: self.run_root.as_deref(),
             start: self.start,
+            price: self.price,
+            // The stream's own row carries its step's record; a later row
+            // carries the record of the step it is the row of.
+            record: self.record.clone(),
         }
     }
 
@@ -2878,6 +3884,9 @@ impl StreamGuardCtx {
     }
 }
 
+/// The text of the failed frame a streamed output block ends with.
+const GUARDRAIL_BLOCKED_TEXT: &str = "Response blocked by tenant output guardrail";
+
 /// Run an OUTPUT guardrail over a single streamed text chunk.
 /// `Ok(Some(text))` = pass-through (optionally redacted — caller
 /// splices); `Ok(None)` = nothing to check / pass unchanged;
@@ -2911,7 +3920,7 @@ fn build_task_stream(
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(16);
 
-    tokio::spawn(async move {
+    crate::services::audit_admission::spawn_in_call(async move {
         let task_id = initial_task.id.clone();
         let started = Instant::now();
 
@@ -2922,16 +3931,32 @@ fn build_task_stream(
         // ends: terminal state, time cap, or the client walking away.
         let (mut wake, _hub_subscription) = hub.subscribe_guarded(&tenant_id, &task_id);
 
-        // First frame: the current Task envelope.
-        let initial = StreamResponse::Task(initial_task.clone());
-        if send_frame(&tx, &initial).await.is_err() {
+        // First frame: the current Task envelope, stored, so served as the
+        // guardrails in force judge it now (`served_task`), as every read of
+        // a stored task is.
+        let first = match &guard {
+            Some(g) => {
+                match served_task(&g.state, &g.auth, &g.tenant_id, initial_task.clone()).await {
+                    Ok(task) => task,
+                    Err(refusal) => {
+                        g.record_block(&initial_task.id, &refusal);
+                        let cid = initial_task.context_id.clone().unwrap_or_default();
+                        emit_guardrail_block(&tx, &initial_task.id, &cid, refusal.message()).await;
+                        return;
+                    }
+                }
+            }
+            None => initial_task.clone(),
+        };
+        // Track the latest full status (as it was served) + context so the
+        // cap/shutdown paths can send a proper terminal frame instead of
+        // silently dropping the socket.
+        let mut last_status = first.status.clone();
+        if send_frame(&tx, &StreamResponse::Task(first)).await.is_err() {
             return;
         }
         let mut last_state = initial_task.status.state;
         let mut last_artifact_count = initial_task.artifacts.len();
-        // Track the latest full status + context so the cap/shutdown paths can
-        // send a proper terminal frame instead of silently dropping the socket.
-        let mut last_status = initial_task.status.clone();
         let stream_context_id = initial_task.context_id.clone().unwrap_or_default();
 
         // Emit a final (`final: true`) status frame, then end. Used on the
@@ -2962,6 +3987,7 @@ fn build_task_stream(
             tx: &tokio::sync::mpsc::Sender<Result<Event, axum::Error>>,
             task_id: &str,
             context_id: &str,
+            text: &str,
         ) {
             let status = crate::services::a2a_v1::TaskStatus {
                 state: TaskState::TaskStateFailed,
@@ -2971,9 +3997,7 @@ fn build_task_stream(
                     task_id: None,
                     role: Role::RoleAgent,
                     parts: vec![Part {
-                        content: PartContent::Text(
-                            "Response blocked by tenant output guardrail".to_string(),
-                        ),
+                        content: PartContent::Text(text.to_string()),
                         metadata: None,
                         filename: None,
                         media_type: None,
@@ -2982,7 +4006,7 @@ fn build_task_stream(
                     extensions: Vec::new(),
                     reference_task_ids: Vec::new(),
                 }),
-                timestamp: Some(Utc::now()),
+                timestamp: Some(UtcDateTime::now()),
             };
             let ev = TaskStatusUpdateEvent {
                 task_id: task_id.to_string(),
@@ -3051,24 +4075,43 @@ fn build_task_stream(
                 let new_artifacts = current.artifacts[last_artifact_count..].to_vec();
                 let total = current.artifacts.len();
                 for (idx, mut artifact) in new_artifacts.into_iter().enumerate() {
-                    // OUTPUT guardrail on the artifact text before
-                    // it leaves our tenant. Block → terminate the stream
-                    // with a guardrail-failed frame; redact → splice the
-                    // rewritten text into the artifact before emit.
+                    // The stored artifact was judged before it was stored
+                    // (`judge_outcome`: the policy attachments, then the
+                    // output guardrails). The output guardrails in force
+                    // judge it again as it leaves. Block → terminate the
+                    // stream with a guardrail-failed frame; redact → splice
+                    // the rewritten text in (one that cannot be is a block).
                     if let Some(ref g) = guard {
-                        match stream_guard_check(g, &a2a_guardrail::artifact_text(&artifact)).await
-                        {
-                            Ok(None) => {}
-                            Ok(Some(new_text)) => {
-                                a2a_guardrail::apply_artifact_redactions(&mut artifact, &new_text);
-                            }
+                        let checked =
+                            match stream_guard_check(g, &a2a_guardrail::artifact_text(&artifact))
+                                .await
+                            {
+                                Ok(Some(new_text))
+                                    if !a2a_guardrail::apply_artifact_redactions(
+                                        &mut artifact,
+                                        &new_text,
+                                    ) =>
+                                {
+                                    Err(a2a_guardrail::redaction_unwritable("a2a_outbound"))
+                                }
+                                Ok(_) => Ok(()),
+                                Err(refusal) => Err(refusal),
+                            };
+                        match checked {
+                            Ok(()) => {}
                             Err(refusal) => {
                                 tracing::warn!(
                                     task_id = %task_id,
                                     "a2a_v1: stream artifact blocked by output guardrail",
                                 );
                                 g.record_block(&current.id, &refusal);
-                                emit_guardrail_block(&tx, &current.id, &context_id).await;
+                                emit_guardrail_block(
+                                    &tx,
+                                    &current.id,
+                                    &context_id,
+                                    GUARDRAIL_BLOCKED_TEXT,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -3091,27 +4134,33 @@ fn build_task_stream(
                 last_artifact_count = current.artifacts.len();
             }
 
-            last_status = current.status.clone();
             if current.status.state != last_state {
                 let is_terminal = current.status.state.is_terminal();
                 let mut status_for_frame = current.status.clone();
-                // OUTPUT guardrail on the status message text
-                // before it leaves our tenant. Block → terminate with a
-                // guardrail-failed frame; redact → splice into the
-                // status message before emit.
+                // The stored status was judged before it was stored
+                // (`judge_outcome`); the output guardrails in force judge
+                // its message again as it leaves. Block → terminate with a
+                // guardrail-failed frame; redact → splice into the status
+                // message (one that cannot be is a block).
                 if let Some(ref g) = guard {
                     let status_text = status_for_frame
                         .message
                         .as_ref()
                         .map(a2a_guardrail::message_text)
                         .unwrap_or_default();
-                    match stream_guard_check(g, &status_text).await {
-                        Ok(None) => {}
-                        Ok(Some(new_text)) => {
-                            if let Some(msg) = status_for_frame.message.as_mut() {
-                                a2a_guardrail::apply_message_redactions(msg, &new_text);
-                            }
+                    let checked = match stream_guard_check(g, &status_text).await {
+                        Ok(Some(new_text))
+                            if !status_for_frame.message.as_mut().is_some_and(|msg| {
+                                a2a_guardrail::apply_message_redactions(msg, &new_text)
+                            }) =>
+                        {
+                            Err(a2a_guardrail::redaction_unwritable("a2a_outbound"))
                         }
+                        Ok(_) => Ok(()),
+                        Err(refusal) => Err(refusal),
+                    };
+                    match checked {
+                        Ok(()) => {}
                         Err(refusal) => {
                             tracing::warn!(
                                 task_id = %task_id,
@@ -3119,11 +4168,13 @@ fn build_task_stream(
                             );
                             g.record_block(&current.id, &refusal);
                             let cid = current.context_id.clone().unwrap_or_default();
-                            emit_guardrail_block(&tx, &current.id, &cid).await;
+                            emit_guardrail_block(&tx, &current.id, &cid, GUARDRAIL_BLOCKED_TEXT)
+                                .await;
                             return;
                         }
                     }
                 }
+                last_status = status_for_frame.clone();
                 let ev = TaskStatusUpdateEvent {
                     task_id: current.id.clone(),
                     context_id: current.context_id.clone().unwrap_or_default(),
@@ -3170,7 +4221,7 @@ pub struct GetTaskQuery {
 
 pub(crate) async fn get_task(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id)): Path<(String, String, String)>,
     Query(q): Query<GetTaskQuery>,
     headers: HeaderMap,
@@ -3178,7 +4229,7 @@ pub(crate) async fn get_task(
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3186,51 +4237,81 @@ pub(crate) async fn get_task(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
-
-    let req = GetTaskRequest {
-        tenant: Some(tenant_id.clone()),
-        id: task_id.clone(),
-        history_length: q.history_length,
-    };
-    // A caller may only read a task in their own group.
-    match task_store::get_scoped(
-        &state.db,
-        &tenant_id,
-        &req.id,
-        ctx.resolved_group_id.as_deref(),
-    )
-    .await
-    {
-        Ok(mut task) => {
-            if let Some(limit) = req.history_length {
-                if limit >= 0 {
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let req = GetTaskRequest {
+            tenant: Some(tenant_id.clone()),
+            id: task_id.clone(),
+            history_length: q.history_length,
+        };
+        // A caller may only read a task in their own group.
+        match task_store::get_scoped(
+            &state.db,
+            &tenant_id,
+            &req.id,
+            ctx.resolved_group_id.as_deref(),
+        )
+        .await
+        {
+            Ok(mut task) => {
+                if let Some(limit) = req.history_length
+                    && limit >= 0
+                {
                     apply_history_limit(&mut task, limit as usize);
                 }
+                // Served as the guardrails in force judge it now.
+                let task = match served_task(&state, &ctx.auth, &tenant_id, task).await {
+                    Ok(task) => task,
+                    Err(err) => {
+                        return log_guardrail_block(
+                            &state,
+                            &ctx,
+                            err,
+                            Some(req.id.as_str()),
+                            LogBodies::default(),
+                            "v1",
+                        );
+                    }
+                };
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    Some(&task.id),
+                    LogBodies::default(),
+                )
+                .await;
+                Json(task).into_response()
             }
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                Some(&task.id),
-                LogBodies::default(),
+            Err(task_store::TaskStoreError::NotFound) => A2aError::new(
+                A2aErrorKind::TaskNotFound,
+                "The specified task id does not exist",
             )
-            .await;
-            Json(task).into_response()
-        }
-        Err(task_store::TaskStoreError::NotFound) => A2aError::new(
-            A2aErrorKind::TaskNotFound,
-            "The specified task id does not exist",
-        )
-        .with_metadata("taskId", req.id)
-        .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.get_task: store error");
-            A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task lookup failed").into_response()
+            .with_metadata("taskId", req.id)
+            .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.get_task: store error");
+                A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task lookup failed")
+                    .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 fn apply_history_limit(task: &mut Task, limit: usize) {
@@ -3259,14 +4340,14 @@ pub struct ListTasksQuery {
     #[serde(rename = "historyLength")]
     pub history_length: Option<i32>,
     #[serde(rename = "statusTimestampAfter")]
-    pub status_timestamp_after: Option<DateTime<Utc>>,
+    pub status_timestamp_after: Option<UtcDateTime>,
     #[serde(rename = "includeArtifacts")]
     pub include_artifacts: Option<bool>,
 }
 
 pub(crate) async fn list_tasks(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name)): Path<(String, String)>,
     Query(q): Query<ListTasksQuery>,
     headers: HeaderMap,
@@ -3274,7 +4355,7 @@ pub(crate) async fn list_tasks(
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::NoTask,
@@ -3282,77 +4363,112 @@ pub(crate) async fn list_tasks(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let state_filter = match q.status.as_deref().map(parse_task_state) {
+            Some(Ok(s)) => Some(s),
+            Some(Err(e)) => return e.into_response(),
+            None => None,
+        };
 
-    let state_filter = match q.status.as_deref().map(parse_task_state) {
-        Some(Ok(s)) => Some(s),
-        Some(Err(e)) => return e.into_response(),
-        None => None,
-    };
+        let query = task_store::ListQuery {
+            context_id: q.context_id.clone(),
+            state: state_filter,
+            page_size: q.page_size,
+            page_token: q.page_token.clone(),
+            status_timestamp_after: q.status_timestamp_after,
+            // Only the caller's own group's tasks.
+            caller_group: ctx.resolved_group_id.clone(),
+        };
 
-    let query = task_store::ListQuery {
-        context_id: q.context_id.clone(),
-        state: state_filter,
-        page_size: q.page_size,
-        page_token: q.page_token.clone(),
-        status_timestamp_after: q.status_timestamp_after,
-        // Only the caller's own group's tasks.
-        caller_group: ctx.resolved_group_id.clone(),
-    };
+        let request = ListTasksRequest {
+            tenant: Some(tenant_id.clone()),
+            context_id: q.context_id,
+            status: state_filter,
+            page_size: q.page_size,
+            page_token: q.page_token,
+            history_length: q.history_length,
+            status_timestamp_after: q.status_timestamp_after,
+            include_artifacts: q.include_artifacts,
+        };
 
-    let request = ListTasksRequest {
-        tenant: Some(tenant_id.clone()),
-        context_id: q.context_id,
-        status: state_filter,
-        page_size: q.page_size,
-        page_token: q.page_token,
-        history_length: q.history_length,
-        status_timestamp_after: q.status_timestamp_after,
-        include_artifacts: q.include_artifacts,
-    };
-
-    match task_store::list(&state.db, &tenant_id, &query).await {
-        Ok(mut result) => {
-            if let Some(limit) = request.history_length {
-                if limit >= 0 {
+        match task_store::list(&state.db, &tenant_id, &query).await {
+            Ok(mut result) => {
+                if let Some(limit) = request.history_length
+                    && limit >= 0
+                {
                     for t in &mut result.tasks {
                         apply_history_limit(t, limit as usize);
                     }
                 }
-            }
-            if matches!(request.include_artifacts, Some(false)) {
-                for t in &mut result.tasks {
-                    t.artifacts.clear();
+                if matches!(request.include_artifacts, Some(false)) {
+                    for t in &mut result.tasks {
+                        t.artifacts.clear();
+                    }
                 }
+                // Every listed task is served as the guardrails in force
+                // judge it now; one that cannot be judged refuses the list.
+                let mut served = Vec::with_capacity(result.tasks.len());
+                for task in std::mem::take(&mut result.tasks) {
+                    match served_task(&state, &ctx.auth, &tenant_id, task).await {
+                        Ok(task) => served.push(task),
+                        Err(err) => {
+                            return log_guardrail_block(
+                                &state,
+                                &ctx,
+                                err,
+                                None,
+                                LogBodies::default(),
+                                "v1",
+                            );
+                        }
+                    }
+                }
+                result.tasks = served;
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    None,
+                    LogBodies::default(),
+                )
+                .await;
+                let body = ListTasksResponse {
+                    tasks: result.tasks,
+                    next_page_token: result.next_page_token,
+                    page_size: result.page_size,
+                    total_size: result.total_size,
+                };
+                Json(body).into_response()
             }
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                None,
-                LogBodies::default(),
+            Err(task_store::TaskStoreError::BadPageToken(msg)) => A2aError::new(
+                A2aErrorKind::ContentTypeNotSupported,
+                format!("Invalid page_token: {msg}"),
             )
-            .await;
-            let body = ListTasksResponse {
-                tasks: result.tasks,
-                next_page_token: result.next_page_token,
-                page_size: result.page_size,
-                total_size: result.total_size,
-            };
-            Json(body).into_response()
-        }
-        Err(task_store::TaskStoreError::BadPageToken(msg)) => A2aError::new(
-            A2aErrorKind::ContentTypeNotSupported,
-            format!("Invalid page_token: {msg}"),
-        )
-        .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.list_tasks: store error");
-            A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task listing failed").into_response()
+            .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.list_tasks: store error");
+                A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task listing failed")
+                    .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 fn parse_task_state(s: &str) -> Result<TaskState, A2aError> {
@@ -3374,14 +4490,14 @@ fn parse_task_state(s: &str) -> Result<TaskState, A2aError> {
 
 pub(crate) async fn cancel_task(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3389,53 +4505,84 @@ pub(crate) async fn cancel_task(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let _req = CancelTaskRequest {
+            tenant: Some(tenant_id.clone()),
+            id: task_id.clone(),
+            metadata: None,
+        };
 
-    let _req = CancelTaskRequest {
-        tenant: Some(tenant_id.clone()),
-        id: task_id.clone(),
-        metadata: None,
-    };
-
-    // Cancelling is scoped to the caller's group.
-    match task_store::cancel(
-        &state.db,
-        &tenant_id,
-        &task_id,
-        ctx.resolved_group_id.as_deref(),
-    )
-    .await
-    {
-        Ok(task) => {
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                Some(&task.id),
-                LogBodies::default(),
+        // Cancelling is scoped to the caller's group.
+        match task_store::cancel(
+            &state.db,
+            &tenant_id,
+            &task_id,
+            ctx.resolved_group_id.as_deref(),
+        )
+        .await
+        {
+            Ok(task) => {
+                // The cancelled task is served as the guardrails in force
+                // judge it now.
+                let task = match served_task(&state, &ctx.auth, &tenant_id, task).await {
+                    Ok(task) => task,
+                    Err(err) => {
+                        return log_guardrail_block(
+                            &state,
+                            &ctx,
+                            err,
+                            Some(task_id.as_str()),
+                            LogBodies::default(),
+                            "v1",
+                        );
+                    }
+                };
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    Some(&task.id),
+                    LogBodies::default(),
+                )
+                .await;
+                Json(task).into_response()
+            }
+            Err(task_store::TaskStoreError::NotFound) => A2aError::new(
+                A2aErrorKind::TaskNotFound,
+                "The specified task id does not exist",
             )
-            .await;
-            Json(task).into_response()
-        }
-        Err(task_store::TaskStoreError::NotFound) => A2aError::new(
-            A2aErrorKind::TaskNotFound,
-            "The specified task id does not exist",
-        )
-        .with_metadata("taskId", task_id)
-        .into_response(),
-        Err(task_store::TaskStoreError::NotCancelable { state: st }) => A2aError::new(
-            A2aErrorKind::TaskNotCancelable,
-            format!("Task is in state {st:?} and cannot be cancelled"),
-        )
-        .with_metadata("taskId", task_id)
-        .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.cancel_task: store error");
-            A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task cancel failed").into_response()
+            .with_metadata("taskId", task_id)
+            .into_response(),
+            Err(task_store::TaskStoreError::NotCancelable { state: st }) => A2aError::new(
+                A2aErrorKind::TaskNotCancelable,
+                format!("Task is in state {st:?} and cannot be cancelled"),
+            )
+            .with_metadata("taskId", task_id)
+            .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.cancel_task: store error");
+                A2aError::new(A2aErrorKind::InvalidAgentResponse, "Task cancel failed")
+                    .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -3444,14 +4591,14 @@ pub(crate) async fn cancel_task(
 
 pub(crate) async fn subscribe_to_task(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3459,43 +4606,58 @@ pub(crate) async fn subscribe_to_task(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let _req = SubscribeToTaskRequest {
+            tenant: Some(tenant_id.clone()),
+            id: task_id.clone(),
+        };
 
-    let _req = SubscribeToTaskRequest {
-        tenant: Some(tenant_id.clone()),
-        id: task_id.clone(),
-    };
+        let current = match visible_task(&state, &tenant_id, &task_id, &ctx).await {
+            Ok(t) => t,
+            Err(e) => return e.into_response(),
+        };
 
-    let current = match visible_task(&state, &tenant_id, &task_id, &ctx).await {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
+        let _ = log_and_finalise(
+            &state,
+            &ctx,
+            StatusCode::OK,
+            None,
+            Some(&current.id),
+            LogBodies::default(),
+        )
+        .await;
 
-    let _ = log_and_finalise(
-        &state,
-        &ctx,
-        StatusCode::OK,
-        None,
-        Some(&current.id),
-        LogBodies::default(),
+        let db = state.db.clone();
+        let shutdown = state.shutdown_token.clone();
+        let guard = Some(StreamGuardCtx::new(&state, &ctx, &tenant_id, "v1"));
+        let stream = build_task_stream(
+            db,
+            tenant_id.clone(),
+            current,
+            shutdown,
+            state.a2a_stream_hub.clone(),
+            guard,
+        );
+        Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response()
+    }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
     )
     .await;
-
-    let db = state.db.clone();
-    let shutdown = state.shutdown_token.clone();
-    let guard = Some(StreamGuardCtx::new(&state, &ctx, &tenant_id, "v1"));
-    let stream = build_task_stream(
-        db,
-        tenant_id.clone(),
-        current,
-        shutdown,
-        state.a2a_stream_hub.clone(),
-        guard,
-    );
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -3504,14 +4666,14 @@ pub(crate) async fn subscribe_to_task(
 
 pub(crate) async fn get_extended_agent_card(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::NoTask,
@@ -3519,49 +4681,64 @@ pub(crate) async fn get_extended_agent_card(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        // GetExtendedAgentCard (section 3.3.1 of the A2A specification) — only valid when the card's
+        // capabilities advertise `extended_agent_card = true` and the
+        // tenant has configured an extended_card_json payload.
+        let extended = match &ctx.card.extended_card_json {
+            Some(v) => v.clone(),
+            None => {
+                return A2aError::new(
+                    A2aErrorKind::ExtendedAgentCardNotConfigured,
+                    "No extended Agent Card configured for this card",
+                )
+                .with_metadata("cardId", &ctx.card.id)
+                .into_response();
+            }
+        };
 
-    // GetExtendedAgentCard (section 3.3.1 of the A2A specification) — only valid when the card's
-    // capabilities advertise `extended_agent_card = true` and the
-    // tenant has configured an extended_card_json payload.
-    let extended = match &ctx.card.extended_card_json {
-        Some(v) => v.clone(),
-        None => {
-            return A2aError::new(
-                A2aErrorKind::ExtendedAgentCardNotConfigured,
-                "No extended Agent Card configured for this card",
-            )
-            .with_metadata("cardId", &ctx.card.id)
-            .into_response();
-        }
-    };
-
-    // Round-trip through the typed model so we reject mis-shaped rows
-    // at the edge rather than echoing invalid JSON to callers.
-    let parsed: AgentCard = match serde_json::from_value(extended.clone()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(card_id = %ctx.card.id, error = %e,
+        // Round-trip through the typed model so we reject mis-shaped rows
+        // at the edge rather than echoing invalid JSON to callers.
+        let parsed: AgentCard = match serde_json::from_value(extended.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(card_id = %ctx.card.id, error = %e,
                 "a2a_v1.get_extended_agent_card: stored card failed v1.0 parse");
-            return A2aError::new(
-                A2aErrorKind::InvalidAgentResponse,
-                "Extended Agent Card is not a valid v1.0 document",
-            )
-            .into_response();
-        }
-    };
+                return A2aError::new(
+                    A2aErrorKind::InvalidAgentResponse,
+                    "Extended Agent Card is not a valid v1.0 document",
+                )
+                .into_response();
+            }
+        };
 
-    let _ = log_and_finalise(
-        &state,
-        &ctx,
-        StatusCode::OK,
-        None,
-        Some(&ctx.card.id),
-        LogBodies::default(),
+        let _ = log_and_finalise(
+            &state,
+            &ctx,
+            StatusCode::OK,
+            None,
+            Some(&ctx.card.id),
+            LogBodies::default(),
+        )
+        .await;
+        Json(parsed).into_response()
+    }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
     )
     .await;
-    Json(parsed).into_response()
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -3570,15 +4747,15 @@ pub(crate) async fn get_extended_agent_card(
 
 pub(crate) async fn create_push_config(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id)): Path<(String, String, String)>,
     headers: HeaderMap,
-    Json(mut config): Json<TaskPushNotificationConfig>,
+    StrictJson(mut config): StrictJson<TaskPushNotificationConfig>,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3586,51 +4763,66 @@ pub(crate) async fn create_push_config(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
-
-    // Verify the task exists before writing a config for it — the FK
-    // would block the insert too, but we surface a typed A2A error
-    // instead of an opaque 500.
-    if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
-        return e.into_response();
-    }
-
-    config.task_id = Some(task_id.clone());
-    match push_store::create(&state.db, &tenant_id, &task_id, config).await {
-        Ok(created) => {
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                Some(&task_id),
-                LogBodies::default(),
-            )
-            .await;
-            Json(created).into_response()
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        // Verify the task exists before writing a config for it — the FK
+        // would block the insert too, but we surface a typed A2A error
+        // instead of an opaque 500.
+        if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
+            return e.into_response();
         }
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.create_push_config: store error");
-            A2aError::new(
-                A2aErrorKind::InvalidAgentResponse,
-                "Failed to persist push-notification config",
-            )
-            .into_response()
+
+        config.task_id = Some(task_id.clone());
+        match push_store::create(&state.db, &tenant_id, &task_id, config).await {
+            Ok(created) => {
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    Some(&task_id),
+                    LogBodies::default(),
+                )
+                .await;
+                Json(created).into_response()
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.create_push_config: store error");
+                A2aError::new(
+                    A2aErrorKind::InvalidAgentResponse,
+                    "Failed to persist push-notification config",
+                )
+                .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 pub(crate) async fn get_push_config(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id, config_id)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3638,48 +4830,63 @@ pub(crate) async fn get_push_config(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let _req = GetTaskPushNotificationConfigRequest {
+            tenant: Some(tenant_id.clone()),
+            task_id: task_id.clone(),
+            id: config_id.clone(),
+        };
 
-    let _req = GetTaskPushNotificationConfigRequest {
-        tenant: Some(tenant_id.clone()),
-        task_id: task_id.clone(),
-        id: config_id.clone(),
-    };
-
-    // The configurations are the task's: served to a caller that may see
-    // the task.
-    if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
-        return e.into_response();
-    }
-    match push_store::get(&state.db, &tenant_id, &task_id, &config_id).await {
-        Ok(cfg) => {
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                Some(&task_id),
-                LogBodies::default(),
-            )
-            .await;
-            Json(cfg).into_response()
+        // The configurations are the task's: served to a caller that may see
+        // the task.
+        if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
+            return e.into_response();
         }
-        Err(push_store::PushStoreError::NotFound) => A2aError::new(
-            A2aErrorKind::TaskNotFound,
-            "Push notification config not found",
-        )
-        .with_metadata("configId", config_id)
-        .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.get_push_config: store error");
-            A2aError::new(
-                A2aErrorKind::InvalidAgentResponse,
-                "Push config lookup failed",
+        match push_store::get(&state.db, &tenant_id, &task_id, &config_id).await {
+            Ok(cfg) => {
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    Some(&task_id),
+                    LogBodies::default(),
+                )
+                .await;
+                Json(cfg).into_response()
+            }
+            Err(push_store::PushStoreError::NotFound) => A2aError::new(
+                A2aErrorKind::TaskNotFound,
+                "Push notification config not found",
             )
-            .into_response()
+            .with_metadata("configId", config_id)
+            .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.get_push_config: store error");
+                A2aError::new(
+                    A2aErrorKind::InvalidAgentResponse,
+                    "Push config lookup failed",
+                )
+                .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -3692,7 +4899,7 @@ pub struct ListPushConfigsQuery {
 
 pub(crate) async fn list_push_configs(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id)): Path<(String, String, String)>,
     Query(q): Query<ListPushConfigsQuery>,
     headers: HeaderMap,
@@ -3700,7 +4907,7 @@ pub(crate) async fn list_push_configs(
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3708,61 +4915,76 @@ pub(crate) async fn list_push_configs(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
-
-    let query = push_store::ListQuery {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    // The configurations are the task's: served to a caller that may see
-    // the task.
-    if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
-        return e.into_response();
-    }
-    match push_store::list(&state.db, &tenant_id, &task_id, &query).await {
-        Ok(result) => {
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::OK,
-                None,
-                Some(&task_id),
-                LogBodies::default(),
-            )
-            .await;
-            let body = crate::services::a2a_v1::ListTaskPushNotificationConfigsResponse {
-                configs: result.configs,
-                next_page_token: result.next_page_token,
-            };
-            Json(body).into_response()
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let query = push_store::ListQuery {
+            page_size: q.page_size,
+            page_token: q.page_token,
+        };
+        // The configurations are the task's: served to a caller that may see
+        // the task.
+        if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
+            return e.into_response();
         }
-        Err(push_store::PushStoreError::BadPageToken(msg)) => A2aError::new(
-            A2aErrorKind::ContentTypeNotSupported,
-            format!("Invalid page_token: {msg}"),
-        )
-        .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.list_push_configs: store error");
-            A2aError::new(
-                A2aErrorKind::InvalidAgentResponse,
-                "Push config list failed",
+        match push_store::list(&state.db, &tenant_id, &task_id, &query).await {
+            Ok(result) => {
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::OK,
+                    None,
+                    Some(&task_id),
+                    LogBodies::default(),
+                )
+                .await;
+                let body = crate::services::a2a_v1::ListTaskPushNotificationConfigsResponse {
+                    configs: result.configs,
+                    next_page_token: result.next_page_token,
+                };
+                Json(body).into_response()
+            }
+            Err(push_store::PushStoreError::BadPageToken(msg)) => A2aError::new(
+                A2aErrorKind::ContentTypeNotSupported,
+                format!("Invalid page_token: {msg}"),
             )
-            .into_response()
+            .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.list_push_configs: store error");
+                A2aError::new(
+                    A2aErrorKind::InvalidAgentResponse,
+                    "Push config list failed",
+                )
+                .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 pub(crate) async fn delete_push_config(
     State(state): State<SharedState>,
-    client_addr: crate::routes::request::ClientIp,
+    client_addr: crate::routes::request::Caller,
     Path((tenant_id, card_name, task_id, config_id)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let ctx = match resolve_request(
         &state,
         &headers,
-        client_addr.ip(),
+        &client_addr,
         &tenant_id,
         &card_name,
         V1Target::Task(&task_id),
@@ -3770,42 +4992,57 @@ pub(crate) async fn delete_push_config(
     .await
     {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(refused) => return refused.into(),
     };
+    // Every response of this call carries its run: a fresh handle for a
+    // caller with a principal.
+    let stamp_run = ctx.run.clone();
+    let stamp_group = ctx.resolved_group_id.clone();
+    let stamp_state = state.clone();
+    let mut response = async move {
+        let _req = DeleteTaskPushNotificationConfigRequest {
+            tenant: Some(tenant_id.clone()),
+            task_id: task_id.clone(),
+            id: config_id.clone(),
+        };
 
-    let _req = DeleteTaskPushNotificationConfigRequest {
-        tenant: Some(tenant_id.clone()),
-        task_id: task_id.clone(),
-        id: config_id.clone(),
-    };
-
-    // The configurations are the task's: served to a caller that may see
-    // the task.
-    if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
-        return e.into_response();
-    }
-    match push_store::delete(&state.db, &tenant_id, &task_id, &config_id).await {
-        Ok(()) => {
-            let _ = log_and_finalise(
-                &state,
-                &ctx,
-                StatusCode::NO_CONTENT,
-                None,
-                Some(&task_id),
-                LogBodies::default(),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
+        // The configurations are the task's: served to a caller that may see
+        // the task.
+        if let Err(e) = visible_task(&state, &tenant_id, &task_id, &ctx).await {
+            return e.into_response();
         }
-        Err(e) => {
-            tracing::error!(error = %e, "a2a_v1.delete_push_config: store error");
-            A2aError::new(
-                A2aErrorKind::InvalidAgentResponse,
-                "Push config delete failed",
-            )
-            .into_response()
+        match push_store::delete(&state.db, &tenant_id, &task_id, &config_id).await {
+            Ok(()) => {
+                let _ = log_and_finalise(
+                    &state,
+                    &ctx,
+                    StatusCode::NO_CONTENT,
+                    None,
+                    Some(&task_id),
+                    LogBodies::default(),
+                )
+                .await;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "a2a_v1.delete_push_config: store error");
+                A2aError::new(
+                    A2aErrorKind::InvalidAgentResponse,
+                    "Push config delete failed",
+                )
+                .into_response()
+            }
         }
     }
+    .await;
+    crate::services::run_identity::stamp(
+        &stamp_state,
+        response.headers_mut(),
+        &stamp_run,
+        stamp_group.as_deref(),
+    )
+    .await;
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -3861,16 +5098,21 @@ async fn log_and_finalise_with_path(
     bodies: LogBodies<'_>,
     verb: &str,
 ) -> Option<Response> {
-    write_v1_row(
-        state,
-        &ctx.parts(),
-        status,
-        error,
-        task_id,
-        bodies,
-        verb,
-        |_| {},
-    );
+    // The row that answers the message settles its task price on that
+    // answer.
+    let answer_bytes = bodies
+        .response
+        .and_then(|b| serde_json::to_vec(b).ok())
+        .unwrap_or_default();
+    let price = ctx
+        .settle_price(crate::services::a2a_governance::task_answer(
+            status.as_u16(),
+            &answer_bytes,
+        ))
+        .await;
+    let mut parts = ctx.parts();
+    parts.price = price;
+    write_v1_row(state, &parts, status, error, task_id, bodies, verb, |_| {});
     None
 }
 
@@ -3883,11 +5125,19 @@ struct RowParts<'a> {
     card_name: &'a str,
     correlation_id: &'a str,
     resolved_group_id: Option<&'a str>,
-    asserted_run_root: Option<Ulid>,
+    /// The run the call presented, if any.
+    presented_run: Option<PresentedRun>,
+    /// The depth the call acts at.
+    depth: u32,
     /// The call's run (see [`V1Target`]); a row with no task id yet still
     /// lands on it.
     run_root: Option<&'a str>,
     start: Instant,
+    /// The call's declared price columns (none before its handler is
+    /// dispatched).
+    price: crate::services::tool_pricing::PriceColumns,
+    /// The message's step record (its id, decisions, completed event).
+    record: Option<crate::services::action_gate::StepRecord>,
 }
 
 impl RequestCtx {
@@ -3898,9 +5148,12 @@ impl RequestCtx {
             card_name: &self.card.name,
             correlation_id: &self.correlation_id,
             resolved_group_id: self.resolved_group_id.as_deref(),
-            asserted_run_root: self.asserted_run_root,
+            presented_run: self.presented_run,
+            depth: self.run.depth(),
             run_root: self.run_root.as_deref(),
             start: self.start,
+            price: self.price(),
+            record: self.dispatched.lock().ok().map(|d| d.record.clone()),
         }
     }
 }
@@ -3944,6 +5197,10 @@ fn write_v1_row(
         error,
         parts.correlation_id,
     );
+    crate::services::tool_pricing::apply_to_row(&mut log, parts.price);
+    if let Some(record) = &parts.record {
+        record.apply_to_row(&mut log);
+    }
     log.proxy_subtype = Some(PROXY_SUBTYPE_V1_INBOUND.to_string());
     log.resource_group_id = parts
         .resolved_group_id
@@ -3958,29 +5215,25 @@ fn write_v1_row(
         // agent, the outbound step will reuse this same root_task_id
         // so the graph shows the full tree.
         if log.root_task_id.is_none() {
-            // An asserted run wins over "the task is its own root": the caller
-            // told us this step belongs to a larger unit of work.
-            log.root_task_id = Some(match parts.asserted_run_root {
-                Some(root) => root.to_string(),
+            // A presented run wins over "the task is its own root": the
+            // caller told us this step belongs to a larger unit of work.
+            log.root_task_id = Some(match parts.presented_run {
+                Some(p) => p.root.to_string(),
                 None => tid.to_string(),
             });
-            if parts.asserted_run_root.is_some() {
-                log.trace_continuity = Some(
-                    call_chain::TraceContinuity::ClientAsserted
-                        .as_str()
-                        .to_string(),
-                );
+            if let Some(p) = parts.presented_run {
+                log.trace_continuity = Some(p.continuity.as_str().to_string());
             }
         }
         if log.delegation_depth.is_none() {
-            log.delegation_depth = Some(0);
+            log.delegation_depth = Some(parts.depth as i32);
         }
     } else if let Some(root) = parts.run_root {
         // A refusal before any task exists still belongs to the call's run:
         // the asserted one, or the run its new task will be.
         log.root_task_id = Some(root.to_string());
         if log.delegation_depth.is_none() {
-            log.delegation_depth = Some(0);
+            log.delegation_depth = Some(parts.depth as i32);
         }
     }
 
@@ -3989,17 +5242,17 @@ fn write_v1_row(
     // size column reflects the actual payload, not the
     // metadata-only zero we'd otherwise leave. Same shape as the
     // outbound a2a logger.
-    if let Some(body) = bodies.request {
-        if let Ok(s) = serde_json::to_string(body) {
-            log.request_size_bytes = Some(s.len() as i32);
-            log.request_body_preview = Some(proxy_logger::body_preview(&s));
-        }
+    if let Some(body) = bodies.request
+        && let Ok(s) = serde_json::to_string(body)
+    {
+        log.request_size_bytes = Some(s.len() as i32);
+        log.request_body_preview = Some(proxy_logger::body_preview(&s));
     }
-    if let Some(body) = bodies.response {
-        if let Ok(s) = serde_json::to_string(body) {
-            log.response_size_bytes = Some(s.len() as i32);
-            log.response_body_preview = Some(proxy_logger::body_preview(&s));
-        }
+    if let Some(body) = bodies.response
+        && let Ok(s) = serde_json::to_string(body)
+    {
+        log.response_size_bytes = Some(s.len() as i32);
+        log.response_body_preview = Some(proxy_logger::body_preview(&s));
     }
     stamp(&mut log);
 
@@ -4035,6 +5288,82 @@ fn log_guardrail_block(
     err.into_response()
 }
 
+/// A reply the policy attachments refused (or whose transform the surface
+/// cannot carry): the refused row with their code, the A2A error with it.
+async fn log_attachment_refusal(
+    state: &SharedState,
+    ctx: &RequestCtx,
+    refusal: &crate::services::policy_attachments::AttachmentRefusal,
+    task_id: Option<&str>,
+    bodies: LogBodies<'_>,
+    verb: &str,
+) -> Response {
+    write_v1_row(
+        state,
+        &ctx.parts(),
+        refusal.status(),
+        Some(&refusal.message()),
+        task_id,
+        bodies,
+        verb,
+        |log| refusal.apply_to_row(log),
+    );
+    attachment_error_response(refusal).await
+}
+
+/// The A2A error of a policy attachment's refusal: `PolicyBlocked` with
+/// its code, at its status, with its policy in the header.
+async fn attachment_error_response(
+    refusal: &crate::services::policy_attachments::AttachmentRefusal,
+) -> Response {
+    let mut response = A2aError::new(A2aErrorKind::PolicyBlocked, refusal.message())
+        .with_metadata("code", refusal.code)
+        .into_response();
+    *response.status_mut() = refusal.status();
+    refusal.respond(response).await
+}
+
+/// Judge one reply event relayed back to the inbound caller: `Ok(None)` as
+/// it is, `Ok(Some(event))` with the transformed text written into its
+/// text parts, `Err` refused (a transform it cannot carry included).
+async fn judge_reply<T>(
+    state: &SharedState,
+    scope: Option<&crate::services::policy_attachments::StepScope>,
+    event: &T,
+) -> Result<Option<T>, crate::services::policy_attachments::AttachmentRefusal>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use crate::services::policy_attachments::{self, ResponseJudgement, ResponsePoint};
+    if scope.is_none() {
+        return Ok(None);
+    }
+    let mut value = serde_json::to_value(event)
+        .map_err(|_| policy_attachments::AttachmentRefusal::unavailable())?;
+    match policy_attachments::judge_response(state, scope, ResponsePoint::Output, &value, false)
+        .await
+    {
+        ResponseJudgement::Unchanged => Ok(None),
+        ResponseJudgement::Refused(r) => Err(r),
+        ResponseJudgement::Transformed(view) => {
+            let written = policy_attachments::write_external_text(&mut value, &view, None)
+                .and_then(|()| {
+                    serde_json::from_value::<T>(value)
+                        .map_err(|_| "the written event is not an event of its kind")
+                });
+            written.map(Some).map_err(|detail| {
+                policy_attachments::inexpressible(
+                    state,
+                    crate::services::action_gate::GateSurface::A2a,
+                    ResponsePoint::Output.as_str(),
+                    "reply event",
+                    detail,
+                )
+            })
+        }
+    }
+}
+
 /// The audit stamp for a guardrail refusal of `kind`: no policy decided an
 /// `engine_failure` kind, so it must not read as a guardrail block.
 fn stamp_guardrail_refusal(log: &mut crate::models::db::ProxyLogInsert, kind: A2aErrorKind) {
@@ -4053,6 +5382,66 @@ fn stamp_guardrail_refusal(log: &mut crate::models::db::ProxyLogInsert, kind: A2
 mod tests {
     use super::*;
     use crate::services::a2a_v1::{Part, PartContent, Role};
+
+    /// The row of a message whose skill output the policy attachments
+    /// refused names the refusal as one (its subtype and its code), and
+    /// the skill's record folded into the message's names the policy, so
+    /// the message's row does: the skill's event rides on it.
+    #[test]
+    fn a_skills_attachment_refusal_is_named_on_the_messages_row() {
+        use crate::services::policy_attachments::{AttachmentRefusal, ROW_POLICY_REFS_KEY};
+        let mut refusal = AttachmentRefusal::unavailable();
+        refusal.code = "TEST_POLICY_DENIED";
+        refusal.policy_ref = "test:att:deny".to_owned();
+        let mut skill = crate::services::action_gate::StepRecord::default();
+        skill.name_refusing_policy(&refusal.policy_ref);
+        let mut message = crate::services::action_gate::StepRecord {
+            log_id: Some("pl-message".to_owned()),
+            ..Default::default()
+        };
+        message.fold(skill);
+
+        let row = || {
+            proxy_logger::build_proxy_log(
+                constants::proxy::A2A,
+                &crate::models::auth::make_auth_context(crate::models::auth::AuthType::ApiKey, "t"),
+                "POST",
+                "/a2a/t/agent/message:send",
+                None,
+                None,
+                200,
+                1.0,
+                true,
+                None,
+                "corr",
+            )
+        };
+        let mut log = row();
+        message.apply_to_row(&mut log);
+        DispatchRefusal::of_attachments(&refusal).stamp(&mut log);
+        assert_eq!(log.id, "pl-message", "the message's row keeps its id");
+        assert_eq!(log.error_type.as_deref(), Some("TEST_POLICY_DENIED"));
+        assert_eq!(
+            log.proxy_subtype.as_deref(),
+            Some(constants::proxy_subtype::ACCESS_DENIED)
+        );
+        assert_eq!(
+            log.custom_metadata,
+            Some(serde_json::json!({ROW_POLICY_REFS_KEY: ["test:att:deny"]}))
+        );
+
+        // Attachments that cannot be judged: an engine failure, its code.
+        let mut log = row();
+        DispatchRefusal::of_attachments(&AttachmentRefusal::unavailable()).stamp(&mut log);
+        assert_eq!(
+            log.error_type.as_deref(),
+            Some(crate::services::policy_attachments::UNAVAILABLE_CODE)
+        );
+        assert_eq!(
+            log.proxy_subtype.as_deref(),
+            Some(constants::proxy_subtype::ENGINE_FAILURE)
+        );
+    }
 
     fn sample_message() -> Message {
         Message {
@@ -4115,10 +5504,12 @@ mod tests {
             trust_tier: "untrusted".into(),
             enabled: true,
             revoked_at: None,
+            require_signed: false,
             extended_card_json: None,
             tenant_limits: None,
             tenant_governance: None,
             capabilities: Vec::new(),
+            task_pricing: Default::default(),
         };
         let rc = RequestCtx {
             tenant: TenantContext {
@@ -4129,13 +5520,18 @@ mod tests {
             card,
             correlation_id: "corr".into(),
             resolved_group_id: None,
-            asserted_run_root: None,
+            presented_run: None,
+            run: crate::services::run_identity::RunResolution::root_for_tests("t-1"),
             run_root: None,
             new_task_id: None,
             step: std::sync::Mutex::new(None),
+            dispatched: Default::default(),
+            charge: Default::default(),
             capability: None,
             approvals: Default::default(),
             start: Instant::now(),
+            transformed_message: std::sync::Mutex::new(None),
+            attachments: None,
         };
         let task = build_task_from_message(&sample_message(), &rc);
         assert_eq!(task.status.state, TaskState::TaskStateSubmitted);

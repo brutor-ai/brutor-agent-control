@@ -4,21 +4,22 @@
  */
 
 /**
- * The log tail opens with a ticket, never with the session token.
+ * The log tail opens with a ticket, never with the session.
  *
  * `openLogsWebSocket` asks `POST /v1/admin/system/logs/tail/ticket` for a
  * single-use ticket and opens `/v1/admin/system/logs/tail?ticket=…`. The
- * session token is sent in the Authorization header of the ticket request
- * and appears nowhere in the address of the socket.
+ * ticket request goes with the session cookie and the CSRF token; nothing
+ * of the session appears in the address of the socket.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GatewayApiClient } from '../../gatewayApiClient';
+import { forgetSession, holdSession } from '../base';
 
-const SESSION = `${btoa('{"alg":"HS256"}')}.${btoa(JSON.stringify({ exp: 4102444800 }))}.sig`;
+const CSRF = 'csrf-of-the-session';
 
-const sent: Array<{ method: string; url: string; authorization: string | undefined }> = [];
+const sent: Array<{ method: string; url: string; credentials: RequestCredentials | undefined; csrf: string | undefined }> = [];
 const opened: string[] = [];
 
 class FakeWebSocket {
@@ -36,7 +37,7 @@ beforeEach(() => {
         'fetch',
         vi.fn((url: unknown, init?: RequestInit) => {
             const headers = (init?.headers ?? {}) as Record<string, string>;
-            sent.push({ method: init?.method ?? 'GET', url: String(url), authorization: headers.Authorization });
+            sent.push({ method: init?.method ?? 'GET', url: String(url), credentials: init?.credentials, csrf: headers['X-CSRF-Token'] });
             return Promise.resolve(
                 new Response(JSON.stringify({ ticket: 'tk-1/+=', expires_in: 30 }), {
                     status: 201,
@@ -47,29 +48,29 @@ beforeEach(() => {
     );
     vi.stubGlobal('WebSocket', FakeWebSocket);
     client = new GatewayApiClient('https://cp.test', () => {});
-    client.setAuthToken(SESSION);
+    holdSession(CSRF, null);
 });
 
 afterEach(() => {
-    client.clearAuthToken();
+    forgetSession();
     vi.unstubAllGlobals();
 });
 
 describe('opening the log tail', () => {
-    it('asks for a ticket, then opens the socket with it and without the session token', async () => {
+    it('asks for a ticket with the session, then opens the socket with the ticket alone', async () => {
         const socket = await client.openLogsWebSocket('warning', 'guardrails');
 
         expect(socket).toBeInstanceOf(FakeWebSocket);
         expect(sent).toEqual([
-            { method: 'POST', url: 'https://cp.test/v1/admin/system/logs/tail/ticket', authorization: `Bearer ${SESSION}` },
+            { method: 'POST', url: 'https://cp.test/v1/admin/system/logs/tail/ticket', credentials: 'include', csrf: CSRF },
         ]);
         expect(opened).toEqual(['wss://cp.test/v1/admin/system/logs/tail?ticket=tk-1%2F%2B%3D&level=warning&module=guardrails']);
-        expect(opened[0]).not.toContain(SESSION);
+        expect(opened[0]).not.toContain(CSRF);
         expect(opened[0]).not.toContain('token=');
     });
 
     it('opens nothing without a session', async () => {
-        client.clearAuthToken();
+        forgetSession();
         expect(await client.openLogsWebSocket()).toBeNull();
         expect(sent).toEqual([]);
         expect(opened).toEqual([]);

@@ -34,6 +34,10 @@ import { useGateway } from '../../hooks/useGateway';
 import { getBoolean, getRecord, getString, failureSentence } from '../../lib/narrow';
 import BlindReviewPanel from './BlindReviewPanel';
 import RunFactsHelp from './RunFactsHelp';
+import { Pagination } from '../ui/Pagination';
+
+/** Results per page of an open check; the server pages them against `total`. */
+const RESULTS_PAGE_SIZE = 20;
 import {
   AssuranceCheck,
   AssuranceCheckResult,
@@ -127,6 +131,8 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
   const [assistNote, setAssistNote] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [results, setResults] = useState<AssuranceCheckResult[]>([]);
+  const [resultsTotal, setResultsTotal] = useState(0);
+  const [resultsOffset, setResultsOffset] = useState(0);
   const [backtest, setBacktest] = useState<CheckBacktestResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [showFacts, setShowFacts] = useState(false);
@@ -177,13 +183,21 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
     }
     setExpanded(check.id);
     setBacktest(null);
+    await loadResults(check.id, 0);
+  };
+
+  const loadResults = async (checkId: string, at: number) => {
     try {
-      const listed = await gatewayClient.listAssuranceCheckResults(check.id, {
-        limit: 20,
+      const listed = await gatewayClient.listAssuranceCheckResults(checkId, {
+        limit: RESULTS_PAGE_SIZE,
+        offset: at,
       });
       setResults(listed.results);
+      setResultsTotal(listed.total);
+      setResultsOffset(at);
     } catch (err) {
       setResults([]);
+      setResultsTotal(0);
       toast.error(failureSentence('The results of the check could not be read', err));
     }
   };
@@ -506,6 +520,17 @@ export default function AssuranceChecks({ focusReviewCheckId }: AssuranceChecksP
                               </li>
                             ))}
                           </ul>
+                        )}
+                        {resultsTotal > 0 && (
+                          <Pagination
+                            className="mt-2"
+                            offset={resultsOffset}
+                            pageSize={RESULTS_PAGE_SIZE}
+                            total={resultsTotal}
+                            onChange={(next) => void loadResults(check.id, next)}
+                            testIdPrefix="check-results"
+                            noun="results"
+                          />
                         )}
                       </div>
                     </div>

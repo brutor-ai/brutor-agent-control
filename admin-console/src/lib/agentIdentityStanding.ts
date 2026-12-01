@@ -15,7 +15,7 @@
  * beside what it concludes.
  */
 
-export type AgentStandingState = 'active' | 'expired' | 'revoked';
+export type AgentStandingState = 'active' | 'expired' | 'revoked' | 'deleted';
 
 export interface AgentStanding {
     state: AgentStandingState;
@@ -37,8 +37,10 @@ export function agentIdentityStanding(
     identity: { enabled: boolean; status: string; expires_at?: string | null },
     nowMs: number,
 ): AgentStanding {
-    // What the stored row says comes first: an identity that was revoked is
-    // revoked, whether or not it would also have expired.
+    // What the stored row says comes first: a deleted identity (a tombstone,
+    // kept as evidence) is deleted, and one that was revoked is revoked,
+    // whether or not it would also have expired.
+    if (identity.status === 'deleted') return { state: 'deleted', label: 'deleted', detail: 'This identity was deleted. It is kept as a tombstone so that what references it stays verifiable, and cannot be changed.' };
     if (!identity.enabled || identity.status !== 'active') return { state: 'revoked', label: 'revoked', detail: null };
     const expiresAt = identity.expires_at;
     // The gateway counts the moment of the expiry itself as passed.

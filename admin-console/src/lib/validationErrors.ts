@@ -6,11 +6,14 @@
 /**
  * The control plane's validation answers (422), as shown to the user.
  *
- * Each error of a 422 carries the `input` that failed. The control plane
- * never repeats a secret there: an input that was one, and the value of every
- * secret-bearing key inside an input that is an object or a list, is the
- * marker below. The marker is the server's word, not something the user
- * typed, so it is left out of what the console prints.
+ * Each error of a 422 has an `input`. The control plane never repeats a
+ * submitted value there, a secret or not: an `input` is the marker below (and
+ * every submitted value is cut out of `msg` and `ctx`), except a member of a
+ * closed vocabulary (an enum word, such as `deny`) sent in its own field,
+ * which the schema publishes and the server keeps. The marker is the server's
+ * word, not something the user typed, so it is left out of what the console
+ * prints; an input that is not the marker (such a member, or an answer of
+ * another service) is shown without the markers inside it.
  */
 
 import { errorMessage, getArray, getNumber, getRecord, getString, isRecord } from './narrow';

@@ -49,7 +49,11 @@ docker compose logs core | grep Edition
 `docker compose up`, then wait until the stack is healthy and print the
 addresses. They ask no questions. Use them if you cloned the source repository
 instead of downloading the package: they generate the values a downloaded
-package already has in `.env`.
+package already has in `.env`. Before the stack starts they also download the
+IP ranges AWS and Google publish into `cloud-ip-ranges/`, after naming them, so
+that the gateway can label a call from a cloud network in its identity
+findings; `--no-cloud-ranges` (`-NoCloudRanges`) starts without them. The
+package's README.md, "Cloud IP ranges", says more.
 
 Do not export `COMPOSE_PROJECT_NAME` in your shell. The package sets its own
 Compose project name, `brutor-agent-control`; an exported one overrides it, and
@@ -87,10 +91,13 @@ password. Both values are read once, when the database is created. To change
 the password afterwards, change it in the Admin Console. This administrator is
 the only account the installation starts with.
 
-Five wrong passwords lock the account for 15 minutes. If the only administrator
-is locked out, the operator command `python main.py admin-unlock USERNAME`,
-run where the Control Plane runs, ends the lock: see
-[Administrator sign-in lock](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
+Wrong passwords never lock the account: after a few in a row the sign-in
+waits, and then asks the console for a second or two of proof of work. An
+administrator can clear an account's failed sign-ins in the Admin Console. If
+the only administrator loses the second factor and its recovery codes, the
+operator's break glass `python main.py admin-2fa-reset USERNAME --reason TEXT --witness NAME`,
+run where the Control Plane runs, removes it: see
+[Administrator sign-in protection](https://docs.brutor.ai/installation/administrator-sign-in-lock/).
 
 Keep `.env`: it holds the keys this installation encrypts and signs with. A
 stack started with a different `.env` cannot read the data of this one.
@@ -186,6 +193,33 @@ the administrator's password. One screening run made three model calls, took 9
 to 15 seconds and cost about 0.02 USD. Decisions the agent must not take alone
 are held for a person, who decides them in the Admin Console under Mission
 Control, Approvals, or with `./demo.sh approve`.
+
+## Workload identity with SPIRE (optional)
+
+An agent can call the core gateway with the identity of the workload it runs
+as instead of an API key:
+
+```bash
+./start.sh --with-spire                # SPIRE, and a sample agent's call with its JWT-SVID
+./start.sh --with-spire --with-mtls    # and the gateway's mTLS listener on https://localhost:8443
+```
+
+The script starts SPIRE, registers the issuer `https://spire-oidc:8443`, the
+AI System "Sample workload agent" and its identity
+`spiffe://brutor.local/sample-agent`, runs the sample agent and prints the
+credential level of its run: `workload`, and with the mTLS listener
+`workload_pop` for its second call. The sample agent needs a model with its
+API key (step "First governed model call"): the script assigns the AI System
+only the chat models that have their credential, never a seeded model
+without its key. Without one (the first
+start, as the seeded models have no key) the gateway accepts the sample
+agent's JWT-SVID and lists no model for it: the start says so, prints the
+next step (give a model its key, then run `./start.sh --with-spire` again) and
+exits 0; any other failure of the sample agent is an `ERROR` and exit 1.
+The package's
+[README](../README.md#workload-identity-with-spire) says what each step does;
+on Windows, `.\start.ps1 -WithSpire [-WithMtls]`. The Enterprise package has
+the same profile and switches.
 
 ## Stop and remove
 

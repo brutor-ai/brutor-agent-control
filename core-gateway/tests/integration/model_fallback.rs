@@ -223,10 +223,18 @@ async fn fallback_candidate_api_key_is_decrypted(pool: PgPool) {
     common::set_model_fallback_models(&pool, "m-primary", &["m-fallback"]).await;
 
     let state = common::build_test_state(pool.clone());
-    // Store the fallback's api_key Fernet-encrypted (as the control plane does).
+    // Store the fallback's api_key sealed for its row (as the control plane does).
+    let tenant: String =
+        sqlx::query_scalar("SELECT tenant_id FROM llm_model WHERE id = 'm-fallback'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let ciphertext = state
         .encryption
-        .encrypt("sk-fallback-plaintext")
+        .encrypt_row(
+            common::model_key_row("m-fallback", &tenant),
+            "sk-fallback-plaintext",
+        )
         .expect("encrypt fallback key");
     sqlx::query("UPDATE llm_model SET api_key = $1 WHERE id = 'm-fallback'")
         .bind(&ciphertext)
@@ -430,7 +438,7 @@ async fn a_keys_image_generation_fails_over_to_fallback_model(pool: PgPool) {
         .and(wm_path("/v1/images/generations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "created": 1_700_000_000,
-            "data": [{"b64_json": "aGVsbG8="}]
+            "data": [{"b64_json": "iVBORw0KGgo="}]
         })))
         .expect(1)
         .mount(&fallback_up)

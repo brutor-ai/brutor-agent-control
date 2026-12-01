@@ -63,6 +63,7 @@ import {
 import { reportableIds } from '../../lib/runOutcomes';
 import { useReadFailures } from '../../hooks/useRead';
 import ReadFailureNotice from '../common/ReadFailureNotice';
+import { fetchEveryAISystem } from '../../lib/aiSystemList';
 
 interface Option {
   id: string;
@@ -154,7 +155,7 @@ export function DependencyDialog({
     let cancelled = false;
     void (async () => {
       try {
-        const res = await fetchAISystems({ limit: 500 });
+        const res = await fetchEveryAISystem(fetchAISystems);
         if (!cancelled) {
           setSystems(
             res.systems

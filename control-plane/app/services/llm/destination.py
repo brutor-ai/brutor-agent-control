@@ -52,7 +52,7 @@ MEDIA_BASE_PROVIDERS = {
         "elevenlabs", "eleven_labs", "eleven-labs", "google", "google_cloud",
         "google-cloud",
     }),
-    LLModelMode.VIDEO_GENERATION.value: frozenset({"openai", "fal", "fal_ai"}),
+    LLModelMode.VIDEO_GENERATION.value: frozenset({"fal", "fal_ai"}),
 }
 
 # The clouds: Amazon Bedrock and Vertex AI (`providers::cloud_backend`,
@@ -124,8 +124,9 @@ def bedrock_family(provider: Optional[str], model_name: Optional[str]) -> Option
 
 # `providers::ProviderApi`, as far as a cloud row is concerned: the APIs
 # the gateway has a cloud backend on, and one name for all the others
-# (responses, text completions, rerank, the media routes, batch).
+# (responses, text completions, rerank, the media routes).
 API_CHAT = "chat"
+API_BATCH = "batch"
 API_CHAT_FORWARD = "chat_forward"
 API_EMBEDDINGS = "embeddings"
 API_MESSAGES = "messages"
@@ -149,17 +150,17 @@ def cloud_backend(provider: Optional[str], model_name: Optional[str], api: str) 
     claude = is_cloud_claude(provider, model_name)
     if provider in BEDROCK_PROVIDERS:
         if claude:
-            return api in (API_CHAT, API_MESSAGES)
+            return api in (API_CHAT, API_MESSAGES, API_BATCH)
         family = bedrock_family(provider, model_name)
         if family == BEDROCK_CONVERSE_CHAT:
-            return api in (API_CHAT, API_CHAT_FORWARD)
+            return api in (API_CHAT, API_CHAT_FORWARD, API_BATCH)
         if family in (BEDROCK_TITAN_EMBED, BEDROCK_COHERE_EMBED):
             return api == API_EMBEDDINGS
         return False
     if provider in VERTEX_PROVIDERS:
         if claude:
-            return api in (API_CHAT, API_MESSAGES)
-        if api == API_CHAT:
+            return api in (API_CHAT, API_MESSAGES, API_BATCH)
+        if api in (API_CHAT, API_BATCH):
             return "gemini" in (model_name or "").lower()
         return api == API_GEMINI
     return False

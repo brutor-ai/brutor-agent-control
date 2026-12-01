@@ -36,7 +36,9 @@ BASELINE=scripts/lint-ratchet.baseline
 # (against the same baseline, so there the check can only report).
 ROOTS=(src crates tests)
 ENTERPRISE_ROOT="${BRUTOR_ENTERPRISE_ROOT:-enterprise}"
-if [ -n "${BRUTOR_ENTERPRISE_ROOT:-}" ] && ! find "$ENTERPRISE_ROOT/src" -name '*.rs' 2>/dev/null | grep -q .; then
+# `-print -quit`: find stops at the first file itself. Piped into `grep -q`, a
+# long listing would end in SIGPIPE, and under pipefail read as no source.
+if [ -n "${BRUTOR_ENTERPRISE_ROOT:-}" ] && [ -z "$(find "$ENTERPRISE_ROOT/src" -name '*.rs' -print -quit 2>/dev/null)" ]; then
   echo "BRUTOR_ENTERPRISE_ROOT=$ENTERPRISE_ROOT holds no Rust source under src/: the Enterprise workspace is not there"
   exit 1
 fi

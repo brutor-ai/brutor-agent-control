@@ -11,10 +11,9 @@
  * call them on the client, not on this class.
  */
 
-import {
+import type {
     RouterStatusResponse,
     RouterHealthCheckResponse,
-    RouterTestRequest,
     RouterTestResponse,
     RouterTestHistoryResponse,
     DeploymentListQueryParams,
@@ -23,7 +22,6 @@ import {
     RouterStatistics,
     ModelDeploymentListResponse,
     RoutingGroup,
-    RoutingGroupCreate,
     RoutingGroupListResponse,
     RoutingGroupDeleteResponse,
     RoutingGroupTiersResponse,
@@ -74,7 +72,7 @@ export class RoutingApi extends GatewayApiBase {
      * @param data - Routing group creation data: the id, the name and the mode, and whichever of the other fields are set (the Control Plane has a default for each)
      * @returns Created routing group
      */
-    async createRoutingGroup(data: Partial<RoutingGroupCreate> & Pick<RoutingGroupCreate, 'id' | 'name' | 'mode'>): Promise<RoutingGroup> {
+    async createRoutingGroup<Sent>(data: ApiBodyExactly<'/v1/admin/llm-router/routing-groups', 'post', Sent>): Promise<RoutingGroup> {
         return this.request<RoutingGroup>(
             '/v1/admin/llm-router/routing-groups',
             {
@@ -152,10 +150,7 @@ export class RoutingApi extends GatewayApiBase {
      * routing entirely; for direct-model testing use the LLM
      * Models page.
      */
-    async testRoutingWithGroup(params: {
-        routing_group_id: string;
-        message?: string;
-    }): Promise<RouterTestResponse> {
+    async testRoutingWithGroup<Sent>(params: ApiBodyExactly<'/v1/admin/llm-router/test', 'post', Sent>): Promise<RouterTestResponse> {
         return this.request<RouterTestResponse>('/v1/admin/llm-router/test', {
             method: 'POST',
             body: JSON.stringify(params),
@@ -218,7 +213,7 @@ export class RoutingApi extends GatewayApiBase {
      *   model: undefined  // Let router decide
      * });
      */
-    async testRouting(params: RouterTestRequest): Promise<RouterTestResponse> {
+    async testRouting<Sent>(params: ApiBodyExactly<'/v1/admin/llm-router/test', 'post', Sent>): Promise<RouterTestResponse> {
         return this.request<RouterTestResponse>('/v1/admin/llm-router/test', {
             method: 'POST',
             body: JSON.stringify(params)
@@ -228,17 +223,21 @@ export class RoutingApi extends GatewayApiBase {
     /**
      * Recent router-test history for the tenant.
      * Filtered by `routing_group_id` when supplied so the Status
-     * tab can show only that group's results. Bounded server-side
-     * to ~50 entries per tenant; not persisted across control-
-     * plane restarts.
+     * tab can show only that group's results. The history keeps a
+     * tenant's latest 50 results (one page of 50 is all of it) and
+     * is not persisted across control-plane restarts.
      */
     async getRouterTestHistory(params?: {
         routing_group_id?: string;
+        /** Results per page (1 to 50). */
         limit?: number;
+        /** Results to skip (the page's start). */
+        offset?: number;
     }): Promise<RouterTestHistoryResponse> {
         const qs = new URLSearchParams();
         if (params?.routing_group_id) qs.set('routing_group_id', params.routing_group_id);
         if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+        if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         return this.request<RouterTestHistoryResponse>(
             `/v1/admin/llm-router/test-history${suffix}`,

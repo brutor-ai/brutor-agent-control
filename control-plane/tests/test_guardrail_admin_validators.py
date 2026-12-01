@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 import pytest
+from tests.guardrail_payloads import toggles
 from pydantic import ValidationError
 
 from app.api.v1.models.admin.guardrail import (
@@ -159,6 +160,7 @@ class TestFailOpenOverridesValidator:
 
     def test_works_on_create_request_too(self):
         c = GuardrailConfigCreateRequest(
+            surfaces=toggles(),
             name="test", fail_open_overrides={"pii": False}
         )
         assert c.fail_open_overrides == {"pii": False}

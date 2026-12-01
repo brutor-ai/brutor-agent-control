@@ -41,6 +41,8 @@ const report = (over: Record<string, unknown> = {}) => ({
     seq_end: 11,
     first_bad_seq: null,
     gaps: [],
+    pruned_rows: 0,
+    undeclared_gaps: [],
     checkpoints_checked: 0,
     checkpoints_valid: 0,
     checkpoints_untrusted: 0,
@@ -50,7 +52,7 @@ const report = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
     vi.clearAllMocks();
-    mockListAuditChains.mockResolvedValue({ chains: ['chain-a'] });
+    mockListAuditChains.mockResolvedValue({ chains: ['chain-a'], total: 1, limit: 50, offset: 0 });
 });
 
 describe('SystemChainsPane', () => {
@@ -58,6 +60,26 @@ describe('SystemChainsPane', () => {
         render(<SystemChainsPane />);
         expect(await screen.findByTestId('chain-chain-a')).toBeInTheDocument();
         expect(mockListAuditChains).toHaveBeenCalledTimes(1);
+        expect(mockListAuditChains).toHaveBeenCalledWith(0, 50);
+    });
+
+    it('reaches the chains past the first page', async () => {
+        // The server pages the list; a chain on page 2 must be one click away,
+        // not out of sight behind the first page.
+        const all = Array.from({ length: 60 }, (_, i) => `chain-${String(59 - i).padStart(2, '0')}`);
+        mockListAuditChains.mockImplementation((offset: number, limit: number) =>
+            Promise.resolve({ chains: all.slice(offset, offset + limit), total: all.length, limit, offset }),
+        );
+        render(<SystemChainsPane />);
+        expect(await screen.findByTestId('chain-chain-59')).toBeInTheDocument();
+        expect(screen.queryByTestId('chain-chain-00')).not.toBeInTheDocument();
+        expect(screen.getByTestId('chains-page')).toHaveTextContent('Page 1 of 2');
+
+        fireEvent.click(screen.getByTestId('chains-next'));
+
+        expect(await screen.findByTestId('chain-chain-00')).toBeInTheDocument();
+        expect(mockListAuditChains).toHaveBeenLastCalledWith(50, 50);
+        expect(screen.getByTestId('chains-range')).toHaveTextContent('Showing 51–60 of 60 chains.');
     });
 
     it('reports an unsigned chain as unattested, not verified', async () => {
@@ -70,6 +92,40 @@ describe('SystemChainsPane', () => {
 
         expect(await screen.findByText('Unattested')).toBeInTheDocument();
         expect(screen.queryByText('Verified')).not.toBeInTheDocument();
+    });
+
+    it('reports a chain whose missing rows were all declared pruned, with the figures', async () => {
+        // Retention removed the older rows and declared each removal: not a
+        // failure, and not "verified" either. The pane says which.
+        mockVerifyAuditChain.mockResolvedValue(
+            report({ verdict: 'pruned', seq_start: 40, seq_end: 51, gaps: [[0, 40]], pruned_rows: 39, undeclared_gaps: [] }),
+        );
+        render(<SystemChainsPane />);
+        fireEvent.click(await screen.findByRole('button', { name: /verify/i }));
+
+        const chain = await screen.findByTestId('chain-chain-a');
+        expect(await screen.findByText('Pruned by retention')).toBeInTheDocument();
+        expect(chain).toHaveTextContent('every missing row was removed by the retention sweep or an erasure');
+        expect(chain).toHaveTextContent('pruned rows39');
+        expect(screen.queryByText('Verified')).not.toBeInTheDocument();
+    });
+
+    it('names the gaps nothing declared beside the declared ones', async () => {
+        mockVerifyAuditChain.mockResolvedValue(
+            report({ verdict: 'gap', gaps: [[0, 40], [44, 47]], pruned_rows: 39, undeclared_gaps: [[44, 47]] }),
+        );
+        render(<SystemChainsPane />);
+        fireEvent.click(await screen.findByRole('button', { name: /verify/i }));
+        const chain = await screen.findByTestId('chain-chain-a');
+        expect(await screen.findByText('Rows deleted')).toBeInTheDocument();
+        expect(chain).toHaveTextContent('deleted44→47');
+    });
+
+    it('shows a verdict it has no words for, rather than nothing', async () => {
+        mockVerifyAuditChain.mockResolvedValue(report({ verdict: 'something_new' }));
+        render(<SystemChainsPane />);
+        fireEvent.click(await screen.findByRole('button', { name: /verify/i }));
+        expect(await screen.findByText('Verdict: something_new')).toBeInTheDocument();
     });
 
     it('distinguishes a forged attestation from a tampered row', async () => {
@@ -148,5 +204,60 @@ describe('SystemChainsPane', () => {
         expect(
             screen.getByText(/says nothing about the integrity of the records/),
         ).toBeInTheDocument();
+    });
+
+    // The four ways a chain can be missing evidence read differently: a
+    // deletion nobody declared, a row the writer declared it could not write,
+    // a call the gateway recorded as interrupted, and a retention prune.
+    it.each([
+        [
+            'rows deleted (undeclared)',
+            { verdict: 'gap', gaps: [[3, 5]], undeclared_gaps: [[3, 5]], unwritten_gaps: [] },
+            'Rows deleted',
+        ],
+        [
+            'declared unwritten',
+            {
+                verdict: 'gap',
+                gaps: [[3, 5]],
+                undeclared_gaps: [],
+                unwritten_gaps: [[3, 5]],
+                unwritten_rows: 1,
+            },
+            'Declared unwritten',
+        ],
+        [
+            'interrupted calls',
+            { verdict: 'unattested', interrupted_rows: 2 },
+            'Interrupted calls',
+        ],
+        ['pruned by retention', { verdict: 'pruned', gaps: [[3, 5]], pruned_rows: 1 }, 'Pruned by retention'],
+    ])('labels %s distinctly', async (_name, over, label) => {
+        mockVerifyAuditChain.mockResolvedValue(report(over));
+        render(<SystemChainsPane />);
+        fireEvent.click(await screen.findByText('Verify'));
+        expect(await screen.findByText(label)).toBeInTheDocument();
+        const others = ['Rows deleted', 'Declared unwritten', 'Interrupted calls', 'Pruned by retention'].filter(
+            other => other !== label,
+        );
+        for (const other of others) {
+            expect(screen.queryByText(other)).not.toBeInTheDocument();
+        }
+    });
+
+    it('a deletion outranks a declared unwritten row when a chain has both', async () => {
+        mockVerifyAuditChain.mockResolvedValue(
+            report({
+                verdict: 'gap',
+                gaps: [[1, 3], [5, 7]],
+                undeclared_gaps: [[1, 3]],
+                unwritten_gaps: [[5, 7]],
+                unwritten_rows: 1,
+            }),
+        );
+        render(<SystemChainsPane />);
+        fireEvent.click(await screen.findByText('Verify'));
+        expect(await screen.findByText('Rows deleted')).toBeInTheDocument();
+        expect(screen.getByText(/declared unwritten/i, { selector: 'span' })).toBeInTheDocument();
     });
 });

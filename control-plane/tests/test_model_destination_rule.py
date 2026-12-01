@@ -31,8 +31,6 @@ import re
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 from app.api.v1.endpoints.admin.llm_catalog import create_llm_catalog_router
@@ -72,6 +70,9 @@ from tests.core_repo import core_revision, core_source
         # A provider with an LLM base and none for this API.
         ("anthropic", "image_generation", "x"),
         ("deepgram", "audio_speech", "x"),
+        # OpenAI's video API was shut down: the gateway has no video
+        # provider of that name.
+        ("openai", "video_generation", "x"),
     ],
 )
 def test_a_row_with_no_known_base_needs_an_api_url(provider, mode, model_name):
@@ -93,7 +94,6 @@ def test_a_row_with_no_known_base_needs_an_api_url(provider, mode, model_name):
         ("openai", "image_generation"),
         ("openai", "audio_speech"),
         ("openai", "audio_transcription"),
-        ("openai", "video_generation"),
         ("anthropic", "chat"),
         ("gemini", "chat"),
         ("gemini", "image_generation"),
@@ -269,7 +269,7 @@ def _function_body(source: str, signature: str) -> str:
 def _arm_providers(text: str) -> set:
     """The provider names of the `"a" | "b" => Some(` arms in `text`."""
     names = set()
-    for arm in re.finditer(r'((?:"[^"]+"\s*\|?\s*)+)=>\s*\{?\s*Some\(', text):
+    for arm in re.finditer(r'("[^"]+"(?:\s*\|\s*"[^"]+")*)\s*=>\s*\{?\s*Some\(', text):
         names.update(re.findall(r'"([^"]+)"', arm.group(1)))
     return names
 
@@ -296,12 +296,16 @@ def test_the_media_bases_are_the_gateways():
     marks = [(m.start(), m.group(1)) for m in re.finditer(r"\n        (\w+) => match provider", body)]
     for (start, name), (end, _next) in zip(marks, marks[1:] + [(len(body), None)]):
         sections[name] = body[start:end]
-    assert set(sections) == {"Images", "Speech", "Transcription", "Video", "Batch"}, sorted(sections)
+    assert set(sections) == {"Images", "Speech", "Transcription", "Video", "VideoJobs", "Batch"}, sorted(sections)
     for api, mode in (
         ("Images", "image_generation"),
         ("Speech", "audio_speech"),
         ("Transcription", "audio_transcription"),
         ("Video", "video_generation"),
+        # The provider's list of a video model's requests (where the video
+        # pipeline finds a job whose submit answer was lost): the providers
+        # of a video row, and no other.
+        ("VideoJobs", "video_generation"),
     ):
         assert _arm_providers(sections[api]) == set(destination.MEDIA_BASE_PROVIDERS[mode]), (
             f"known_base's {api} arm changed in the gateway: bring "
@@ -328,10 +332,11 @@ def test_the_rows_whose_url_the_gateway_builds_are_the_gateways():
         if is_bedrock(&model.provider) {
             use crate::services::bedrock_runtime::Family;
             if claude {
-                return matches!(api, Chat | AnthropicNative).then_some(CloudBackend::BedrockClaude);
+                return matches!(api, Chat | AnthropicNative | Batch)
+                    .then_some(CloudBackend::BedrockClaude);
             }
             return match (crate::services::bedrock_runtime::family(model), api) {
-                (Some(Family::ConverseChat), Chat | ChatForward)
+                (Some(Family::ConverseChat), Chat | ChatForward | Batch)
                 | (Some(Family::TitanEmbed | Family::CohereEmbed), Embeddings) => {
                     Some(CloudBackend::BedrockRuntime)
                 }
@@ -340,10 +345,10 @@ def test_the_rows_whose_url_the_gateway_builds_are_the_gateways():
         }
         if is_vertex(&model.provider) {
             let served = if claude {
-                matches!(api, Chat | AnthropicNative)
+                matches!(api, Chat | AnthropicNative | Batch)
             } else {
                 match api {
-                    Chat => model.model_name.to_ascii_lowercase().contains("gemini"),
+                    Chat | Batch => model.model_name.to_ascii_lowercase().contains("gemini"),
                     GeminiNative => true,
                     _ => false,
                 }

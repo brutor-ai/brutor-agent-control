@@ -12,33 +12,33 @@
  */
 
 import { AuditChainReport } from '../types';
-import {
-    CacheFlushRequest,
+import type {
     CacheStatsResponse,
     ConnectionListResponse,
     CounterFilter,
     CounterListResponse,
-    CounterReleaseCooldownRequest,
-    CounterResetRequest,
-    DbVacuumRequest,
     DbVacuumResponse,
     LogLevelListResponse,
     MaintenanceStateResponse,
-    PoolRecycleRequest,
     PoolRecycleResponse,
-    RestartRollingRequest,
     RestartRollingResponse,
-    SchedulerActionRequest,
+    RecyclablePoolKind,
     SchedulerListResponse,
-    SetLogLevelRequest,
     SetLogLevelResponse,
     SystemAuditFacetsResponse,
     SystemAuditFilter,
     SystemAuditListResponse,
     SystemOverviewResponse,
+    UsageDeadLetterDetail,
+    UsageDeadLetterFilter,
+    UsageDeadLetterListResponse,
+    UsageDeadLetterReinsertRequest,
+    UsageDeadLetterReinsertResponse,
 } from '../systemOpsTypes';
-import { GatewayApiBase } from './base';
-import type { ApiBodyExactly, ApiResponse } from '../api/controlPlaneTypes';
+import { GatewayAPIError, GatewayApiBase, hasSession } from './base';
+import { getRecord, getString } from '../narrow';
+import { parseAcknowledgedAction, parseReplicaAcknowledgement, type AcknowledgedAction } from '../replicaAcknowledgement';
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 
 export class SystemOpsApi extends GatewayApiBase {
 
@@ -60,9 +60,13 @@ export class SystemOpsApi extends GatewayApiBase {
     // therefore the only thing that can recompute a row hash. A 503 means no
     // check ran — it is never a statement about the records.
 
-    async listAuditChains(limit = 100): Promise<{ chains: string[] }> {
-        return this.request<{ chains: string[] }>(
-            `/v1/admin/audit/chains?limit=${limit}`,
+    /** One page of the chains, newest first, with the `total` of every chain. */
+    async listAuditChains(
+        offset = 0,
+        limit = 50,
+    ): Promise<ApiResponse<'/v1/admin/audit/chains', 'get'>> {
+        return this.request<ApiResponse<'/v1/admin/audit/chains', 'get'>>(
+            `/v1/admin/audit/chains?limit=${limit}&offset=${offset}`,
         );
     }
 
@@ -103,32 +107,33 @@ export class SystemOpsApi extends GatewayApiBase {
     }
 
     /**
-     * Reset a counter bucket. The backend writes the audit
-     * row before publishing NOTIFY, so on success the action is
-     * durable even if NOTIFY delivery never lands at a replica.
-     * Requires the caller's session to hold `system:operate`.
+     * Reset a counter bucket. Every live gateway replica carries it out and
+     * acknowledges; the answer says how many applied it, and which did
+     * not. 404 for a subject outside the tenant; 503 when it could not be
+     * sent (nothing changed, no audit row). Requires `system:operate`.
      */
-    async resetSystemCounter(
-        body: CounterResetRequest,
-    ): Promise<{ status: string; channel: string; payload: string }> {
-        return this.request('/v1/admin/system/counters/reset', {
-            method: 'POST',
-            body: JSON.stringify(body),
-        });
+    async resetSystemCounter<Sent>(body: ApiBodyExactly<'/v1/admin/system/counters/reset', 'post', Sent>): Promise<AcknowledgedAction> {
+        return parseAcknowledgedAction(
+            await this.request<unknown>('/v1/admin/system/counters/reset', {
+                method: 'POST',
+                body: JSON.stringify(body),
+            }),
+            'the counter reset',
+        );
     }
 
     /**
-     * Release any cooldown for the given scope. Same audit +
-     * NOTIFY shape as reset; the proxy distinguishes by payload.
-     * Requires `system:operate`.
+     * Release every cooldown of the subject; acknowledged by the replicas
+     * as a reset is. Requires `system:operate`.
      */
-    async releaseSystemCooldown(
-        body: CounterReleaseCooldownRequest,
-    ): Promise<{ status: string; channel: string; payload: string }> {
-        return this.request('/v1/admin/system/counters/release-cooldown', {
-            method: 'POST',
-            body: JSON.stringify(body),
-        });
+    async releaseSystemCooldown<Sent>(body: ApiBodyExactly<'/v1/admin/system/counters/release-cooldown', 'post', Sent>): Promise<AcknowledgedAction> {
+        return parseAcknowledgedAction(
+            await this.request<unknown>('/v1/admin/system/counters/release-cooldown', {
+                method: 'POST',
+                body: JSON.stringify(body),
+            }),
+            'the cooldown release',
+        );
     }
 
 
@@ -150,7 +155,7 @@ export class SystemOpsApi extends GatewayApiBase {
      * via the channel registry — invalid combinations return 4xx
      * with the underlying Pydantic error.
      */
-    async flushSystemCache(body: CacheFlushRequest): Promise<{ status: string; channel: string; payload: string }> {
+    async flushSystemCache<Sent>(body: ApiBodyExactly<'/v1/admin/system/caches/flush', 'post', Sent>): Promise<{ status: string; channel: string; payload: string }> {
         return this.request('/v1/admin/system/caches/flush', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -253,24 +258,25 @@ export class SystemOpsApi extends GatewayApiBase {
     }
 
     /**
-     * Recycle a control-plane pool.
-     *
-     * Only `postgres` and `redis` are accepted by the backend. Postgres
-     * calls `engine.dispose()`; Redis returns an explicit `{status:
-     * 'noop', detail}` until the persistent client lands. Requires
-     * `system:operate`.
+     * Recycle a pool. `postgres` disposes the Control Plane's pool;
+     * `redis` has every live gateway replica reopen its Redis connection
+     * and acknowledge, as a counter reset does. Requires `system:operate`.
      */
-    async recycleSystemPool(
-        body: PoolRecycleRequest,
-    ): Promise<PoolRecycleResponse> {
-        return this.request<PoolRecycleResponse>(
-            '/v1/admin/system/connections/recycle',
-            {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            },
-        );
+    async recycleSystemPool<Sent extends { kind: RecyclablePoolKind }>(body: ApiBodyExactly<'/v1/admin/system/connections/recycle', 'post', Sent>): Promise<PoolRecycleResponse> {
+        const answer = await this.request<unknown>('/v1/admin/system/connections/recycle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const status = getString(answer, 'status');
+        if (status === undefined) throw new Error("The Control Plane's answer about the recycle could not be read.");
+        const acknowledgement = getRecord(answer, 'acknowledgement');
+        return {
+            kind: body.kind,
+            status,
+            detail: getString(answer, 'detail') ?? '',
+            acknowledgement: acknowledgement === undefined ? null : parseReplicaAcknowledgement(acknowledgement, 'the recycle'),
+        };
     }
 
 
@@ -290,8 +296,8 @@ export class SystemOpsApi extends GatewayApiBase {
      * POST /v1/admin/system/tasks/trigger — fire one out-of-band tick.
      * Requires `system:operate`. No mutation on scheduler_runtime_state.
      */
-    async triggerSystemTask(
-        body: SchedulerActionRequest,
+    async triggerSystemTask<Sent>(
+        body: ApiBodyExactly<'/v1/admin/system/tasks/trigger', 'post', Sent>,
     ): Promise<{ status: string; channel: string; payload: string }> {
         return this.request('/v1/admin/system/tasks/trigger', {
             method: 'POST',
@@ -303,8 +309,8 @@ export class SystemOpsApi extends GatewayApiBase {
      * POST /v1/admin/system/tasks/pause — flip paused=TRUE + NOTIFY.
      * Requires `system:operate`. Idempotent.
      */
-    async pauseSystemTask(
-        body: SchedulerActionRequest,
+    async pauseSystemTask<Sent>(
+        body: ApiBodyExactly<'/v1/admin/system/tasks/pause', 'post', Sent>,
     ): Promise<{ status: string; channel: string; payload: string }> {
         return this.request('/v1/admin/system/tasks/pause', {
             method: 'POST',
@@ -316,8 +322,8 @@ export class SystemOpsApi extends GatewayApiBase {
      * POST /v1/admin/system/tasks/resume — flip paused=FALSE + NOTIFY.
      * Requires `system:operate`. Idempotent.
      */
-    async resumeSystemTask(
-        body: SchedulerActionRequest,
+    async resumeSystemTask<Sent>(
+        body: ApiBodyExactly<'/v1/admin/system/tasks/resume', 'post', Sent>,
     ): Promise<{ status: string; channel: string; payload: string }> {
         return this.request('/v1/admin/system/tasks/resume', {
             method: 'POST',
@@ -336,17 +342,19 @@ export class SystemOpsApi extends GatewayApiBase {
     // server-side and publishes `brutor:session:revoke` NOTIFY before
     // returning 202.
 
+    /** One page of the live sessions of a kind, with the `total` of the kind. */
     async listSystemSessions(
         kind: 'admin' | 'portal' | 'api_key',
-        limit: number = 50,
+        offset = 0,
+        limit = 50,
     ): Promise<import('../systemOpsTypes').SessionListResponse> {
         return this.request<import('../systemOpsTypes').SessionListResponse>(
-            `/v1/admin/system/sessions?kind=${encodeURIComponent(kind)}&limit=${limit}`,
+            `/v1/admin/system/sessions?kind=${encodeURIComponent(kind)}&limit=${limit}&offset=${offset}`,
         );
     }
 
-    async revokeSystemSession(
-        body: import('../systemOpsTypes').SessionRevokeRequest,
+    async revokeSystemSession<Sent>(
+        body: ApiBodyExactly<'/v1/admin/system/sessions/revoke', 'post', Sent>,
     ): Promise<import('../systemOpsTypes').SessionRevokeResponse> {
         return this.request<import('../systemOpsTypes').SessionRevokeResponse>(
             '/v1/admin/system/sessions/revoke',
@@ -374,7 +382,7 @@ export class SystemOpsApi extends GatewayApiBase {
      * level. Default scope='all' fans the change out across replicas
      * via Postgres NOTIFY. Requires system:operate; the backend gates.
      */
-    async setLogLevel(body: SetLogLevelRequest): Promise<SetLogLevelResponse> {
+    async setLogLevel<Sent>(body: ApiBodyExactly<'/v1/admin/system/logs/levels', 'post', Sent>): Promise<SetLogLevelResponse> {
         return this.request<SetLogLevelResponse>('/v1/admin/system/logs/levels', {
             method: 'POST',
             body: JSON.stringify(body),
@@ -384,8 +392,8 @@ export class SystemOpsApi extends GatewayApiBase {
     /**
      * Open a WebSocket to the runtime log tail.
      *
-     * A browser cannot set the Authorization header of a WebSocket upgrade,
-     * and the session token is never put in an address. The tail opens with
+     * A WebSocket upgrade carries no CSRF token, and the session is never
+     * put in an address. The tail opens with
      * a ticket: `POST /v1/admin/system/logs/tail/ticket` (authenticated like
      * any request, `system:read`) answers a random, single-use ticket good
      * for 30 seconds, presented as `?ticket=…`. The socket is `wss://`
@@ -395,7 +403,7 @@ export class SystemOpsApi extends GatewayApiBase {
      * WebSocket; a refused ticket request rejects.
      */
     async openLogsWebSocket(level?: string, module?: string): Promise<WebSocket | null> {
-        if (!this.authToken) return null;
+        if (!hasSession()) return null;
         if (typeof window === 'undefined' || typeof window.WebSocket === 'undefined') {
             return null;
         }
@@ -441,8 +449,8 @@ export class SystemOpsApi extends GatewayApiBase {
      * Does NOT actually restart any process — the real rollout is
      * operator-driven via kubectl/ECS tooling.
      */
-    async restartRolling(
-        body: RestartRollingRequest,
+    async restartRolling<Sent>(
+        body: ApiBodyExactly<'/v1/admin/system/maintenance/restart-rolling', 'post', Sent>,
     ): Promise<RestartRollingResponse> {
         return this.request<RestartRollingResponse>(
             '/v1/admin/system/maintenance/restart-rolling',
@@ -454,10 +462,66 @@ export class SystemOpsApi extends GatewayApiBase {
      * Execute VACUUM ANALYZE on a whitelisted table.
      * Endpoint enforces the whitelist; a non-whitelisted table 400s.
      */
-    async dbVacuum(body: DbVacuumRequest): Promise<DbVacuumResponse> {
+    async dbVacuum<Sent>(body: ApiBodyExactly<'/v1/admin/system/maintenance/db-vacuum', 'post', Sent>): Promise<DbVacuumResponse> {
         return this.request<DbVacuumResponse>(
             '/v1/admin/system/maintenance/db-vacuum',
             { method: 'POST', body: JSON.stringify(body) },
         );
+    }
+
+    // ─── usage dead letters ───
+
+    /**
+     * GET /v1/admin/system/usage-dead-letters — usage records the gateway
+     * set aside because the database kept refusing them. Requires
+     * `system:read`.
+     */
+    async listUsageDeadLetters(
+        filter: UsageDeadLetterFilter = {},
+    ): Promise<UsageDeadLetterListResponse> {
+        const q = new URLSearchParams();
+        if (filter.status) q.set('status', filter.status);
+        if (filter.unattributed) q.set('unattributed', 'true');
+        if (filter.limit !== undefined) q.set('limit', String(filter.limit));
+        if (filter.offset !== undefined) q.set('offset', String(filter.offset));
+        const qs = q.toString();
+        return this.request<UsageDeadLetterListResponse>(
+            `/v1/admin/system/usage-dead-letters${qs ? `?${qs}` : ''}`,
+        );
+    }
+
+    /** GET /v1/admin/system/usage-dead-letters/{id}. Requires `system:read`. */
+    async getUsageDeadLetter(id: string): Promise<UsageDeadLetterDetail> {
+        return this.request<UsageDeadLetterDetail>(
+            `/v1/admin/system/usage-dead-letters/${encodeURIComponent(id)}`,
+        );
+    }
+
+    /**
+     * POST /v1/admin/system/usage-dead-letters/{id}/reinsert — write the
+     * record (with corrections) to the usage ledger. Requires
+     * `system:operate`. Idempotent. A record the database refuses again is
+     * answered 422 with `outcome: refused`: that is an outcome, returned
+     * here, not thrown.
+     */
+    async reinsertUsageDeadLetter(
+        id: string,
+        body: UsageDeadLetterReinsertRequest,
+    ): Promise<UsageDeadLetterReinsertResponse> {
+        try {
+            return await this.request<UsageDeadLetterReinsertResponse>(
+                `/v1/admin/system/usage-dead-letters/${encodeURIComponent(id)}/reinsert`,
+                { method: 'POST', body: JSON.stringify(body satisfies ApiRequestBody<'/v1/admin/system/usage-dead-letters/{dead_letter_id}/reinsert', 'post'>) },
+            );
+        } catch (e) {
+            if (
+                e instanceof GatewayAPIError
+                && e.status === 422
+                && getString(e.details, 'outcome') === 'refused'
+            ) {
+                return e.details as UsageDeadLetterReinsertResponse;
+            }
+            throw e;
+        }
     }
 }

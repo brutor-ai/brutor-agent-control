@@ -24,8 +24,10 @@ from app.database.models.ai_system_run import (
 )
 
 # 2 — `client_outcome` removed (breaking), outcome_id / outcome_conformance /
-# error_cause / run_class added. Matches the core.
-RUN_FACTS_VERSION = 2
+# error_cause / run_class added.
+# 3 — `implementation_fingerprint` (str) replaced by `implementation_fingerprints`
+# (list[str], one fingerprint per presented component; breaking). Matches the core.
+RUN_FACTS_VERSION = 3
 
 # Sorted, exactly as in run_ledger.rs.
 RUN_FACT_KEYS = (
@@ -55,8 +57,7 @@ RUN_FACT_KEYS = (
     "finalized_by",
     "guardrail_block_count",
     "guardrail_trip_count",
-    "implementation_fingerprint",
-    "is_replay",
+    "implementation_fingerprints",
     "llm_call_count",
     "max_delegation_depth",
     "models",
@@ -72,6 +73,9 @@ RUN_FACT_KEYS = (
     "reopened",
     "run_class",
     "run_id",
+    "run_policy_audit_hit_count",
+    "run_policy_denial_count",
+    "run_policy_hold_count",
     "scope_declared",
     "scope_unbound_count",
     "scope_violation_count",
@@ -84,11 +88,14 @@ RUN_FACT_KEYS = (
     "terminal_state",
     "tokens_saved",
     "tool_call_count",
+    "tool_cost_usd",
     "tool_error_count",
     "tools",
     "total_cost_usd",
     "total_tokens",
     "turn_count",
+    "unpriced_by_kind",
+    "unpriced_tool_call_count",
     "via_system_ids",
 )
 
@@ -147,7 +154,6 @@ RUN_FACT_GUIDE = {
     "chain_integrity": f"str — {_CHAIN_INTEGRITY_VALUES}",
     "contract_present": "bool — an active contract governed this run",
     "reopened": "bool — the run was reopened by late actions",
-    "is_replay": "bool — replay runs are excluded from live checks",
     "duration_ms": "int — elapsed ms, first action to last (includes time awaiting a human)",
     "active_duration_ms": "int — duration_ms minus awaiting_human_ms: the system's own execution time",
     "awaiting_human_ms": "int — ms parked awaiting a human approval decision (overlapping holds counted once)",
@@ -169,6 +175,9 @@ RUN_FACT_GUIDE = {
     "error_count": "int",
     "fallback_count": "int",
     "tool_error_count": "int",
+    "tool_cost_usd": "float — the declared price of the tools the run called, in USD; included in total_cost_usd; 0 when none is priced",
+    "unpriced_tool_call_count": "int — dispatched priceable tool calls with no declared price, all price kinds",
+    "unpriced_by_kind": "dict[str, int] — those unpriced calls per price kind; only kinds with calls; {} when none",
     "guardrail_trip_count": "int",
     "guardrail_block_count": "int",
     "policy_denial_count": "int",
@@ -182,12 +191,15 @@ RUN_FACT_GUIDE = {
     "agent_impl_version": "str — implementation version the run's actor declared, e.g. '1.4.2'; '' when none",
     "agent_impl_build": "str — build / digest the run's actor declared; '' when none",
     "agent_impl_trust": "str — how much the declaration is worth: 'verified' | 'declared' | '' (none)",
-    "implementation_fingerprint": "str — 'sha256:…' over the actor's first software surface; '' when none",
+    "implementation_fingerprints": "list[str] — the 'sha256:…' fingerprints of what the actor's software presented (User-Agent per surface, MCP client, instructions), sorted; [] when none",
     "models": "list[str] — model names this run used",
     "scope_declared": "bool — the run declared a data scope",
     "records_touched": "int — distinct records the run's tool calls named under a data-scope rule",
     "scope_violation_count": "int — calls outside the run's scope: out of scope, unscoped tool, missing argument or a changed declaration",
     "scope_unbound_count": "int — calls a rule covers in a run that declared no value for its key",
+    "run_policy_denial_count": "int — steps an enforced run policy refused (deny)",
+    "run_policy_hold_count": "int — steps an enforced run policy held for a person (approval_required)",
+    "run_policy_audit_hit_count": "int — audit-mode run policy verdicts other than pass (would have refused, held or warned)",
     "tools": "list[str] — tools this run called or tried to call, sorted; [] on runs finalized before tools were recorded",
     "feedback_score": "int — summed portal thumbs (0 = none)",
 }

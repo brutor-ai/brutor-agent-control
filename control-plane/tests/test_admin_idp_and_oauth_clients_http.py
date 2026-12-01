@@ -33,6 +33,17 @@ SECRET = "super-secret-value"
 class FakeEncryption:
     """Reversible, and visibly not the plaintext."""
 
+    # The row-bound surface of the service: the row is not part of this
+    # stand-in's output (the row binding is tested on the service itself).
+    def seal_row(self, row, value):
+        return self.encrypt(value)
+
+    def open_row(self, row, value):
+        return self.decrypt(value)
+
+    def reseal_row(self, source, destination, value):
+        return self.encrypt(self.decrypt(value))
+
     def encrypt(self, value: str) -> str:
         return f"enc::{value[::-1]}"
 
@@ -194,6 +205,20 @@ class TestIdpIsolation:
         assert h.client.delete(f"{IDPS}/{idp['id']}", headers=t1).status_code == 404
         assert h.client.post(f"{IDPS}/{idp['id']}/test", headers=t1).status_code == 404
         assert h.client.post(f"{IDPS}/{idp['id']}/discover", headers=t1).status_code == 404
+        # The trust bundle routes of a SPIFFE issuer.
+        assert h.client.get(f"{IDPS}/{idp['id']}/trust-bundle-sources", headers=t1).status_code == 404
+        assert h.client.post(f"{IDPS}/{idp['id']}/trust-bundle-sources", json={"kind": "pem", "label": "x"},
+                             headers=t1).status_code == 404
+        assert h.client.patch(f"{IDPS}/{idp['id']}/trust-bundle-sources/s", json={"label": "x"},
+                              headers=t1).status_code == 404
+        assert h.client.delete(f"{IDPS}/{idp['id']}/trust-bundle-sources/s", headers=t1).status_code == 404
+        assert h.client.get(f"{IDPS}/{idp['id']}/trust-bundle-status", headers=t1).status_code == 404
+        assert h.client.post(f"{IDPS}/{idp['id']}/trust-bundle/distrust", json={"reason": "x"},
+                             headers=t1).status_code == 404
+        assert h.client.post(f"{IDPS}/{idp['id']}/trust-bundle/retrust",
+                             json={"confirm_trust_domain": "x", "sources": []}, headers=t1).status_code == 404
+        assert h.client.post(f"{IDPS}/{idp['id']}/verify-certificate", json={"certificate_pem": "x"},
+                             headers=t1).status_code == 404
         row = _idp_row(h, idp["id"])
         assert row is not None and row.name == idp["name"]
 
@@ -221,6 +246,15 @@ class TestIdpPermissions:
             ("delete", "/x", None, Permission.IDP_SERVER_READ),
             ("post", "/x/test", None, Permission.IDP_SERVER_READ),
             ("post", "/x/discover", None, Permission.IDP_SERVER_READ),
+            ("get", "/x/trust-bundle-sources", None, Permission.IDP_SERVER_UPDATE),
+            ("post", "/x/trust-bundle-sources", {"kind": "pem", "label": "x"}, Permission.IDP_SERVER_READ),
+            ("patch", "/x/trust-bundle-sources/s", {"label": "x"}, Permission.IDP_SERVER_READ),
+            ("delete", "/x/trust-bundle-sources/s", None, Permission.IDP_SERVER_READ),
+            ("get", "/x/trust-bundle-status", None, Permission.IDP_SERVER_UPDATE),
+            ("post", "/x/trust-bundle/distrust", {"reason": "x"}, Permission.IDP_SERVER_READ),
+            ("post", "/x/trust-bundle/retrust", {"confirm_trust_domain": "x", "sources": []},
+             Permission.IDP_SERVER_READ),
+            ("post", "/x/verify-certificate", {"certificate_pem": "x"}, Permission.IDP_SERVER_UPDATE),
         ],
     )
     def test_the_wrong_permission_is_403(self, h, method, suffix, body, held):

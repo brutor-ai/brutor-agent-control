@@ -28,8 +28,15 @@ import os
 # that is the LIVE stack (a trial stack's Postgres has logged "password
 # authentication failed for user test" during a pytest run). Pinned by test_test_db_placeholder_is_unreachable.
 os.environ["DATABASE_URL"] = "postgresql://test:test@127.0.0.1:1/test_brutor"
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
+
+# The keyring: the unit tests' database is nothing to read a key table from,
+# so the process's keyring is the bootstrap version of the test master secret
+# (an empty key table). A test of the keyring itself points the runtime at a
+# table of its own (`app.services.keyring.runtime.configure`).
+from app.services.keyring import runtime as _keyring_runtime  # noqa: E402
+
+_keyring_runtime.configure(reader=lambda: [], reload_every=30, source="tests: an empty key table")
 # Needed by `app.core.admin_user.dependencies`, which refuses to build an
 # admin dependency without it. Several suites set this themselves at import
 # time, which meant modules that *don't* — tests/traffic_import — only passed
@@ -37,12 +44,13 @@ os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 # accident, not a pass: the same suite fails on its own, and would fail in CI
 # the moment selection or sharding changed. `setdefault`, so any module that
 # wants a different algorithm still wins.
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 # The accounts a first start creates have no default password: the install seed refuses to run without the administrator's, and the
 # Enterprise Edition's tenant creation without one. The suite sets what it
 # needs here, to values of its own (never a stock password, which the rule refuses); a test of the
 # refusal takes them out again (`tests/test_initial_passwords.py`).
 os.environ.setdefault("BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD", "suite-tenant-admin-password")
+# The browser origins the admin API answers: required, with no default.
+os.environ.setdefault("BRUTOR_CORS_ORIGINS", "https://admin.suite.test")
 os.environ.setdefault("BRUTOR_SYSTEM_ADMIN_PASSWORD", "suite-system-admin-password")
 os.environ.setdefault("BRUTOR_TRIAL_USER_PASSWORD", "Trial123!")
 
@@ -137,6 +145,36 @@ JSONB.bind_processor = _jsonb_bind_processor
 JSONB.result_processor = _jsonb_result_processor
 
 
+# Postgres ARRAY columns (`run_policy_decisions.relied_on_seqs`) round-trip
+# as a JSON list under SQLite, the way JSONB does; Postgres keeps its own.
+from sqlalchemy.dialects.postgresql import ARRAY as _PG_ARRAY
+
+
+@compiles(_PG_ARRAY, "sqlite")
+def _compile_array_sqlite(type_, compiler, **kw):
+    return "TEXT"
+
+
+_ARRAY_BIND_PROCESSOR = _PG_ARRAY.bind_processor
+_ARRAY_RESULT_PROCESSOR = _PG_ARRAY.result_processor
+
+
+def _array_bind_processor(self, dialect):
+    if dialect.name == "sqlite":
+        return _JSON().bind_processor(dialect)
+    return _ARRAY_BIND_PROCESSOR(self, dialect)
+
+
+def _array_result_processor(self, dialect, coltype):
+    if dialect.name == "sqlite":
+        return _JSON().result_processor(dialect, coltype)
+    return _ARRAY_RESULT_PROCESSOR(self, dialect, coltype)
+
+
+_PG_ARRAY.bind_processor = _array_bind_processor
+_PG_ARRAY.result_processor = _array_result_processor
+
+
 # Register a no-op `pg_notify(channel, payload)` on every SQLite test
 # connection. Production fires Postgres LISTEN/NOTIFY via
 # `SELECT pg_notify(:channel, :payload)` (see
@@ -172,14 +210,73 @@ from tests import refusal_write_detector as _kept  # noqa: E402
 
 _kept.install()
 
+# Every refusal a test provokes has the one shape of `app/core/refusal.py`
+# (`tests/refusal_guard.py`). A test that built one of another shape fails.
+from tests import refusal_guard as _refusals  # noqa: E402
+
+_refusals.install()
+
 
 def pytest_runtest_setup(item):
     _kept.EVENTS.clear()
+    _refusals.MALFORMED.clear()
+
+
+# A run with BRUTOR_PG_TESTS=1 says Postgres is there. A test that skips there
+# for want of it has not run where it was meant to: the run fails it, so no
+# Postgres test passes a Postgres run by not running
+# (`tests/test_pg_runs_do_not_skip.py`).
+import re as _re  # noqa: E402
+
+_WANTS_POSTGRES = _re.compile(r"postgres|BRUTOR_PG_TEST", _re.IGNORECASE)
+
+
+def wants_postgres(reason: str) -> bool:
+    """Whether a skip's reason is the want of Postgres."""
+    return bool(_WANTS_POSTGRES.search(reason))
+
+
+def wants_tls_fixture(reason: str) -> bool:
+    """Whether a skip's reason is the want of the TLS fixture (`tests/tls_fixture.py`)."""
+    from tests import tls_fixture
+
+    return tls_fixture.SKIP_MARK in reason or any(name in reason for name in tls_fixture.NAMES)
+
+
+# Likewise a run with BRUTOR_TEST_TLS=required says the TLS fixture is
+# there: a skip for want of it fails (`tests/test_tls_fixture.py`).
+@_pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if not report.skipped or hasattr(report, "wasxfail"):
+        return
+    from tests import tls_fixture
+
+    reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else str(report.longrepr)
+    if os.environ.get("BRUTOR_PG_TESTS") == "1" and wants_postgres(reason):
+        report.outcome = "failed"
+        report.longrepr = f"BRUTOR_PG_TESTS=1 and the test skipped for want of Postgres: {reason}"
+    elif tls_fixture.required() and wants_tls_fixture(reason):
+        report.outcome = "failed"
+        report.longrepr = (f"{tls_fixture.REQUIRED_ENV}=required and the test skipped for want of the TLS "
+                           f"fixture: {reason}")
 
 
 @_pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     outcome = yield
+    malformed = list(dict.fromkeys(_refusals.MALFORMED))
+    _refusals.MALFORMED.clear()
+    if malformed and outcome.excinfo is None and item.get_closest_marker("builds_malformed_refusal") is None:
+        outcome.force_exception(
+            AssertionError(
+                "a refusal was built that does not have the one shape "
+                '({"detail": {"code", "message", ...}}, app/core/refusal.py):\n'
+                + "\n".join(f"  {line}" for line in malformed)
+            )
+        )
+        return
     events = list(dict.fromkeys(_kept.EVENTS))
     _kept.EVENTS.clear()
     if not events:
@@ -205,3 +302,47 @@ def pytest_runtest_call(item):
             "tests/test_refusal_write_semantics.py holds it on a database with real connections."
         )
     )
+
+
+class FakePruneSealer:
+    """The Core Gateway's prune sealing as the tests see it: every request
+    is recorded and answered with a sealed record (or, with `mode`, the
+    gateway's other answers). Install with the `fake_prune_sealer` fixture."""
+
+    def __init__(self):
+        self.requests: list = []
+        self.mode = "sealed"  # "sealed" | "no_key" | "refused"
+
+    def __call__(self, *, chain_id, tenant_id, runs, reason, actor, timeout=None):
+        from datetime import datetime, timezone
+
+        from app.services.proxy_signing import PRUNE_UNSEALED, PruneSealError
+
+        self.requests.append({"chain_id": chain_id, "tenant_id": tenant_id, "runs": runs, "reason": reason, "actor": actor})
+        if self.mode == "no_key":
+            return PRUNE_UNSEALED
+        if self.mode == "refused":
+            raise PruneSealError("the Core Gateway refused to seal the prune (409): prune_rows_do_not_match")
+        n = len(self.requests)
+        return {
+            "record": {
+                "id": f"prune-sealed-{n:04d}",
+                "chain_id": chain_id,
+                "tenant_id": tenant_id,
+                "runs": runs,
+                "reason": reason,
+                "actor": actor,
+                "pruned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            },
+            "signature": f"{n:02x}" * 64,
+            "public_key": "ab" * 32,
+        }
+
+
+@_pytest.fixture()
+def fake_prune_sealer(monkeypatch):
+    import app.services.proxy_signing as proxy_signing
+
+    sealer = FakePruneSealer()
+    monkeypatch.setattr(proxy_signing, "seal_prune", sealer)
+    return sealer

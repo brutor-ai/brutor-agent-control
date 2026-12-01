@@ -7,7 +7,8 @@ Pydantic models for resource group management with flexible hierarchy
 """
 
 from datetime import datetime
-from pydantic import BaseModel, Field, field_validator, model_validator, validator, ConfigDict
+from pydantic import Field, field_validator, model_validator, validator, ConfigDict
+from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.mcp_limits_document import McpLimits
 from app.api.v1.models.admin.governance_documents import (
@@ -72,7 +73,7 @@ A2A_GOVERNANCE_DESCRIPTION = (
 )
 
 
-class RollupExclusion(BaseModel):
+class RollupExclusion(BrutorModel):
     reason: Literal["retired", "deprecated", "no_evidence_acknowledged", "scheduled_offline"]
     note: str = Field(..., min_length=3, max_length=500, description="Why, for the reader of the report")
     expires_at: Optional[datetime] = Field(
@@ -137,7 +138,7 @@ class SystemKind(str, Enum):
 # NESTED MODELS
 # ============================================================================
 
-class CapabilityFilterSummary(BaseModel):
+class CapabilityFilterSummary(BrutorModel):
     """Summary of capability filters for a server config within a group"""
     has_filters: bool = False
     total: int = 0
@@ -145,7 +146,7 @@ class CapabilityFilterSummary(BaseModel):
     approval_required: int = 0
     disabled: int = 0
 
-class ServerConfigInfo(BaseModel):
+class ServerConfigInfo(BrutorModel):
     """Nested server config information"""
     id: str
     name: str
@@ -157,7 +158,7 @@ class ServerConfigInfo(BaseModel):
     capability_filters: Optional[CapabilityFilterSummary] = None
     has_limits: bool = False
 
-class LLModelInfo(BaseModel):
+class LLModelInfo(BrutorModel):
     """Nested LLM model information"""
     id: str
     name: str
@@ -173,7 +174,7 @@ class LLModelInfo(BaseModel):
     # binding). Does not affect access.
     portal_visible: Optional[bool] = None
 
-class GroupHierarchyInfo(BaseModel):
+class GroupHierarchyInfo(BrutorModel):
     """Compact group information for hierarchy views"""
     id: str
     name: str
@@ -183,7 +184,22 @@ class GroupHierarchyInfo(BaseModel):
     is_active: bool
 
 
-class GroupAncestorInfo(BaseModel):
+class GroupServerConfigRef(BrutorModel):
+    """A server configuration the group reaches, as `include_resources` lists it"""
+    id: str
+    name: str
+    display_name: Optional[str] = None
+    is_inherited: bool = Field(..., description="Bound to an ancestor, not to this group")
+
+
+class GroupLlmModelRef(BrutorModel):
+    """An LLM model the group reaches, as `include_resources` lists it"""
+    id: str
+    name: str
+    is_inherited: bool = Field(..., description="Bound to an ancestor, not to this group")
+
+
+class GroupAncestorInfo(BrutorModel):
     """Ancestor group information"""
     id: str
     name: str
@@ -197,6 +213,9 @@ class GroupAncestorInfo(BaseModel):
 
 class ResourceGroupCreate(ResourceVersionField):
     """Schema for creating a new resuorce group"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., description="Unique group name", min_length=1, max_length=255)
     display_name: Optional[str] = Field(None, description="Display name for UI", max_length=255)
     description: Optional[str] = Field(None, description="Description of the group's purpose")
@@ -343,7 +362,17 @@ class ResourceGroupUpdate(ResourceVersionField):
         description=(
             "Seconds a run may sit idle before it is "
             "closed as abandoned. Pass null to fall back to the platform "
-            "default (120s)."
+            "default: 24 hours (86400 s)."
+        ),
+    )
+    a2a_pending_timeout_seconds: Optional[int] = Field(
+        None,
+        ge=60,
+        le=86400,
+        description=(
+            "Seconds a dispatched A2A step may wait for its task's terminal state before its "
+            "run-history event is final error, reason a2a_pending_timeout. Pass null to fall back to "
+            "the platform default: 1 hour (3600 s)."
         ),
     )
     parent_group_id: Optional[str] = None
@@ -363,6 +392,23 @@ class ResourceGroupUpdate(ResourceVersionField):
         description=(
             "AI Systems only (422 otherwise): refuse A2A callers not in "
             "intended_client_systems. Omit to leave unchanged."
+        ),
+    )
+    delegate_basis_health: Optional[bool] = Field(
+        None,
+        description=(
+            "AI Systems only (422 otherwise): count this system's outcome-basis deviations as a "
+            "delegate (missing or invalid basis on the outcomes it returns) in its health and "
+            "served-call baselines. Off by default. Omit to leave unchanged."
+        ),
+    )
+    enforce_declared_skills: Optional[bool] = Field(
+        None,
+        description=(
+            "AI Systems only (422 otherwise): the gateway refuses a skill whose resolved version "
+            "or content hash the active contract does not declare (proxy subtype "
+            "skill_contract_undeclared) instead of flagging it on the record. Part of the "
+            "contract when on. Off by default. Omit to leave unchanged."
         ),
     )
     lifecycle_stage: Optional[LifecycleStage] = Field(None, description="Governance lifecycle stage. Pass null to clear.")
@@ -456,10 +502,75 @@ class ResourceGroupUpdate(ResourceVersionField):
             )
         if "enforce_accepted_callers" in self.model_fields_set and self.enforce_accepted_callers is None:
             raise ValueError("enforce_accepted_callers is a boolean; omit it to leave it unchanged")
+        if (
+            self.group_type is not None
+            and self.group_type != ResourceGroupType.AI_SYSTEM
+            and self.delegate_basis_health
+        ):
+            raise ValueError(
+                "delegate_basis_health is only valid when group_type is 'ai_system' "
+                f"(got group_type={self.group_type.value!r})"
+            )
+        if "delegate_basis_health" in self.model_fields_set and self.delegate_basis_health is None:
+            raise ValueError("delegate_basis_health is a boolean; omit it to leave it unchanged")
+        if (
+            self.group_type is not None
+            and self.group_type != ResourceGroupType.AI_SYSTEM
+            and self.enforce_declared_skills
+        ):
+            raise ValueError(
+                "enforce_declared_skills is only valid when group_type is 'ai_system' "
+                f"(got group_type={self.group_type.value!r})"
+            )
+        if "enforce_declared_skills" in self.model_fields_set and self.enforce_declared_skills is None:
+            raise ValueError("enforce_declared_skills is a boolean; omit it to leave it unchanged")
         return self
 
 
-class ResourceGroupResponse(BaseModel):
+CredentialAssurance = Literal["key", "bound_key", "workload", "workload_pop"]
+
+
+class CredentialRefusedFromNow(BrutorModel):
+    """A live credential that reached the AI System below its new floor in the
+    last 7 days: the gateway refuses it from now on."""
+
+    credential_ref: Optional[str] = None
+    kind: str
+    assurance: Optional[CredentialAssurance] = None
+    calls: int
+    last_seen: Optional[str] = None
+
+
+class IdentityFloorChange(BrutorModel):
+    """What a write did to the credential floor of an AI System in a
+    production stage: the floor before and after (it rose at once: the
+    gateway refuses calls below it from the next cache invalidation), and the
+    credentials it refuses from now on (at most 20, newest first, with the
+    total)."""
+
+    ai_system_id: str
+    min_assurance_before: CredentialAssurance
+    min_assurance_after: CredentialAssurance
+    credentials_refused_from_now: List[CredentialRefusedFromNow]
+    total: int
+
+
+_FLOOR_CHANGE_DESC = (
+    "Every AI System in a production stage whose credential floor this write raised (a group is above every "
+    "system of its subtree), the system the group's own traffic is attributed to first; [] when no floor "
+    "rose. The write is applied either way."
+)
+
+
+class IdentityFloorPreview(BrutorModel):
+    """The answer of a dry run (`?dry_run=true`): what the write would raise,
+    nothing written, audited, notified or raised."""
+
+    identity_floor_change: List[IdentityFloorChange] = Field(default_factory=list, description=_FLOOR_CHANGE_DESC)
+    dry_run: Literal[True] = True
+
+
+class ResourceGroupResponse(BrutorModel):
     """Schema for resource group response"""
     id: str
     name: str
@@ -471,8 +582,14 @@ class ResourceGroupResponse(BaseModel):
     system_kind: Optional[SystemKind] = None
     # Per-system run idle window. Null = platform default.
     run_idle_timeout_seconds: Optional[int] = None
+    # How long a dispatched A2A step waits for its task's terminal state.
+    a2a_pending_timeout_seconds: Optional[int] = None
     # Default approval window stated on this group (null = inherited).
     approval_window_seconds: Optional[int] = None
+    # When a pending hold of this group reminds and escalates, as a share of
+    # its window (null = inherited, 0 = none).
+    approval_reminder_percent: Optional[int] = None
+    approval_escalation_percent: Optional[int] = None
 
     # Hierarchy
     parent_group_id: Optional[str] = None
@@ -492,6 +609,12 @@ class ResourceGroupResponse(BaseModel):
     intended_client_labels: Optional[List[str]] = None
     intended_client_systems: Optional[List[str]] = None
     enforce_accepted_callers: bool = False
+    #: Whether this AI System's basis deviations as a delegate count in its
+    #: health (the opt-in delegate_basis signal).
+    delegate_basis_health: bool = False
+    #: Whether the gateway refuses a skill version the active contract does
+    #: not declare (otherwise it is flagged on the record).
+    enforce_declared_skills: bool = False
     lifecycle_stage: Optional[LifecycleStage] = None
     autonomy_level: Optional[AutonomyLevel] = None
     replay_suite_id: Optional[str] = None
@@ -518,8 +641,8 @@ class ResourceGroupResponse(BaseModel):
 
     # Optional detailed data (controlled by query params)
     stats: Optional[Dict[str, int]] = None
-    server_configs: Optional[List[ServerConfigInfo]] = None
-    llm_models: Optional[List[LLModelInfo]] = None
+    server_configs: Optional[List[GroupServerConfigRef]] = None
+    llm_models: Optional[List[GroupLlmModelRef]] = None
 
     # Hierarchy data
     parent_group_name: Optional[str] = None
@@ -557,17 +680,20 @@ class ResourceGroupResponse(BaseModel):
     source: Optional[str] = None
     source_external_id: Optional[str] = None
 
+    # The answer of an update: the credential floor it raised.
+    identity_floor_change: Optional[List[IdentityFloorChange]] = Field(None, description=_FLOOR_CHANGE_DESC)
+
     class Config:
         from_attributes = True
 
 
-class ResourceGroupListResponse(BaseModel):
+class ResourceGroupListResponse(BrutorModel):
     """Schema for list of resource groups"""
     groups: List[ResourceGroupResponse]
     total: int
 
 
-class ResourceGroupStatsResponse(BaseModel):
+class ResourceGroupStatsResponse(BrutorModel):
     """Schema for user resource statistics"""
     total_groups: int
     active_groups: int
@@ -581,7 +707,7 @@ class ResourceGroupStatsResponse(BaseModel):
 # HIERARCHY NAVIGATION MODELS
 # ============================================================================
 
-class GroupHierarchyTree(BaseModel):
+class GroupHierarchyTree(BrutorModel):
     """Recursive tree structure for group hierarchy"""
     id: str
     name: str
@@ -628,7 +754,7 @@ class GroupHierarchyTree(BaseModel):
     children: List['GroupHierarchyTree'] = []
 
 
-class GroupAncestorPathResponse(BaseModel):
+class GroupAncestorPathResponse(BrutorModel):
     """Response for ancestor path queries"""
     group_id: str
     group_name: str
@@ -636,7 +762,7 @@ class GroupAncestorPathResponse(BaseModel):
     full_path: str  # e.g., "Engineering / Frontend / React Team"
 
 
-class GroupDescendantsResponse(BaseModel):
+class GroupDescendantsResponse(BrutorModel):
     """Response for descendants queries"""
     group_id: str
     group_name: str
@@ -644,7 +770,7 @@ class GroupDescendantsResponse(BaseModel):
     total_descendants: int
 
 
-class GroupSiblingsResponse(BaseModel):
+class GroupSiblingsResponse(BrutorModel):
     """Response for siblings queries"""
     group_id: str
     group_name: str
@@ -657,7 +783,7 @@ class GroupSiblingsResponse(BaseModel):
 # EFFECTIVE RESOURCES & LIMITS MODELS
 # ============================================================================
 
-class EffectiveLLModelsResponse(BaseModel):
+class EffectiveLLModelsResponse(BrutorModel):
     """Response for effective LLM models (with inheritance)"""
     group_id: str
     group_name: str
@@ -675,7 +801,7 @@ class EffectiveLLModelsResponse(BaseModel):
     effective_count: int
 
 
-class EffectiveServerConfigsResponse(BaseModel):
+class EffectiveServerConfigsResponse(BrutorModel):
     """Response for effective server configs (with inheritance)"""
     group_id: str
     group_name: str
@@ -692,7 +818,9 @@ class EffectiveServerConfigsResponse(BaseModel):
     effective_configs: List[ServerConfigInfo]
     effective_count: int
 
-class AddLLMModelToGroupRequest(BaseModel):
+class AddLLMModelToGroupRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     llm_model_id: str = Field(..., description="ID of the LLM model to add")
     portal_visible: Optional[bool] = Field(
         None,
@@ -704,17 +832,19 @@ class AddLLMModelToGroupRequest(BaseModel):
     )
 
 
-class PortalVisibilityUpdate(BaseModel):
+class PortalVisibilityUpdate(BrutorModel):
     """Body for the per-binding portal-visibility PATCH."""
 
     model_config = ConfigDict(extra="forbid")
     portal_visible: bool = Field(..., description="Show this bound model in the end-user portal model picker.")
 
-class AddServerConfigToGroupRequest(BaseModel):
+class AddServerConfigToGroupRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     server_config_id: str = Field(..., description="ID of the server config to add")
 
 
-class AgentSkillInfo(BaseModel):
+class AgentSkillInfo(BrutorModel):
     """Nested agent skill information for group views"""
     id: str
     name: str
@@ -730,7 +860,7 @@ class AgentSkillInfo(BaseModel):
     has_governance: bool = False
 
 
-class EffectiveAgentSkillsResponse(BaseModel):
+class EffectiveAgentSkillsResponse(BrutorModel):
     """Response for effective agent skills (with inheritance)"""
     group_id: str
     group_name: str
@@ -748,7 +878,7 @@ class EffectiveAgentSkillsResponse(BaseModel):
     effective_count: int
 
 
-class GuardrailConfigInfo(BaseModel):
+class GuardrailConfigInfo(BrutorModel):
     """Compact guardrail config info for group views"""
     id: str
     name: str
@@ -779,7 +909,7 @@ class GuardrailConfigInfo(BaseModel):
     group_ids: List[str] = []
 
 
-class EffectiveGuardrailsResponse(BaseModel):
+class EffectiveGuardrailsResponse(BrutorModel):
     """Response for effective guardrail configs (with inheritance)"""
     group_id: str
     group_name: str
@@ -791,7 +921,7 @@ class EffectiveGuardrailsResponse(BaseModel):
     effective_count: int
 
 
-class GroupLimitsResponse(BaseModel):
+class GroupLimitsResponse(BrutorModel):
     """Response for group limits with governance inheritance"""
     group_id: str
     group_name: str
@@ -812,21 +942,21 @@ class GroupLimitsResponse(BaseModel):
     inherited_skill_limits: Optional[Dict[str, Any]] = None
 
 
-class LLMGlobalLimitsUpdate(BaseModel):
+class LLMGlobalLimitsUpdate(BrutorModel):
     """Schema for updating LLM global limits"""
 
     model_config = ConfigDict(extra="forbid")
     llm_global_limits: Dict[str, Any] = Field(..., description="LLM global usage limits to set")
 
 
-class SiblingLimitInfo(BaseModel):
+class SiblingLimitInfo(BrutorModel):
     """Sibling group limit allocation for capacity planning"""
     group_id: str
     group_name: str
     limits: Optional[Dict[str, Any]] = None
 
 
-class LimitCapacityInfo(BaseModel):
+class LimitCapacityInfo(BrutorModel):
     """
     Capacity breakdown against the budget this group draws on: the nearest
     ancestor that actually sets limits, what the other groups drawing on it
@@ -848,7 +978,7 @@ class LimitCapacityInfo(BaseModel):
     available: Optional[Dict[str, Any]] = Field(None, description="Holder limit minus the total already claimed = what this group can still take")
 
 
-class LLMGlobalLimitsResponse(BaseModel):
+class LLMGlobalLimitsResponse(BrutorModel):
     """Response for LLM global limits with governance inheritance"""
     group_id: str
     group_name: str
@@ -862,14 +992,14 @@ class LLMGlobalLimitsResponse(BaseModel):
     capacity: Optional[LimitCapacityInfo] = None
 
 
-class MCPGlobalLimitsUpdate(BaseModel):
+class MCPGlobalLimitsUpdate(BrutorModel):
     """Schema for updating MCP global limits"""
 
     model_config = ConfigDict(extra="forbid")
     mcp_global_limits: McpLimits = Field(..., description="MCP limits of the group to set: an MCP limits document.")
 
 
-class MCPGlobalLimitsResponse(BaseModel):
+class MCPGlobalLimitsResponse(BrutorModel):
     """Response for MCP global limits with governance inheritance"""
     group_id: str
     group_name: str
@@ -883,14 +1013,14 @@ class MCPGlobalLimitsResponse(BaseModel):
     capacity: Optional[LimitCapacityInfo] = None
 
 
-class SkillGlobalLimitsUpdate(BaseModel):
+class SkillGlobalLimitsUpdate(BrutorModel):
     """Schema for updating skill global limits"""
 
     model_config = ConfigDict(extra="forbid")
     skill_global_limits: Dict[str, Any] = Field(..., description="Skill global usage limits to set")
 
 
-class SkillGlobalLimitsResponse(BaseModel):
+class SkillGlobalLimitsResponse(BrutorModel):
     """Response for skill global limits with governance inheritance"""
     group_id: str
     group_name: str
@@ -916,16 +1046,17 @@ class SkillGlobalLimitsResponse(BaseModel):
 # proxy's per-field rules (whitelists intersect, ceilings take the
 # min, `speed_min` takes the max, requirements OR).
 
-class MediaGlobalLimitsUpdate(BaseModel):
+class MediaGlobalLimitsUpdate(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     media_global_limits: Dict[str, Any] = Field(
         ...,
         description=(
-            "Per-mode media usage limits keyed by LLModelMode value. Not available in this release, "
-            "and refused: every `monthly_*` key, `daily_warning_percent`, `monthly_warning_percent`, "
-            "`hard_stop: false` (every media limit blocks when reached) and every key of the "
-            "`embedding` mode (embeddings are counted against the group's LLM limits)."
+            "Per-mode media usage limits keyed by LLModelMode value: requests, billing units and "
+            "dollars per day (`daily_*`) and per month (`monthly_*`), and the percentages at which "
+            "an alert warns (`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). "
+            "Refused: `hard_stop: false` (every media limit blocks when reached) and every key of "
+            "the `embedding` mode (embeddings are counted against the group's LLM limits)."
         ),
     )
 
@@ -938,7 +1069,7 @@ class MediaGlobalLimitsUpdate(BaseModel):
         return value
 
 
-class MediaGlobalLimitsResponse(BaseModel):
+class MediaGlobalLimitsResponse(BrutorModel):
     group_id: str
     group_name: str
     media_global_limits: Optional[Dict[str, Any]]
@@ -951,7 +1082,7 @@ class MediaGlobalLimitsResponse(BaseModel):
     capacity: Optional[LimitCapacityInfo] = None
 
 
-class MediaGlobalGovernanceUpdate(BaseModel):
+class MediaGlobalGovernanceUpdate(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     media_global_governance: Dict[str, Any] = Field(
@@ -973,7 +1104,7 @@ class MediaGlobalGovernanceUpdate(BaseModel):
         return value
 
 
-class MediaGlobalGovernanceResponse(BaseModel):
+class MediaGlobalGovernanceResponse(BrutorModel):
     group_id: str
     group_name: str
     media_global_governance: Optional[Dict[str, Any]]
@@ -985,14 +1116,14 @@ class MediaGlobalGovernanceResponse(BaseModel):
     )
 
 
-class ModelLimitInfo(BaseModel):
+class ModelLimitInfo(BrutorModel):
     """Sibling model limit allocation for capacity planning"""
     llm_model_id: str
     llm_model_name: str
     limits: Optional[Dict[str, Any]] = None
 
 
-class PerModelCapacityInfo(BaseModel):
+class PerModelCapacityInfo(BrutorModel):
     """Capacity breakdown for per-model limits within a group"""
     group_global_limit: Optional[Dict[str, Any]] = Field(None, description="Group's effective global LLM limits")
     group_name: Optional[str] = None
@@ -1001,7 +1132,7 @@ class PerModelCapacityInfo(BaseModel):
     available: Optional[Dict[str, Any]] = Field(None, description="Group global limit minus other models' total")
 
 
-class LLMModelLimitsResponse(BaseModel):
+class LLMModelLimitsResponse(BrutorModel):
     """Response for per-model limits with effective computation"""
     group_id: str
     group_name: str
@@ -1022,14 +1153,14 @@ class LLMModelLimitsResponse(BaseModel):
     capacity: Optional[PerModelCapacityInfo] = None
 
 
-class ServerLimitInfo(BaseModel):
+class ServerLimitInfo(BrutorModel):
     """Sibling server limit allocation"""
     server_config_id: str
     server_name: str
     limits: Optional[Dict[str, Any]] = None
 
 
-class PerServerCapacityInfo(BaseModel):
+class PerServerCapacityInfo(BrutorModel):
     """Capacity breakdown for per-server limits within a group"""
     group_global_limit: Optional[Dict[str, Any]] = Field(None, description="Group's effective global MCP limits")
     group_name: Optional[str] = None
@@ -1038,7 +1169,7 @@ class PerServerCapacityInfo(BaseModel):
     available: Optional[Dict[str, Any]] = None
 
 
-class MCPServerLimitsResponse(BaseModel):
+class MCPServerLimitsResponse(BrutorModel):
     """Response for per-server limits with effective computation"""
     group_id: str
     group_name: str
@@ -1056,14 +1187,14 @@ class MCPServerLimitsResponse(BaseModel):
     capacity: Optional[PerServerCapacityInfo] = None
 
 
-class SkillLimitInfo(BaseModel):
+class SkillLimitInfo(BrutorModel):
     """Sibling skill limit allocation"""
     agent_skill_id: str
     skill_name: str
     limits: Optional[Dict[str, Any]] = None
 
 
-class PerSkillCapacityInfo(BaseModel):
+class PerSkillCapacityInfo(BrutorModel):
     """Capacity breakdown for per-skill limits within a group"""
     group_global_limit: Optional[Dict[str, Any]] = Field(None, description="Group's effective global skill limits")
     group_name: Optional[str] = None
@@ -1072,7 +1203,7 @@ class PerSkillCapacityInfo(BaseModel):
     available: Optional[Dict[str, Any]] = None
 
 
-class SkillItemLimitsResponse(BaseModel):
+class SkillItemLimitsResponse(BrutorModel):
     """Response for per-skill limits with effective computation"""
     group_id: str
     group_name: str
@@ -1090,28 +1221,28 @@ class SkillItemLimitsResponse(BaseModel):
     capacity: Optional[PerSkillCapacityInfo] = None
 
 
-class ItemLimitsUpdate(BaseModel):
+class ItemLimitsUpdate(BrutorModel):
     """Schema for updating per-item limits"""
 
     model_config = ConfigDict(extra="forbid")
     limits: Dict[str, Any] = Field(..., description="Per-item limits to set")
 
 
-class LLMGlobalGovernanceUpdate(BaseModel):
+class LLMGlobalGovernanceUpdate(BrutorModel):
     """The LLM governance to set on a resource group, for every model."""
 
     model_config = ConfigDict(extra="forbid")
     governance: LlmGovernance = Field(..., description="The LLM governance document to set")
 
 
-class MCPGlobalGovernanceUpdate(BaseModel):
+class MCPGlobalGovernanceUpdate(BrutorModel):
     """The MCP governance to set on a resource group."""
 
     model_config = ConfigDict(extra="forbid")
     governance: McpGovernance = Field(..., description="The MCP governance document to set")
 
 
-class SkillGovernanceUpdate(BaseModel):
+class SkillGovernanceUpdate(BrutorModel):
     """The skill governance to set: on a resource group for every skill, or
     for one skill of the group."""
 
@@ -1119,7 +1250,7 @@ class SkillGovernanceUpdate(BaseModel):
     governance: SkillGovernance = Field(..., description="The skill governance document to set")
 
 
-class LLMGlobalGovernanceResponse(BaseModel):
+class LLMGlobalGovernanceResponse(BrutorModel):
     """Response for LLM global governance with inheritance"""
     group_id: str
     group_name: str
@@ -1128,7 +1259,7 @@ class LLMGlobalGovernanceResponse(BaseModel):
     inherited_llm_governance: Optional[LlmGovernance] = Field(None, description="Inherited from ancestors")
 
 
-class MCPGlobalGovernanceResponse(BaseModel):
+class MCPGlobalGovernanceResponse(BrutorModel):
     """Response for MCP global governance with inheritance"""
     group_id: str
     group_name: str
@@ -1137,7 +1268,7 @@ class MCPGlobalGovernanceResponse(BaseModel):
     inherited_mcp_governance: Optional[McpGovernance] = Field(None, description="Inherited from ancestors")
 
 
-class SkillGlobalGovernanceResponse(BaseModel):
+class SkillGlobalGovernanceResponse(BrutorModel):
     """Response for skill global governance with inheritance"""
     group_id: str
     group_name: str
@@ -1146,7 +1277,7 @@ class SkillGlobalGovernanceResponse(BaseModel):
     inherited_skill_governance: Optional[SkillGovernance] = Field(None, description="Inherited from ancestors")
 
 
-class ApprovalWindowUpdate(BaseModel):
+class ApprovalWindowUpdate(BrutorModel):
     """Set (or clear with null) this group's default approval window."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1162,7 +1293,33 @@ class ApprovalWindowUpdate(BaseModel):
     )
 
 
-class ApprovalWindowResponse(BaseModel):
+class ApprovalRemindersUpdate(BrutorModel):
+    """Set (or clear with null) when this group's pending holds remind and escalate."""
+
+    model_config = ConfigDict(extra="forbid")
+    approval_reminder_percent: Optional[int] = Field(
+        None,
+        ge=0,
+        le=99,
+        description=(
+            "When a pending hold raised for this group reminds the people who can decide it, as "
+            "a percent of its window: 1 .. 99, 0 for none. Null inherits. The earliest share of "
+            "the group and its ancestors applies."
+        ),
+    )
+    approval_escalation_percent: Optional[int] = Field(
+        None,
+        ge=0,
+        le=99,
+        description=(
+            "When a pending hold raised for this group escalates to the AI System's owner and "
+            "the tenant's approvers, as a percent of its window: 1 .. 99 and later than the "
+            "reminder, 0 for none. Null inherits; the earliest share of the chain applies."
+        ),
+    )
+
+
+class ApprovalWindowResponse(BrutorModel):
     """This group's approval window, what it inherits, and the value a
     hold that names no policy window gets (the core's `approval_window`
     resolver: group chain min-wins, then tenant, then platform)."""
@@ -1180,12 +1337,22 @@ class ApprovalWindowResponse(BaseModel):
     effective_source: str = Field(..., description="resource_group | tenant | platform")
     min_seconds: int
     max_seconds: int
+    approval_reminder_percent: Optional[int] = Field(None, description="Stated on this group (0 = none)")
+    approval_escalation_percent: Optional[int] = Field(None, description="Stated on this group (0 = none)")
+    effective_reminder_percent: int = Field(
+        ..., description="When a hold raised for this group reminds its approvers (percent of its window; 0 = never)"
+    )
+    effective_reminder_source: str = Field(..., description="resource_group | tenant | platform")
+    effective_escalation_percent: int = Field(
+        ..., description="When it escalates to the AI System's owner and the approvers (percent; 0 = never)"
+    )
+    effective_escalation_source: str = Field(..., description="resource_group | tenant | platform")
 
 
 # ─── A2A (Agent-to-Agent) governance + limits ──────────────────────────────
 
 
-class A2AGlobalLimitsResponse(BaseModel):
+class A2AGlobalLimitsResponse(BrutorModel):
     """Response for A2A global limits with governance inheritance."""
     group_id: str
     group_name: str
@@ -1198,14 +1365,14 @@ class A2AGlobalLimitsResponse(BaseModel):
     )
 
 
-class A2AGlobalLimitsUpdate(BaseModel):
+class A2AGlobalLimitsUpdate(BrutorModel):
     """Schema for updating A2A global limits."""
     a2a_global_limits: Dict[str, Any] = Field(
         ..., description="A2A global usage limits to set",
     )
 
 
-class GroupAgentCardsRequest(BaseModel):
+class GroupAgentCardsRequest(BrutorModel):
     """The whole set of agent cards a resource group is bound to."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1213,7 +1380,7 @@ class GroupAgentCardsRequest(BaseModel):
     agent_card_ids: List[str] = Field(..., description="Every agent card the group is bound to after the request")
 
 
-class A2ARemoteAllowListLevel(BaseModel):
+class A2ARemoteAllowListLevel(BrutorModel):
     """The outbound allow-list one level of the group's chain states."""
 
     group_id: str = Field(..., description="The group that states the list")
@@ -1223,7 +1390,7 @@ class A2ARemoteAllowListLevel(BaseModel):
     )
 
 
-class A2AGlobalGovernanceResponse(BaseModel):
+class A2AGlobalGovernanceResponse(BrutorModel):
     """Response for A2A global governance with inheritance."""
     group_id: str
     group_name: str
@@ -1251,7 +1418,7 @@ class A2AGlobalGovernanceResponse(BaseModel):
     remote_allow_lists_rule: str = Field(A2A_ALLOW_LISTS_RULE, description="How the lists apply")
 
 
-class AgentCardGroupBinding(BaseModel):
+class AgentCardGroupBinding(BrutorModel):
     """Schema for binding an agent card to a set of resource groups."""
     group_ids: List[str] = Field(
         ...,
@@ -1262,7 +1429,7 @@ class AgentCardGroupBinding(BaseModel):
     )
 
 
-class EffectiveAgentCardItem(BaseModel):
+class EffectiveAgentCardItem(BrutorModel):
     """One agent-card row in the effective-view response."""
     id: str
     name: str
@@ -1278,7 +1445,7 @@ class EffectiveAgentCardItem(BaseModel):
     group_ids: List[str] = Field(default_factory=list)
 
 
-class EffectiveAgentCardsResponse(BaseModel):
+class EffectiveAgentCardsResponse(BrutorModel):
     """Effective-agent-cards response for a resource group."""
     group_id: str
     group_name: str
@@ -1290,7 +1457,7 @@ class EffectiveAgentCardsResponse(BaseModel):
     effective_count: int = 0
 
 
-class SkillGovernanceResponse(BaseModel):
+class SkillGovernanceResponse(BrutorModel):
     """Response for per-skill governance"""
     group_id: str
     group_name: str
@@ -1302,14 +1469,14 @@ class SkillGovernanceResponse(BaseModel):
     has_governance: bool = Field(False, description="Whether any governance is configured")
 
 
-class LLMModelGovernanceUpdate(BaseModel):
+class LLMModelGovernanceUpdate(BrutorModel):
     """Schema for updating LLM governance for a specific model in a group"""
 
     model_config = ConfigDict(extra="forbid")
     governance: LlmGovernance = Field(..., description="LLM behavioral governance to set for this model")
 
 
-class LLMModelGovernanceResponse(BaseModel):
+class LLMModelGovernanceResponse(BrutorModel):
     """Response for per-model LLM governance with inheritance"""
     group_id: str
     group_name: str
@@ -1333,7 +1500,7 @@ class LLMModelGovernanceResponse(BaseModel):
 # MCP CAPABILITY ACCESS CONTROL MODELS
 # ============================================================================
 
-class MCPCapabilityInfo(BaseModel):
+class MCPCapabilityInfo(BrutorModel):
     """Individual capability entry with three-state access control"""
     capability_type: str = Field(..., description="tool, resource, prompt, or resource_template")
     capability_name: str = Field(..., description="Tool name, resource URI, prompt name, or template URI")
@@ -1346,13 +1513,13 @@ class MCPCapabilityInfo(BaseModel):
     source_group_id: Optional[str] = Field(None, description="ID of the ancestor group enforcing the inherited access level")
     source_group_name: Optional[str] = Field(None, description="Name of the ancestor group enforcing the inherited access level")
 
-class MCPDiscoveredCapability(BaseModel):
+class MCPDiscoveredCapability(BrutorModel):
     """A single discovered capability from the MCP server"""
     capability_type: str = Field(..., description="tool, resource, prompt, or resource_template")
     name: str = Field(..., description="Capability name or URI")
     description: Optional[str] = None
 
-class MCPCapabilityFilterResponse(BaseModel):
+class MCPCapabilityFilterResponse(BrutorModel):
     """Response for capability filters on a group+server"""
     group_id: str
     group_name: str
@@ -1371,7 +1538,7 @@ class MCPCapabilityFilterResponse(BaseModel):
                     "Provides default_tool_access, default_resource_access, etc. for capabilities without explicit filters."
     )
 
-class MCPCapabilityFilterUpdate(BaseModel):
+class MCPCapabilityFilterUpdate(BrutorModel):
     """Bulk update capability filters for a group+server"""
 
     model_config = ConfigDict(extra="forbid")
@@ -1384,8 +1551,11 @@ class MCPCapabilityFilterUpdate(BaseModel):
 # RESOURCE GROUP MEMBERSHIP MODELS
 # ============================================================================
 
-class GroupMembershipAdd(BaseModel):
+class GroupMembershipAdd(BrutorModel):
     """Schema for adding users to a group"""
+
+    model_config = ConfigDict(extra="forbid")
+
     user_ids: List[str] = Field(..., description="List of user IDs to add", min_items=1)
     role: Optional[str] = Field(None, description="Optional role within the resource group")
     make_primary: bool = Field(
@@ -1398,19 +1568,19 @@ class GroupMembershipAdd(BaseModel):
     )
 
 
-class SetPrimaryGroupRequest(BaseModel):
+class SetPrimaryGroupRequest(BrutorModel):
     """Explicit change of a user's primary group."""
 
     model_config = ConfigDict(extra="forbid")
     group_id: str = Field(..., description="Target resource group ID (user must be a member)")
 
 
-class GroupMembershipRemove(BaseModel):
+class GroupMembershipRemove(BrutorModel):
     """Schema for removing users from a group"""
     user_ids: List[str] = Field(..., description="List of user IDs to remove", min_items=1)
 
 
-class GroupMemberInfo(BaseModel):
+class GroupMemberInfo(BrutorModel):
     """Schema for group member information"""
     user_id: str
     username: str
@@ -1428,7 +1598,7 @@ class GroupMemberInfo(BaseModel):
     is_primary: bool = Field(default=False, description="Whether this group is the user's primary (active) group")
 
 
-class GroupMemberListResponse(BaseModel):
+class GroupMemberListResponse(BrutorModel):
     """Schema for list of group members"""
     group_id: str
     group_name: str
@@ -1436,7 +1606,7 @@ class GroupMemberListResponse(BaseModel):
     total: int
 
 
-class ResourceGroupMembershipResponse(BaseModel):
+class ResourceGroupMembershipResponse(BrutorModel):
     """Schema for user's group memberships"""
     user_id: str
     username: str
@@ -1447,8 +1617,10 @@ class ResourceGroupMembershipResponse(BaseModel):
 # API KEY MODELS (for Resource Group Access)
 # ============================================================================
 
-class APIKeyCreate(BaseModel):
+class APIKeyCreate(BrutorModel):
     """Request model for creating a new API key for a resource group"""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(..., min_length=1, max_length=200, description="Human-readable name")
     description: Optional[str] = Field(None, max_length=1000, description="Optional description")
@@ -1466,6 +1638,19 @@ class APIKeyCreate(BaseModel):
     agent_id: Optional[str] = Field(
         None, description="Agent identity to bind this key to (actor attribution)")
 
+    # Network binding. Checked by the route (422 `allowed_cidrs_invalid`
+    # with every problem), not by the type.
+    allowed_cidrs: Optional[List[Any]] = Field(
+        None,
+        description=(
+            "The networks the key may be used from: 1 to 20 CIDRs in network form "
+            "(`10.1.2.0/24`, `2001:db8::/48`; IPv4 /8 to /32, IPv6 /32 to /128, IPv4-mapped IPv6 "
+            "refused). A call from anywhere else is refused (403 `API_KEY_NETWORK_NOT_ALLOWED`). "
+            "With an expiry within the group's key lifetime ceiling the key reaches level "
+            "`bound_key`. Null: not network-bound."
+        ),
+    )
+
     @validator('access_mode')
     def validate_access_mode(cls, v):
         if v not in ['shared', 'user']:
@@ -1479,7 +1664,7 @@ class APIKeyCreate(BaseModel):
         return v
 
 
-class APIKeyUpdate(BaseModel):
+class APIKeyUpdate(BrutorModel):
     """Request model for updating an existing API key"""
 
     model_config = ConfigDict(extra="forbid")
@@ -1498,14 +1683,37 @@ class APIKeyUpdate(BaseModel):
     # Agent-identity binding. Omit to leave unchanged; pass "" to clear.
     agent_id: Optional[str] = None
 
+    # Network binding. Omit to leave unchanged; null clears it (refused where
+    # the group's identity policy requires `bound_key`); `[]` is refused.
+    allowed_cidrs: Optional[List[Any]] = None
 
-class APIKeyRevokeRequest(BaseModel):
+
+class APIKeyRotate(BrutorModel):
+    """`POST …/api-keys/{key_id}/rotate`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overlap_hours: int = Field(
+        24, ge=1, le=168, description="How long the old key keeps working beside the new one (1 to 168 hours)"
+    )
+    expires_at: Optional[datetime] = Field(
+        None,
+        description=(
+            "The new key's expiry. Omitted or null: the old key's lifetime again, counted from now "
+            "(no expiry when the old key had none)."
+        ),
+    )
+
+
+class APIKeyRevokeRequest(BrutorModel):
     """Request model for revoking a key"""
+
+    model_config = ConfigDict(extra="forbid")
 
     reason: Optional[str] = Field(None, max_length=500, description="Reason for revocation")
 
 
-class APIKeyResponse(BaseModel):
+class APIKeyResponse(BrutorModel):
     """Response model for a single API key (detailed)"""
 
     id: str
@@ -1551,7 +1759,7 @@ class APIKeyResponse(BaseModel):
         from_attributes = True
 
 
-class APIKeySummary(BaseModel):
+class APIKeySummary(BrutorModel):
     """Response model for API key (summary for lists)"""
 
     id: str
@@ -1574,11 +1782,32 @@ class APIKeySummary(BaseModel):
     expires_at: Optional[datetime]
     created_at: datetime
 
+    # Network binding and rotation.
+    allowed_cidrs: Optional[List[str]] = None
+    rotated_from_id: Optional[str] = Field(None, description="The key this one succeeded")
+    rotation_overlap_until: Optional[datetime] = Field(
+        None, description="Set on a rotated key: when it stops working (the end of the overlap)"
+    )
+    last_used_ip: Optional[str] = Field(None, description="Client address of the last authenticated call")
+    last_used_network: Optional[str] = Field(None, description="Its /24 (IPv4) or /48 (IPv6) network")
+    last_used_network_class: Optional[Literal["loopback", "private", "cgnat", "link_local", "cloud", "other"]] = Field(
+        None, description="The class of that network, as the gateway recorded it (null when not known)"
+    )
+    reachable_level: Optional[Literal["key", "bound_key"]] = Field(
+        None,
+        description=(
+            "The highest credential level the key can be recorded at: `bound_key` (network-attributed) "
+            "when it has allowed_cidrs and an expiry within the group's key lifetime ceiling (and, "
+            "under a lowered production floor, ranges at least as narrow as the tenant's minimum), "
+            "else `key`."
+        ),
+    )
+
     class Config:
         from_attributes = True
 
 
-class APIKeyCreatedResponse(BaseModel):
+class APIKeyCreatedResponse(BrutorModel):
     """Response model for newly created key (includes the actual key)"""
 
     id: str
@@ -1598,12 +1827,27 @@ class APIKeyCreatedResponse(BaseModel):
     enabled: bool
     expires_at: Optional[datetime]
     created_at: datetime
+    allowed_cidrs: Optional[List[str]] = None
+    rotated_from_id: Optional[str] = None
+    reachable_level: Optional[Literal["key", "bound_key"]] = None
 
     class Config:
         from_attributes = True
 
 
-class APIKeyListResponse(BaseModel):
+class RotatedPredecessor(BrutorModel):
+    id: str
+    expires_at: Optional[datetime]
+    rotation_overlap_until: datetime
+
+
+class APIKeyRotatedResponse(APIKeyCreatedResponse):
+    """The new key (its secret shown once) and what became of the old one."""
+
+    predecessor: RotatedPredecessor
+
+
+class APIKeyListResponse(BrutorModel):
     """Response model for list of keys"""
 
     keys: List[APIKeySummary]
@@ -1619,7 +1863,7 @@ class APIKeyListResponse(BaseModel):
 # GROUP-SPECIFIC API KEY MODELS
 # ============================================================================
 
-class GroupAPIKeysResponse(BaseModel):
+class GroupAPIKeysResponse(BrutorModel):
     """Response for keys scoped to a specific group"""
     group_id: str
     group_name: str
@@ -1628,7 +1872,7 @@ class GroupAPIKeysResponse(BaseModel):
     total: int
 
 
-class GroupAPIKeyUsageResponse(BaseModel):
+class GroupAPIKeyUsageResponse(BrutorModel):
     """Response for usage stats of group-scoped keys"""
     group_id: str
     group_name: str
@@ -1642,7 +1886,7 @@ class GroupAPIKeyUsageResponse(BaseModel):
 # USAGE ANALYTICS MODELS
 # ============================================================================
 
-class UsageSummary(BaseModel):
+class UsageSummary(BrutorModel):
     """Top-level usage summary"""
     total_requests: int = 0
     total_errors: int = 0
@@ -1652,7 +1896,7 @@ class UsageSummary(BaseModel):
     descendant_groups: int = 0  # Only populated when include_hierarchy=true
 
 
-class ModelUsageInfo(BaseModel):
+class ModelUsageInfo(BrutorModel):
     """Per-model usage breakdown"""
     model_name: str
     provider: Optional[str] = None
@@ -1661,7 +1905,7 @@ class ModelUsageInfo(BaseModel):
     total_cost: float = 0.0
 
 
-class ToolUsageInfo(BaseModel):
+class ToolUsageInfo(BrutorModel):
     """Per-tool usage breakdown"""
     server_name: str
     tool_name: str
@@ -1670,7 +1914,7 @@ class ToolUsageInfo(BaseModel):
     error_count: int = 0
 
 
-class LLMUsageMetrics(BaseModel):
+class LLMUsageMetrics(BrutorModel):
     """Aggregated LLM usage metrics"""
     request_count: int = 0
     success_count: int = 0
@@ -1686,7 +1930,7 @@ class LLMUsageMetrics(BaseModel):
     top_models: List[ModelUsageInfo] = []
 
 
-class MCPUsageMetrics(BaseModel):
+class MCPUsageMetrics(BrutorModel):
     """Aggregated MCP usage metrics"""
     request_count: int = 0
     success_count: int = 0
@@ -1698,7 +1942,7 @@ class MCPUsageMetrics(BaseModel):
     top_tools: List[ToolUsageInfo] = []
 
 
-class SkillUsageInfo(BaseModel):
+class SkillUsageInfo(BrutorModel):
     """Per-skill usage rollup for the Skills panel."""
     skill_name: str
     skill_id: Optional[str] = None
@@ -1707,7 +1951,7 @@ class SkillUsageInfo(BaseModel):
     error_count: int = 0
 
 
-class SkillUsageMetrics(BaseModel):
+class SkillUsageMetrics(BrutorModel):
     """Aggregated Agent-Skill execution metrics (usage_logs resource_type='skill')."""
     request_count: int = 0
     success_count: int = 0
@@ -1717,7 +1961,7 @@ class SkillUsageMetrics(BaseModel):
     top_skills: List[SkillUsageInfo] = []
 
 
-class AgentCardUsageInfo(BaseModel):
+class AgentCardUsageInfo(BrutorModel):
     """Per-card usage rollup for the A2A panel."""
     card_id: str
     card_name: str
@@ -1727,7 +1971,7 @@ class AgentCardUsageInfo(BaseModel):
     total_duration_ms: float = 0.0
 
 
-class AgentCapabilityUsageInfo(BaseModel):
+class AgentCapabilityUsageInfo(BrutorModel):
     """Per-capability usage rollup. ``capability_name`` is the
     dotted A2A capability the caller invoked (e.g. ``hello``)."""
     card_id: Optional[str] = None
@@ -1737,7 +1981,7 @@ class AgentCapabilityUsageInfo(BaseModel):
     error_count: int = 0
 
 
-class A2AUsageMetrics(BaseModel):
+class A2AUsageMetrics(BrutorModel):
     """Aggregated A2A (Agent-to-Agent) usage metrics.
 
     Unlike MCP/LLM, A2A traffic is currently only written to
@@ -1755,7 +1999,7 @@ class A2AUsageMetrics(BaseModel):
     top_capabilities: List[AgentCapabilityUsageInfo] = []
 
 
-class MediaModeMetrics(BaseModel):
+class MediaModeMetrics(BrutorModel):
     """Per-mode roll-up for the LLM Media usage panel.
 
     Each media mode bills in its own unit (images, characters,
@@ -1777,7 +2021,7 @@ class MediaModeMetrics(BaseModel):
     video_seconds_output: float = 0.0
 
 
-class MediaUsageMetrics(BaseModel):
+class MediaUsageMetrics(BrutorModel):
     """Aggregated LLM Media (image / TTS / STT / video) usage.
 
     Like A2A, media traffic only lives in ``proxy_logs`` — the
@@ -1791,7 +2035,7 @@ class MediaUsageMetrics(BaseModel):
     modes: Dict[str, MediaModeMetrics] = {}
 
 
-class DailyUsageBreakdown(BaseModel):
+class DailyUsageBreakdown(BrutorModel):
     """Single day usage breakdown for charting"""
     date: str
     llm_requests: int = 0
@@ -1803,7 +2047,7 @@ class DailyUsageBreakdown(BaseModel):
     error_count: int = 0
 
 
-class GroupUsageResponse(BaseModel):
+class GroupUsageResponse(BrutorModel):
     """Complete usage analytics response for a resource group"""
     group_id: str
     group_name: str
@@ -1834,7 +2078,7 @@ class GroupUsageResponse(BaseModel):
 # USAGE ALERT MODELS
 # ============================================================================
 
-class UsageAlertInfo(BaseModel):
+class UsageAlertInfo(BrutorModel):
     """Individual usage alert information"""
     id: str
     resource_type: str = Field(..., description="'llm' or 'mcp'")
@@ -1863,12 +2107,14 @@ class UsageAlertInfo(BaseModel):
         from_attributes = True
 
 
-class GroupAlertResponse(BaseModel):
-    """Response for usage alerts listing — scoped to a single group"""
+class GroupAlertResponse(BrutorModel):
+    """One page of a group's usage alerts; the counts are over every match."""
     group_id: str
     group_name: str
     alerts: List[UsageAlertInfo]
-    total_count: int
+    total: int = Field(description="Every alert the filters match, not only this page's.")
+    limit: int
+    offset: int
     active_count: int = 0
     hard_stop_count: int = 0
 
@@ -1876,11 +2122,13 @@ class GroupAlertResponse(BaseModel):
         from_attributes = True
 
 
-class TenantAlertsResponse(BaseModel):
-    """Response for tenant-wide usage alerts listing"""
+class TenantAlertsResponse(BrutorModel):
+    """One page of the tenant's usage alerts; the counts are over every match."""
     tenant_id: str
     alerts: List[UsageAlertInfo]
-    total_count: int
+    total: int = Field(description="Every alert the filters match, not only this page's.")
+    limit: int
+    offset: int
     active_count: int = 0
     hard_stop_count: int = 0
     groups_affected: int = 0
@@ -1889,7 +2137,7 @@ class TenantAlertsResponse(BaseModel):
         from_attributes = True
 
 
-class AlertAcknowledgeResponse(BaseModel):
+class AlertAcknowledgeResponse(BrutorModel):
     """Response for alert acknowledgement"""
     id: str
     status: str

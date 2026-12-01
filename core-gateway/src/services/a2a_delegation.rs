@@ -20,13 +20,31 @@
 //!   x-brutor-delegation-root   : <ULID>
 //!   x-brutor-delegation-parent : <ULID>
 //!   x-brutor-delegation-depth  : <u32>
-//!   x-brutor-delegation-sig    : base64url HMAC-SHA256 over the above
+//!   x-brutor-delegation-actor  : <agent id>          (optional)
+//!   x-brutor-delegation-subject: <kind:id>           (optional)
+//!   x-brutor-delegation-sig    : v4.<kid>.<expires_at>.<base64url HMAC-SHA256>
 //!
-//! The HMAC is keyed by a per-tenant root key derived from the gateway's
-//! ENCRYPTION_KEY. Spoofing depth would let a malicious caller bypass
-//! the depth cap; the signature is what stops that. Because the key
-//! never leaves the gateway process, even a rogue downstream agent
-//! cannot forge a chain — it can only forward what the gateway signed.
+//! The HMAC is keyed by the tenant's key of the installation keyring's
+//! `call-chain` purpose ([`crate::services::chain_key`]), of the key
+//! version the signature names (`kid`, inside the signed bytes too): a
+//! chain is signed with the encrypting version and verified with the one it
+//! names while the keyring keeps that version usable, so keys rotate and a
+//! chain under a retired version is refused ([`ChainKeys`]). Spoofing depth
+//! would let a malicious caller bypass the depth cap; the signature is what
+//! stops that. Because the key never leaves the gateway process, even a
+//! rogue downstream agent cannot forge a chain — it can only forward what
+//! the gateway signed.
+//!
+//! Forwarding is not enough, though: the gateway sends signed chains to
+//! every upstream (MCP servers, LLM providers, A2A peers), so a chain is
+//! also bound to **the principal it was issued for** and to a **short
+//! expiry** ([`Issue`], format [`CHAIN_FORMAT`]). The principal is inside
+//! the signed bytes but never sent; the verifier supplies the principal of
+//! the request presenting the chain. A chain an upstream received — issued
+//! for nobody, or for the delegate an A2A card names — therefore verifies
+//! for no one else, and for no one at all once it expires. An unbound,
+//! mismatched, expired or earlier-format chain is not trusted on any route:
+//! it is a spoofed chain (a new root, `sig_failed`).
 //!
 //! This module intentionally has zero knowledge of HTTP or Axum. It's
 //! a pure function library over headers so it's trivial to unit-test
@@ -34,6 +52,7 @@
 //! inbound route, and the Mission Control aggregation queries.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use brutor_keyring::DerivedKey;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::fmt;
@@ -49,13 +68,25 @@ type HmacSha256 = Hmac<Sha256>;
 pub const HEADER_ROOT: &str = "x-brutor-delegation-root";
 pub const HEADER_PARENT: &str = "x-brutor-delegation-parent";
 pub const HEADER_DEPTH: &str = "x-brutor-delegation-depth";
+/// `v4.<kid>.<expires_at>.<base64url HMAC-SHA256>`: the format version, the
+/// key version that signed it, the signed expiry and the tag
+/// ([`DelegationChain::sign`]).
 pub const HEADER_SIG: &str = "x-brutor-delegation-sig";
+
+/// The chain format this gateway signs, and the only one it verifies: a
+/// signature of any other format (every earlier one included) is not
+/// trusted. Bumped whenever the signed bytes change.
+pub const CHAIN_FORMAT: &str = "v4";
+
+/// The domain label that opens the signed bytes, so a chain's MAC can never
+/// be read as any other value made under the same key.
+const CHAIN_DOMAIN: &[u8] = b"brutor-call-chain";
 /// The agent principal (actor) that originated the chain — propagated
 /// unchanged across every step so a downstream peer can prove *who* is really
-/// acting, not just which task. Optional; absent on legacy (v1) chains.
+/// acting, not just which task. Optional.
 pub const HEADER_ACTOR: &str = "x-brutor-delegation-actor";
 /// The delegating subject on whose behalf the actor acts, encoded `kind:id`
-/// (e.g. `user:42`). Optional; absent on legacy (v1) chains.
+/// (e.g. `user:42`). Optional.
 pub const HEADER_SUBJECT: &str = "x-brutor-delegation-subject";
 
 /// Client-asserted run correlation.
@@ -73,17 +104,6 @@ pub const HEADER_SUBJECT: &str = "x-brutor-delegation-subject";
 /// name another principal's run, because the derivation is keyed by the
 /// tenant secret and bound to the caller's own credential.
 pub const HEADER_RUN_ID: &str = "x-brutor-run-id";
-
-/// Return the run this response belongs to (`x-brutor-run-id`, the response
-/// counterpart of the inbound header) so a client can close the run with
-/// `POST /v1/runs/{root}/end` or attribute feedback to it. Every LLM surface
-/// stamps it the same way, the native Anthropic `/v1/messages` included:
-/// without it an Anthropic-SDK agent has no way to learn its root.
-pub fn stamp_run_root(headers: &mut axum::http::HeaderMap, root: &impl std::fmt::Display) {
-    if let Ok(v) = root.to_string().parse() {
-        headers.insert(crate::constants::headers::X_BRUTOR_RUN_ID, v);
-    }
-}
 
 /// Client-asserted **session** correlation.
 ///
@@ -131,14 +151,30 @@ pub const DEFAULT_DELEGATION_MAX_AGE_SECS: u64 = 600;
 /// Clock-skew tolerance (seconds) for the freshness check, applied in both
 /// directions — a parent ULID minted slightly in the future on another host
 /// must not be rejected.
-pub const DELEGATION_FRESHNESS_LEEWAY_SECS: u64 = 60;
+pub const DELEGATION_FRESHNESS_LEEWAY_SECS: u64 = brutor_keyring::CALL_CHAIN_LEEWAY_SECS as u64;
+
+/// The longest window a gateway accepts: the keyring registers the
+/// call-chain key's overlap for it, so a version is never retired while a
+/// header made under it is still accepted.
+pub const MAX_DELEGATION_MAX_AGE_SECS: u64 = brutor_keyring::CALL_CHAIN_WINDOW_MAX_SECS as u64;
 
 /// The freshness window `env` configures
-/// (`BRUTOR_A2A_DELEGATION_MAX_AGE_SECS`). 0 and anything that is not a
-/// number are refused: the gateway does not start with them
-/// (`config::check`).
+/// (`BRUTOR_A2A_DELEGATION_MAX_AGE_SECS`). 0, more than
+/// [`MAX_DELEGATION_MAX_AGE_SECS`] and anything that is not a number are
+/// refused: the gateway does not start with them (`config::check`).
 pub fn max_age_from(env: &crate::env_registry::Env) -> Result<u64, crate::env_registry::EnvError> {
-    crate::env_vars::positive(env, &crate::env_vars::BRUTOR_A2A_DELEGATION_MAX_AGE_SECS)
+    crate::env_vars::positive_at_most(
+        env,
+        &crate::env_vars::BRUTOR_A2A_DELEGATION_MAX_AGE_SECS,
+        MAX_DELEGATION_MAX_AGE_SECS,
+    )
+}
+
+/// How long a header made under a key version is accepted here: the
+/// configured window and the skew. Never longer than the overlap the keyring
+/// registers for the call-chain key.
+pub fn call_chain_overlap_secs(window_secs: u64) -> i64 {
+    brutor_keyring::call_chain_overlap_secs(window_secs as i64)
 }
 
 /// The configured freshness window, read once.
@@ -167,6 +203,18 @@ pub enum DelegationError {
     /// window — a captured header set being replayed. Bounds replay to the
     /// window instead of forever.
     Stale { age_secs: u64, max_age_secs: u64 },
+    /// The signature is not of the format this gateway signs
+    /// ([`CHAIN_FORMAT`]): an earlier format or none. Never verified.
+    UnsupportedFormat,
+    /// The request presenting the chain has no principal: a chain is bound
+    /// to the principal it was issued for, and such a caller has none.
+    Unbound,
+    /// The chain's signed expiry (plus the clock-skew leeway) has passed, or
+    /// lies further ahead than any gateway issues.
+    Expired { expires_at: i64, now: i64 },
+    /// The chain names a key version that verifies nothing here: unknown to
+    /// this keyring, retired, or staged and not yet active.
+    UnknownKey,
 }
 
 impl fmt::Display for DelegationError {
@@ -192,6 +240,22 @@ impl fmt::Display for DelegationError {
             } => write!(
                 f,
                 "Delegation chain is stale ({age_secs}s old > {max_age_secs}s window) — possible replay"
+            ),
+            DelegationError::UnsupportedFormat => write!(
+                f,
+                "Delegation signature is not of the {CHAIN_FORMAT} format"
+            ),
+            DelegationError::Unbound => write!(
+                f,
+                "Delegation chain presented by a caller with no principal"
+            ),
+            DelegationError::Expired { expires_at, now } => write!(
+                f,
+                "Delegation chain expired or out of range (expires {expires_at}, now {now}) — possible replay"
+            ),
+            DelegationError::UnknownKey => write!(
+                f,
+                "Delegation chain names a key version that verifies no chain"
             ),
         }
     }
@@ -221,10 +285,10 @@ pub struct DelegationChain {
     pub parent_task_id: Ulid,
     pub depth: u32,
     /// The originating agent principal (actor), propagated unchanged across
-    /// steps. `None` on legacy (v1) chains and on non-agent traffic.
+    /// steps. `None` on non-agent traffic.
     pub actor_agent_id: Option<String>,
     /// The delegating subject, encoded `kind:id` (e.g. `user:42`). Propagated
-    /// unchanged across steps. `None` on legacy chains.
+    /// unchanged across steps.
     pub subject: Option<String>,
 }
 
@@ -277,12 +341,6 @@ impl DelegationChain {
         })
     }
 
-    /// True when this chain carries a propagated principal (actor/subject) and
-    /// therefore must sign/verify with the versioned (v2) canonical form.
-    fn has_principal(&self) -> bool {
-        self.actor_agent_id.is_some() || self.subject.is_some()
-    }
-
     /// Reject a replayed chain by bounding the age of its most recent step.
     ///
     /// The `parent_task_id` is a ULID minted when this hop was created, and it
@@ -294,6 +352,11 @@ impl DelegationChain {
     /// deterministic and unit-testable; the route boundary supplies wall clock.
     /// A parent minted slightly in the future (cross-host skew) is tolerated
     /// up to `leeway_secs`.
+    ///
+    /// This bounds the age of the *step*; the signed expiry
+    /// ([`Issue::expires_at`]), checked on every route by
+    /// [`parse_and_verify`](Self::parse_and_verify), bounds the age of the
+    /// *header set*. Both apply.
     pub fn check_fresh(
         &self,
         now_ms: u64,
@@ -312,62 +375,81 @@ impl DelegationChain {
         Ok(())
     }
 
-    /// Build the canonical byte-string the HMAC signs. Null separators are used
-    /// rather than a printable delimiter because ULIDs/digits can't contain a
-    /// null, so no escaping is needed.
+    /// The bytes the HMAC signs (format [`CHAIN_FORMAT`]): every field
+    /// length-prefixed (8-byte big-endian length, then the bytes), so no
+    /// value can run into the next whatever it contains, behind a domain
+    /// label and the format version:
     ///
-    /// Two formats, for backward compatibility:
-    ///   * **v1** (no principal): `root\0parent\0depth` — byte-identical to the
-    ///     pre-principal scheme, so old chains verify on new code and a new
-    ///     principal-less root verifies on old code.
-    ///   * **v2** (principal present): `"v2"\0root\0parent\0depth\0actor\0subject`
-    ///     (absent actor/subject → empty string). The `v2` tag is unambiguous
-    ///     vs. v1 because a v1 root value is always a ULID, never `"v2"`.
-    fn canonical_signing_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
-        if self.has_principal() {
-            out.extend_from_slice(b"v2");
-            out.push(0);
-        }
-        out.extend_from_slice(self.root_task_id.to_string().as_bytes());
-        out.push(0);
-        out.extend_from_slice(self.parent_task_id.to_string().as_bytes());
-        out.push(0);
-        out.extend_from_slice(self.depth.to_string().as_bytes());
-        if self.has_principal() {
-            out.push(0);
-            out.extend_from_slice(self.actor_agent_id.as_deref().unwrap_or("").as_bytes());
-            out.push(0);
-            out.extend_from_slice(self.subject.as_deref().unwrap_or("").as_bytes());
-        }
+    /// ```text
+    /// lp("brutor-call-chain") lp("v4") lp(kid) lp(root) lp(parent) lp(depth)
+    /// lp(actor) lp(subject) lp(presenter) lp(expires_at)
+    /// ```
+    ///
+    /// An absent actor, subject or presenter is the empty string (the
+    /// headers treat an empty value as absent, so the two cannot differ).
+    /// `presenter` is never sent: the verifier supplies the principal of
+    /// the request presenting the chain, so a chain presented by anyone but
+    /// the principal it was issued for does not verify.
+    fn canonical_signing_bytes(&self, kid: &str, presenter: &str, expires_at: i64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(192);
+        let mut part = |bytes: &[u8]| {
+            out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            out.extend_from_slice(bytes);
+        };
+        part(CHAIN_DOMAIN);
+        part(CHAIN_FORMAT.as_bytes());
+        part(kid.as_bytes());
+        part(self.root_task_id.to_string().as_bytes());
+        part(self.parent_task_id.to_string().as_bytes());
+        part(self.depth.to_string().as_bytes());
+        part(self.actor_agent_id.as_deref().unwrap_or("").as_bytes());
+        part(self.subject.as_deref().unwrap_or("").as_bytes());
+        part(presenter.as_bytes());
+        part(expires_at.to_string().as_bytes());
         out
     }
 
-    /// Sign this chain with the tenant's root HMAC key. Returns the
-    /// base64url-encoded signature (no padding), suitable for an HTTP
-    /// header value.
-    pub fn sign(&self, tenant_key: &[u8]) -> String {
-        let mut mac =
-            HmacSha256::new_from_slice(tenant_key).expect("HMAC-SHA256 accepts keys of any length");
-        mac.update(&self.canonical_signing_bytes());
-        let tag = mac.finalize().into_bytes();
-        URL_SAFE_NO_PAD.encode(tag)
+    fn mac(&self, key: &DerivedKey, presenter: &str, expires_at: i64) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(key.key.expose())
+            .expect("HMAC-SHA256 accepts keys of any length");
+        mac.update(&self.canonical_signing_bytes(&key.kid, presenter, expires_at));
+        mac
     }
 
-    /// Render the four-header set ready to write onto an HTTP request.
+    /// The signature header value of this chain issued as `issue`, under the
+    /// tenant's call-chain key `key` ([`crate::services::chain_key::signing_key`]):
+    /// `v4.<kid>.<expires_at>.<base64url HMAC-SHA256>` (no padding; neither
+    /// a key id nor base64url has a `.`, so the four parts are unambiguous).
+    pub fn sign(&self, key: &DerivedKey, issue: &Issue<'_>) -> String {
+        let tag = self
+            .mac(key, issue.presenter_bytes(), issue.expires_at)
+            .finalize()
+            .into_bytes();
+        format!(
+            "{CHAIN_FORMAT}.{}.{}.{}",
+            key.kid,
+            issue.expires_at,
+            URL_SAFE_NO_PAD.encode(tag)
+        )
+    }
+
+    /// Render the header set ready to write onto an HTTP request, issued as
+    /// `issue` (whom for, until when).
     ///
     /// Returns tuples rather than a HashMap to avoid needing a concrete
     /// HTTP crate import here — callers can push the tuples into
     /// whatever header-map type they use.
-    pub fn to_header_pairs(&self, tenant_key: &[u8]) -> Vec<(&'static str, String)> {
+    pub fn to_header_pairs(
+        &self,
+        key: &DerivedKey,
+        issue: &Issue<'_>,
+    ) -> Vec<(&'static str, String)> {
         let mut pairs = vec![
             (HEADER_ROOT, self.root_task_id.to_string()),
             (HEADER_PARENT, self.parent_task_id.to_string()),
             (HEADER_DEPTH, self.depth.to_string()),
-            (HEADER_SIG, self.sign(tenant_key)),
+            (HEADER_SIG, self.sign(key, issue)),
         ];
-        // Emit the principal headers only when present, so principal-less chains
-        // remain byte-for-byte the legacy 4-header set.
         if let Some(actor) = self.actor_agent_id.as_deref() {
             pairs.push((HEADER_ACTOR, actor.to_string()));
         }
@@ -377,37 +459,87 @@ impl DelegationChain {
         pairs
     }
 
-    /// Parse a header set produced by an earlier call (possibly by a
-    /// different Brutor instance running with the same tenant key)
-    /// and verify its signature.
+    /// Parse a header set produced by an earlier call (possibly by another
+    /// replica of the installation, which shares its keyring), presented
+    /// by `presenter` (the request's principal, `run_identity::principal_ref`)
+    /// at `now` (Unix seconds), and verify it.
+    ///
+    /// The chain verifies only when all of these hold; otherwise the error
+    /// says which failed and the chain is not trusted on any route:
+    /// * the signature is of the current format ([`CHAIN_FORMAT`]; any other,
+    ///   including every earlier one, is [`DelegationError::UnsupportedFormat`]);
+    /// * the key version it names is one `keys` lets verify at `now`
+    ///   ([`DelegationError::UnknownKey`] for an unknown, retired or
+    ///   not-yet-active version; no other version is tried);
+    /// * the request has a principal ([`DelegationError::Unbound`]: a caller
+    ///   with no principal holds no chain, as it holds no run handle);
+    /// * the HMAC verifies for that principal ([`DelegationError::SignatureMismatch`]
+    ///   for a tampered field, another tenant's key, and a chain issued for
+    ///   another principal or for none);
+    /// * the chain has not expired ([`DelegationError::Expired`]), allowing
+    ///   [`DELEGATION_FRESHNESS_LEEWAY_SECS`] of clock skew between the
+    ///   replica that issued it and this one;
+    /// * its expiry is no further away than the longest window a gateway
+    ///   issues ([`MAX_DELEGATION_MAX_AGE_SECS`] plus the skew;
+    ///   [`DelegationError::Expired`] otherwise).
     ///
     /// `getter` is a closure the caller provides so we stay HTTP-crate
     /// agnostic. For Axum's `HeaderMap`, pass
     /// `|name| map.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)`.
-    pub fn parse_and_verify<F>(getter: F, tenant_key: &[u8]) -> Result<Self, DelegationError>
+    pub fn parse_and_verify<F, K>(
+        getter: F,
+        keys: &K,
+        presenter: Option<&str>,
+        now: i64,
+    ) -> Result<Self, DelegationError>
     where
         F: Fn(&str) -> Option<String>,
+        K: ChainKeys + ?Sized,
     {
         let root = getter(HEADER_ROOT).ok_or(DelegationError::MalformedHeader("root"))?;
         let parent = getter(HEADER_PARENT).ok_or(DelegationError::MalformedHeader("parent"))?;
         let depth = getter(HEADER_DEPTH).ok_or(DelegationError::MalformedHeader("depth"))?;
         let sig = getter(HEADER_SIG).ok_or(DelegationError::MissingSignature)?;
 
-        let root_task_id: Ulid = root
-            .parse()
-            .map_err(|_| DelegationError::MalformedHeader("root"))?;
-        let parent_task_id: Ulid = parent
-            .parse()
-            .map_err(|_| DelegationError::MalformedHeader("parent"))?;
-        let depth: u32 = depth.parse()?;
+        // Every signed value is read in the one spelling it was signed in
+        // (`canonical_signing_bytes`): a value that parses to it from another
+        // spelling (a sign, a leading zero, `-0`, a lower-case ULID) is
+        // malformed, so the headers carry one spelling of a chain.
+        let root_task_id: Ulid =
+            canonical(&root).ok_or(DelegationError::MalformedHeader("root"))?;
+        let parent_task_id: Ulid =
+            canonical(&parent).ok_or(DelegationError::MalformedHeader("parent"))?;
+        let depth: u32 = canonical(&depth).ok_or(DelegationError::MalformedHeader("depth"))?;
 
         if depth > ABSOLUTE_MAX_DEPTH {
             return Err(DelegationError::DepthOverflow { depth });
         }
 
-        // Optional principal headers — their presence selects the v2 canonical
-        // form in `canonical_signing_bytes`, so a tampered/forged actor fails
-        // verification.
+        // `v4.<kid>.<expires_at>.<tag>`. Anything else — a v1/v2 bare tag, a
+        // v3 value (no key id), another version label, a missing part — is
+        // not this format, and there is no fallback to an earlier one.
+        let mut parts = sig.split('.');
+        let (Some(format), Some(kid), Some(expires_at), Some(tag), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(DelegationError::UnsupportedFormat);
+        };
+        if format != CHAIN_FORMAT {
+            return Err(DelegationError::UnsupportedFormat);
+        }
+        if !crate::services::run_identity::is_handle_kid(kid) {
+            return Err(DelegationError::MalformedHeader("sig"));
+        }
+        let expires_at: i64 =
+            canonical(expires_at).ok_or(DelegationError::MalformedHeader("sig"))?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag.as_bytes())
+            .map_err(|_| DelegationError::MalformedHeader("sig"))?;
+
         let actor_agent_id = getter(HEADER_ACTOR).filter(|s| !s.is_empty());
         let subject = getter(HEADER_SUBJECT).filter(|s| !s.is_empty());
 
@@ -419,43 +551,130 @@ impl DelegationChain {
             subject,
         };
 
-        // Verify: recompute the MAC and compare in constant time via
-        // the `hmac::verify` helper.
-        let expected = URL_SAFE_NO_PAD
-            .decode(sig.as_bytes())
-            .map_err(|_| DelegationError::MissingSignature)?;
-        let mut mac =
-            HmacSha256::new_from_slice(tenant_key).expect("HMAC-SHA256 accepts keys of any length");
-        mac.update(&chain.canonical_signing_bytes());
-        mac.verify_slice(&expected)
+        // A caller with no principal has nothing a chain can be bound to.
+        let Some(presenter) = presenter.filter(|p| !p.is_empty()) else {
+            return Err(DelegationError::Unbound);
+        };
+
+        // The one key the chain names, if that version may still verify.
+        let key = keys
+            .chain_key(kid, now)
+            .ok_or(DelegationError::UnknownKey)?;
+
+        // Constant-time comparison (`verify_slice`). The presenter is part of
+        // the signed bytes, so a chain issued for another principal — or for
+        // none (an upstream's copy) — fails here exactly as a tampered one.
+        chain
+            .mac(&key, presenter, expires_at)
+            .verify_slice(&tag)
             .map_err(|_| DelegationError::SignatureMismatch)?;
+
+        // Checked after the MAC, so a forged expiry is a mismatch, never an
+        // expiry. Skew is tolerated in both directions by the same leeway.
+        let leeway = DELEGATION_FRESHNESS_LEEWAY_SECS as i64;
+        let longest = MAX_DELEGATION_MAX_AGE_SECS as i64 + leeway;
+        if now > expires_at.saturating_add(leeway) || expires_at > now.saturating_add(longest) {
+            return Err(DelegationError::Expired { expires_at, now });
+        }
         Ok(chain)
     }
 }
 
+/// `text` read as a `T`, only when it is the spelling `T` writes itself in
+/// (`to_string`): the spelling a chain value is signed in.
+fn canonical<T: std::str::FromStr + ToString>(text: &str) -> Option<T> {
+    let value: T = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+/// Whom a chain is issued for and until when: the part of the signed
+/// payload that is not the chain itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Issue<'a> {
+    /// The principal (`run_identity::principal_ref`) that may present the
+    /// chain back to a gateway: the caller itself for the gateway's own
+    /// self-calls (a virtual server's member, an embedding, the semantic
+    /// judge), the agent identity serving the card for an A2A delegate.
+    /// `None` for an upstream that is no principal (an MCP server, an LLM
+    /// provider, an A2A peer whose card names no serving identity): it
+    /// receives the chain for correlation, and no gateway trusts it from
+    /// anyone.
+    pub presenter: Option<&'a str>,
+    /// Unix seconds; the chain is not trusted after it (plus the skew).
+    pub expires_at: i64,
+}
+
+impl<'a> Issue<'a> {
+    /// A chain for `presenter` (`None`: for nobody), issued at `now` for
+    /// [`chain_ttl_secs`].
+    pub fn at(presenter: Option<&'a str>, now: i64) -> Self {
+        Self {
+            presenter: presenter.filter(|p| !p.is_empty()),
+            expires_at: now.saturating_add(chain_ttl_secs()),
+        }
+    }
+
+    /// A chain for `presenter` (`None`: for nobody), issued now.
+    pub fn now(presenter: Option<&'a str>) -> Self {
+        Self::at(presenter, brutor_keyring::now())
+    }
+
+    /// A chain for an upstream that is no principal, issued now.
+    pub fn unbound() -> Self {
+        Self::now(None)
+    }
+
+    fn presenter_bytes(&self) -> &str {
+        self.presenter.unwrap_or("")
+    }
+}
+
+/// How long a chain is trusted after it is issued: the configured
+/// delegation window (`BRUTOR_A2A_DELEGATION_MAX_AGE_SECS`, default
+/// [`DEFAULT_DELEGATION_MAX_AGE_SECS`] = 600 s, at most
+/// [`MAX_DELEGATION_MAX_AGE_SECS`]).
+///
+/// Every hop gets a fresh chain (a child is signed when the hop leaves), so
+/// the TTL bounds one hop, never a run. The longest legitimate hop is an A2A
+/// delegate working on its task: it presents the chain it received on every
+/// call it makes for that task, and the A2A routes already refuse its chain
+/// once the delegating step is older than this window ([`DelegationChain::check_fresh`]).
+/// The gateway's own self-calls are made within the request that issues
+/// them, the latest being the semantic cache's store after a long LLM
+/// stream ends, which the same window covers. One window therefore bounds
+/// every route alike, and the call-chain key's registered overlap
+/// (`call_chain_overlap_secs`) already covers it plus the skew.
+pub fn chain_ttl_secs() -> i64 {
+    delegation_max_age_secs() as i64
+}
+
 // ---------------------------------------------------------------------------
-// Tenant key derivation
+// The keys a chain verifies under
 // ---------------------------------------------------------------------------
 
-/// Derive the per-tenant HMAC key from the gateway's master key + the
-/// tenant ID. Keeps per-tenant chains unforgeable across tenants even
-/// though the master key is shared — rogue tenant A can't craft a
-/// chain that verifies as tenant B.
-///
-/// Uses a single HMAC pass rather than a full KDF because:
-///   * keys are not exposed outside the process,
-///   * both inputs are server-controlled,
-///   * the output is only used as another HMAC key, not material
-///     attackers see or that needs side-channel resistance.
-///
-/// If the threat model changes (e.g. tenant keys start being exported),
-/// swap for HKDF-SHA256 and pin the info string to the tenant id.
-pub fn derive_tenant_key(master_key: &[u8], tenant_id: &str) -> Vec<u8> {
-    let mut mac =
-        HmacSha256::new_from_slice(master_key).expect("HMAC-SHA256 accepts keys of any length");
-    mac.update(b"brutor-a2a-delegation-v1\0");
-    mac.update(tenant_id.as_bytes());
-    mac.finalize().into_bytes().to_vec()
+/// Where a chain's verifying key comes from: the key version the chain
+/// names picks it. The gateway's are the keyring's
+/// ([`crate::services::chain_key::KeyringChainKeys`]); a fixed key or a set
+/// of them serves the tests.
+pub trait ChainKeys: Send + Sync {
+    /// The tenant's chain key of version `kid` when a chain signed under it
+    /// may be verified at `now`; `None` for a version that verifies nothing
+    /// (unknown, retired, not yet active).
+    fn chain_key(&self, kid: &str, now: i64) -> Option<DerivedKey>;
+}
+
+/// One fixed key: the version it names, whatever the time.
+impl ChainKeys for DerivedKey {
+    fn chain_key(&self, kid: &str, _now: i64) -> Option<DerivedKey> {
+        (self.kid == kid).then(|| self.clone())
+    }
+}
+
+/// A fixed set of keys: the one of the version named.
+impl ChainKeys for [DerivedKey] {
+    fn chain_key(&self, kid: &str, _now: i64) -> Option<DerivedKey> {
+        self.iter().find(|k| k.kid == kid).cloned()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -465,8 +684,8 @@ pub fn derive_tenant_key(master_key: &[u8], tenant_id: &str) -> Vec<u8> {
 // The DelegationChain primitive above was built specifically for A2A.
 // It is now the gateway's canonical call-chain
 // identity across LLM, MCP, A2A, and Skill surfaces. The public type
-// alias below + the `parse_or_mint` helper give every route handler a
-// one-line entry point.
+// alias below names it; the run identity (`run_identity::resolve`) reads
+// it from a request.
 
 /// Public alias for the gateway's canonical call-chain primitive.
 ///
@@ -507,6 +726,12 @@ pub enum TraceContinuity {
     /// tell "the gateway forwarded this chain" from "the client grouped these
     /// calls", so the UI never renders the two as the same guarantee.
     ClientAsserted,
+    /// No delegation chain; the caller presented a run handle the gateway
+    /// issued to the same principal, and the step continues that handle's
+    /// run. Distinct from [`ClientAsserted`](Self::ClientAsserted): the
+    /// gateway sealed this linkage itself, so the run cannot be named by
+    /// anyone the handle was not issued to.
+    Handle,
 }
 
 impl TraceContinuity {
@@ -518,6 +743,7 @@ impl TraceContinuity {
             TraceContinuity::ClientDropped => "client_dropped",
             TraceContinuity::SigFailed => "sig_failed",
             TraceContinuity::ClientAsserted => "client_asserted",
+            TraceContinuity::Handle => "handle",
         }
     }
 }
@@ -527,54 +753,7 @@ impl TraceContinuity {
 /// rather truncate the attack surface than the id.
 pub const MAX_RUN_ID_LEN: usize = 128;
 
-/// Fingerprint the caller's credential so an asserted run is scoped to it.
-///
-/// Returns `None` when the request carries no credential we recognise — in
-/// which case no run may be asserted at all. Anonymous callers grouping their
-/// own traffic would let anyone write into a shared correlation space.
-///
-/// The credential is hashed, never stored or logged: this value only ever
-/// feeds the HMAC below.
-fn credential_fingerprint<F>(getter: &F, tenant_key: &[u8]) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let raw = getter("authorization")
-        .or_else(|| getter("x-api-key"))
-        .or_else(|| getter("x-gateway-authorization"))?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut mac = HmacSha256::new_from_slice(tenant_key).expect("HMAC accepts any key length");
-    mac.update(b"brutor-run-credential-v1\0");
-    mac.update(raw.as_bytes());
-    Some(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
-}
-
-/// Derive the real `root_task_id` for a client-asserted run.
-///
-/// ```text
-/// root = ULID( HMAC(tenant_key, "brutor-run-assert-v1" ‖ credential ‖ run_id)[0..16] )
-/// ```
-///
-/// Three properties make this safe to expose to untrusted clients:
-///
-/// * **Cross-principal isolation.** The caller's credential fingerprint is an
-///   input, so two principals sending the *same* `run_id` derive different
-///   roots. A client can only ever group its own calls; it cannot append to,
-///   read or corrupt another agent's run.
-/// * **Unforgeable.** The tenant key never leaves the gateway, so a client
-///   cannot compute the resulting root and therefore cannot aim at a run it
-///   did not create — even its own from a different credential.
-/// * **Stateless and idempotent.** No lookup, no Redis, no row: the same
-///   inputs always derive the same root, so steps correlate without the
-///   gateway remembering anything between them.
-///
-/// The ULID's timestamp prefix is derived rather than temporal. Nothing reads
-/// it — the ledger orders steps by `proxy_logs.timestamp` — and determinism is
-/// worth more here than a sortable prefix.
-/// Derive the stable session key a client asserted via
+/// Derive the stable session key a principal asserted via
 /// [`HEADER_SESSION_ID`].
 ///
 /// Same construction as [`derive_asserted_root`] with a DIFFERENT domain
@@ -584,32 +763,14 @@ where
 ///
 /// Pure — no clock, no randomness — so a conversation resumed next week
 /// derives the same key and its spend keeps accumulating instead of
-/// resetting.
-/// Resolve the session a request belongs to, from its headers.
-///
-/// Returns the derived session key, or `None` when the client asserted
-/// nothing (or asserted something empty / over-long). Absence is normal and
-/// not an error: a service-to-service caller has no conversation, and a
-/// malformed assertion must not fail the request — session identity is
-/// correlation, and refusing traffic over a client's telemetry bug would be
-/// a worse outcome than not knowing the session.
-pub fn resolve_asserted_session<F>(getter: F, tenant_key: &[u8]) -> Option<Ulid>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let raw = getter(HEADER_SESSION_ID)?;
-    let raw = raw.trim();
-    if raw.is_empty() || raw.len() > MAX_SESSION_ID_LEN {
-        return None;
-    }
-    let fp = credential_fingerprint(&getter, tenant_key)?;
-    Some(derive_asserted_session(tenant_key, &fp, raw))
-}
-
-pub fn derive_asserted_session(tenant_key: &[u8], credential_fp: &str, session_id: &str) -> Ulid {
+/// resetting. Keyed by the caller's stable principal, never by the
+/// credential it presented, so a session survives every refresh of a
+/// short-lived token. Resolved only by the run identity, after the caller
+/// is authenticated and judged.
+pub fn derive_asserted_session(tenant_key: &[u8], principal_ref: &str, session_id: &str) -> Ulid {
     let mut mac = HmacSha256::new_from_slice(tenant_key).expect("HMAC accepts any key length");
     mac.update(b"brutor-session-assert-v1\0");
-    mac.update(credential_fp.as_bytes());
+    mac.update(principal_ref.as_bytes());
     mac.update(b"\0");
     mac.update(session_id.as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -618,10 +779,31 @@ pub fn derive_asserted_session(tenant_key: &[u8], credential_fp: &str, session_i
     Ulid::from(u128::from_be_bytes(bytes))
 }
 
-pub fn derive_asserted_root(tenant_key: &[u8], credential_fp: &str, run_id: &str) -> Ulid {
+/// Derive the real `root_task_id` for a client-asserted run.
+///
+/// ```text
+/// root = ULID( HMAC(tenant_key, "brutor-run-assert-v1" ‖ principal ‖ run_id)[0..16] )
+/// ```
+///
+/// Three properties make this safe to expose to untrusted clients:
+///
+/// * **Cross-principal isolation.** The caller's principal is an input, so
+///   two principals sending the *same* `run_id` derive different roots. A
+///   client can only ever group its own calls; it cannot append to, read or
+///   corrupt another agent's run.
+/// * **Unforgeable.** The tenant key never leaves the gateway, so a client
+///   cannot compute the resulting root and therefore cannot aim at a run it
+///   did not create.
+/// * **Stable across refreshes.** The principal, not the credential, is the
+///   input: a workload token refreshed mid-run keeps the run.
+///
+/// The ULID's timestamp prefix is derived rather than temporal. Nothing reads
+/// it — the ledger orders steps by `proxy_logs.timestamp` — and determinism is
+/// worth more here than a sortable prefix. Resolved only by the run identity.
+pub fn derive_asserted_root(tenant_key: &[u8], principal_ref: &str, run_id: &str) -> Ulid {
     let mut mac = HmacSha256::new_from_slice(tenant_key).expect("HMAC accepts any key length");
     mac.update(b"brutor-run-assert-v1\0");
-    mac.update(credential_fp.as_bytes());
+    mac.update(principal_ref.as_bytes());
     mac.update(b"\0");
     mac.update(run_id.as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -630,119 +812,47 @@ pub fn derive_asserted_root(tenant_key: &[u8], credential_fp: &str, run_id: &str
     Ulid::from(u128::from_be_bytes(bytes))
 }
 
-/// Parse the four `x-brutor-delegation-*` headers if present and
-/// verify the HMAC signature with `tenant_key`; if any header is
-/// missing OR the signature is invalid, mint a fresh root chain.
-///
-/// Returns `(chain, current_task_id, continuity)` where:
-///
-/// - `chain` is the *parent* chain — i.e. the chain as it arrived (or
-///   a fresh root if minted). Caller invokes `chain.fork_child(new_id)`
-///   to construct the outgoing chain when delegating downstream.
-/// - `current_task_id` is the ULID this step is identified by;
-///   callers write it to `proxy_logs.current_task_id`.
-/// - `continuity` records how the chain was established (for the
-///   `trace_continuity` audit column).
-///
-/// `getter` is the same closure shape `DelegationChain::parse_and_verify`
-/// uses — pass a closure that reads from your HTTP framework's header
-/// map.
-/// The run root a client asserted via [`HEADER_RUN_ID`], if it is entitled to
-/// one on this request.
-///
-/// Returns `None` when the caller supplied any delegation-chain header — a
-/// signed chain outranks an assertion, and a step that genuinely belongs to
-/// someone else's delegation must never re-root itself onto an id it chose.
-/// Also `None` when the header is absent, blank, over-long, or the caller is
-/// anonymous (there is no credential to bind the derivation to, and an
-/// unbound assertion would let anyone name anyone's run).
-///
-/// Shared by both A2A surfaces — the inbound `message:send` route and the
-/// outbound proxy — so the precedence rule has exactly one definition. It
-/// deliberately routes through [`parse_or_mint`] rather than deriving
-/// directly: the entitlement checks that matter (credential binding, tenant
-/// keying) live there, and a second copy of them would be a second thing to
-/// get wrong.
-pub fn asserted_root<F>(getter: &F, tenant_key: &[u8]) -> Option<Ulid>
+/// Whether the request carries any of the four delegation-chain headers: a
+/// chain attempt, which outranks every other way of naming a run.
+pub(crate) fn chain_presented<F>(getter: &F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    if getter(HEADER_ROOT).is_some()
+    getter(HEADER_ROOT).is_some()
         || getter(HEADER_PARENT).is_some()
         || getter(HEADER_DEPTH).is_some()
         || getter(HEADER_SIG).is_some()
-    {
-        return None;
-    }
-    let run_id = getter(HEADER_RUN_ID)?;
-    let trimmed = run_id.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_RUN_ID_LEN {
-        return None;
-    }
-    match parse_or_mint(getter, tenant_key) {
-        (chain, _, TraceContinuity::ClientAsserted) => Some(chain.root_task_id),
-        _ => None,
-    }
 }
 
-pub fn parse_or_mint<F>(getter: F, tenant_key: &[u8]) -> (CallChain, Ulid, TraceContinuity)
+/// The chain path of a request that presented chain headers, presented by
+/// `presenter` (the request's principal) at `now`: the verified parent chain
+/// (`Verified`), or a new root at `new_task_id` when the signature is
+/// missing (`ClientDropped`) or the chain is not trusted (`SigFailed`:
+/// tampered, malformed, too deep, of an earlier format, issued for another
+/// principal or for none, presented by a caller with no principal, or
+/// expired).
+pub(crate) fn read_chain<F, K>(
+    getter: &F,
+    keys: &K,
+    presenter: Option<&str>,
+    now: i64,
+    new_task_id: Ulid,
+) -> (CallChain, TraceContinuity)
 where
     F: Fn(&str) -> Option<String>,
+    K: ChainKeys + ?Sized,
 {
-    let new_task_id = Ulid::new();
-
-    // Probe whether the caller supplied any chain headers at all. Any
-    // of the four → treat the inbound as a chain attempt; none → mint.
-    let any_header_present = getter(HEADER_ROOT).is_some()
-        || getter(HEADER_PARENT).is_some()
-        || getter(HEADER_DEPTH).is_some()
-        || getter(HEADER_SIG).is_some();
-
-    if !any_header_present {
-        // No delegation chain. Before minting an orphan root, honour an
-        // explicit client-asserted run correlation — this is what
-        // lets a self-driving agent's steps land as one run instead of N.
-        //
-        // A signed chain always wins over an assertion, which is why this is
-        // reached only when no chain headers were supplied at all: a step that
-        // is genuinely part of someone else's delegation must not be able to
-        // re-root itself into a run of its own choosing.
-        if let Some(run_id) = getter(HEADER_RUN_ID) {
-            let run_id = run_id.trim();
-            if !run_id.is_empty() && run_id.len() <= MAX_RUN_ID_LEN {
-                if let Some(fp) = credential_fingerprint(&getter, tenant_key) {
-                    let root = derive_asserted_root(tenant_key, &fp, run_id);
-                    return (
-                        CallChain::root(root),
-                        new_task_id,
-                        TraceContinuity::ClientAsserted,
-                    );
-                }
-            }
+    match DelegationChain::parse_and_verify(getter, keys, presenter, now) {
+        Ok(parent_chain) => (parent_chain, TraceContinuity::Verified),
+        // Some chain headers present but not the signature: the client
+        // dropped it or never produced one.
+        Err(DelegationError::MissingSignature) => {
+            (CallChain::root(new_task_id), TraceContinuity::ClientDropped)
         }
-        return (
-            CallChain::root(new_task_id),
-            new_task_id,
-            TraceContinuity::Minted,
-        );
-    }
-
-    match DelegationChain::parse_and_verify(&getter, tenant_key) {
-        Ok(parent_chain) => (parent_chain, new_task_id, TraceContinuity::Verified),
-        Err(DelegationError::MissingSignature) => (
-            // Some chain headers present but not the signature → client
-            // dropped or never produced one. Mint a fresh root and flag.
-            CallChain::root(new_task_id),
-            new_task_id,
-            TraceContinuity::ClientDropped,
-        ),
-        Err(_) => (
-            // SignatureMismatch / MalformedHeader / DepthOverflow → treat
-            // as spoofed and mint a fresh root.
-            CallChain::root(new_task_id),
-            new_task_id,
-            TraceContinuity::SigFailed,
-        ),
+        // SignatureMismatch / MalformedHeader / DepthOverflow /
+        // UnsupportedFormat / Unbound / Expired / UnknownKey: not trusted,
+        // as spoofed.
+        Err(_) => (CallChain::root(new_task_id), TraceContinuity::SigFailed),
     }
 }
 
@@ -777,6 +887,7 @@ mod tests {
             TraceContinuity::ClientDropped,
             TraceContinuity::SigFailed,
             TraceContinuity::ClientAsserted,
+            TraceContinuity::Handle,
         ];
         let mut seen: Vec<&str> = all.iter().map(|c| c.as_str()).collect();
         seen.sort_unstable();
@@ -785,6 +896,7 @@ mod tests {
             vec![
                 "client_asserted",
                 "client_dropped",
+                "handle",
                 "minted",
                 "sig_failed",
                 "verified",
@@ -811,146 +923,12 @@ mod tests {
     // The threat these guard against: a client using `x-brutor-run-id` to
     // write its calls into a run belonging to someone else.
 
-    fn getter_for<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        let owned: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_lowercase(), v.to_string()))
-            .collect();
-        move |name: &str| {
-            let want = name.to_lowercase();
-            owned
-                .iter()
-                .find(|(k, _)| *k == want)
-                .map(|(_, v)| v.clone())
-        }
-    }
-
-    #[test]
-    fn asserted_run_groups_steps_from_the_same_credential() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let g = getter_for(&[
-            ("authorization", "Bearer sk_agent_one"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-
-        let (c1, id1, k1) = parse_or_mint(&g, &key);
-        let (c2, id2, k2) = parse_or_mint(&g, &key);
-
-        assert_eq!(k1, TraceContinuity::ClientAsserted);
-        assert_eq!(k2, TraceContinuity::ClientAsserted);
-        assert_eq!(
-            c1.root_task_id, c2.root_task_id,
-            "same credential + run id must share a root"
-        );
-        assert_eq!(c1.depth, 0, "an asserted run is a root, not a continuation");
-        assert_ne!(id1, id2, "each step still gets its own current_task_id");
-    }
-
-    #[test]
-    fn asserted_run_is_isolated_per_credential() {
-        // The core security property. Two agents choosing the same run id
-        // must NOT land in the same run.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let a = getter_for(&[
-            ("authorization", "Bearer sk_agent_one"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-        let b = getter_for(&[
-            ("authorization", "Bearer sk_agent_two"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-
-        let (ca, _, _) = parse_or_mint(&a, &key);
-        let (cb, _, _) = parse_or_mint(&b, &key);
-        assert_ne!(
-            ca.root_task_id, cb.root_task_id,
-            "a different credential must never join another principal's run"
-        );
-    }
-
-    #[test]
-    fn asserted_run_is_isolated_per_tenant() {
-        let a = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let b = derive_tenant_key(MASTER_KEY, "tenant-b");
-        let g = getter_for(&[
-            ("authorization", "Bearer sk_same"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-
-        let (ca, _, _) = parse_or_mint(&g, &a);
-        let (cb, _, _) = parse_or_mint(&g, &b);
-        assert_ne!(
-            ca.root_task_id, cb.root_task_id,
-            "tenants must not share a run space"
-        );
-    }
-
-    #[test]
-    fn anonymous_caller_cannot_assert_a_run() {
-        // With no credential there is nothing to scope the run to, so the
-        // assertion is ignored rather than honoured into a shared space.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let g = getter_for(&[(HEADER_RUN_ID, "task-42")]);
-        let (_, _, kind) = parse_or_mint(&g, &key);
-        assert_eq!(kind, TraceContinuity::Minted);
-    }
-
-    #[test]
-    fn a_signed_chain_outranks_an_assertion() {
-        // A step that is genuinely part of someone else's delegation must not
-        // be able to re-root itself by also sending a run id.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let root = Ulid::new();
-        let parent = Ulid::new();
-        let signed = DelegationChain {
-            root_task_id: root,
-            parent_task_id: parent,
-            depth: 1,
-            actor_agent_id: None,
-            subject: None,
-        };
-        let mut pairs: Vec<(String, String)> = signed
-            .to_header_pairs(&key)
-            .into_iter()
-            .map(|(k, v): (&'static str, String)| (k.to_string(), v))
-            .collect();
-        pairs.push((
-            "authorization".to_string(),
-            "Bearer sk_agent_one".to_string(),
-        ));
-        pairs.push((HEADER_RUN_ID.to_string(), "task-42".to_string()));
-        let refs: Vec<(&str, &str)> = pairs
-            .iter()
-            .map(|(k, v): &(String, String)| (k.as_str(), v.as_str()))
-            .collect();
-
-        let (chain, _, kind) = parse_or_mint(getter_for(&refs), &key);
-        assert_eq!(kind, TraceContinuity::Verified);
-        assert_eq!(chain.root_task_id, root, "the signed chain wins");
-    }
-
-    #[test]
-    fn oversized_or_blank_run_id_is_ignored() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let long = "x".repeat(MAX_RUN_ID_LEN + 1);
-        for bad in ["", "   ", long.as_str()] {
-            let pairs = [("authorization", "Bearer sk_a"), (HEADER_RUN_ID, bad)];
-            let g = getter_for(&pairs);
-            let (_, _, kind) = parse_or_mint(&g, &key);
-            assert_eq!(
-                kind,
-                TraceContinuity::Minted,
-                "run id {bad:?} must not be honoured"
-            );
-        }
-    }
-
     #[test]
     fn session_derivation_is_stable_across_processes() {
         // Pure — no clock, no randomness. A conversation resumed next week
         // must derive the same key or its accumulated spend resets, which is
         // the one thing a session budget cannot survive.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
+        let key = test_key("tenant-a");
         assert_eq!(
             derive_asserted_session(&key, "fp-1", "chat-42"),
             derive_asserted_session(&key, "fp-1", "chat-42"),
@@ -959,7 +937,7 @@ mod tests {
 
     #[test]
     fn different_conversations_derive_different_sessions() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
+        let key = test_key("tenant-a");
         assert_ne!(
             derive_asserted_session(&key, "fp-1", "chat-42"),
             derive_asserted_session(&key, "fp-1", "chat-43"),
@@ -971,7 +949,7 @@ mod tests {
         // The security property. Same asserted id, different credential →
         // different session. Otherwise a caller could guess a colleague's
         // chat id and spend against their budget.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
+        let key = test_key("tenant-a");
         assert_ne!(
             derive_asserted_session(&key, "fp-1", "chat-42"),
             derive_asserted_session(&key, "fp-2", "chat-42"),
@@ -981,16 +959,8 @@ mod tests {
     #[test]
     fn sessions_do_not_cross_tenants() {
         assert_ne!(
-            derive_asserted_session(
-                &derive_tenant_key(MASTER_KEY, "tenant-a"),
-                "fp-1",
-                "chat-42"
-            ),
-            derive_asserted_session(
-                &derive_tenant_key(MASTER_KEY, "tenant-b"),
-                "fp-1",
-                "chat-42"
-            ),
+            derive_asserted_session(&test_key("tenant-a"), "fp-1", "chat-42"),
+            derive_asserted_session(&test_key("tenant-b"), "fp-1", "chat-42"),
         );
     }
 
@@ -999,212 +969,57 @@ mod tests {
         // The reason the two derivations use different domain separators. A
         // client that reuses one id for both headers must not weld its run
         // scope and its session scope into the same key.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
+        let key = test_key("tenant-a");
         assert_ne!(
             derive_asserted_session(&key, "fp-1", "same-id"),
             derive_asserted_root(&key, "fp-1", "same-id"),
         );
     }
 
-    /// Build a getter over a real `HeaderMap`, exactly as the LLM handlers do.
-    fn header_getter(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
-        let mut headers = axum::http::HeaderMap::new();
-        for (k, v) in pairs {
-            headers.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse().unwrap(),
-            );
-        }
-        move |h: &str| {
-            headers
-                .get(h)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        }
-    }
-
-    #[test]
-    fn resolve_asserted_session_reads_the_header_off_a_real_request() {
-        // The five tests above all call `derive_asserted_session` directly and
-        // so prove nothing about the wrapper the request path actually uses.
-        // Every one of them passed while sessions were silently unresolved in
-        // production: the derivation was correct and never reached.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let getter = header_getter(&[
-            ("x-brutor-session-id", "chat-42"),
-            ("authorization", "Bearer tok"),
-        ]);
-        let got = resolve_asserted_session(&getter, &key);
-        assert!(
-            got.is_some(),
-            "a well-formed session assertion must resolve; None here means \
-             every conversation silently falls back to the auth session key \
-             and no per-session cap can ever fire"
-        );
-
-        // And it must agree with the direct derivation — a wrapper that
-        // resolves to some *other* id would scope spend to a key nothing
-        // else in the system knows about.
-        let fp = credential_fingerprint(&getter, &key).expect("fingerprint");
-        assert_eq!(got.unwrap(), derive_asserted_session(&key, &fp, "chat-42"));
-    }
-
-    #[test]
-    fn resolve_asserted_session_is_case_insensitive_about_the_header() {
-        // Clients send `X-Brutor-Session-Id`; HTTP header names are
-        // case-insensitive and `HeaderMap` lowercases on insert. Pinned
-        // because the constant is lowercase and a case-sensitive lookup
-        // would fail for every real client while passing every unit test
-        // that constructs the header lowercase.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let getter = header_getter(&[
-            ("X-Brutor-Session-Id", "chat-42"),
-            ("Authorization", "Bearer tok"),
-        ]);
-        assert!(resolve_asserted_session(&getter, &key).is_some());
-    }
-
-    #[test]
-    fn resolve_asserted_session_needs_a_credential_to_bind_to() {
-        // No auth header → no fingerprint → no session. This is deliberate
-        // (an unauthenticated caller must not be able to claim a session),
-        // but it is also the most likely way the resolve silently returns
-        // None in production, so it is pinned as intended behaviour.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let getter = header_getter(&[("x-brutor-session-id", "chat-42")]);
-        assert!(resolve_asserted_session(&getter, &key).is_none());
-    }
-
-    #[test]
-    fn resolve_asserted_session_ignores_an_over_long_claim() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let long = "x".repeat(MAX_SESSION_ID_LEN + 1);
-        let getter = header_getter(&[
-            ("x-brutor-session-id", long.as_str()),
-            ("authorization", "Bearer tok"),
-        ]);
-        assert!(resolve_asserted_session(&getter, &key).is_none());
-    }
-
     #[test]
     fn asserted_root_is_stable_across_processes() {
         // Derivation must be pure — no clock, no randomness — or a restarted
         // agent would fragment its own run.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
+        let key = test_key("tenant-a");
         let a = derive_asserted_root(&key, "fp-1", "task-42");
         let b = derive_asserted_root(&key, "fp-1", "task-42");
         assert_eq!(a, b);
         assert_ne!(a, derive_asserted_root(&key, "fp-1", "task-43"));
     }
 
-    // ── asserted_root: the shared precedence rule ───────────────────────
-    //
-    // Both A2A surfaces (inbound `message:send`, outbound proxy) resolve a
-    // caller's asserted run through this one function, so these pin the rule
-    // for both at once.
-
-    #[test]
-    fn asserted_root_agrees_with_parse_or_mint() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let g = getter_for(&[
-            ("authorization", "Bearer sk_agent_one"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-
-        let (chain, _, kind) = parse_or_mint(&g, &key);
-        assert_eq!(kind, TraceContinuity::ClientAsserted);
-        assert_eq!(
-            asserted_root(&g, &key),
-            Some(chain.root_task_id),
-            "the A2A routes must root a step exactly where parse_or_mint would"
-        );
+    /// A tenant's fixed test key (the gateway's asserted-id key is the
+    /// keyring's, [`crate::services::asserted_id_key`]; its tests hold it
+    /// there): a digest of the tenant id, a different key per tenant.
+    fn test_key(tenant_id: &str) -> Vec<u8> {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(format!("asserted-id-test-key/{tenant_id}")).to_vec()
     }
 
-    #[test]
-    fn asserted_root_yields_nothing_without_an_assertion() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let g = getter_for(&[("authorization", "Bearer sk_agent_one")]);
-        assert_eq!(asserted_root(&g, &key), None, "no run id → mint as before");
+    /// The principal the test chains are issued for and presented by.
+    const P: &str = "agent:caller";
+    /// The test clock (Unix seconds).
+    const NOW: i64 = 1_800_000_000;
+
+    fn issue() -> Issue<'static> {
+        Issue::at(Some(P), NOW)
     }
 
-    #[test]
-    fn asserted_root_defers_to_any_chain_header() {
-        // The case that would be a security bug: a caller carrying someone
-        // else's delegation must not be able to re-root its step onto an id it
-        // picked. Presence of ANY chain header disqualifies the assertion,
-        // before signature checking — an invalid chain is refused elsewhere,
-        // never quietly downgraded to "assert whatever you like".
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        for hdr in [HEADER_ROOT, HEADER_PARENT, HEADER_DEPTH, HEADER_SIG] {
-            let pairs = [
-                ("authorization", "Bearer sk_agent_one"),
-                (HEADER_RUN_ID, "task-42"),
-                (hdr, "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
-            ];
-            let g = getter_for(&pairs);
-            assert_eq!(
-                asserted_root(&g, &key),
-                None,
-                "{hdr} present must disqualify the assertion"
-            );
+    /// The bytes of a tenant's test chain key: fixed test material (an HMAC
+    /// of a test secret and the tenant id), which the v4 signature vector
+    /// below was computed under.
+    fn chain_test_key(tenant_id: &str) -> Vec<u8> {
+        let mut mac = HmacSha256::new_from_slice(b"test-master-key-DO-NOT-USE-IN-PROD").unwrap();
+        mac.update(b"brutor-a2a-delegation-v1\0");
+        mac.update(tenant_id.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    /// A tenant's chain key of the test version `kr-test`.
+    fn tenant_key(tid: &str) -> DerivedKey {
+        DerivedKey {
+            kid: "kr-test".into(),
+            key: brutor_keyring::SecretKey::from_slice(&chain_test_key(tid)).unwrap(),
         }
-    }
-
-    #[test]
-    fn asserted_root_rejects_blank_and_oversized_run_ids() {
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let long = "x".repeat(MAX_RUN_ID_LEN + 1);
-        for bad in ["", "   ", long.as_str()] {
-            let pairs = [
-                ("authorization", "Bearer sk_agent_one"),
-                (HEADER_RUN_ID, bad),
-            ];
-            let g = getter_for(&pairs);
-            assert_eq!(
-                asserted_root(&g, &key),
-                None,
-                "run id {bad:?} must be ignored"
-            );
-        }
-    }
-
-    #[test]
-    fn an_anonymous_caller_cannot_assert_a_run() {
-        // Nothing to bind the derivation to, so an assertion would let any
-        // unauthenticated caller name any run.
-        let key = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let g = getter_for(&[(HEADER_RUN_ID, "task-42")]);
-        assert_eq!(asserted_root(&g, &key), None);
-    }
-
-    #[test]
-    fn asserted_root_is_isolated_across_credentials_and_tenants() {
-        let key_a = derive_tenant_key(MASTER_KEY, "tenant-a");
-        let key_b = derive_tenant_key(MASTER_KEY, "tenant-b");
-        let one = getter_for(&[
-            ("authorization", "Bearer sk_one"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-        let two = getter_for(&[
-            ("authorization", "Bearer sk_two"),
-            (HEADER_RUN_ID, "task-42"),
-        ]);
-
-        let a1 = asserted_root(&one, &key_a).expect("entitled");
-        let a2 = asserted_root(&two, &key_a).expect("entitled");
-        let b1 = asserted_root(&one, &key_b).expect("entitled");
-
-        assert_ne!(a1, a2, "same run id, different credential → different runs");
-        assert_ne!(
-            a1, b1,
-            "same run id + credential, different tenant → different runs"
-        );
-    }
-
-    const MASTER_KEY: &[u8] = b"test-master-key-DO-NOT-USE-IN-PROD";
-
-    fn tenant_key(tid: &str) -> Vec<u8> {
-        derive_tenant_key(MASTER_KEY, tid)
     }
 
     fn make_getter<'a>(
@@ -1224,19 +1039,50 @@ mod tests {
     fn canonical_bytes_are_stable_per_chain() {
         let id = Ulid::from_string("01HQJ8MYV6RYMHVY9V2YBKFQP4").unwrap();
         let c = DelegationChain::root(id);
-        let a = c.canonical_signing_bytes();
-        let b = c.canonical_signing_bytes();
+        let a = c.canonical_signing_bytes("kr-test", P, NOW);
+        let b = c.canonical_signing_bytes("kr-test", P, NOW);
         assert_eq!(a, b);
     }
 
     #[test]
-    fn canonical_bytes_include_all_three_fields() {
+    fn canonical_bytes_are_length_prefixed_behind_the_label_and_version() {
         let id = Ulid::from_string("01HQJ8MYV6RYMHVY9V2YBKFQP4").unwrap();
         let c = DelegationChain::root(id);
-        let bytes = c.canonical_signing_bytes();
-        let as_str = String::from_utf8_lossy(&bytes);
-        assert!(as_str.contains(&id.to_string()));
-        assert!(as_str.contains("\u{0}0")); // depth=0 after a NUL
+        let bytes = c.canonical_signing_bytes("kr-test", P, NOW);
+        let lp = |v: &[u8]| {
+            let mut o = (v.len() as u64).to_be_bytes().to_vec();
+            o.extend_from_slice(v);
+            o
+        };
+        let mut want = Vec::new();
+        for field in [
+            &b"brutor-call-chain"[..],
+            b"v4",
+            b"kr-test",
+            id.to_string().as_bytes(),
+            id.to_string().as_bytes(),
+            b"0",
+            b"",
+            b"",
+            P.as_bytes(),
+            NOW.to_string().as_bytes(),
+        ] {
+            want.extend(lp(field));
+        }
+        assert_eq!(bytes, want);
+    }
+
+    #[test]
+    fn a_byte_moved_between_fields_changes_the_signature() {
+        // Length prefixes, not separators: no value can run into the next.
+        let key = tenant_key("t1");
+        let id = Ulid::new();
+        let a = DelegationChain::root(id).with_principal(Some("ab".into()), Some("c".into()));
+        let b = DelegationChain::root(id).with_principal(Some("a".into()), Some("bc".into()));
+        assert_ne!(a.sign(&key, &issue()), b.sign(&key, &issue()));
+        let c = DelegationChain::root(id).with_principal(Some("a\0".into()), None);
+        let d = DelegationChain::root(id).with_principal(Some("a".into()), Some("\0".into()));
+        assert_ne!(c.sign(&key, &issue()), d.sign(&key, &issue()));
     }
 
     // --- Sign / verify round-trip ----------------------------------------
@@ -1246,12 +1092,12 @@ mod tests {
         let id = Ulid::new();
         let chain = DelegationChain::root(id);
         let key = tenant_key("t1");
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
 
         let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         let getter = make_getter(&pairs);
-        let verified =
-            DelegationChain::parse_and_verify(getter, &key).expect("valid chain must verify");
+        let verified = DelegationChain::parse_and_verify(getter, &key, Some(P), NOW)
+            .expect("valid chain must verify");
         assert_eq!(verified.root_task_id, chain.root_task_id);
         assert_eq!(verified.parent_task_id, chain.parent_task_id);
         assert_eq!(verified.depth, chain.depth);
@@ -1261,7 +1107,7 @@ mod tests {
     fn verify_fails_when_depth_tampered() {
         let chain = DelegationChain::root(Ulid::new());
         let key = tenant_key("t1");
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let mut pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         // Pretend a malicious caller bumped the claimed depth but
         // left the signature intact. Use 5 (well within ABSOLUTE_MAX_
@@ -1273,7 +1119,7 @@ mod tests {
             }
         }
         let getter = make_getter(&pairs);
-        let err = DelegationChain::parse_and_verify(getter, &key)
+        let err = DelegationChain::parse_and_verify(getter, &key, Some(P), NOW)
             .expect_err("tampered depth must not verify");
         assert_eq!(err, DelegationError::SignatureMismatch);
     }
@@ -1282,7 +1128,7 @@ mod tests {
     fn verify_fails_when_root_tampered() {
         let chain = DelegationChain::root(Ulid::new());
         let key = tenant_key("t1");
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let mut pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         for p in pairs.iter_mut() {
             if p.0 == HEADER_ROOT {
@@ -1291,7 +1137,7 @@ mod tests {
         }
         let getter = make_getter(&pairs);
         assert_eq!(
-            DelegationChain::parse_and_verify(getter, &key).unwrap_err(),
+            DelegationChain::parse_and_verify(getter, &key, Some(P), NOW).unwrap_err(),
             DelegationError::SignatureMismatch
         );
     }
@@ -1301,11 +1147,11 @@ mod tests {
         let chain = DelegationChain::root(Ulid::new());
         let key_a = tenant_key("t1");
         let key_b = tenant_key("t2");
-        let headers = chain.to_header_pairs(&key_a);
+        let headers = chain.to_header_pairs(&key_a, &issue());
         let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         let getter = make_getter(&pairs);
         assert_eq!(
-            DelegationChain::parse_and_verify(getter, &key_b).unwrap_err(),
+            DelegationChain::parse_and_verify(getter, &key_b, Some(P), NOW).unwrap_err(),
             DelegationError::SignatureMismatch
         );
     }
@@ -1316,12 +1162,12 @@ mod tests {
     fn derived_keys_differ_across_tenants() {
         let k1 = tenant_key("t1");
         let k2 = tenant_key("t2");
-        assert_ne!(k1, k2);
+        assert_ne!(k1.key.expose(), k2.key.expose());
     }
 
     #[test]
     fn derived_keys_are_stable_within_tenant() {
-        assert_eq!(tenant_key("t1"), tenant_key("t1"));
+        assert_eq!(tenant_key("t1").key.expose(), tenant_key("t1").key.expose());
     }
 
     // --- Chain propagation -------------------------------------------------
@@ -1364,7 +1210,7 @@ mod tests {
         let v: Vec<_> = pairs.iter().map(|(k, v)| (*k, v.clone())).collect();
         let getter = make_getter(&v);
         assert_eq!(
-            DelegationChain::parse_and_verify(getter, &tenant_key("t1")).unwrap_err(),
+            DelegationChain::parse_and_verify(getter, &tenant_key("t1"), Some(P), NOW).unwrap_err(),
             DelegationError::MissingSignature
         );
     }
@@ -1373,7 +1219,7 @@ mod tests {
     fn malformed_depth_returns_specific_error() {
         let chain = DelegationChain::root(Ulid::new());
         let key = tenant_key("t1");
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let mut pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         for p in pairs.iter_mut() {
             if p.0 == HEADER_DEPTH {
@@ -1382,7 +1228,7 @@ mod tests {
         }
         let getter = make_getter(&pairs);
         assert_eq!(
-            DelegationChain::parse_and_verify(getter, &key).unwrap_err(),
+            DelegationChain::parse_and_verify(getter, &key, Some(P), NOW).unwrap_err(),
             DelegationError::MalformedHeader("depth")
         );
     }
@@ -1402,10 +1248,10 @@ mod tests {
             subject: None,
         };
         let key = tenant_key("t1");
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         let getter = make_getter(&pairs);
-        let err = DelegationChain::parse_and_verify(getter, &key).unwrap_err();
+        let err = DelegationChain::parse_and_verify(getter, &key, Some(P), NOW).unwrap_err();
         assert!(matches!(err, DelegationError::DepthOverflow { .. }));
     }
 
@@ -1417,144 +1263,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("99"));
         assert!(msg.contains("exceeds"));
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_or_mint branch coverage
-    //
-    // Every inbound proxy call routes through `parse_or_mint` so the
-    // four `TraceContinuity` branches are the hot path. These tests
-    // pin each branch so a future refactor of the header-parsing
-    // code can't accidentally collapse e.g. SigFailed into
-    // ClientDropped (the dashboard distinguishes them).
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_or_mint_with_no_headers_returns_minted_root() {
-        let key = tenant_key("t1");
-        let getter = make_getter(&[]);
-        let (chain, current, continuity) = parse_or_mint(getter, &key);
-
-        assert_eq!(continuity, TraceContinuity::Minted);
-        assert_eq!(chain.depth, 0);
-        // A freshly-minted root has root == parent (root chain
-        // invariant from `DelegationChain::root`) and current is
-        // the same fresh ULID.
-        assert_eq!(chain.root_task_id, chain.parent_task_id);
-        assert_eq!(chain.root_task_id, current);
-    }
-
-    #[test]
-    fn parse_or_mint_with_valid_signed_headers_verifies() {
-        let key = tenant_key("t1");
-        let parent_chain = DelegationChain::root(Ulid::new());
-        let headers = parent_chain.to_header_pairs(&key);
-        let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let getter = make_getter(&pairs);
-
-        let (chain, current, continuity) = parse_or_mint(getter, &key);
-
-        assert_eq!(continuity, TraceContinuity::Verified);
-        // The chain we return IS the parent's chain (the caller
-        // forks via fork_child if they're emitting outbound). The
-        // current_task_id is freshly minted for THIS step.
-        assert_eq!(chain.root_task_id, parent_chain.root_task_id);
-        assert_eq!(chain.parent_task_id, parent_chain.parent_task_id);
-        assert_eq!(chain.depth, parent_chain.depth);
-        assert_ne!(current.to_string(), parent_chain.root_task_id.to_string());
-    }
-
-    #[test]
-    fn parse_or_mint_with_headers_but_no_signature_is_client_dropped() {
-        let key = tenant_key("t1");
-        let parent_chain = DelegationChain::root(Ulid::new());
-        let headers = parent_chain.to_header_pairs(&key);
-        // Strip the signature header. A well-meaning but un-aware
-        // client emits the three identity headers and forgets the
-        // sig. The trace continues but flagged as ClientDropped so
-        // operators can see "this caller is missing the SDK".
-        let pairs: Vec<_> = headers
-            .iter()
-            .filter(|(k, _)| *k != HEADER_SIG)
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        let getter = make_getter(&pairs);
-
-        let (chain, _current, continuity) = parse_or_mint(getter, &key);
-
-        assert_eq!(continuity, TraceContinuity::ClientDropped);
-        // Fresh root minted — we do NOT trust unsigned headers as
-        // chain identity, so the inbound parent claim is discarded.
-        assert_eq!(chain.depth, 0);
-        assert_eq!(chain.root_task_id, chain.parent_task_id);
-    }
-
-    #[test]
-    fn parse_or_mint_with_tampered_signature_is_sig_failed() {
-        let key_real = tenant_key("t1");
-        let key_attacker = tenant_key("malicious-tenant");
-        let parent_chain = DelegationChain::root(Ulid::new());
-        // Attacker signs with the wrong tenant key — verification
-        // against the real key fails with SignatureMismatch which
-        // parse_or_mint folds into SigFailed.
-        let headers = parent_chain.to_header_pairs(&key_attacker);
-        let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let getter = make_getter(&pairs);
-
-        let (chain, _current, continuity) = parse_or_mint(getter, &key_real);
-
-        assert_eq!(continuity, TraceContinuity::SigFailed);
-        // Spoofed inbound chain is discarded; fresh root minted so
-        // the row still has SOME identity for the dashboard.
-        assert_eq!(chain.depth, 0);
-    }
-
-    #[test]
-    fn parse_or_mint_with_malformed_root_header_is_sig_failed() {
-        let key = tenant_key("t1");
-        // ROOT present but not a valid ULID. parse_and_verify
-        // returns MalformedHeader which parse_or_mint folds into
-        // SigFailed (not ClientDropped — the headers ARE present
-        // but unparseable, so the inbound is broken not absent).
-        let pairs = vec![
-            (HEADER_ROOT, "not-a-ulid".to_string()),
-            (HEADER_PARENT, Ulid::new().to_string()),
-            (HEADER_DEPTH, "0".to_string()),
-            (HEADER_SIG, "garbage".to_string()),
-        ];
-        let getter = make_getter(&pairs);
-
-        let (chain, _current, continuity) = parse_or_mint(getter, &key);
-
-        assert_eq!(continuity, TraceContinuity::SigFailed);
-        assert_eq!(chain.depth, 0);
-    }
-
-    #[test]
-    fn parse_or_mint_with_only_sig_header_treats_as_sig_failed() {
-        // Edge case: caller sent ONLY the sig header — clearly a
-        // bug, but we should still classify it predictably. The
-        // `any_header_present` probe triggers chain parsing which
-        // fails MalformedHeader on the missing root → SigFailed.
-        let key = tenant_key("t1");
-        let pairs = vec![(HEADER_SIG, "garbage".to_string())];
-        let getter = make_getter(&pairs);
-
-        let (_chain, _current, continuity) = parse_or_mint(getter, &key);
-
-        assert_eq!(continuity, TraceContinuity::SigFailed);
-    }
-
-    #[test]
-    fn parse_or_mint_current_task_id_is_unique_per_call() {
-        // Same headers, two calls — current_task_id must differ.
-        // This is the "this step" identity that distinguishes
-        // sibling audit rows in a verified trace.
-        let key = tenant_key("t1");
-        let getter = make_getter(&[]);
-        let (_, current_a, _) = parse_or_mint(&getter, &key);
-        let (_, current_b, _) = parse_or_mint(&getter, &key);
-        assert_ne!(current_a, current_b);
     }
 
     // --- Replay freshness (check_fresh) ----------------------------------
@@ -1602,6 +1310,44 @@ mod tests {
             chain.check_fresh(now_ms, 600, 60).is_ok(),
             "a small forward skew must not be rejected"
         );
+    }
+
+    #[test]
+    fn the_window_is_bounded_and_its_overlap_is_registered() {
+        let env = |v: &str| {
+            crate::env_registry::Env::from_pairs(
+                &crate::env_vars::REGISTRY,
+                [("BRUTOR_A2A_DELEGATION_MAX_AGE_SECS", v)],
+            )
+            .unwrap()
+        };
+        assert_eq!(max_age_from(&env("86400")), Ok(86400));
+        assert!(max_age_from(&env("86401")).is_err());
+        assert!(max_age_from(&env("0")).is_err());
+        let registered = brutor_keyring::Purpose::CallChain.min_decrypt_only_secs();
+        for window in [
+            1,
+            DEFAULT_DELEGATION_MAX_AGE_SECS,
+            3600,
+            MAX_DELEGATION_MAX_AGE_SECS,
+        ] {
+            let overlap = call_chain_overlap_secs(window);
+            assert_eq!(
+                overlap,
+                window as i64 + DELEGATION_FRESHNESS_LEEWAY_SECS as i64
+            );
+            assert!(
+                overlap <= registered,
+                "window {window}: {overlap} > {registered}"
+            );
+            // A header accepted at the edge of the window is within the overlap.
+            assert!(window + DELEGATION_FRESHNESS_LEEWAY_SECS <= overlap as u64);
+        }
+        assert_eq!(
+            registered,
+            call_chain_overlap_secs(MAX_DELEGATION_MAX_AGE_SECS)
+        );
+        assert!(registered <= brutor_keyring::rotation::retirement_wait_secs());
     }
 
     #[test]
@@ -1665,7 +1411,7 @@ mod tests {
         let key = tenant_key("t1");
         let chain = DelegationChain::root(Ulid::new())
             .with_principal(Some("agent-x".to_string()), Some("user:42".to_string()));
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         // 4 base headers + actor + subject.
         assert_eq!(headers.len(), 6, "principal chain emits 6 headers");
         assert!(
@@ -1680,24 +1426,18 @@ mod tests {
         );
 
         let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let verified = DelegationChain::parse_and_verify(make_getter(&pairs), &key)
+        let verified = DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
             .expect("principal chain must verify");
         assert_eq!(verified.actor_agent_id.as_deref(), Some("agent-x"));
         assert_eq!(verified.subject.as_deref(), Some("user:42"));
     }
 
     #[test]
-    fn principal_less_chain_stays_v1_compatible() {
-        // A root with no principal must emit exactly the legacy 4 headers and
-        // sign the v1 canonical bytes, so old verifiers/chains interoperate.
+    fn a_principal_less_chain_emits_the_four_headers() {
         let key = tenant_key("t1");
         let chain = DelegationChain::root(Ulid::new());
-        let headers = chain.to_header_pairs(&key);
-        assert_eq!(
-            headers.len(),
-            4,
-            "principal-less chain emits the legacy 4 headers"
-        );
+        let headers = chain.to_header_pairs(&key, &issue());
+        assert_eq!(headers.len(), 4);
         assert!(!headers.iter().any(|(k, _)| *k == HEADER_ACTOR));
         assert!(!headers.iter().any(|(k, _)| *k == HEADER_SUBJECT));
     }
@@ -1707,7 +1447,7 @@ mod tests {
         let key = tenant_key("t1");
         let chain = DelegationChain::root(Ulid::new())
             .with_principal(Some("agent-x".to_string()), Some("user:42".to_string()));
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let mut pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         // Forge the actor while keeping the signature — must not verify.
         for p in pairs.iter_mut() {
@@ -1715,7 +1455,7 @@ mod tests {
                 p.1 = "agent-evil".to_string();
             }
         }
-        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key)
+        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
             .expect_err("forged actor must not verify");
         assert_eq!(err, DelegationError::SignatureMismatch);
     }
@@ -1725,14 +1465,14 @@ mod tests {
         let key = tenant_key("t1");
         let chain = DelegationChain::root(Ulid::new())
             .with_principal(Some("agent-x".to_string()), Some("user:42".to_string()));
-        let headers = chain.to_header_pairs(&key);
+        let headers = chain.to_header_pairs(&key, &issue());
         let mut pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         for p in pairs.iter_mut() {
             if p.0 == HEADER_SUBJECT {
                 p.1 = "user:9999".to_string();
             }
         }
-        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key)
+        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
             .expect_err("forged subject must not verify");
         assert_eq!(err, DelegationError::SignatureMismatch);
     }
@@ -1747,29 +1487,444 @@ mod tests {
         assert_eq!(child.subject.as_deref(), Some("user:42"));
         assert_eq!(child.depth, 1);
         // The child chain must itself sign + verify with the carried principal.
-        let headers = child.to_header_pairs(&key);
+        let headers = child.to_header_pairs(&key, &issue());
         let pairs: Vec<_> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let verified = DelegationChain::parse_and_verify(make_getter(&pairs), &key)
+        let verified = DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
             .expect("forked principal chain verifies");
         assert_eq!(verified.actor_agent_id.as_deref(), Some("agent-x"));
         assert_eq!(verified.depth, 1);
     }
 
     #[test]
-    fn principal_added_to_v1_signature_is_rejected() {
-        // Attacker takes a valid principal-less (v1) chain and bolts on actor/
-        // subject headers without re-signing — the v2 canonical form won't match
-        // the v1 signature, so it must be rejected.
+    fn principal_added_to_a_principal_less_signature_is_rejected() {
+        // Attacker takes a valid principal-less chain and bolts on actor/
+        // subject headers without re-signing: the signed bytes differ.
         let key = tenant_key("t1");
         let chain = DelegationChain::root(Ulid::new());
         let mut pairs: Vec<_> = chain
-            .to_header_pairs(&key)
+            .to_header_pairs(&key, &issue())
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         pairs.push((HEADER_ACTOR, "agent-injected".to_string()));
-        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key)
-            .expect_err("principal bolted onto a v1 sig must not verify");
+        let err = DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
+            .expect_err("principal bolted onto a principal-less sig must not verify");
         assert_eq!(err, DelegationError::SignatureMismatch);
+    }
+
+    // --- v4: bound to its presenter, with a signed expiry ------------------
+    //
+    // The threat: the gateway sends signed chains to every upstream (MCP
+    // servers, LLM providers, A2A peers). An upstream that replays one — as
+    // itself, as anyone, later — must never be read as continuing the run.
+
+    fn pairs_of(chain: &DelegationChain, issue: &Issue<'_>) -> Vec<(&'static str, String)> {
+        chain.to_header_pairs(&tenant_key("t1"), issue)
+    }
+
+    fn presented(
+        pairs: &[(&'static str, String)],
+        presenter: Option<&str>,
+        now: i64,
+    ) -> Result<DelegationChain, DelegationError> {
+        DelegationChain::parse_and_verify(make_getter(pairs), &tenant_key("t1"), presenter, now)
+    }
+
+    /// Pinned vector, computed independently (Python, `hmac` + `hashlib`)
+    /// from the canonical bytes the contract states. A change of the signed
+    /// bytes fails here before it reaches any peer.
+    #[test]
+    fn the_v4_signature_matches_its_vector() {
+        let id = Ulid::from_string("01HQJ8MYV6RYMHVY9V2YBKFQP4").unwrap();
+        let chain = DelegationChain::root(id)
+            .with_principal(Some("agent-x".into()), Some("user:42".into()));
+        let issue = Issue {
+            presenter: Some("agent:caller"),
+            expires_at: 1_800_000_600,
+        };
+        assert_eq!(
+            chain.sign(&tenant_key("t1"), &issue),
+            "v4.kr-test.1800000600.hDv8R5kx2Ax2Zl1pdSvciB1RXSXq93RRyFD6IlrM3ok"
+        );
+    }
+
+    #[test]
+    fn a_chain_verifies_for_the_principal_it_was_issued_for() {
+        let chain = DelegationChain::root(Ulid::new());
+        let pairs = pairs_of(&chain, &issue());
+        let sig = &pairs.iter().find(|(k, _)| *k == HEADER_SIG).unwrap().1;
+        assert!(
+            sig.starts_with(&format!("v4.kr-test.{}.", NOW + chain_ttl_secs())),
+            "{sig}"
+        );
+        assert!(presented(&pairs, Some(P), NOW).is_ok());
+    }
+
+    #[test]
+    fn a_chain_replayed_by_another_principal_does_not_verify() {
+        let pairs = pairs_of(&DelegationChain::root(Ulid::new()), &issue());
+        assert_eq!(
+            presented(&pairs, Some("agent:upstream"), NOW).unwrap_err(),
+            DelegationError::SignatureMismatch
+        );
+        assert_eq!(
+            presented(&pairs, Some("api_key:other"), NOW).unwrap_err(),
+            DelegationError::SignatureMismatch
+        );
+    }
+
+    #[test]
+    fn a_caller_with_no_principal_holds_no_chain() {
+        let pairs = pairs_of(&DelegationChain::root(Ulid::new()), &issue());
+        assert_eq!(
+            presented(&pairs, None, NOW).unwrap_err(),
+            DelegationError::Unbound
+        );
+        assert_eq!(
+            presented(&pairs, Some(""), NOW).unwrap_err(),
+            DelegationError::Unbound
+        );
+    }
+
+    #[test]
+    fn an_unbound_chain_verifies_for_nobody() {
+        // What an MCP server or an LLM provider receives.
+        let unbound = Issue::at(None, NOW);
+        let pairs = pairs_of(&DelegationChain::root(Ulid::new()), &unbound);
+        for who in [P, "agent:upstream", "api_key:k", "session:portal:7"] {
+            assert_eq!(
+                presented(&pairs, Some(who), NOW).unwrap_err(),
+                DelegationError::SignatureMismatch,
+                "{who}"
+            );
+        }
+        assert_eq!(
+            presented(&pairs, None, NOW).unwrap_err(),
+            DelegationError::Unbound
+        );
+        // An empty presenter at issue is no presenter.
+        assert_eq!(Issue::at(Some(""), NOW).presenter, None);
+    }
+
+    #[test]
+    fn a_chain_expires_at_its_signed_expiry_plus_the_skew() {
+        let pairs = pairs_of(&DelegationChain::root(Ulid::new()), &issue());
+        let exp = NOW + chain_ttl_secs();
+        let leeway = DELEGATION_FRESHNESS_LEEWAY_SECS as i64;
+        assert!(presented(&pairs, Some(P), exp).is_ok());
+        assert!(presented(&pairs, Some(P), exp + leeway).is_ok());
+        assert_eq!(
+            presented(&pairs, Some(P), exp + leeway + 1).unwrap_err(),
+            DelegationError::Expired {
+                expires_at: exp,
+                now: exp + leeway + 1
+            }
+        );
+        // A verifier whose clock is behind the issuer's accepts it.
+        assert!(presented(&pairs, Some(P), NOW - leeway).is_ok());
+    }
+
+    #[test]
+    fn an_expiry_further_ahead_than_any_gateway_issues_is_refused() {
+        let leeway = DELEGATION_FRESHNESS_LEEWAY_SECS as i64;
+        let longest = MAX_DELEGATION_MAX_AGE_SECS as i64 + leeway;
+        let chain = DelegationChain::root(Ulid::new());
+        let at_edge = Issue {
+            presenter: Some(P),
+            expires_at: NOW + longest,
+        };
+        assert!(presented(&pairs_of(&chain, &at_edge), Some(P), NOW).is_ok());
+        let beyond = Issue {
+            presenter: Some(P),
+            expires_at: NOW + longest + 1,
+        };
+        assert!(matches!(
+            presented(&pairs_of(&chain, &beyond), Some(P), NOW),
+            Err(DelegationError::Expired { .. })
+        ));
+    }
+
+    #[test]
+    fn a_forged_expiry_is_a_mismatch() {
+        let mut pairs = pairs_of(&DelegationChain::root(Ulid::new()), &issue());
+        for p in pairs.iter_mut() {
+            if p.0 == HEADER_SIG {
+                let exp = NOW + chain_ttl_secs();
+                p.1 = p.1.replacen(&exp.to_string(), &(exp + 3600).to_string(), 1);
+            }
+        }
+        assert_eq!(
+            presented(&pairs, Some(P), NOW).unwrap_err(),
+            DelegationError::SignatureMismatch
+        );
+    }
+
+    /// The v2 canonical bytes (`"v2"\0root\0parent\0depth\0actor\0subject`)
+    /// and the v1 ones (`root\0parent\0depth`), as the previous gateway
+    /// signed them.
+    fn earlier_format_tag(chain: &DelegationChain, v2: bool) -> String {
+        let mut bytes = Vec::new();
+        if v2 {
+            bytes.extend_from_slice(b"v2\0");
+        }
+        bytes.extend_from_slice(
+            format!(
+                "{}\0{}\0{}",
+                chain.root_task_id, chain.parent_task_id, chain.depth
+            )
+            .as_bytes(),
+        );
+        if v2 {
+            bytes.extend_from_slice(
+                format!(
+                    "\0{}\0{}",
+                    chain.actor_agent_id.as_deref().unwrap_or(""),
+                    chain.subject.as_deref().unwrap_or("")
+                )
+                .as_bytes(),
+            );
+        }
+        let mut mac = HmacSha256::new_from_slice(tenant_key("t1").key.expose()).unwrap();
+        mac.update(&bytes);
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    #[test]
+    fn an_earlier_format_is_never_verified() {
+        let chain = DelegationChain::root(Ulid::new())
+            .with_principal(Some("agent-x".into()), Some("user:42".into()));
+        let v3 = pairs_of(&chain, &issue());
+        let tag = |v: &str| v.rsplit('.').next().unwrap().to_owned();
+        let v3_sig = v3.iter().find(|(k, _)| *k == HEADER_SIG).unwrap().1.clone();
+        let exp = NOW + chain_ttl_secs();
+        for sig in [
+            earlier_format_tag(&chain, true),
+            earlier_format_tag(&DelegationChain::root(chain.root_task_id), false),
+            format!("v2.{exp}.{}", tag(&v3_sig)),
+            // v3: the same tag with no key id, and with one.
+            format!("v3.{exp}.{}", tag(&v3_sig)),
+            format!("v3.kr-test.{exp}.{}", tag(&v3_sig)),
+            format!("v5.kr-test.{exp}.{}", tag(&v3_sig)),
+            format!("V4.kr-test.{exp}.{}", tag(&v3_sig)),
+            format!("v4.{exp}.{}", tag(&v3_sig)),
+            format!("v4.kr-test.{}", tag(&v3_sig)),
+            format!("{v3_sig}.extra"),
+            String::new(),
+        ] {
+            let mut pairs = v3.clone();
+            for p in pairs.iter_mut() {
+                if p.0 == HEADER_SIG {
+                    p.1 = sig.clone();
+                }
+            }
+            assert_eq!(
+                presented(&pairs, Some(P), NOW).unwrap_err(),
+                DelegationError::UnsupportedFormat,
+                "{sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_chain_trusts_only_a_bound_live_chain() {
+        let step = Ulid::new();
+        let key = tenant_key("t1");
+        let chain = DelegationChain::root(Ulid::new());
+        let bound = pairs_of(&chain, &issue());
+        let get = make_getter(&bound);
+        let (c, t) = read_chain(&get, &key, Some(P), NOW, step);
+        assert_eq!(t, TraceContinuity::Verified);
+        assert_eq!(c.root_task_id, chain.root_task_id);
+        let late = NOW + chain_ttl_secs() + DELEGATION_FRESHNESS_LEEWAY_SECS as i64 + 1;
+        for (presenter, now) in [(Some("agent:upstream"), NOW), (None, NOW), (Some(P), late)] {
+            let (c, t) = read_chain(&get, &key, presenter, now, step);
+            assert_eq!(t, TraceContinuity::SigFailed, "{presenter:?} at {now}");
+            assert_eq!(c.root_task_id, step, "a new root");
+            assert_eq!(c.depth, 0);
+        }
+        let unbound = pairs_of(&chain, &Issue::at(None, NOW));
+        let get = make_getter(&unbound);
+        assert_eq!(
+            read_chain(&get, &key, Some(P), NOW, step).1,
+            TraceContinuity::SigFailed
+        );
+    }
+
+    #[test]
+    fn the_ttl_is_the_delegation_window() {
+        assert_eq!(chain_ttl_secs(), delegation_max_age_secs() as i64);
+        assert!(chain_ttl_secs() > 0);
+        assert!(chain_ttl_secs() <= MAX_DELEGATION_MAX_AGE_SECS as i64);
+        assert_eq!(Issue::at(Some(P), NOW).expires_at, NOW + chain_ttl_secs());
+    }
+
+    /// Every signed value of a chain is read in the one spelling it was
+    /// signed in (`to_string`): an integer with a sign, a leading zero or a
+    /// negative zero, or a ULID in lower case, parses to the signed value,
+    /// and would let the headers carry several spellings of one chain. Each
+    /// is malformed; the canonical spelling verifies.
+    #[test]
+    fn a_chain_is_read_in_its_canonical_spelling_only() {
+        let key = tenant_key("t1");
+        let chain = DelegationChain::root(Ulid::new())
+            .fork_child(Ulid::new())
+            .unwrap();
+        // Issued so that its expiry is 0, the value with a negative zero.
+        for now in [NOW, -chain_ttl_secs()] {
+            let issue = Issue::at(Some(P), now);
+            let pairs = pairs_of(&chain, &issue);
+            let verify = |pairs: &[(&'static str, String)]| {
+                DelegationChain::parse_and_verify(make_getter(pairs), &key, Some(P), now)
+            };
+            let read = verify(&pairs).expect("the canonical spelling verifies");
+            assert_eq!(
+                (read.root_task_id, read.parent_task_id, read.depth),
+                (chain.root_task_id, chain.parent_task_id, chain.depth)
+            );
+            let respelled = |name: &'static str, value: String| {
+                let mut pairs = pairs.clone();
+                for pair in pairs.iter_mut().filter(|(n, _)| *n == name) {
+                    pair.1 = value.clone();
+                }
+                pairs
+            };
+            let sig = pairs
+                .iter()
+                .find(|(n, _)| *n == HEADER_SIG)
+                .unwrap()
+                .1
+                .clone();
+            let mut parts = sig.splitn(4, '.');
+            let (format, kid, expires_at, tag) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            );
+            assert_eq!(expires_at, issue.expires_at.to_string());
+            let mut spellings = vec![
+                format!("+{expires_at}"),
+                format!("0{expires_at}"),
+                format!("00{expires_at}"),
+                format!("+0{expires_at}"),
+            ];
+            if issue.expires_at == 0 {
+                spellings.extend(["-0".to_owned(), "-00".to_owned()]);
+            }
+            for spelling in spellings {
+                let pairs = respelled(HEADER_SIG, format!("{format}.{kid}.{spelling}.{tag}"));
+                assert_eq!(
+                    verify(&pairs).unwrap_err(),
+                    DelegationError::MalformedHeader("sig"),
+                    "expires_at {spelling:?}"
+                );
+            }
+            for spelling in ["+1", "01", "001", "+01"] {
+                assert_eq!(
+                    verify(&respelled(HEADER_DEPTH, spelling.to_owned())).unwrap_err(),
+                    DelegationError::MalformedHeader("depth"),
+                    "depth {spelling:?}"
+                );
+            }
+            for (name, id, what) in [
+                (HEADER_ROOT, chain.root_task_id, "root"),
+                (HEADER_PARENT, chain.parent_task_id, "parent"),
+            ] {
+                assert_eq!(
+                    verify(&respelled(name, id.to_string().to_lowercase())).unwrap_err(),
+                    DelegationError::MalformedHeader(what),
+                    "a lower-case {what}"
+                );
+            }
+        }
+    }
+
+    // --- v4: the key version a chain names --------------------------------
+
+    fn key_of(kid: &str, byte: u8) -> brutor_keyring::DerivedKey {
+        brutor_keyring::DerivedKey {
+            kid: kid.into(),
+            key: brutor_keyring::SecretKey::from_bytes([byte; 32]),
+        }
+    }
+
+    #[test]
+    fn a_chain_names_its_key_version_and_the_verifier_picks_that_key() {
+        let (old, new) = (key_of("kr-old", 1), key_of("kr-new", 2));
+        let chain = DelegationChain::root(Ulid::new());
+        let pairs = chain.to_header_pairs(&old, &issue());
+        let sig = &pairs.iter().find(|(k, _)| *k == HEADER_SIG).unwrap().1;
+        assert!(sig.starts_with("v4.kr-old."), "{sig}");
+        let keys = [new.clone(), old.clone()];
+        assert!(
+            DelegationChain::parse_and_verify(make_getter(&pairs), &keys[..], Some(P), NOW).is_ok()
+        );
+        // Without the version it names, no other key is tried.
+        assert_eq!(
+            DelegationChain::parse_and_verify(make_getter(&pairs), &new, Some(P), NOW).unwrap_err(),
+            DelegationError::UnknownKey
+        );
+        let none: [brutor_keyring::DerivedKey; 0] = [];
+        assert_eq!(
+            DelegationChain::parse_and_verify(make_getter(&pairs), &none[..], Some(P), NOW)
+                .unwrap_err(),
+            DelegationError::UnknownKey
+        );
+    }
+
+    #[test]
+    fn the_key_id_is_signed() {
+        // The same key bytes under another key id: the signed bytes name the
+        // version, so a chain cannot be moved to another one.
+        let a = key_of("kr-a", 7);
+        let b = key_of("kr-b", 7);
+        let chain = DelegationChain::root(Ulid::new());
+        let mut pairs = chain.to_header_pairs(&a, &issue());
+        for p in pairs.iter_mut() {
+            if p.0 == HEADER_SIG {
+                p.1 = p.1.replacen("v4.kr-a.", "v4.kr-b.", 1);
+            }
+        }
+        assert_eq!(
+            DelegationChain::parse_and_verify(make_getter(&pairs), &b, Some(P), NOW).unwrap_err(),
+            DelegationError::SignatureMismatch
+        );
+    }
+
+    #[test]
+    fn a_key_id_a_chain_cannot_carry_is_malformed() {
+        let key = tenant_key("t1");
+        let chain = DelegationChain::root(Ulid::new());
+        let good = chain.to_header_pairs(&key, &issue());
+        let sig = good
+            .iter()
+            .find(|(k, _)| *k == HEADER_SIG)
+            .unwrap()
+            .1
+            .clone();
+        let rest = sig
+            .strip_prefix(&format!("v4.{}.", key.kid))
+            .unwrap()
+            .to_owned();
+        for kid in [
+            "",
+            "KR-UPPER",
+            "kr_under",
+            "kr-0123456789abcdef0",
+            "kr \u{e9}",
+        ] {
+            let mut pairs = good.clone();
+            for p in pairs.iter_mut() {
+                if p.0 == HEADER_SIG {
+                    p.1 = format!("v4.{kid}.{rest}");
+                }
+            }
+            assert_eq!(
+                DelegationChain::parse_and_verify(make_getter(&pairs), &key, Some(P), NOW)
+                    .unwrap_err(),
+                DelegationError::MalformedHeader("sig"),
+                "{kid:?}"
+            );
+        }
     }
 }

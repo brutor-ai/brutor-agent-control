@@ -8,6 +8,7 @@
  * event's `caller_system_id`, a sealed contract's dependency targets (the
  * closure deliberately stores no names: a rename must not change a hash).
  *
+ * Every AI System is asked for, page after page (`fetchEveryAISystem`).
  * Loaded once per mount and only when `enabled`, so a panel with nothing to
  * resolve makes no request. Where the list cannot be loaded the ids stay as
  * they are, and `failure` is what the screen says of it (`AISystemNamesNotice`):
@@ -17,6 +18,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 
+import { fetchEveryAISystem } from '../lib/aiSystemList';
 import { useGateway } from './useGateway';
 import { useReadFailures, type ReadFailure } from './useRead';
 
@@ -41,7 +43,7 @@ export function useAISystemNames(enabled: boolean, what: string = NAMES_NOT_LOAD
     useEffect(() => {
         if (!enabled) return;
         let cancelled = false;
-        fetchAISystems({ limit: 500, include_inactive: true }).then(
+        fetchEveryAISystem(fetchAISystems, { include_inactive: true }).then(
             (res) => {
                 if (cancelled) return;
                 setNames(

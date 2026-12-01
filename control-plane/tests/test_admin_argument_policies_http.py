@@ -19,7 +19,7 @@ from app.database.models.admin import TenantAdminAuditLog
 from app.database.models.argument_policy import ArgumentPolicy
 from app.database.models.resource_group import ResourceGroup
 from app.database.models.tenant import Tenant
-from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database
+from tests.admin_endpoint_harness import build_admin_harness, throwaway_pg_database, patch_at_current_revision
 
 BASE = "/v1/admin/argument-policies"
 _n = {"i": 0}
@@ -90,9 +90,9 @@ class TestIsolation:
         p = _policy(h, "t2")
         t1 = h.headers("t1")
         assert h.client.get(f"{BASE}/{p['id']}", headers=t1).status_code == 404
-        assert h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False}, headers=t1).status_code == 404
+        assert patch_at_current_revision(h.client, f"{BASE}/{p['id']}", {"enabled": False}, t1).status_code == 404
         assert h.client.delete(f"{BASE}/{p['id']}", headers=t1).status_code == 404
-        assert h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": []}, headers=t1).status_code == 404
+        assert patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": []}, t1).status_code == 404
         row = _row(h, p["id"])
         assert row["enabled"] is True and row["tenant_id"] == "t2"
 
@@ -110,7 +110,7 @@ class TestIsolation:
 
     def test_binding_another_tenants_group_is_refused(self, h):
         p = _policy(h, "t1")
-        r = h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": ["group-default-t2"]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": ["group-default-t2"]}, h.headers("t1"))
         assert r.status_code == 404
         assert _row(h, p["id"])["groups"] == []
 
@@ -162,7 +162,7 @@ class TestPermissions:
     def test_a_read_only_admin_changes_nothing(self, h):
         p = _policy(h)
         limited = h.limited_headers("t1", [Permission.ARGUMENT_POLICY_READ])
-        h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False}, headers=limited)
+        patch_at_current_revision(h.client, f"{BASE}/{p['id']}", {"enabled": False}, limited)
         h.client.delete(f"{BASE}/{p['id']}", headers=limited)
         assert _row(h, p["id"])["enabled"] is True
 
@@ -226,7 +226,7 @@ class TestUpdate:
     def test_changes_what_was_sent_and_audits_the_old_value(self, h):
         p = _policy(h, description="old")
         before = _audited(h, "t1", "argument_policy_update")
-        r = h.client.patch(f"{BASE}/{p['id']}", json={"severity": "warn", "enabled": False}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}", {"severity": "warn", "enabled": False}, h.headers("t1"))
         assert r.status_code == 200, r.text
         row = _row(h, p["id"])
         assert (row["severity"], row["enabled"], row["description"]) == ("warn", False, "old")
@@ -234,44 +234,42 @@ class TestUpdate:
 
     def test_a_taken_name_is_a_conflict_and_changes_nothing(self, h):
         a, b = _policy(h), _policy(h)
-        r = h.client.patch(f"{BASE}/{a['id']}", json={"name": b["name"]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"name": b["name"]}, h.headers("t1"))
         assert r.status_code == 409
         assert _row(h, a["id"])["name"] == a["name"]
 
     def test_renaming_to_its_own_name_is_not_a_conflict(self, h):
         a = _policy(h)
-        assert h.client.patch(f"{BASE}/{a['id']}", json={"name": a["name"]}, headers=h.headers("t1")).status_code == 200
+        assert patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"name": a["name"]}, h.headers("t1")).status_code == 200
 
     def test_new_rules_are_checked_against_the_existing_analyzer(self, h):
         a = _policy(h)
-        r = h.client.patch(f"{BASE}/{a['id']}", json={"rules": [{"deny_if": "host_in_private_range"}]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"rules": [{"deny_if": "host_in_private_range"}]}, h.headers("t1"))
         assert r.status_code == 400
         assert _row(h, a["id"])["rules"][0]["deny_if"] == "writes"
 
     def test_a_new_analyzer_is_checked_against_the_existing_rules(self, h):
         a = _policy(h)
-        r = h.client.patch(f"{BASE}/{a['id']}", json={"analyzer": "url"}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"analyzer": "url"}, h.headers("t1"))
         assert r.status_code == 400
         assert _row(h, a["id"])["analyzer"] == "sql"
 
     def test_analyzer_and_rules_together_are_accepted_when_they_agree(self, h):
         a = _policy(h)
-        r = h.client.patch(
-            f"{BASE}/{a['id']}",
-            json={"analyzer": "url", "rules": [{"deny_if": "host_in_private_range"}]},
-            headers=h.headers("t1"),
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"analyzer": "url", "rules": [{"deny_if": "host_in_private_range"}]},
+            h.headers("t1"),
         )
         assert r.status_code == 200, r.text
         assert _row(h, a["id"])["analyzer"] == "url"
 
     def test_a_values_predicate_without_values_is_refused(self, h):
         a = _policy(h)
-        r = h.client.patch(f"{BASE}/{a['id']}", json={"rules": [{"deny_if": "touches_any"}]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"rules": [{"deny_if": "touches_any"}]}, h.headers("t1"))
         assert r.status_code == 400
 
     def test_a_nullable_field_can_be_cleared(self, h):
         a = _policy(h, description="old")
-        r = h.client.patch(f"{BASE}/{a['id']}", json={"description": None}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {"description": None}, h.headers("t1"))
         assert r.status_code == 200, r.text
         assert _row(h, a["id"])["description"] is None
 
@@ -281,7 +279,7 @@ class TestUpdate:
         the NOT NULL constraint, nor a policy with its rules gone."""
         a = _policy(h)
         before = _row(h, a["id"])
-        r = h.client.patch(f"{BASE}/{a['id']}", json={field: None}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{a['id']}", {field: None}, h.headers("t1"))
         assert r.status_code == 200, r.text
         assert _row(h, a["id"]) == before
 
@@ -301,17 +299,17 @@ class TestDelete:
 class TestGroups:
     def test_replaces_the_binding_and_audits_old_and_new(self, h):
         p = _policy(h)
-        r = h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": ["group-default-t1"]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": ["group-default-t1"]}, h.headers("t1"))
         assert r.status_code == 200, r.text
         assert _row(h, p["id"])["groups"] == ["group-default-t1"]
-        r = h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": []}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": []}, h.headers("t1"))
         assert r.status_code == 200, r.text
         assert _row(h, p["id"])["groups"] == []
         assert _audited(h, "t1", "argument_policy_groups_update") >= 2
 
     def test_an_unknown_group_is_refused_and_keeps_the_binding(self, h):
         p = _policy(h, group_ids=["group-default-t1"])
-        r = h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": ["group-default-t1", "nope"]}, headers=h.headers("t1"))
+        r = patch_at_current_revision(h.client, f"{BASE}/{p['id']}/groups", {"group_ids": ["group-default-t1", "nope"]}, h.headers("t1"))
         assert r.status_code == 404
         assert _row(h, p["id"])["groups"] == ["group-default-t1"]
 

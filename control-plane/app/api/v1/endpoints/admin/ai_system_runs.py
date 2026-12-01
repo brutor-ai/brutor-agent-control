@@ -9,6 +9,8 @@
     GET /v1/admin/ai-systems/{id}/served-calls — calls it served in other systems' runs
     GET /v1/admin/runs/{run_id}               — one run in full
     GET /v1/admin/runs/unattributed           — the adoption funnel
+    GET /v1/admin/runs/{run_id}/events        — the run's history, page by page
+    GET /v1/admin/runs/{run_id}/policy-decisions — every run-policy verdict
 
 Read-only. Runs are written by the Rust core's finalizer; the control
 plane never mints one, which keeps a single definition of what a run is.
@@ -20,7 +22,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
@@ -43,6 +45,11 @@ from app.api.v1.models.admin.ai_system_run import (
     ConsequencePair,
     ActionSearchResponse,
     ActionHit,
+    RunEvent,
+    RunEventsResponse,
+    RunHistoryState,
+    RunPolicyDecisionItem,
+    RunPolicyDecisionsResponse,
 )
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
@@ -52,12 +59,16 @@ from app.database.models.admin import TenantAdmin
 from app.database.models.ai_system_run import TERMINAL_STATES, AISystemRun
 from app.database.models.ai_system_run_segment import AISystemRunSegment
 from app.database.models.proxy_log import ProxyLog
+from app.services.governed_calls import is_call
 from app.services.ai_system_down_rule import segment_call_outcome
 from app.database.models.resource_group import ResourceGroup
 from app.services.run_signals import run_signal_service
 from app.database.models.session_budget_reset import SessionBudgetReset
-from app.services import trajectory_search
-from app.services.run_actions import project_run_actions
+from app.services import admin_audit
+from app.services import run_history, trajectory_search
+from app.services.run_actions import project_run_actions, run_action_total
+from app.services.outcome_basis_read import sealed_basis_dict
+from app.core.admin_user.admin_principal import AdminPrincipal
 
 
 # One tenant-scoping rule for every admin route — see
@@ -89,12 +100,13 @@ def _summary(run: AISystemRun, system_name: Optional[str] = None) -> RunSummary:
         outcome_contract_version=run.outcome_contract_version,
         run_class=run.run_class,
         error_cause=run.error_cause,
+        delegate_basis_deviation_count=run.delegate_basis_deviation_count or 0,
         client_label=run.client_label,
         agent_impl_name=run.agent_impl_name,
         agent_impl_version=run.agent_impl_version,
         agent_impl_build=run.agent_impl_build,
         agent_impl_trust=run.agent_impl_trust,
-        implementation_fingerprint=run.implementation_fingerprint,
+        implementation_fingerprints=run.implementation_fingerprints,
         started_at=run.started_at.isoformat() if run.started_at else None,
         ended_at=run.ended_at.isoformat() if run.ended_at else None,
         duration_ms=run.duration_ms,
@@ -117,14 +129,23 @@ def _summary(run: AISystemRun, system_name: Optional[str] = None) -> RunSummary:
         scope_unbound_count=run.scope_unbound_count,
         total_tokens=run.total_tokens or 0,
         total_cost_usd=float(run.total_cost_usd or 0),
+        tool_cost_usd=float(run.tool_cost_usd or 0),
+        unpriced_tool_call_count=run.unpriced_tool_call_count or 0,
+        unpriced_by_kind=run.unpriced_by_kind or {},
         error_count=run.error_count or 0,
         tool_error_count=run.tool_error_count or 0,
         guardrail_block_count=run.guardrail_block_count or 0,
         policy_denial_count=run.policy_denial_count or 0,
+        run_policy_denial_count=run.run_policy_denial_count or 0,
+        run_policy_hold_count=run.run_policy_hold_count or 0,
+        run_policy_audit_hit_count=run.run_policy_audit_hit_count or 0,
+        run_history_events=run.run_history_events or 0,
+        run_history_level=run.run_history_level or 0,
+        run_history_incomplete=bool(run.run_history_incomplete),
         chain_integrity=run.chain_integrity,
         source=run.source or "gateway",
         reopened_count=run.reopened_count or 0,
-        is_replay=bool(run.is_replay),
+        credential_assurance_min=run.credential_assurance_min, credential_mixed=run.credential_mixed, credential_refs=run.credential_refs,
     )
 
 
@@ -175,6 +196,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         ),
     )
     def reset_session_budget(
+        request: Request,
         session_id: str,
         reason: Optional[str] = Query(
             None,
@@ -205,27 +227,33 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         )
         # A later reset supersedes an earlier one — only the most recent
         # watermark bounds the sum, so there is one row per conversation.
+        before = admin_audit.snapshot(existing)
         if existing is not None:
             existing.reset_at = now
             existing.reset_by = getattr(admin, "username", None)
             existing.reason = reason
+            row = existing
         else:
-            db.add(
-                SessionBudgetReset(
-                    tenant_id=resolved,
-                    session_id=session_id,
-                    reset_at=now,
-                    reset_by=getattr(admin, "username", None),
-                    reason=reason,
-                )
+            row = SessionBudgetReset(
+                tenant_id=resolved,
+                session_id=session_id,
+                reset_at=now,
+                reset_by=getattr(admin, "username", None),
+                reason=reason,
             )
+            db.add(row)
+        admin_audit.record(request, db, admin, admin_type, action="session_budget_reset",
+                           resource_type="session_budget", resource_id=session_id,
+                           before=before, after=row)
         db.commit()
 
         logger.info(
-            "Session budget reset | session_id=%s | tenant_id=%s | by=%s",
-            session_id,
-            resolved,
-            getattr(admin, "username", None),
+            "Session budget reset",
+            context={
+                "session_id": session_id,
+                "tenant_id": resolved,
+                "by": getattr(admin, "username", None),
+            },
         )
         return {
             "session_id": session_id,
@@ -255,7 +283,6 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             "failed | not_decisive",
         ),
         period_hours: int = Query(24, ge=0, le=8760, description="0 = all time"),
-        include_replays: bool = Query(False),
         q: Optional[str] = Query(
             None,
             max_length=200,
@@ -296,8 +323,6 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
                 AISystemRun.started_at
                 >= datetime.now(timezone.utc) - timedelta(hours=period_hours)
             )
-        if not include_replays:
-            query = query.filter(AISystemRun.is_replay.is_(False))
         needle = (q or "").strip()
         if needle:
             # A literal substring: the operator's % and _ are characters.
@@ -352,15 +377,13 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             "runs of its own; its work is its segments of its callers' runs. "
             "Lists them newest first with the service's slice of each run "
             "(outcome, actions, tokens, cost, models). Open the run by "
-            "`run_id` for the whole trace. Replay runs are excluded unless "
-            "`include_replays`."
+            "`run_id` for the whole trace."
         ),
     )
     def list_served_calls(
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
         period_hours: int = Query(24, ge=0, le=8760, description="0 = all time"),
-        include_replays: bool = Query(False),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
@@ -395,8 +418,6 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
                 AISystemRunSegment.first_action_at
                 >= datetime.now(timezone.utc) - timedelta(hours=period_hours)
             )
-        if not include_replays:
-            query = query.filter(AISystemRun.is_replay.is_(False))
 
         total = query.count()
         rows = (
@@ -421,6 +442,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
                     ProxyLog.tenant_id == resolved,
                     ProxyLog.resource_group_id == ai_system_id,
                     ProxyLog.root_task_id.in_(tasks),
+                    is_call(ProxyLog.proxy_type),
                 )
                 .group_by(ProxyLog.root_task_id)
                 .all()
@@ -462,10 +484,15 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
                 input_tokens=prompt,
                 output_tokens=completion,
                 cost_usd=float(r.cost_usd or 0),
+                tool_cost_usd=float(r.tool_cost_usd or 0),
+                unpriced_tool_call_count=r.unpriced_tool_call_count or 0,
+                unpriced_by_kind=r.unpriced_by_kind or {},
                 models=sorted(models),
                 outcome=segment_call_outcome(r.outcome, r.error_cause),
                 outcome_id=r.outcome_id,
                 outcome_conformance=r.outcome_conformance,
+                outcome_basis=sealed_basis_dict(r.outcome_basis),
+                outcome_basis_conformance=r.outcome_basis_conformance,
                 error_cause=r.error_cause,
                 a2a_task_state=r.a2a_task_state,
                 agent_impl_name=r.agent_impl_name,
@@ -554,7 +581,8 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     def unattributed_runs(
         tenant_id: Optional[str] = Query(None),
         period_hours: int = Query(168, ge=0, le=8760, description="0 = all time"),
-        limit: int = Query(20, ge=1, le=100, description="Groups to return"),
+        limit: int = Query(20, ge=1, le=100, description="Clusters per page"),
+        offset: int = Query(0, ge=0, description="Clusters to skip"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -575,7 +603,6 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         base = [
             AISystemRun.tenant_id == resolved,
             AISystemRun.ai_system_id.is_(None),
-            AISystemRun.is_replay.is_(False),
         ]
         if period_hours:
             base.append(
@@ -602,9 +629,16 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             )
             .filter(*base)
             .group_by(actor_type, actor_id)
-            .order_by(func.count().desc())
+            .order_by(func.count().desc(), actor_type, actor_id)
+            .offset(offset)
             .limit(limit)
             .all()
+        )
+        clusters = (
+            db.query(func.count())
+            .select_from(db.query(actor_type, actor_id).filter(*base).group_by(actor_type, actor_id).subquery())
+            .scalar()
+            or 0
         )
 
         # Totals cover EVERY cluster, not just the page — the funnel number
@@ -667,6 +701,9 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             total_unattributed_runs=int(total_runs or 0),
             total_cost_usd=round(float(total_cost or 0), 8),
             groups=groups,
+            total=int(clusters),
+            limit=limit,
+            offset=offset,
             period_hours=period_hours,
         )
 
@@ -684,7 +721,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
-        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+        _perm: AdminPrincipal = Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
     ) -> RunDetail:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
@@ -708,7 +745,16 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         # them, each action's outcome, target and system computed once for
         # the Runs timeline, Run details and the Composition run overlay.
         # Metadata only — bodies and headers stay in System Logs.
-        actions = [RunAction(**a) for a in project_run_actions(db, resolved, run)]
+        # A delegate's clear record ids are content it sent: shown under the
+        # same grant as stored bodies.
+        may_read_bodies = bool(_perm.has_permission(Permission.PROXY_LOGS_READ_BODIES.value))
+        actions = [
+            RunAction(**a)
+            for a in project_run_actions(db, resolved, run, may_read_bodies=may_read_bodies)
+        ]
+        from app.services.run_continuity import continuity_counts
+
+        continuity = continuity_counts(db, resolved, run.root_task_id)
 
         base = _summary(run, system_name).model_dump()
         # The summary carries turn_count / turn_attribution. Override them here rather than
@@ -721,6 +767,8 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         return RunDetail(
             **base,
             actions=actions,
+            actions_total=run_action_total(db, resolved, run),
+            continuity=continuity,
             agent_id=run.agent_id,
             contract_id=run.contract_id,
             contract_hash=run.contract_hash,
@@ -768,13 +816,17 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         summary="Step → Turn → Action rollup for one run",
         description=(
             "Groups a run's actions by turn, optionally filtered to one "
-            "asserted step. A run whose client asserted no steps is reported "
-            "`unphased` rather than as a single synthetic phase."
+            "asserted step, one page of turns at a time (`limit`, `offset`, "
+            "the `total` of every turn). A run whose client asserted no steps "
+            "is reported `unphased` rather than as a single synthetic phase."
         ),
     )
     def run_trajectory(
         run_id: str,
         step_id: Optional[str] = Query(None, description="Filter to one asserted step"),
+        limit: int = Query(trajectory_search.PAGE_DEFAULT, ge=1, le=trajectory_search.PAGE_MAX,
+                           description="Turns per page"),
+        offset: int = Query(0, ge=0, description="Turns to skip"),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -787,11 +839,13 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
 
-        turns = trajectory_search.turns_in_run(
+        turns, total = trajectory_search.turns_in_run(
             db,
             tenant_id=resolved,
             root_task_id=run.root_task_id,
             step_id=step_id,
+            limit=limit,
+            offset=offset,
         )
         steps = trajectory_search.cost_by_step(
             db, tenant_id=resolved, root_task_id=run.root_task_id
@@ -806,6 +860,67 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             unphased=(run.step_count or 0) == 0,
             steps=[TrajectoryStep(**s) for s in steps],
             turns=[TrajectoryTurn(**vars(t)) for t in turns],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    @router.get(
+        "/admin/runs/{run_id}/events",
+        response_model=RunEventsResponse,
+        summary="The run's history: every recorded step, its decision, outcome, inputs and facts",
+        description=(
+            "Paged by `seq` (`after_seq`, `limit` up to 500). Recorded for AI Systems with a run policy or a "
+            "fact extractor; an open run is found by its root. Sensitive inputs and facts are shown as "
+            "\"(sensitive)\". `history` is the run against the published limits (`total_bytes` on the first "
+            "page only)."
+        ),
+    )
+    def run_events(
+        run_id: str,
+        after_seq: int = Query(0, ge=0, le=100_000),
+        limit: int = Query(run_history.PAGE_DEFAULT, ge=1, le=run_history.PAGE_MAX),
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> RunEventsResponse:
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        run, root = run_history.find_run(db, resolved, run_id)
+        if root is None:
+            raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+        events, next_after = run_history.events_page(db, resolved, root, after_seq=after_seq, limit=limit)
+        state = run_history.history_state(db, resolved, root, run, with_bytes=after_seq == 0)
+        return RunEventsResponse(
+            run_id=run.id if run is not None else None,
+            root_task_id=root,
+            events=[RunEvent(**e) for e in events],
+            next_after_seq=next_after,
+            history=RunHistoryState(**state),
+        )
+
+    @router.get(
+        "/admin/runs/{run_id}/policy-decisions",
+        response_model=RunPolicyDecisionsResponse,
+        summary="Every run-policy verdict on the run's steps, with the events each relied on",
+    )
+    def run_policy_decisions(
+        run_id: str,
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> RunPolicyDecisionsResponse:
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        run, root = run_history.find_run(db, resolved, run_id)
+        if root is None:
+            raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+        return RunPolicyDecisionsResponse(
+            run_id=run.id if run is not None else None,
+            root_task_id=root,
+            decisions=[RunPolicyDecisionItem(**d) for d in run_history.decisions(db, resolved, root)],
         )
 
     @router.get(
@@ -821,6 +936,9 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     def run_consequences(
         run_id: str,
         within: int = Query(10, ge=1, le=200, description="Look-ahead in actions"),
+        limit: int = Query(trajectory_search.PAGE_DEFAULT, ge=1, le=trajectory_search.PAGE_MAX,
+                           description="Pairs per page"),
+        offset: int = Query(0, ge=0, description="Pairs to skip"),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -832,11 +950,12 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
 
-        rows = trajectory_search.consequences_of_trips(
-            db, tenant_id=resolved, root_task_id=run.root_task_id, within=within
+        rows, total = trajectory_search.consequences_of_trips(
+            db, tenant_id=resolved, root_task_id=run.root_task_id, within=within, limit=limit, offset=offset
         )
         return ConsequenceResponse(
-            run_id=run.id, within=within, pairs=[ConsequencePair(**r) for r in rows]
+            run_id=run.id, within=within, pairs=[ConsequencePair(**r) for r in rows],
+            total=total, limit=limit, offset=offset,
         )
 
     @router.get(
@@ -856,6 +975,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         only_blocked: bool = Query(False),
         period_hours: int = Query(168, ge=1, le=8760),
         limit: int = Query(200, ge=1, le=2000),
+        offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -863,7 +983,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     ) -> ActionSearchResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
-        rows = trajectory_search.find_actions(
+        rows, total = trajectory_search.find_actions(
             db,
             tenant_id=resolved,
             ai_system_id=ai_system_id,
@@ -873,9 +993,10 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
             only_blocked=only_blocked,
             since_hours=period_hours,
             limit=limit,
+            offset=offset,
         )
         return ActionSearchResponse(
-            actions=[ActionHit(**r) for r in rows], total=len(rows)
+            actions=[ActionHit(**r) for r in rows], total=total, limit=limit, offset=offset
         )
 
     return router

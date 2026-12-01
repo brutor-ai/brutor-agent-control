@@ -34,6 +34,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 from app.database.models.mcp_server import MCPServer
+from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
 from app.database.models.oauth_app_client import OAuthAppClient
 from app.database.models.resource_group import (
     ResourceGroup,
@@ -54,6 +55,7 @@ def db():
         tables=[
             Tenant.__table__,
             MCPServer.__table__,
+            MCPServerToolFactTrust.__table__,
             VirtualServer.__table__,
             OAuthAppClient.__table__,
             ResourceGroup.__table__,

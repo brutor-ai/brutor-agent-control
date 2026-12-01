@@ -13,9 +13,8 @@ through its extension.
 
 A name is the product's own when it starts with `BRUTOR_`. The others are
 names that belong to something else and are kept as that something spells
-them: a library's or a service's (`DATABASE_URL`, `REDIS_URL`), the two
-secrets every component of an installation shares (`JWT_SECRET`,
-`ENCRYPTION_KEY`, with `JWT_ALGORITHM` beside them), and Gunicorn's number
+them: a library's or a service's (`DATABASE_URL`, `REDIS_URL`), the secret
+every component of an installation shares (`ENCRYPTION_KEY`), and Gunicorn's number
 of workers (`GUNICORN_WORKERS`, read by `gunicorn.conf.py`; every other
 Gunicorn setting is fixed there).
 """
@@ -23,12 +22,14 @@ Gunicorn setting is fixed there).
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from app.env_registry import (
     BOOLEAN,
     INTEGER,
     LIST,
+    PATH,
     REGISTRY,
     STRING,
     URL,
@@ -102,37 +103,35 @@ REDIS_URL = EnvVar(
     secret=True,
     description=(
         "Redis (or Valkey) the Control Plane publishes cache invalidations on, so that the Core "
-        "Gateway applies a configuration change at once. Must be the gateway's Redis. Unset: "
-        "nothing is published and the gateway picks changes up when its caches expire."
+        "Gateway applies a configuration change at once, and holds its rate limits and failed "
+        "sign-in counts in, so that every Control Plane process counts the same (each worker, and in "
+        "the Enterprise Edition every instance of a deployment of several). Must be the gateway's Redis. "
+        "Unset: nothing is published, the gateway picks changes up when its caches expire, "
+        "the limits hold per process, and no day of the cost roll-up closes (the gateways' "
+        "audit watermarks are read here). rediss:// connects with TLS, verifying the server's certificate."
     ),
     example="redis://<host>:6379/0",
     accepted="a redis:// or rediss:// URL",
 )
 
-JWT_SECRET = EnvVar(
-    name="JWT_SECRET",
-    kind=STRING,
-    required=True,
-    secret=True,
-    description=(
-        "Secret the Control Plane signs administrator sessions with. Must equal the Core "
-        "Gateway's JWT_SECRET. A value from an example file is refused."
-    ),
-    example=_SECRET,
-    accepted="at least 32 characters, not a placeholder",
-)
 
-JWT_ALGORITHM = EnvVar(
-    name="JWT_ALGORITHM",
-    kind=STRING,
-    default="HS256",
-    choices=("HS256", "HS384", "HS512"),
+BRUTOR_EXTRA_CA_FILE = EnvVar(
+    name="BRUTOR_EXTRA_CA_FILE",
+    kind=PATH,
     description=(
-        "Algorithm of the tokens signed with JWT_SECRET. Must equal the Core Gateway's "
-        "JWT_ALGORITHM."
+        "PEM file of one or more certificate authorities trusted in addition to the system's root "
+        "certificates by every TLS connection the Control Plane makes: Redis (a rediss:// "
+        "REDIS_URL), every client of an administrator-entered destination (identity providers, "
+        "MCP servers, registries, webhooks, witnesses, traffic imports, the public services the "
+        "product calls), every client of the installation's own services (the Core Gateway, the "
+        "local witness, Qdrant, the MCP Registry) and the AWS SDK (the S3 audit export, the Bedrock "
+        "probe, the ECS deployment). The packages (and the Enterprise Edition's Helm chart) set it to the CA they make "
+        "per installation, which signs their Valkey's certificate (and the SPIRE OIDC Discovery "
+        "Provider's), followed by the operator's own. Unset: the system's roots only. The start "
+        "is refused when the file cannot be read or holds no certificate."
     ),
-    example="HS512",
-    accepted="HS256, HS384 or HS512",
+    example="/run/brutor/ca/ca.crt",
+    accepted="a path to a PEM file with one or more certificates",
 )
 
 ENCRYPTION_KEY = EnvVar(
@@ -228,16 +227,29 @@ BRUTOR_LOG_JSON_ENABLED = EnvVar(
 
 # --- CORS -------------------------------------------------------------------------------
 
+def _origins(raw: str) -> Optional[str]:
+    from app.middleware.cors import origin_mismatch
+
+    for item in (part.strip() for part in raw.split(",")):
+        if item and origin_mismatch(item):
+            return f"origins (scheme://host[:port], no path, no wildcard): {origin_mismatch(item)}"
+    return None
+
+
 BRUTOR_CORS_ORIGINS = EnvVar(
     name="BRUTOR_CORS_ORIGINS",
     kind=LIST,
-    default="http://localhost:3001,http://localhost:3002",
+    required=True,
+    check=_origins,
     description=(
-        "Origins that may call the admin API from a browser: the Admin Console's. The Core "
-        "Gateway reads the same variable."
+        "Origins that may call the admin API from a browser: the Admin Console's, exactly as the "
+        "browser shows it (scheme, host and any port). Required: there is no default list, and "
+        "never a wildcard. A browser sign-in from another origin is refused, and a session "
+        "cookie is only accepted on a write that comes from one of them. The Core Gateway "
+        "reads the same variable."
     ),
     example="https://admin.example.com,https://portal.example.com",
-    accepted="comma-separated origins (scheme://host[:port])",
+    accepted="comma-separated origins (scheme://host[:port], http or https, no path, no wildcard)",
 )
 
 # --- reverse proxies --------------------------------------------------------------------
@@ -265,6 +277,22 @@ BRUTOR_TRUSTED_PROXIES = EnvVar(
     accepted="comma-separated IP addresses and CIDR ranges (no host names, no *)",
 )
 
+BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED = EnvVar(
+    name="BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED",
+    kind=BOOLEAN,
+    default="false",
+    description=(
+        "Refuse, with 400 forwarded_header_from_untrusted_peer, a request that carries a "
+        "forwarded header (X-Forwarded-For, Forwarded, X-Real-IP, True-Client-IP, "
+        "CF-Connecting-IP, X-Forwarded-Client-Cert) from a connecting address that is not in "
+        "BRUTOR_TRUSTED_PROXIES, instead of recording that address as the caller. Off: such a "
+        "request is served and a warning is logged at most once a minute. The Core Gateway "
+        "reads the same variable."
+    ),
+    example="true",
+    accepted=_BOOLEAN,
+)
+
 # --- the database engine ------------------------------------------------------------------
 
 BRUTOR_CONTROL_PLANE_DB_POOL_SIZE = EnvVar(
@@ -282,6 +310,22 @@ BRUTOR_CONTROL_PLANE_DB_POOL_SIZE = EnvVar(
     accepted="a whole number, 1 or more",
 )
 
+BRUTOR_TOOL_PRICE_CEILING_USD = EnvVar(
+    name="BRUTOR_TOOL_PRICE_CEILING_USD",
+    kind=INTEGER,
+    default="100000",
+    minimum=1,
+    maximum=1_000_000_000,
+    description=(
+        "The highest maximum price per call any tenant may set, in US dollars: a declared price "
+        "(an MCP tool, resource or prompt, a skill, an agent task) above it is refused when it "
+        "is saved and when it is called, whatever the tenant's own maximum (Settings, default "
+        "1000). Must be the Core Gateway's value."
+    ),
+    example="100000",
+    accepted="a whole number of US dollars, 1 to 1000000000",
+)
+
 BRUTOR_DB_COMMAND_TIMEOUT_SECS = EnvVar(
     name="BRUTOR_DB_COMMAND_TIMEOUT_SECS",
     kind=INTEGER,
@@ -293,6 +337,482 @@ BRUTOR_DB_COMMAND_TIMEOUT_SECS = EnvVar(
     ),
     example="120",
     accepted="a whole number of seconds, 1 or more",
+)
+
+# --- the keyring ---------------------------------------------------------------------------
+
+BRUTOR_KEYRING_RELOAD_SECS = EnvVar(
+    name="BRUTOR_KEYRING_RELOAD_SECS",
+    kind=INTEGER,
+    default="30",
+    minimum=1,
+    maximum=120,
+    description=(
+        "Advanced. How often the Control Plane reads the key table again to pick up a key rotation. "
+        "A process never seals with a keyring older than two intervals; a staged key version "
+        "activates at least 300 seconds after it is staged, which covers two intervals of every "
+        "component."
+    ),
+    example="30",
+    accepted="a whole number of seconds, 1 to 120",
+)
+
+BRUTOR_KEYRING_REENCRYPT_SECS = EnvVar(
+    name="BRUTOR_KEYRING_REENCRYPT_SECS",
+    kind=INTEGER,
+    default="300",
+    minimum=1,
+    description=(
+        "Advanced. How often the re-encryption job moves the stored secrets that are not under "
+        "the encrypting key version to it (one process of the installation at a time)."
+    ),
+    example="300",
+    accepted="a whole number of seconds, 1 or more",
+)
+
+# The keyring's key backends: the same variables, read the same way, as the core
+# gateway's (`crates/brutor-keyring/src/providers/`; `app/services/keyring/providers/`).
+
+BRUTOR_KEYRING_BACKEND = EnvVar(
+    name="BRUTOR_KEYRING_BACKEND",
+    kind=STRING,
+    default="local",
+    choices=("local", "aws-kms", "gcp-kms", "azure-key-vault", "vault-transit", "pkcs11",),
+    normalize=str.lower,
+    description=(
+        "The key backend that wraps the keyring's root keys: new key versions and re-wraps go under it. "
+        "local derives the key-encryption key from ENCRYPTION_KEY in the process; aws-kms, gcp-kms, "
+        "azure-key-vault, vault-transit and pkcs11 keep it in AWS KMS, Google Cloud KMS, Azure Key Vault "
+        "or Managed HSM, HashiCorp Vault Transit or a PKCS#11 token (an HSM), where it never leaves. The "
+        "backend named must be configured (its key variable set). Every component of an installation sets "
+        "the same backends."
+    ),
+    example="aws-kms",
+    accepted="local, aws-kms, gcp-kms, azure-key-vault, vault-transit or pkcs11",
+)
+
+BRUTOR_KEYRING_REQUIRE_HSM_ENABLED = EnvVar(
+    name="BRUTOR_KEYRING_REQUIRE_HSM_ENABLED",
+    kind=BOOLEAN,
+    default="false",
+    description=(
+        "Refuse the start when a configured provider backend's key is not in a hardware security module "
+        "(a Cloud KMS SOFTWARE key, a Key Vault RSA key, a Vault Transit key, a software PKCS#11 slot). "
+        "Needs a provider backend."
+    ),
+    example="true",
+    accepted="true, false, 1, 0, yes, no, on, off",
+)
+
+BRUTOR_KEYRING_BACKEND_HEALTH_SECS = EnvVar(
+    name="BRUTOR_KEYRING_BACKEND_HEALTH_SECS",
+    kind=INTEGER,
+    default="60",
+    minimum=10,
+    maximum=3600,
+    description=(
+        "Advanced. How often each configured key backend is checked (its key answers, is enabled and fit, "
+        "and a probe value wraps and unwraps). The result is shown under Settings, Keys and in the health "
+        "report; a backend that is down stops a key rotation, never a request."
+    ),
+    example="60",
+    accepted="a whole number of seconds, 10 to 3600",
+)
+
+BRUTOR_KEYRING_AWS_KMS_KEY_ID = EnvVar(
+    name="BRUTOR_KEYRING_AWS_KMS_KEY_ID",
+    kind=STRING,
+    description=(
+        "The AWS KMS key that wraps the keyring's roots: a key ARN, an alias ARN, a key id or "
+        "alias/<name> (a symmetric ENCRYPT_DECRYPT key). Set: the aws-kms backend is configured. "
+        "Credentials: the AWS SDK's chain (environment, profile, web identity, the ECS task role, the "
+        "instance role)."
+    ),
+    example="arn:aws:kms:eu-west-1:123456789012:alias/brutor-keyring",
+    accepted="a key ARN, alias ARN, key id or alias/<name>",
+)
+
+BRUTOR_KEYRING_AWS_KMS_REGION = EnvVar(
+    name="BRUTOR_KEYRING_AWS_KMS_REGION",
+    kind=STRING,
+    description=(
+        "The region of the AWS KMS key. Unset: the region of the key's ARN, else the AWS SDK's region."
+    ),
+    example="eu-west-1",
+    accepted="a region name",
+)
+
+BRUTOR_KEYRING_AWS_KMS_ENDPOINT = EnvVar(
+    name="BRUTOR_KEYRING_AWS_KMS_ENDPOINT",
+    kind=URL,
+    description=(
+        "Advanced. The AWS KMS endpoint (a VPC endpoint, a FIPS endpoint). Unset: the region's public "
+        "endpoint."
+    ),
+    example="https://kms-fips.eu-west-1.amazonaws.com",
+    accepted="an http:// or https:// URL",
+)
+
+BRUTOR_KEYRING_AWS_KMS_PREVIOUS_KEYS = EnvVar(
+    name="BRUTOR_KEYRING_AWS_KMS_PREVIOUS_KEYS",
+    kind=LIST,
+    description=(
+        "Key ARNs the aws-kms backend still unwraps under, besides its key: the keys roots were wrapped "
+        "under before a move to another key, until the re-wrap is done. A key not listed (and not the "
+        "configured one) is refused."
+    ),
+    example="arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+    accepted="comma-separated key ARNs",
+)
+
+BRUTOR_KEYRING_GCP_KMS_KEY = EnvVar(
+    name="BRUTOR_KEYRING_GCP_KMS_KEY",
+    kind=STRING,
+    description=(
+        "The Google Cloud KMS key that wraps the keyring's roots: "
+        "projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key> (purpose "
+        "ENCRYPT_DECRYPT; protection level HSM keeps it in Cloud HSM). Set: the gcp-kms backend is "
+        "configured."
+    ),
+    example="projects/acme/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring",
+    accepted="a CryptoKey resource name",
+)
+
+BRUTOR_KEYRING_GCP_KMS_ENDPOINT = EnvVar(
+    name="BRUTOR_KEYRING_GCP_KMS_ENDPOINT",
+    kind=URL,
+    default="https://cloudkms.googleapis.com",
+    description=(
+        "Advanced. The Cloud KMS endpoint (a Private Service Connect endpoint, a regional endpoint)."
+    ),
+    example="https://cloudkms.googleapis.com",
+    accepted="an http:// or https:// URL",
+)
+
+BRUTOR_KEYRING_GCP_CREDENTIALS_FILE = EnvVar(
+    name="BRUTOR_KEYRING_GCP_CREDENTIALS_FILE",
+    kind=PATH,
+    description=(
+        "The Google credentials file of the gcp-kms backend: a service account key, an authorized user, "
+        "or an external account (workload identity federation, with a file- or URL-sourced subject "
+        "token). Unset: the metadata server (GCE, GKE workload identity, Cloud Run)."
+    ),
+    example="/run/secrets/gcp-kms-credentials.json",
+    accepted="a readable file",
+)
+
+BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS = EnvVar(
+    name="BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS",
+    kind=LIST,
+    description=(
+        "CryptoKey resource names the gcp-kms backend still unwraps under, besides its key, until a re- "
+        "wrap to the new key is done."
+    ),
+    example="projects/acme/locations/europe-west1/keyRings/brutor/cryptoKeys/keyring-2025",
+    accepted="comma-separated CryptoKey resource names",
+)
+
+BRUTOR_KEYRING_AZURE_KEY_ID = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_KEY_ID",
+    kind=URL,
+    description=(
+        "The Azure Key Vault or Managed HSM key that wraps the keyring's roots: "
+        "https://<vault>/keys/<name>, optionally with /<version> (an RSA or RSA-HSM key permitting "
+        "wrapKey and unwrapKey). Without a version, new wraps use the key's current version. Set: the "
+        "azure-key-vault backend is configured."
+    ),
+    example="https://acme-brutor.vault.azure.net/keys/keyring",
+    accepted="https://<vault>/keys/<name>[/<version>]",
+)
+
+BRUTOR_KEYRING_AZURE_TENANT_ID = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_TENANT_ID",
+    kind=STRING,
+    description=(
+        "The Entra ID tenant of the azure-key-vault backend's client secret, certificate or federated "
+        "token. A managed identity needs none."
+    ),
+    example="00000000-0000-0000-0000-000000000000",
+    accepted="a tenant id",
+)
+
+BRUTOR_KEYRING_AZURE_CLIENT_ID = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_CLIENT_ID",
+    kind=STRING,
+    description=(
+        "The Entra ID application (client) id of the azure-key-vault backend; with a managed identity, "
+        "the client id of a user-assigned identity (unset: the system-assigned one)."
+    ),
+    example="00000000-0000-0000-0000-000000000000",
+    accepted="a client id",
+)
+
+BRUTOR_KEYRING_AZURE_CLIENT_SECRET = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_CLIENT_SECRET",
+    kind=STRING,
+    secret=True,
+    description=(
+        "The client secret of the azure-key-vault backend's application. One of this, "
+        "BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE or BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE; none "
+        "of them: the managed identity."
+    ),
+    example="<client secret>",
+    accepted="the application's client secret",
+)
+
+BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE",
+    kind=PATH,
+    description=(
+        "A PEM file with the application's certificate and its RSA private key: the azure-key-vault "
+        "backend signs in with a client assertion."
+    ),
+    example="/run/secrets/azure-kv-client.pem",
+    accepted="a readable PEM file",
+)
+
+BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE",
+    kind=PATH,
+    description=(
+        "A token file the platform keeps current (AKS workload identity): the azure-key-vault backend "
+        "signs in with it as a federated credential. Read at every sign-in."
+    ),
+    example="/var/run/secrets/azure/tokens/azure-identity-token",
+    accepted="a file path",
+)
+
+BRUTOR_KEYRING_AZURE_AUTHORITY_HOST = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_AUTHORITY_HOST",
+    kind=URL,
+    default="https://login.microsoftonline.com",
+    description=(
+        "Advanced. The Entra ID authority (a sovereign cloud's: https://login.microsoftonline.us, "
+        "https://login.chinacloudapi.cn)."
+    ),
+    example="https://login.microsoftonline.com",
+    accepted="an https:// URL",
+)
+
+BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS = EnvVar(
+    name="BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS",
+    kind=LIST,
+    description=(
+        "Key URLs the azure-key-vault backend still unwraps under, besides its key, until a re-wrap to "
+        "the new key is done. Every version of a listed key without a version is trusted."
+    ),
+    example="https://acme-brutor.vault.azure.net/keys/keyring-2025",
+    accepted="comma-separated key URLs",
+)
+
+IDENTITY_ENDPOINT = EnvVar(
+    name="IDENTITY_ENDPOINT",
+    kind=URL,
+    description=(
+        "Set by Azure App Service and Container Apps: their managed identity's token endpoint, which the "
+        "azure-key-vault backend's managed identity uses (with IDENTITY_HEADER). Unset: the instance "
+        "metadata service."
+    ),
+    example="http://localhost:42356/msi/token",
+    accepted="an http:// or https:// URL",
+)
+
+IDENTITY_HEADER = EnvVar(
+    name="IDENTITY_HEADER",
+    kind=STRING,
+    secret=True,
+    description=(
+        "Set by Azure App Service and Container Apps with IDENTITY_ENDPOINT: the header value their token "
+        "endpoint requires."
+    ),
+    example="<set by the platform>",
+    accepted="the platform's value",
+)
+
+BRUTOR_KEYRING_VAULT_ADDR = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_ADDR",
+    kind=URL,
+    description=(
+        "The HashiCorp Vault (or OpenBao) server of the vault-transit backend."
+    ),
+    example="https://vault.internal:8200",
+    accepted="an http:// or https:// URL",
+)
+
+BRUTOR_KEYRING_VAULT_NAMESPACE = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_NAMESPACE",
+    kind=STRING,
+    description=(
+        "The Vault Enterprise namespace of the vault-transit backend. Unset: none."
+    ),
+    example="brutor",
+    accepted="a namespace path",
+)
+
+BRUTOR_KEYRING_VAULT_TRANSIT_MOUNT = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_TRANSIT_MOUNT",
+    kind=STRING,
+    default="transit",
+    description=(
+        "The mount path of the Transit secrets engine."
+    ),
+    example="transit",
+    accepted="a mount path",
+)
+
+BRUTOR_KEYRING_VAULT_TRANSIT_KEY = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_TRANSIT_KEY",
+    kind=STRING,
+    description=(
+        "The Transit key that wraps the keyring's roots: an aes256-gcm96, aes128-gcm96 or "
+        "chacha20-poly1305 key that is not exportable (or a Vault Enterprise managed key, in an HSM). "
+        "Set: the vault-transit backend is configured."
+    ),
+    example="brutor-keyring",
+    accepted="a key name",
+)
+
+BRUTOR_KEYRING_VAULT_TOKEN = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_TOKEN",
+    kind=STRING,
+    secret=True,
+    description=(
+        "A Vault token for the vault-transit backend. Exactly one way to log in: this, "
+        "BRUTOR_KEYRING_VAULT_TOKEN_FILE, AppRole (BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID) or Kubernetes "
+        "(BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE)."
+    ),
+    example="<vault token>",
+    accepted="a Vault token",
+)
+
+BRUTOR_KEYRING_VAULT_TOKEN_FILE = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_TOKEN_FILE",
+    kind=PATH,
+    description=(
+        "A file holding a Vault token another process keeps current (Vault Agent's sink); read again at "
+        "every log-in."
+    ),
+    example="/vault/secrets/token",
+    accepted="a file path",
+)
+
+BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID",
+    kind=STRING,
+    description=(
+        "The AppRole role id the vault-transit backend logs in with (with "
+        "BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE)."
+    ),
+    example="00000000-0000-0000-0000-000000000000",
+    accepted="a role id",
+)
+
+BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE",
+    kind=PATH,
+    description=(
+        "A file holding the AppRole secret id; read at every log-in."
+    ),
+    example="/run/secrets/vault-secret-id",
+    accepted="a readable file",
+)
+
+BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE",
+    kind=STRING,
+    description=(
+        "The Vault Kubernetes auth role the vault-transit backend logs in with, presenting the pod's "
+        "service account token."
+    ),
+    example="brutor",
+    accepted="a role name",
+)
+
+BRUTOR_KEYRING_VAULT_KUBERNETES_TOKEN_FILE = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_KUBERNETES_TOKEN_FILE",
+    kind=PATH,
+    default="/var/run/secrets/kubernetes.io/serviceaccount/token",
+    description=(
+        "Advanced. The service account token the Kubernetes log-in presents."
+    ),
+    example="/var/run/secrets/kubernetes.io/serviceaccount/token",
+    accepted="a file path",
+)
+
+BRUTOR_KEYRING_VAULT_AUTH_MOUNT = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_AUTH_MOUNT",
+    kind=STRING,
+    description=(
+        "Advanced. The mount path of the AppRole or Kubernetes auth method. Unset: approle or kubernetes."
+    ),
+    example="kubernetes-prod",
+    accepted="a mount path",
+)
+
+BRUTOR_KEYRING_VAULT_PREVIOUS_KEYS = EnvVar(
+    name="BRUTOR_KEYRING_VAULT_PREVIOUS_KEYS",
+    kind=LIST,
+    description=(
+        "Transit keys (<mount>/keys/<name>) the vault-transit backend still unwraps under, besides its "
+        "key, until a re-wrap to the new key is done. A rotation of the same Transit key needs no entry."
+    ),
+    example="transit/keys/brutor-keyring-2025",
+    accepted="comma-separated <mount>/keys/<name>",
+)
+
+BRUTOR_KEYRING_PKCS11_MODULE = EnvVar(
+    name="BRUTOR_KEYRING_PKCS11_MODULE",
+    kind=PATH,
+    description=(
+        "The PKCS#11 module (a shared library) of the pkcs11 backend's token: the HSM vendor's, or "
+        "SoftHSM's."
+    ),
+    example="/usr/lib/softhsm/libsofthsm2.so",
+    accepted="a readable file",
+)
+
+BRUTOR_KEYRING_PKCS11_KEY = EnvVar(
+    name="BRUTOR_KEYRING_PKCS11_KEY",
+    kind=STRING,
+    description=(
+        "The AES key on the token that wraps the keyring's roots, as a PKCS#11 URI with the token's "
+        "label and the object's label or id. The key must be sensitive and not extractable. Set: the "
+        "pkcs11 backend is configured."
+    ),
+    example="pkcs11:token=brutor;object=keyring",
+    accepted="pkcs11:token=<label>;object=<label>[;id=<hex>]",
+)
+
+BRUTOR_KEYRING_PKCS11_PIN = EnvVar(
+    name="BRUTOR_KEYRING_PKCS11_PIN",
+    kind=STRING,
+    secret=True,
+    description=(
+        "The token's user PIN. One of this or BRUTOR_KEYRING_PKCS11_PIN_FILE."
+    ),
+    example="<user PIN>",
+    accepted="the user PIN",
+)
+
+BRUTOR_KEYRING_PKCS11_PIN_FILE = EnvVar(
+    name="BRUTOR_KEYRING_PKCS11_PIN_FILE",
+    kind=PATH,
+    description=(
+        "A file holding the token's user PIN."
+    ),
+    example="/run/secrets/pkcs11-pin",
+    accepted="a readable file",
+)
+
+BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS = EnvVar(
+    name="BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS",
+    kind=LIST,
+    description=(
+        "PKCS#11 URIs of keys on the same token the pkcs11 backend still unwraps under, besides its key, "
+        "until a re-wrap to the new key is done."
+    ),
+    example="pkcs11:token=brutor;object=keyring-2025",
+    accepted="comma-separated PKCS#11 URIs",
 )
 
 # --- the Core Gateway ------------------------------------------------------------------------
@@ -312,19 +832,36 @@ BRUTOR_GATEWAY_INTERNAL_URL = EnvVar(
     check=_http_url,
 )
 
+#: A Brutor API key, as the Core Gateway reads one (its `BEARER_API_KEY_PREFIX`)
+#: and as the packages mint and check it.
+_SERVICE_KEY = re.compile(r"sk_brutor_api_[A-Za-z0-9_-]{32,}")
+_SERVICE_KEY_ACCEPTED = "sk_brutor_api_ followed by at least 32 letters, digits, - or _"
+
+
+def _check_service_key(raw: str) -> Optional[str]:
+    return None if _SERVICE_KEY.fullmatch(raw) else _SERVICE_KEY_ACCEPTED
+
+
 BRUTOR_GATEWAY_SERVICE_API_KEY = EnvVar(
     name="BRUTOR_GATEWAY_SERVICE_API_KEY",
     kind=STRING,
     secret=True,
+    check=_check_service_key,
     description=(
-        "API key the Control Plane presents to the Core Gateway on every call it makes to it. "
-        "The Control Plane registers it in the database at the first start, where the gateway "
-        "finds it; the KB Uploader is given the same variable. Unset at the first start: a key "
-        "is generated and written to the log once, to be set here; while it is unset the "
-        "Control Plane's own calls to the gateway carry no key."
+        "The platform service key: the API key the Control Plane presents to the Core Gateway "
+        "on every call it makes to it, and the only key its internal routes take from the "
+        "gateway (the partner findings the gateway's mTLS listener forwards, "
+        "/v1/internal/integrations/findings, and its refusal notices): a Brutor API key, which "
+        "the gateway reads only with its sk_brutor_api_ prefix (any other value is answered "
+        "401). The Control Plane registers it in the database at the first start, where the "
+        "gateway finds it; the Core Gateway (with BRUTOR_CONTROL_PLANE_INTERNAL_URL) and the KB "
+        "Uploader are given the same variable. The packages generate one per download. Unset: "
+        "nothing is registered, the Control Plane's own calls to the gateway (model health "
+        "checks, the assurance judge) are refused and its internal routes refuse every caller, "
+        "until it is set and the Control Plane restarted."
     ),
-    example=_SECRET,
-    accepted="a long random string",
+    example="sk_brutor_api_<output of: openssl rand -hex 24>",
+    accepted=_SERVICE_KEY_ACCEPTED,
 )
 
 BRUTOR_GATEWAY_DB_POOL_SIZE = EnvVar(
@@ -404,6 +941,25 @@ BRUTOR_DEFAULT_JUDGE_MODEL = EnvVar(
     accepted="a model name",
 )
 
+BRUTOR_JUDGED_EVIDENCE_SEAL_POLICY = EnvVar(
+    name="BRUTOR_JUDGED_EVIDENCE_SEAL_POLICY",
+    kind=STRING,
+    default="best_effort",
+    choices=("best_effort", "fail_closed"),
+    normalize=str.lower,
+    description=(
+        "What a judged verdict, a frozen rubric or a human grade is worth while the Core Gateway "
+        "has not sealed its evidence record. Every failed seal is retried (at once for a transient "
+        "failure, then by the compliance scheduler with exponential backoff) and raised in the "
+        "Assurance Inbox. `best_effort`: the unsealed verdict counts as it is (review sample, "
+        "breach, agreement), and the Inbox item is a warning. `fail_closed`: it does not count until "
+        "it is sealed, a verdict is not sealed before its rubric, a grade whose record cannot be "
+        "sealed is refused with 503 and Retry-After, and the Inbox item is critical."
+    ),
+    example="fail_closed",
+    accepted="best_effort or fail_closed (any case)",
+)
+
 BRUTOR_OLLAMA_BASE_URL = EnvVar(
     name="BRUTOR_OLLAMA_BASE_URL",
     kind=URL,
@@ -434,8 +990,10 @@ BRUTOR_SHARED_MCP_SERVERS = EnvVar(
     description=(
         "MCP servers every new tenant is registered with: a JSON array of objects with `slug` "
         "and `base_url`, and optionally `name`, `description`, `auth_type`, `auth_token`, "
-        "`timeout`, `icon`. An `auth_token` may name another variable as ${NAME}; the token is "
-        "stored encrypted."
+        "`timeout`, `icon`, `default_group`. An `auth_token` may name another variable as "
+        "${NAME}; the token is stored encrypted. Each server is granted to the resource group "
+        "`default_group` names (Default when absent) and to no other; an entry naming a group "
+        "the tenant does not have is refused and not registered."
     ),
     example='[{"slug":"map","base_url":"http://mcp-app-map:8000/mcp"}]',
     accepted="a JSON array of objects",
@@ -505,16 +1063,188 @@ BRUTOR_OUTBOUND_ALLOW_HOSTS = EnvVar(
     ),
 )
 
+# --- skills ------------------------------------------------------------------------------------------
+
+def _check_skill_egress_private(raw: str):
+    from app.services.agent_skill_egress import setting_problem
+
+    return setting_problem(raw)
+
+
+BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS = EnvVar(
+    name="BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS",
+    kind=LIST,
+    check=_check_skill_egress_private,
+    description=(
+        "The private destinations skills may reach: networks that are not public (RFC 1918, shared "
+        "100.64/10, link-local, unique-local fc00::/7, ...) as CIDRs, and the names that may resolve into "
+        "them (db.corp.example, or *.svc.cluster.local for every name below). The same setting as the "
+        "Skill Runner's, set to the same value on both. Unset: none. A tenant administrator saves a "
+        "skill's egress rule for a private destination only inside it: a network rule whose non-public "
+        "addresses all lie inside the declared networks, a private name only when it is declared. A cloud "
+        "metadata address only when declared exactly (/32 or /128); loopback, unspecified, multicast and "
+        "broadcast never."
+    ),
+    example="10.20.0.0/16,fd12:3456::/48,*.svc.cluster.local,git.corp.example",
+    accepted=(
+        "comma-separated networks (<address>/<prefix>, host bits clear) and names (host.domain or "
+        "*.domain, at least two labels)"
+    ),
+)
+
+
+def _check_outbound_proxy(raw: str):
+    from app.services.egress_proxy import check_proxy_url
+
+    return check_proxy_url(raw)
+
+
+def _check_outbound_no_proxy(raw: str):
+    from app.services.egress_proxy import check_no_proxy
+
+    return check_no_proxy(raw)
+
+
+BRUTOR_OUTBOUND_PROXY = EnvVar(
+    name="BRUTOR_OUTBOUND_PROXY",
+    kind=URL,
+    check=_check_outbound_proxy,
+    # Empty is unset: what both Compose packages pass when .env names no proxy.
+    empty_unsets=True,
+    description=(
+        "Egress proxy for administrator destinations (MCP servers, model providers, agents, IdPs, "
+        "webhooks, registries, GitHub, Docker Hub, Hugging Face, the email provider, the S3 audit "
+        "export, the Bedrock probe, the ECS deployment). Every https:// destination not in "
+        "BRUTOR_OUTBOUND_NO_PROXY is reached through it with CONNECT, by name, after the outbound "
+        "policy has judged every address the name resolves to; TLS runs end to end to the "
+        "destination, so the proxy never sees plaintext. An http:// destination is always "
+        "connected directly. The installation's own services (the Core Gateway, the local witness, "
+        "Qdrant, the MCP Registry, Redis, the database) never use it. https:// means TLS to the "
+        "proxy too, verified against the system's roots and BRUTOR_EXTRA_CA_FILE. Unset: every "
+        "destination is connected directly. The environment's HTTP_PROXY, HTTPS_PROXY, ALL_PROXY "
+        "and NO_PROXY are never used; the start is refused when one of them disagrees with this "
+        "setting. The Core Gateway and the worker services read the same variable."
+    ),
+    example="http://proxy.corp.example:3128",
+    accepted=(
+        "an http:// or https:// URL of the proxy: scheme, host and optional port only (no "
+        "credentials, path, query or fragment)"
+    ),
+)
+
+BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE = EnvVar(
+    name="BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE",
+    kind=PATH,
+    description=(
+        "File whose first line is username:password for the egress proxy (BRUTOR_OUTBOUND_PROXY), "
+        "split at the first colon; the password may be empty. Sent only as Proxy-Authorization "
+        "(Basic) on the CONNECT to the proxy, and never logged. The start is refused when it is "
+        "set without BRUTOR_OUTBOUND_PROXY, cannot be read, or is not of that form. Unset: the "
+        "proxy is asked without credentials."
+    ),
+    example="/run/secrets/brutor-proxy-credentials",
+    accepted="a path to a file whose first line is username:password",
+)
+
+BRUTOR_OUTBOUND_NO_PROXY = EnvVar(
+    name="BRUTOR_OUTBOUND_NO_PROXY",
+    kind=LIST,
+    check=_check_outbound_no_proxy,
+    description=(
+        "Administrator destinations connected directly although BRUTOR_OUTBOUND_PROXY is set (a "
+        "model server or an AWS endpoint reached privately, for example), still under the "
+        "outbound policy. Matched against the URL's host as written: a host name exactly (ignoring "
+        "case and a trailing dot), *.domain the domain and its subdomains, an IP address or CIDR "
+        "range an IP-literal host; names are not resolved for the match. The start is refused "
+        "when it is set without BRUTOR_OUTBOUND_PROXY."
+    ),
+    example="models.internal,*.corp.example,10.20.0.0/16",
+    accepted=(
+        "comma-separated host names, *.domain, IP addresses and CIDR ranges (no port, scheme, "
+        "path or bare *)"
+    ),
+)
+
+
+def _ambient_proxy_variable(name: str, what: str) -> EnvVar:
+    """A proxy variable of the environment (another program's name, kept as
+    it is spelled): never used to route anything, read only to refuse a
+    start whose environment disagrees with the Brutor settings."""
+    brutor = "BRUTOR_OUTBOUND_NO_PROXY" if "no_proxy" in name.lower() else "BRUTOR_OUTBOUND_PROXY"
+    return EnvVar(
+        name=name,
+        kind=STRING,
+        secret=True,
+        description=(
+            f"Not used by the Control Plane: {what} of other programs. No client of the Control "
+            f"Plane routes by it; set {brutor} instead. The start is refused when it is set and "
+            f"disagrees with {brutor} (a container runtime's proxy setting injects it into every "
+            "container), so that it is never silently ignored."
+        ),
+        example=f"<the same value as {brutor}, or unset>",
+        accepted=f"unset, or what {brutor} says",
+    )
+
+
+HTTP_PROXY = _ambient_proxy_variable("HTTP_PROXY", "the proxy of http:// requests")
+http_proxy = _ambient_proxy_variable("http_proxy", "the proxy of http:// requests")
+HTTPS_PROXY = _ambient_proxy_variable("HTTPS_PROXY", "the proxy of https:// requests")
+https_proxy = _ambient_proxy_variable("https_proxy", "the proxy of https:// requests")
+ALL_PROXY = _ambient_proxy_variable("ALL_PROXY", "the proxy of every request")
+all_proxy = _ambient_proxy_variable("all_proxy", "the proxy of every request")
+NO_PROXY = _ambient_proxy_variable("NO_PROXY", "the hosts reached without a proxy")
+no_proxy = _ambient_proxy_variable("no_proxy", "the hosts reached without a proxy")
+BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED = EnvVar(
+    name="BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED",
+    kind=BOOLEAN,
+    default="false",
+    description=(
+        "Non-production only: let an audit export destination (a webhook, Splunk HEC, an "
+        "S3-compatible endpoint) use http://, sending audit data unencrypted. Off, such a "
+        "destination is refused when saved (422) and not sent to when it runs. For a local "
+        "test receiver; never in production."
+    ),
+    example="true",
+    accepted=_BOOLEAN,
+)
+
 BRUTOR_GITHUB_TOKEN = EnvVar(
     name="BRUTOR_GITHUB_TOKEN",
     kind=STRING,
     secret=True,
     description=(
-        "GitHub token the skill-source sync reads repositories with. Unset: GitHub's anonymous "
-        "rate limit applies and private repositories cannot be read."
+        "The platform's GitHub token. It reads only the public repositories listed in "
+        "BRUTOR_SKILL_SOURCE_PLATFORM_REPOS, to raise GitHub's anonymous rate limit for "
+        "them; it is never sent for any other skill source, and a private repository is never "
+        "read with it. A tenant's private repository is read with the credential saved on its "
+        "skill source. Unset: the listed repositories are read anonymously."
     ),
-    example="<a GitHub token with read access to the repositories>",
+    example="<a GitHub token with no repository access beyond public repositories>",
     accepted="a GitHub personal access token",
+)
+
+
+def _check_repository_names(raw: str) -> Optional[str]:
+    for item in (entry.strip() for entry in raw.split(",")):
+        if item and not _REPOSITORY_NAME.match(item):
+            return "comma-separated GitHub repository names, owner/repo"
+    return None
+
+
+_REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+
+BRUTOR_SKILL_SOURCE_PLATFORM_REPOS = EnvVar(
+    name="BRUTOR_SKILL_SOURCE_PLATFORM_REPOS",
+    kind=LIST,
+    check=_check_repository_names,
+    description=(
+        "Public GitHub repositories a skill source may read with the platform token "
+        "(BRUTOR_GITHUB_TOKEN), as owner/repo, matched whole and ignoring case. A listed "
+        "repository is still read only while GitHub reports it public. Unset: the platform "
+        "token serves no skill source."
+    ),
+    example="anthropics/skills",
+    accepted="comma-separated GitHub repository names, owner/repo",
 )
 
 # --- email ---------------------------------------------------------------------------------------------
@@ -567,9 +1297,9 @@ def _is_hex64(raw: str) -> bool:
 # then what it usually sets, then the rest by subject.
 VARIABLES = (
     DATABASE_URL,
-    JWT_SECRET,
     ENCRYPTION_KEY,
     REDIS_URL,
+    BRUTOR_EXTRA_CA_FILE,
     BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD,
     BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME,
     BRUTOR_DEFAULT_TENANT_ADMIN_EMAIL,
@@ -578,16 +1308,58 @@ VARIABLES = (
     BRUTOR_CONTROL_PLANE_PUBLIC_URL,
     BRUTOR_CORS_ORIGINS,
     BRUTOR_TRUSTED_PROXIES,
-    JWT_ALGORITHM,
+    BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED,
     BRUTOR_CONTROL_PLANE_LISTEN_ADDR,
     BRUTOR_VERSION,
     BRUTOR_LOG_LEVEL,
     BRUTOR_LOG_JSON_ENABLED,
     BRUTOR_CONTROL_PLANE_DB_POOL_SIZE,
     BRUTOR_DB_COMMAND_TIMEOUT_SECS,
+    BRUTOR_TOOL_PRICE_CEILING_USD,
+    BRUTOR_KEYRING_RELOAD_SECS,
+    BRUTOR_KEYRING_REENCRYPT_SECS,
+    BRUTOR_KEYRING_BACKEND,
+    BRUTOR_KEYRING_REQUIRE_HSM_ENABLED,
+    BRUTOR_KEYRING_BACKEND_HEALTH_SECS,
+    BRUTOR_KEYRING_AWS_KMS_KEY_ID,
+    BRUTOR_KEYRING_AWS_KMS_REGION,
+    BRUTOR_KEYRING_AWS_KMS_ENDPOINT,
+    BRUTOR_KEYRING_AWS_KMS_PREVIOUS_KEYS,
+    BRUTOR_KEYRING_GCP_KMS_KEY,
+    BRUTOR_KEYRING_GCP_KMS_ENDPOINT,
+    BRUTOR_KEYRING_GCP_CREDENTIALS_FILE,
+    BRUTOR_KEYRING_GCP_KMS_PREVIOUS_KEYS,
+    BRUTOR_KEYRING_AZURE_KEY_ID,
+    BRUTOR_KEYRING_AZURE_TENANT_ID,
+    BRUTOR_KEYRING_AZURE_CLIENT_ID,
+    BRUTOR_KEYRING_AZURE_CLIENT_SECRET,
+    BRUTOR_KEYRING_AZURE_CLIENT_CERTIFICATE_FILE,
+    BRUTOR_KEYRING_AZURE_FEDERATED_TOKEN_FILE,
+    BRUTOR_KEYRING_AZURE_AUTHORITY_HOST,
+    BRUTOR_KEYRING_AZURE_PREVIOUS_KEYS,
+    IDENTITY_ENDPOINT,
+    IDENTITY_HEADER,
+    BRUTOR_KEYRING_VAULT_ADDR,
+    BRUTOR_KEYRING_VAULT_NAMESPACE,
+    BRUTOR_KEYRING_VAULT_TRANSIT_MOUNT,
+    BRUTOR_KEYRING_VAULT_TRANSIT_KEY,
+    BRUTOR_KEYRING_VAULT_TOKEN,
+    BRUTOR_KEYRING_VAULT_TOKEN_FILE,
+    BRUTOR_KEYRING_VAULT_APPROLE_ROLE_ID,
+    BRUTOR_KEYRING_VAULT_APPROLE_SECRET_ID_FILE,
+    BRUTOR_KEYRING_VAULT_KUBERNETES_ROLE,
+    BRUTOR_KEYRING_VAULT_KUBERNETES_TOKEN_FILE,
+    BRUTOR_KEYRING_VAULT_AUTH_MOUNT,
+    BRUTOR_KEYRING_VAULT_PREVIOUS_KEYS,
+    BRUTOR_KEYRING_PKCS11_MODULE,
+    BRUTOR_KEYRING_PKCS11_KEY,
+    BRUTOR_KEYRING_PKCS11_PIN,
+    BRUTOR_KEYRING_PKCS11_PIN_FILE,
+    BRUTOR_KEYRING_PKCS11_PREVIOUS_KEYS,
     BRUTOR_GATEWAY_DB_POOL_SIZE,
     BRUTOR_EMBEDDING_MODEL,
     BRUTOR_DEFAULT_JUDGE_MODEL,
+    BRUTOR_JUDGED_EVIDENCE_SEAL_POLICY,
     BRUTOR_OLLAMA_BASE_URL,
     BRUTOR_A2A_SAMPLE_PUBLIC_URL,
     BRUTOR_SHARED_MCP_SERVERS,
@@ -595,7 +1367,21 @@ VARIABLES = (
     BRUTOR_LOCAL_WITNESS_PINNED_KEY,
     BRUTOR_LOCAL_WITNESS_OPERATOR,
     BRUTOR_OUTBOUND_ALLOW_HOSTS,
+    BRUTOR_OUTBOUND_PROXY,
+    BRUTOR_OUTBOUND_PROXY_CREDENTIALS_FILE,
+    BRUTOR_OUTBOUND_NO_PROXY,
+    HTTPS_PROXY,
+    https_proxy,
+    HTTP_PROXY,
+    http_proxy,
+    ALL_PROXY,
+    all_proxy,
+    NO_PROXY,
+    no_proxy,
+    BRUTOR_AUDIT_EXPORT_PLAINTEXT_HTTP_ENABLED,
     BRUTOR_GITHUB_TOKEN,
+    BRUTOR_SKILL_SOURCE_PLATFORM_REPOS,
+    BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS,
     BRUTOR_RESEND_API_KEY,
     BRUTOR_RESEND_FROM_EMAIL,
     GUNICORN_WORKERS,

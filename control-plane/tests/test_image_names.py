@@ -5,24 +5,30 @@
 Each image of the Control Plane says what it is, and is published under the
 name the product gives it.
 
-The names, titles, licences and source repositories are one list,
-`scripts/image-names.txt`. Each Dockerfile carries the labels of its edition
-from that list; the image workflow writes the names out (a name derived from
-the repository the workflow runs in would change with the repository), builds
-each image from its own Dockerfile, and gives every image it publishes the two
-labels only the build knows: the version and the revision.
+The names are written once, in the repository's bake files: the Community
+image is the target `control-plane` of `package/docker-bake.hcl`, the
+Enterprise image the target `ent-control-plane` of
+`package/enterprise/docker-bake.hcl`. Each publishes from this directory
+(`context = "control-plane"`), the Enterprise one from `enterprise/Dockerfile`.
+What an image says about itself (title, licence, source repository) follows
+from its edition. Each Dockerfile carries the labels of its edition; the
+build gives every image it publishes the two labels only the build knows: the
+version and the revision.
+
+An Enterprise checkout (this directory has `enterprise/`) has both images; the
+public repository has neither `enterprise/` nor `package/enterprise/`, and
+its bake file names no Enterprise image (`edition_faults`).
 
 This file checks the Community image (`Dockerfile`) and reads nothing under
 `enterprise/`; the Enterprise half, `enterprise/tests/test_image_names.py`,
 checks `enterprise/Dockerfile` with the same functions.
 
-In the public repository (`tests/workflows.py`: the monorepo layout) the list
-is the Community image's alone: that repository publishes the Community images
-only, so no line of its list names an Enterprise image or edition (the export
-drops the Enterprise row). There the names are written once, in the bake file
-(`package/docker-bake.hcl`), which also gives every image the version and
-revision labels; the component's workflow builds the image through its bake
-target and names no published image (`bake_faults`).
+Where the component's own workflows are (`tests/workflows.py`: this
+directory's `.github/workflows`), its image workflow writes the names out as
+the bake files have them (a name derived from the repository the workflow
+runs in would change with the repository). Where the root's workflows are,
+the component's workflow builds the image through its bake target and names
+no published image (`bake_faults`).
 
 Also here: the build backend's floor. The cut tooling writes a PEP 639 licence
 expression (`license = "Apache-2.0"`) into the Community `pyproject.toml`,
@@ -40,7 +46,11 @@ import pytest
 from tests import workflows
 from tests.source_trees import REPO
 
-LIST = "scripts/image-names.txt"
+# The bake files, relative to the repository root (the directory above this one).
+BAKE = workflows.BAKE
+ENTERPRISE_BAKE = "package/enterprise/docker-bake.hcl"
+# The bake target of each edition's image.
+TARGETS = {"community": "control-plane", "enterprise": "ent-control-plane"}
 # The image workflow: this repository's `.github/workflows/docker-build.yml`,
 # or in the public repository the root workflow that publishes the images
 # (`tests/workflows.py`).
@@ -65,16 +75,62 @@ def read(relative: str) -> str:
     return (REPO / relative).read_text(encoding="utf-8")
 
 
-def images(text: str | None = None) -> list:
-    text = read(LIST) if text is None else text
-    out = []
-    for line in text.splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
-        columns = line.split("\t")
-        if len(columns) != 6:
-            raise ValueError(f"{LIST}: six tab-separated columns: {line!r}")
-        out.append(Image(*columns))
+def bake_text(name: str) -> str | None:
+    """A bake file of the repository; None when it is not there."""
+    path = REPO.parent / name
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def target_block(bake: str, target: str) -> str | None:
+    """The body of `target "<target>" { ... }` (it ends at a `}` in column one)."""
+    m = re.search(r'^target "%s" \{\n(.*?)^\}' % re.escape(target), bake, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def _expected(edition: str, name: str, dockerfile: str) -> Image:
+    """What an image of the edition says about itself."""
+    community = edition == "community"
+    return Image(
+        edition=edition,
+        name=name,
+        title=f"Brutor Agent Control Control Plane ({'Community' if community else 'Enterprise'} Edition)",
+        licenses="Apache-2.0" if community else "LicenseRef-Brutor-Proprietary",
+        source=f"{ORGANISATION}brutor-agent-control{'' if community else '-enterprise'}",
+        dockerfile=dockerfile,
+    )
+
+
+def image_in(bake: str, edition: str) -> Image:
+    """The image the edition's target publishes: its name from the tag
+    (`tags("<repository>")` or `"${REGISTRY}/<repository>:${VERSION}${TAG_SUFFIX}"`),
+    its Dockerfile relative to this directory. Fails when the target is not
+    there or cannot be read."""
+    target = TARGETS[edition]
+    block = target_block(bake, target)
+    if block is None:
+        raise ValueError(f'no target "{target}"')
+    context = re.findall(r'^\s*context = "([^"]*)"$', block, re.M)
+    if context != [COMPONENT]:
+        raise ValueError(f'target "{target}" does not build from {COMPONENT}/: {context}')
+    dockerfile = re.findall(r'^\s*dockerfile = "([^"]*)"$', block, re.M) or ["Dockerfile"]
+    tags = re.findall(r'tags\("([^"]+)"\)', block) + re.findall(
+        r'"\$\{REGISTRY\}/([^:"]+):\$\{VERSION\}\$\{TAG_SUFFIX\}"', block)
+    if len(tags) != 1 or len(dockerfile) != 1:
+        raise ValueError(f'target "{target}": one tag and one Dockerfile, not {tags} and {dockerfile}')
+    return _expected(edition, f"ghcr.io/{tags[0]}", dockerfile[0])
+
+
+def has_enterprise(repo=REPO) -> bool:
+    """An Enterprise checkout: this directory has the Enterprise package."""
+    return (repo / "enterprise").is_dir()
+
+
+def images() -> list:
+    """The Control Plane's images: the Community one, and in an Enterprise
+    checkout the Enterprise one."""
+    out = [image_in(bake_text(BAKE) or "", "community")]
+    if has_enterprise():
+        out.append(image_in(bake_text(ENTERPRISE_BAKE) or "", "enterprise"))
     return out
 
 
@@ -159,7 +215,7 @@ def workflow_faults(workflow: str, listed: list) -> list:
         variable = variable_of(image.edition)
         repository = image.name.removeprefix("ghcr.io/")
         if len(workflow.split(f"\n  {variable}: {repository}\n")) != 2:
-            faults.append(f"{variable} is {repository}, set once ({LIST})")
+            faults.append(f"{variable} is {repository}, set once (as the bake files name it)")
     if "steps.meta.outputs.labels" in workflow:
         faults.append("passes the metadata action's labels, which replace the Dockerfile's")
     by_dockerfile = {image.dockerfile: image for image in listed}
@@ -173,7 +229,7 @@ def workflow_faults(workflow: str, listed: list) -> list:
         for dockerfile in dockerfiles:
             image = by_dockerfile.get(dockerfile)
             if image is None:
-                faults.append(f"job {name} builds {dockerfile}, which {LIST} does not list")
+                faults.append(f"job {name} builds {dockerfile}, which no bake target of this component builds")
                 continue
             others = sorted(v for v in variables if v != variable_of(image.edition))
             if others:
@@ -191,19 +247,19 @@ COMPONENT = "control-plane"
 
 
 def bake_faults(bake: str, workflow: str, listed: list) -> list:
-    """The public layout: the bake file sets the registry once, publishes each
-    listed image from this component's directory under the list's name, gives
-    every image the version and revision labels and the control plane its
-    version; the component's workflow builds through that target and names no
-    published image; neither names an Enterprise image."""
+    """The root's workflows: the Community bake file sets the registry once,
+    publishes the Community image from this component's directory under its
+    name, gives every image the version and revision labels and the control
+    plane its version; the component's workflow builds through that target
+    and names no published image; neither names an Enterprise image."""
     faults = []
     if len(bake.split('variable "REGISTRY" {\n  default = "ghcr.io"\n}\n')) != 2:
         faults.append("REGISTRY is ghcr.io, set once")
-    for image in listed:
+    for image in (i for i in listed if i.edition == "community"):
         repository = image.name.removeprefix("ghcr.io/")
         block = f'target "{COMPONENT}" {{\n  inherits = ["community"]\n  context = "{COMPONENT}"\n  tags = tags("{repository}")\n'
         if len(bake.split(block)) != 2:
-            faults.append(f"the bake target publishes {repository} from {COMPONENT}/, once ({LIST})")
+            faults.append(f"the bake target publishes {repository} from {COMPONENT}/, once")
     community = re.search(r'^target "community" \{\n(.*?)^\}', bake, re.M | re.S)
     for label in VERSION_LABELS:
         if not community or f'"{label}" = ' not in community.group(1):
@@ -238,19 +294,30 @@ def image_of(edition: str) -> Image:
 ENTERPRISE_IMAGE = "brutor-agent-control-enterprise-"
 
 
-def list_faults(text: str, layout: str) -> list:
-    """The editions the list must have in a layout: both in this repository;
-    in the public repository the Community one only, and no line (a comment
-    included) names an Enterprise image or edition."""
-    editions = [image.edition for image in images(text)]
-    if layout == workflows.REPOSITORY:
-        return [] if editions == ["community", "enterprise"] else [f"the editions are {editions}, not community and enterprise"]
-    faults = [] if editions == ["community"] else [f"the editions are {editions}, not community alone"]
+def edition_faults(community: str | None, enterprise: str | None, enterprise_checkout: bool) -> list:
+    """The bake files a checkout must have: the Community file, which names no
+    Enterprise image (a comment included); in an Enterprise checkout the
+    Enterprise file with the Enterprise image of this component; in the public
+    repository no Enterprise file."""
+    faults = []
+    if community is None:
+        return [f"{BAKE} is not there"]
+    for edition, text in (("community", community), ("enterprise", enterprise)):
+        if text is None:
+            continue
+        try:
+            image_in(text, edition)
+        except ValueError as e:
+            faults.append(f"{edition}: {e}")
     faults += [
-        f"line {number} names an Enterprise image: {line.strip()}"
-        for number, line in enumerate(text.splitlines(), 1)
-        if ENTERPRISE_IMAGE in line or line.startswith("enterprise\t")
+        f"{BAKE} line {number} names an Enterprise image: {line.strip()}"
+        for number, line in enumerate(community.splitlines(), 1)
+        if ENTERPRISE_IMAGE in line or f'"{TARGETS["enterprise"]}"' in line
     ]
+    if enterprise_checkout and enterprise is None:
+        faults.append(f"an Enterprise checkout without {ENTERPRISE_BAKE}")
+    if not enterprise_checkout and enterprise is not None:
+        faults.append(f"{ENTERPRISE_BAKE} in a checkout without the Enterprise package")
     return faults
 
 
@@ -258,18 +325,16 @@ def list_faults(text: str, layout: str) -> list:
 
 
 def test_the_images_are_the_two_editions_of_the_control_plane_under_the_names_the_product_gives_them():
-    """Both editions in this repository; the Community one alone in the public repository."""
-    assert list_faults(read(LIST), workflows.layout()) == []
+    """Both editions in an Enterprise checkout; the Community one alone in the public repository."""
+    assert edition_faults(bake_text(BAKE), bake_text(ENTERPRISE_BAKE), has_enterprise()) == []
     listed = images()
+    assert [image.edition for image in listed] == (["community", "enterprise"] if has_enterprise() else ["community"])
     for image in listed:
         community = image.edition == "community"
-        assert image == Image(
-            edition=image.edition,
-            name=f"ghcr.io/brutor-ai/brutor-agent-control-{'' if community else 'enterprise-'}control-plane",
-            title=f"Brutor Agent Control Control Plane ({'Community' if community else 'Enterprise'} Edition)",
-            licenses="Apache-2.0" if community else "LicenseRef-Brutor-Proprietary",
-            source=f"{ORGANISATION}brutor-agent-control{'' if community else '-enterprise'}",
-            dockerfile="Dockerfile" if community else "enterprise/Dockerfile",
+        assert image == _expected(
+            image.edition,
+            f"ghcr.io/brutor-ai/brutor-agent-control-{'' if community else 'enterprise-'}control-plane",
+            "Dockerfile" if community else "enterprise/Dockerfile",
         )
 
 
@@ -357,32 +422,34 @@ def test_the_checks_catch_a_name_taken_from_the_repository_in_any_spelling():
         assert derived_names(line) == [], line
 
 
-def test_the_checks_catch_a_list_that_names_the_editions_otherwise():
-    """Planted in the list of the layout the run is in: the public repository's
-    with the Enterprise row put back (or only named in a comment), this
-    repository's without its Enterprise row."""
-    text = read(LIST)
-    layout = workflows.layout()
-    if layout == workflows.MONOREPO:
-        row = (
-            "enterprise\tghcr.io/brutor-ai/brutor-agent-control-enterprise-control-plane\t"
-            "Brutor Agent Control Control Plane (Enterprise Edition)\tLicenseRef-Brutor-Proprietary\t"
-            "https://github.com/brutor-ai/brutor-agent-control-enterprise\tenterprise/Dockerfile\n"
-        )
-        planted = [
-            (text + row, "not community alone"),
-            (text + row, "names an Enterprise image"),
-            (text + "# ghcr.io/brutor-ai/brutor-agent-control-enterprise-control-plane\n", "names an Enterprise image"),
-        ]
-    else:
-        planted = [("".join(line for line in text.splitlines(True) if not line.startswith("enterprise\t")), "not community and enterprise")]
-    for plant, about in planted:
-        assert plant != text, f"{about}: the plant changed nothing"
-        faults = list_faults(plant, layout)
-        assert any(about in fault for fault in faults), (about, faults)
-    # Each layout's rule refuses the other layout's list.
-    other = workflows.REPOSITORY if layout == workflows.MONOREPO else workflows.MONOREPO
-    assert list_faults(text, other) != []
+ENTERPRISE_TARGET = (
+    'target "ent-control-plane" {\n'
+    '  context = "control-plane"\n'
+    '  dockerfile = "enterprise/Dockerfile"\n'
+    '  tags = ["${REGISTRY}/brutor-ai/brutor-agent-control-enterprise-control-plane:${VERSION}${TAG_SUFFIX}"]\n'
+    "}\n"
+)
+
+
+def test_the_checks_catch_bake_files_that_name_the_editions_otherwise():
+    """Planted in the bake files: the Enterprise target in the Community file
+    (or only named in a comment), an Enterprise file without its target or
+    building from elsewhere, an Enterprise file where there is no Enterprise
+    package, none where there is."""
+    community = bake_text(BAKE)
+    enterprise = ENTERPRISE_TARGET
+    assert edition_faults(community, enterprise, True) == []
+    assert edition_faults(community, None, False) == []
+    for plant, about in [
+        (edition_faults(community + enterprise, enterprise, True), "names an Enterprise image"),
+        (edition_faults(community + "# brutor-agent-control-enterprise-control-plane\n", None, False), "names an Enterprise image"),
+        (edition_faults(community, enterprise.replace("ent-control-plane", "ent-other"), True), 'no target "ent-control-plane"'),
+        (edition_faults(community, enterprise.replace('context = "control-plane"', 'context = "."'), True), "does not build from control-plane/"),
+        (edition_faults(community, enterprise, False), "in a checkout without the Enterprise package"),
+        (edition_faults(community, None, True), "an Enterprise checkout without"),
+        (edition_faults(None, None, False), "is not there"),
+    ]:
+        assert any(about in fault for fault in plant), (about, plant)
 
 
 def test_the_checks_catch_a_workflow_that_names_builds_or_labels_an_image_otherwise():
@@ -428,9 +495,16 @@ def test_the_checks_catch_a_workflow_that_names_builds_or_labels_an_image_otherw
         assert any(about in fault for fault in faults), (about, faults)
 
 
-def test_the_checks_read_the_list_as_six_tab_separated_columns():
-    with pytest.raises(ValueError, match="six tab-separated columns"):
-        images("community ghcr.io/x title Apache-2.0 https://x Dockerfile\n")
+def test_the_checks_read_a_target_in_either_tag_spelling_and_refuse_one_they_cannot_read():
+    enterprise = image_in(ENTERPRISE_TARGET, "enterprise")
+    assert (enterprise.name, enterprise.dockerfile) == (
+        "ghcr.io/brutor-ai/brutor-agent-control-enterprise-control-plane", "enterprise/Dockerfile")
+    called = ENTERPRISE_TARGET.replace(
+        'tags = ["${REGISTRY}/brutor-ai/brutor-agent-control-enterprise-control-plane:${VERSION}${TAG_SUFFIX}"]',
+        'tags = tags("brutor-ai/brutor-agent-control-enterprise-control-plane")')
+    assert image_in(called, "enterprise") == enterprise
+    with pytest.raises(ValueError, match="one tag"):
+        image_in(ENTERPRISE_TARGET.replace("${TAG_SUFFIX}", ""), "enterprise")
 
 
 def test_the_checks_read_the_build_backend_floor():

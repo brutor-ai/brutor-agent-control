@@ -230,6 +230,9 @@ _CRITICAL_TABLES = {
     # didn't — the authorize bridge died on `relation does not exist`.
     # See test_migration_created_tables_have_models below.
     "oauth_cimd_clients",
+    # The clients registered through an MCP server's OAuth facade: the facade's
+    # authorize step reads where it may send each one back.
+    "oauth_facade_clients",
 }
 
 

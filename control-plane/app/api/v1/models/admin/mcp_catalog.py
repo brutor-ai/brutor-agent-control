@@ -8,15 +8,19 @@ Pydantic models for MCP catalog management and import endpoints
 
 from typing import Optional, Dict, Any, List
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 
 
 # ============================================================================
 # Request Models
 # ============================================================================
 
-class CatalogEntryCreateRequest(BaseModel):
+class CatalogEntryCreateRequest(BrutorModel):
     """Request model for creating a custom catalog entry"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., description="Display name")
     slug: str = Field(..., description="URL-safe identifier")
     short_description: Optional[str] = Field(None, description="One-line summary")
@@ -42,7 +46,7 @@ class CatalogEntryCreateRequest(BaseModel):
     )
 
 
-class CatalogEntryUpdateRequest(BaseModel):
+class CatalogEntryUpdateRequest(BrutorModel):
     """Request model for updating a catalog entry"""
 
     model_config = ConfigDict(extra="forbid")
@@ -63,7 +67,7 @@ class CatalogEntryUpdateRequest(BaseModel):
     enabled: Optional[bool] = Field(None, description="Whether the entry is enabled")
 
 
-class CatalogImportCredentials(BaseModel):
+class CatalogImportCredentials(BrutorModel):
     """Credentials for importing an MCP server from catalog"""
     client_id: Optional[str] = Field(None, description="OAuth client ID")
     client_secret: Optional[str] = Field(None, description="OAuth client secret")
@@ -76,8 +80,11 @@ class CatalogImportCredentials(BaseModel):
     )
 
 
-class CatalogImportRequest(BaseModel):
+class CatalogImportRequest(BrutorModel):
     """Request model for importing a catalog entry as an MCP server"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name_override: Optional[str] = Field(None, description="Override the server name")
     credentials: Optional[CatalogImportCredentials] = Field(None, description="Authentication credentials")
     deploy_container: bool = Field(default=False, description="Deploy container immediately (containerized only)")
@@ -88,7 +95,7 @@ class CatalogImportRequest(BaseModel):
 # Response Models
 # ============================================================================
 
-class CatalogEntryBrief(BaseModel):
+class CatalogEntryBrief(BrutorModel):
     """Brief catalog entry for list views"""
     id: str
     # NULL for GLOBAL system entries (curated by system admins, visible to
@@ -126,24 +133,24 @@ class CatalogEntryDetailResponse(CatalogEntryBrief):
     metadata_extra: Optional[Dict[str, Any]] = None
 
 
-class CatalogEntryListResponse(BaseModel):
+class CatalogEntryListResponse(BrutorModel):
     """Paginated catalog entry list"""
     entries: List[CatalogEntryBrief]
     total: int
 
 
-class CategoryCount(BaseModel):
+class CategoryCount(BrutorModel):
     """Category with entry count"""
     name: str
     count: int
 
 
-class CatalogCategoriesResponse(BaseModel):
+class CatalogCategoriesResponse(BrutorModel):
     """List of categories with counts"""
     categories: List[CategoryCount]
 
 
-class CatalogImportResponse(BaseModel):
+class CatalogImportResponse(BrutorModel):
     """Result of importing a catalog entry"""
     mcp_server_id: str
     idp_server_id: Optional[str] = None

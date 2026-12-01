@@ -42,8 +42,12 @@ const END = '<!-- env-registry:end -->';
 
 /** @param {string} text */
 const code = (text) => `\`${text}\``;
-/** @param {string} text */
-const cell = (text) => String(text).replace(/\|/g, '\\|');
+/**
+ * A text as one Markdown table cell: backslashes escaped first, then pipes, so
+ * no text can end an escape early and break the cell.
+ * @param {string} text
+ */
+const cell = (text) => String(text).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 
 /**
  * The tables of one registry: the variables the console reads, then those the build tools read.
@@ -52,6 +56,7 @@ const cell = (text) => String(text).replace(/\|/g, '\\|');
  */
 export function readmeTables(registry) {
   const application = registry.variables.filter((variable) => variable.read_by === 'application');
+  const container = registry.variables.filter((variable) => variable.read_by === 'container');
   const tools = registry.variables.filter((variable) => variable.read_by === 'tool');
   /** @type {string[]} */
   const lines = [];
@@ -66,6 +71,21 @@ export function readmeTables(registry) {
     for (const v of application) {
       lines.push(
         `| ${code(v.name)} | ${v.build_name ? code(v.build_name) : 'none'} | ${v.type} | ${v.default === null ? 'none' : code(v.default)} | ${v.edition} | ${cell(v.description)} | ${cell(v.accepted)} | ${code(v.example)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (container.length > 0) {
+    lines.push(
+      'Read by the container (`docker-entrypoint.sh`, for the security headers and the logging it writes; `vite preview` too):',
+      '',
+      '| Variable | Type | Default | Edition | Description | Accepted | Example |',
+      '|---|---|---|---|---|---|---|',
+    );
+    for (const v of container) {
+      lines.push(
+        `| ${code(v.name)} | ${v.type} | ${v.default === null ? 'none' : code(v.default)} | ${v.edition} | ${cell(v.description)} | ${cell(v.accepted)} | ${code(v.example)} |`,
       );
     }
     lines.push('');

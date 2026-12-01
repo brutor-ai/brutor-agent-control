@@ -26,7 +26,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
 from app.core.admin_user.dependencies import (
@@ -37,12 +38,16 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
+from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.admin import TenantAdmin
 from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
+from app.api.v1.models.admin.resource_group import IdentityFloorChange, IdentityFloorPreview
 from app.services import compliance_registry
+from app.services import identity_floor_change
+from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services.compliance import profile as profile_service
 
 
@@ -63,7 +68,7 @@ EU_AI_ACT_ID = "eu-ai-act"
 # ---------------------------------------------------------------------------
 
 
-class FrameworkOut(BaseModel):
+class FrameworkOut(BrutorModel):
     id: str
     tag_key: Optional[str] = None
     title: str
@@ -86,17 +91,17 @@ class FrameworkOut(BaseModel):
     obligation_count: int
 
 
-class FrameworkListResponse(BaseModel):
+class FrameworkListResponse(BrutorModel):
     items: List[FrameworkOut]
 
 
-class FrameworkEnableRequest(BaseModel):
+class FrameworkEnableRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     enabled: bool
 
 
-class ProfileOut(BaseModel):
+class ProfileOut(BrutorModel):
     ai_system_id: str
     tenant_id: str
     core: Dict[str, Any] = Field(default_factory=dict)
@@ -113,9 +118,13 @@ class ProfileOut(BaseModel):
     created_at: Optional[str] = None
     updated_by: Optional[str] = None
     updated_at: Optional[str] = None
+    #: A declaration raises the credential floor of the AI System in
+    #: production when it makes it high risk (its EU AI Act tier, Korea's
+    #: classification `high_impact`): what it raised, or null.
+    identity_floor_change: Optional[List[IdentityFloorChange]] = None
 
 
-class ProfilePutRequest(BaseModel):
+class ProfilePutRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     core: Dict[str, Any] = Field(default_factory=dict)
@@ -263,29 +272,57 @@ def create_compliance_registry_router(logger: BrutorLogger) -> APIRouter:
 
     @router.put(
         "/ai-systems/{ai_system_id}/profile",
-        response_model=ProfileOut,
+        response_model=Union[ProfileOut, IdentityFloorPreview],
         summary="Declare or update the AI System's compliance profile",
+        description=(
+            "A declaration that makes the AI System high risk (its EU AI Act tier, written through to the "
+            "group, or another framework's high-risk classification: Korea's `high_impact`) while it is in "
+            "production raises its credential floor to workload_pop at once, and is answered with "
+            "`identity_floor_change` (an Assurance Inbox item names the credentials refused from now on). "
+            "`?dry_run=true` validates the declaration exactly as a save and answers `{identity_floor_change, "
+            "dry_run: true}` with nothing written, sealed, audited, notified or raised."
+        ),
     )
     def put_profile(
         request: Request,
         ai_system_id: str,
         body: ProfilePutRequest,
         tenant_id: Optional[str] = Query(None),
+        dry_run: bool = Query(False, description="Validate and answer what the declaration would change; write nothing"),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.COMPLIANCE_MANAGE)),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
-    ) -> ProfileOut:
+    ) -> Union[ProfileOut, IdentityFloorPreview]:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
         existing = db.get(AISystemComplianceProfile, ai_system_id)
         already = (existing.frameworks or {}).keys() if existing is not None and existing.tenant_id == resolved else ()
         core, frameworks = profile_service.validate(db, body.core, body.frameworks, already)
+        floor_before = identity_floor_change.snapshot(db, resolved, [system.id])
+        if dry_run:
+            # The declaration as a save would leave it, in this transaction
+            # only: evaluated, then rolled back (nothing sealed or committed).
+            profile_service.stage(db, system, resolved, core, frameworks)
+            floor_changes = identity_floor_change.changes(
+                db, resolved, floor_before, identity_floor_change.snapshot(db, resolved, [system.id])
+            )
+            db.rollback()
+            return IdentityFloorPreview(identity_floor_change=floor_changes)
         row, previous, group_changes, seal = profile_service.save(
             db, system, resolved, core, frameworks
         )
+        floor_changes = identity_floor_change.changes(
+            db, resolved, floor_before, identity_floor_change.snapshot(db, resolved, [system.id])
+        )
+        identity_floor_change.raise_findings(
+            db, resolved, floor_changes, cause=f"the compliance profile of {ai_system_id} was declared"
+        )
         created = previous is None
+        # The core's identity floors read the profile (the EU tier and
+        # Korea's classification): its cached chain of this group is stale.
+        block_on(invalidate_proxy_cache(request, "resource_group", resolved, system.id, action="update"))
 
         audit.log(
             action="compliance_profile_declare" if created else "compliance_profile_update",
@@ -303,11 +340,14 @@ def create_compliance_registry_router(logger: BrutorLogger) -> APIRouter:
                 "declaration_record_id": row.declaration_record_id,
                 "sealed": seal.sealed,
                 "seal_error": seal.error,
+                "identity_floor_change": floor_changes,
             },
             db=db,
             **_client(request),
         )
-        return _profile_out(system, row, resolved, seal)
+        out = _profile_out(system, row, resolved, seal)
+        out.identity_floor_change = [IdentityFloorChange.model_validate(c) for c in floor_changes]
+        return out
 
     return router
 

@@ -30,6 +30,7 @@ import { errorKind, errorMessage } from '../../../lib/narrow';
 import { asyncHandler, runBackground } from '../../../lib/asyncSafe';
 import { useReadFailures } from '../../../hooks/useRead';
 import ReadFailureNotice from '../../common/ReadFailureNotice';
+import { useEndUserGroupSearch, type EndUserGroupQuery } from '../../../hooks/useEndUserGroupSearch';
 
 interface Props {
     group: ResourceGroup;
@@ -135,7 +136,6 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
     const [loadingUserGroups, setLoadingUserGroups] = useState(false);
     const [readFailure, reads] = useReadFailures<'userGroups'>();
     const [showAddUserGroupModal, setShowAddUserGroupModal] = useState(false);
-    const [availableUserGroups, setAvailableUserGroups] = useState<any[]>([]);
     const [selectedUserGroupsToAdd, setSelectedUserGroupsToAdd] = useState<Set<string>>(
         new Set(),
     );
@@ -175,21 +175,27 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
         }
     }, [gatewayClient, group.id, reads]);
 
-    const openAddUserGroupModal = async () => {
+    // The groups on offer are searched on the server (the route's `search`),
+    // never one page filtered here: any group can be found however many exist.
+    const fetchPickerGroups = useCallback(
+        (q: EndUserGroupQuery) => gatewayClient.fetchEndUserGroups(q),
+        [gatewayClient],
+    );
+    const groupSearch = useEndUserGroupSearch<any>(fetchPickerGroups, {
+        enabled: showAddUserGroupModal,
+        search: userGroupSearchTerm,
+    });
+    useEffect(() => {
+        if (!groupSearch.error) return;
+        console.error('Failed to load available user groups:', errorKind(groupSearch.error));
+        toast.error('Failed to load the user groups', errorMessage(groupSearch.error, '') || undefined);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [groupSearch.error]);
+
+    const openAddUserGroupModal = () => {
         setShowAddUserGroupModal(true);
         setSelectedUserGroupsToAdd(new Set());
-        try {
-            const res = await gatewayClient.fetchEndUserGroups({ limit: 500 });
-            // Exclude already-bound groups.
-            const boundIds = new Set(boundUserGroups.map((g) => g.id));
-            setAvailableUserGroups(
-                (res.groups || []).filter((g: any) => !boundIds.has(g.id)),
-            );
-        } catch (err) {
-            console.error('Failed to load available user groups:', errorKind(err));
-            setAvailableUserGroups([]);
-            toast.error('Failed to load the user groups', errorMessage(err, '') || undefined);
-        }
+        setUserGroupSearchTerm('');
     };
 
     const handleBindUserGroups = async () => {
@@ -230,14 +236,9 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
         }
     };
 
-    const filteredAvailableUserGroups = availableUserGroups.filter((g) => {
-        if (!userGroupSearchTerm.trim()) return true;
-        const needle = userGroupSearchTerm.toLowerCase();
-        return (
-            (g.name || '').toLowerCase().includes(needle) ||
-            (g.display_name || '').toLowerCase().includes(needle)
-        );
-    });
+    // Already-bound groups are never offered.
+    const boundUserGroupIds = new Set(boundUserGroups.map((g) => g.id));
+    const filteredAvailableUserGroups = groupSearch.groups.filter((g) => !boundUserGroupIds.has(g.id));
 
     // Set this group as the user's primary (active runtime) resource group.
     // Backend validates the user is already a member; we optimistically
@@ -554,7 +555,7 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                         </h3>
                     </div>
                     <button
-                        onClick={asyncHandler(openAddUserGroupModal, 'click')}
+                        onClick={openAddUserGroupModal}
                         className="px-3 py-1.5 border rounded-md text-sm flex items-center space-x-1 hover:bg-surface-raised"
                     >
                         <Plus className="w-4 h-4" />
@@ -946,9 +947,11 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                                 autoFocus
                             />
                             <div className="max-h-72 overflow-y-auto border rounded">
-                                {filteredAvailableUserGroups.length === 0 ? (
+                                {!groupSearch.loaded ? (
+                                    <p className="p-3 text-sm text-muted italic">Loading user groups…</p>
+                                ) : filteredAvailableUserGroups.length === 0 ? (
                                     <p className="p-3 text-sm text-muted italic">
-                                        {availableUserGroups.length === 0
+                                        {userGroupSearchTerm.trim() === '' || groupSearch.error
                                             ? 'No user groups available. Create one in User Management → User Groups first.'
                                             : 'No user groups match the search.'}
                                     </p>
@@ -988,6 +991,12 @@ const GroupMembersTab: React.FC<Props> = ({ group, onUpdate }) => {
                                     ))
                                 )}
                             </div>
+                            {groupSearch.total > groupSearch.groups.length && (
+                                <p className="text-xs text-muted" data-testid="user-group-matches-note">
+                                    Showing {groupSearch.groups.length} of {groupSearch.total.toLocaleString()} matching
+                                    user groups. Type more of a name to narrow the list.
+                                </p>
+                            )}
                         </div>
                         <div className="px-4 py-3 border-t flex justify-end space-x-2">
                             <button

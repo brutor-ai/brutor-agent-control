@@ -308,6 +308,9 @@ def create_ai_systems_router(logger: BrutorLogger) -> APIRouter:
                 at = last + window
                 retire_map[sid] = (at <= now, at.isoformat())
 
+        from app.services.compliance.profile import frameworks_of
+
+        profile_frameworks = frameworks_of(db, resolved_tenant, page_ids)
         cards = (
             card_facts(
                 db,
@@ -334,6 +337,7 @@ def create_ai_systems_router(logger: BrutorLogger) -> APIRouter:
                 lifecycle_stage=g.lifecycle_stage,
                 eu_ai_act_risk_tier=g.eu_ai_act_risk_tier,
                 eu_ai_act_role=g.eu_ai_act_role,
+                compliance_frameworks=profile_frameworks.get(g.id, {}),
                 parent_group_id=g.parent_group_id,
                 hierarchy_level=g.hierarchy_level or 0,
                 hierarchy_path=g.hierarchy_path,

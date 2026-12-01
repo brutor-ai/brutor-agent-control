@@ -90,7 +90,6 @@ def fresh_install(scratch_url) -> str:
         **os.environ,
         "DATABASE_URL": url,
         # init_database() seeds a default admin; keep it deterministic.
-        "JWT_SECRET": os.environ.get("JWT_SECRET", "x" * 48),
         "ENCRYPTION_KEY": os.environ.get("ENCRYPTION_KEY", "a" * 44 + "="),
     }
     proc = subprocess.run(

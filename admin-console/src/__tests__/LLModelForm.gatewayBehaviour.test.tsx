@@ -15,6 +15,8 @@ import type React from 'react';
 import LLModelForm from '../components/llm/config/LLModelForm';
 import { STORED_KEPT, STORED_WITH_REFUSED, controlPlaneRefusal } from '../test/controlPlaneRefusal';
 
+vi.mock('../components/common/ConfirmationDialog', () => ({ useConfirm: () => vi.fn().mockResolvedValue(true) }));
+
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 vi.mock('../hooks/useGateway', () => ({ useGateway: () => ({ gatewayClient: {}, groupTree: [] }) }));
 
@@ -71,6 +73,14 @@ describe('LLModelForm: dropped parameters', () => {
         );
         expect(screen.queryByText(/catch-all/i)).toBeNull();
         expect(screen.queryByText(/Drop unsupported parameters/)).toBeNull();
+    });
+
+    it("says the three forms of an entry the gateway applies, and that any other is refused", () => {
+        renderForm();
+        tab(/Param Control/);
+        expect(screen.getByTestId('model-drop-list-help')).toHaveTextContent(
+            'Each entry is a parameter (logit_bias), a field of a nested object (metadata.trace) or a field of every element of an array (tools[*].input_examples): keys of letters, digits, _ and -, joined by dots. Any other form is refused on save.',
+        );
     });
 
     it("is on for a model that states nothing, as the gateway reads it", () => {

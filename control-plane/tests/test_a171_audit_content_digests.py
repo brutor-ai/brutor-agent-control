@@ -50,14 +50,17 @@ class TestModelParity:
         row = MagicMock(spec=ProxyLog)
         for name in COLUMNS:
             setattr(row, name, f"value-{name}")
+        # The declared price of the call is a number, not a mock.
+        for priced in ("tool_cost_usd", "tool_list_price", "tool_fx_rate"):
+            setattr(row, priced, None)
         d = ProxyLog.to_dict(row)
         for name in COLUMNS:
             assert d[name] == f"value-{name}", f"to_dict drops {name} — the API would never show it"
 
 
 class TestCoreParity:
-    """The Rust core is the only writer of these columns. Read where
-    `BRUTOR_CORE_REPO` says (`tests/core_repo.py`): skipped without it."""
+    """The Rust core is the only writer of these columns. Read from the core
+    (`tests/core_repo.py`): skipped where it is not there."""
 
     def test_fixture_schema_carries_each_column(self):
         sql = (core_repo_path() / "tests" / "migrations" / "00000000000000_schema.sql").read_text()

@@ -40,10 +40,12 @@ from datetime import date
 from typing import Iterable, Any, Dict, List, Literal, Optional, Tuple
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import ConfigDict, Field, ValidationError, field_validator
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core import validation_errors
 from app.database.models.ai_asset import RISK_TIERS
 from app.database.models.ai_system_compliance_profile import (
     OPERATOR_ROLES,
@@ -62,7 +64,7 @@ _FIELD_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 Text = Optional[str]
 
 
-class _Strict(BaseModel):
+class _Strict(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
 
@@ -190,6 +192,11 @@ def _scalar(v: Any) -> bool:
     return v is None or isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= MAX_TEXT)
 
 
+def _block_schema(framework_id: str) -> Any:
+    """The type a framework's block is validated as (`_validate_block`)."""
+    return EuAiActBlock if framework_id == EU_AI_ACT_ID else Dict[str, Any]
+
+
 def _validate_block(framework_id: str, block: Any) -> Dict[str, Any]:
     if framework_id == EU_AI_ACT_ID:
         return EuAiActBlock.model_validate(block).model_dump(exclude_unset=True)
@@ -225,10 +232,11 @@ def _validate_block(framework_id: str, block: Any) -> Dict[str, Any]:
     return out
 
 
-def _first_error(exc: ValidationError, prefix: str) -> str:
-    err = exc.errors()[0]
-    loc = ".".join(str(p) for p in err.get("loc", ()))
-    return f"{prefix}{'.' + loc if loc else ''}: {err.get('msg')}"
+def _first_error(found: List[Dict[str, Any]], prefix: str) -> str:
+    """The first of `found` (`validation_errors.problems`): where and what."""
+    err = found[0]
+    loc = validation_errors.dotted(err["loc"])
+    return f"{prefix}{'.' + loc if loc else ''}: {err['msg']}"
 
 
 def validate(
@@ -246,7 +254,7 @@ def validate(
     try:
         core_clean = CoreProfile.model_validate(core).model_dump(mode="json", exclude_unset=True)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=_first_error(exc, "core")) from exc
+        raise HTTPException(status_code=422, detail=_first_error(validation_errors.problems(exc, core, CoreProfile), "core")) from exc
     known = {r.id for r in db.query(ComplianceFramework.id).all()}
     unknown = sorted(set(frameworks) - known)
     if unknown:
@@ -270,7 +278,7 @@ def validate(
         try:
             blocks[fid] = _validate_block(fid, block)
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=_first_error(exc, f"frameworks.{fid}")) from exc
+            raise HTTPException(status_code=422, detail=_first_error(validation_errors.problems(exc, block, _block_schema(fid)), f"frameworks.{fid}")) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     return core_clean, blocks
@@ -302,6 +310,28 @@ def profile_view(system: ResourceGroup, row: Optional[AISystemComplianceProfile]
     return data
 
 
+def frameworks_of(db: Session, tenant_id: str, system_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """The profile framework blocks of each of `system_ids` that has a
+    profile: what `app.constants.risk_tier` reads besides the EU tier."""
+    ids = [i for i in dict.fromkeys(system_ids) if i]
+    if not ids:
+        return {}
+    rows = (
+        db.query(AISystemComplianceProfile.ai_system_id, AISystemComplianceProfile.frameworks)
+        .filter(
+            AISystemComplianceProfile.tenant_id == tenant_id,
+            AISystemComplianceProfile.ai_system_id.in_(ids),
+        )
+        .all()
+    )
+    return {sid: dict(frameworks) for sid, frameworks in rows if isinstance(frameworks, dict)}
+
+
+def system_frameworks(db: Session, system: ResourceGroup) -> Dict[str, Any]:
+    """`frameworks_of` for one system ({} without a profile)."""
+    return frameworks_of(db, system.tenant_id, [system.id]).get(system.id, {})
+
+
 def save(
     db: Session,
     system: ResourceGroup,
@@ -317,6 +347,28 @@ def save(
     from app.services.compliance import evaluation
     from app.services.compliance.sealing_hooks import seal_declaration
 
+    row, previous, group_changes = stage(db, system, tenant_id, core, frameworks)
+    db.commit()
+
+    outcome = seal_declaration(db, tenant_id, system.id, {"core": core, "frameworks": frameworks})
+    row.declaration_record_id = outcome.record_id
+    db.commit()
+    db.refresh(row)
+    evaluation.clear_cache(tenant_id)
+    return row, previous, group_changes, outcome
+
+
+def stage(
+    db: Session,
+    system: ResourceGroup,
+    tenant_id: str,
+    core: Dict[str, Any],
+    frameworks: Dict[str, Any],
+) -> Tuple[AISystemComplianceProfile, Optional[Dict[str, Any]], Dict[str, Any]]:
+    """The profile and its EU block's write-through to the group, in the
+    session and flushed, not committed: what `save` commits and seals, and
+    what a dry run evaluates before it rolls back. Returns `(row, previous,
+    group_changes)`."""
     row = db.get(AISystemComplianceProfile, system.id)
     if row is not None and row.tenant_id != tenant_id:
         raise HTTPException(status_code=404, detail=f"AI System {system.id!r} not found")
@@ -340,14 +392,8 @@ def save(
         system.eu_ai_act_risk_tier = eu["risk_tier"]
     # The previous declaration no longer describes this save.
     row.declaration_record_id = None
-    db.commit()
-
-    outcome = seal_declaration(db, tenant_id, system.id, {"core": core, "frameworks": frameworks})
-    row.declaration_record_id = outcome.record_id
-    db.commit()
-    db.refresh(row)
-    evaluation.clear_cache(tenant_id)
-    return row, previous, group_changes, outcome
+    db.flush()
+    return row, previous, group_changes
 
 
 __all__ = [
@@ -355,7 +401,10 @@ __all__ = [
     "EU_AI_ACT_ID",
     "EuAiActBlock",
     "OPERATOR_ROLES",
+    "frameworks_of",
     "profile_view",
     "save",
+    "stage",
+    "system_frameworks",
     "validate",
 ]

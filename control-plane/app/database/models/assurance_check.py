@@ -49,6 +49,11 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.database import Base
+from app.database.models.evidence_columns import (
+    SEAL_STATES_UNSEALED,
+    seal_retry_columns,
+    seal_retry_table_args,
+)
 
 #: Predicate of the `uq_ckr_check_version_run` partial unique index — the
 #: arbiter the Rust core's result upsert infers against. WIRE CONTRACT: this
@@ -56,6 +61,8 @@ from app.database import Base
 #: `brutor-gateway-core/src/services/assurance_checks.rs`. See the comment on
 #: the Index below for what breaks when it drifts.
 CKR_UNIQUE_WHERE = "run_id IS NOT NULL AND NOT backtest"
+#: Predicate of `ix_ckr_seal_backlog`: the rows not (yet) sealed.
+CKR_SEAL_BACKLOG_WHERE = "seal_state IN (" + ",".join(f"'{s}'" for s in SEAL_STATES_UNSEALED) + ")"
 
 CHECK_TIER_DETERMINISTIC = "deterministic"
 CHECK_TIER_SEMANTIC = "semantic"
@@ -258,8 +265,27 @@ class AssuranceCheckResult(Base):
     evaluated_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # A judged (semantic) result is sealed as an `ai.brutor.assessment`
+    # record (its id in `evidence.assessment_record_id`); where that seal
+    # stands. NULL on the results the core writes.
+    (
+        seal_state,
+        seal_attempts,
+        seal_next_attempt_at,
+        seal_error,
+        seal_detail,
+    ) = seal_retry_columns()
 
     __table_args__ = (
+        *seal_retry_table_args("ckr", "ix_ckr_seal_due"),
+        # What is left unsealed of one check (the Inbox item's counts).
+        Index(
+            "ix_ckr_seal_backlog",
+            "check_id",
+            "seal_state",
+            postgresql_where=text(CKR_SEAL_BACKLOG_WHERE),
+            sqlite_where=text(CKR_SEAL_BACKLOG_WHERE),
+        ),
         # The on-finalize follower and the judge worker are both idempotent
         # per (check version, run): a reopened run re-evaluates in place.
         Index(

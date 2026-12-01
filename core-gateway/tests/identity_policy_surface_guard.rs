@@ -26,7 +26,7 @@ use std::path::Path;
 
 /// The files with governed surfaces (and those that would be, if they
 /// authenticated directly).
-const FILES: [&str; 21] = [
+const FILES: [&str; 22] = [
     "src/services/llm_preflight.rs",
     "src/services/multimodal_pipeline.rs",
     "src/services/service_auth.rs",
@@ -48,6 +48,7 @@ const FILES: [&str; 21] = [
     "src/routes/audio_speech.rs",
     "src/routes/audio_transcribe.rs",
     "src/routes/video.rs",
+    "src/routes/gateway.rs",
 ];
 
 /// `(file, function, why its caller is never judged by an identity policy)`.
@@ -55,8 +56,8 @@ const EXEMPT: [(&str, &str, &str); 4] = [
     (
         "src/routes/request.rs",
         "authenticate_caller",
-        "the shared helper; its two callers judge (extract_media_caller) or accept only a \
-         portal session (extract_portal_user)",
+        "the shared helper; its callers judge (extract_media_caller, \
+         authenticate_portal_caller) or accept only a portal session (extract_portal_user)",
     ),
     (
         "src/routes/request.rs",

@@ -6,13 +6,16 @@ Tenant Model
 Supports multi-tenant deployments with data isolation
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, BigInteger, DateTime, Text, JSON, Index, UniqueConstraint, ForeignKey, CheckConstraint
+from decimal import Decimal
+
+from sqlalchemy import Column, String, Boolean, Integer, BigInteger, DateTime, Text, JSON, Index, UniqueConstraint, ForeignKey, CheckConstraint, SmallInteger
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from sqlalchemy.orm import validates
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
+from app.constants import response_hold
 from app.constants.tenant import TenantResourceTypes, TenantDefaultTheme, TENANT_FEATURE_KEYS
 from app.database import Base
 from app.services.mfa.policy import effective_mfa_policy
@@ -267,7 +270,7 @@ class Tenant(Base):
             "Per-tenant overrides for the evidence each "
             "AI System lifecycle transition requires. NULL means the "
             "built-in defaults, which already tighten "
-            "automatically for eu_ai_act_risk_tier='high'. A dedicated "
+            "automatically for a high or unacceptable risk tier. A dedicated "
             "column rather than a key in `settings` because a governance "
             "gate is not a preference: it needs to be greppable, "
             "auditable, and hard to change by accident."
@@ -283,6 +286,33 @@ class Tenant(Base):
         ),
     )
 
+    network_bound_keys_in_production = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "Network-bound keys accepted in production: the minimum prefix lengths, "
+            "enabled_at and enabled_by. NULL = off"
+        ),
+    )
+
+    # The MCP Skills extension (`io.modelcontextprotocol/skills`, ext-skills
+    # v0.1.0, Beta) on the tenant's Agent Skills server: off by default. On,
+    # the server declares the extension in `server/discover` and serves
+    # `skills/list`, `skills/get`, `resources/directory/read` and
+    # `resources/read` of `skill://` URIs, for the versions a caller may use
+    # whose standard distribution is on and cleared by admission. The Core
+    # Gateway reads it with the tenant's status (`tenant_features.rs`).
+    skills_mcp_extension = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+        comment=(
+            "Beta: the Agent Skills server offers the MCP Skills extension "
+            "(io.modelcontextprotocol/skills, ext-skills v0.1.0). Default off"
+        ),
+    )
+
     assurance_capture_interval_hours = Column(
         Integer,
         nullable=True,
@@ -293,6 +323,17 @@ class Tenant(Base):
         )
     )
 
+    max_price_per_call_micros = Column(
+        BigInteger,
+        nullable=False,
+        default=1_000_000_000,
+        server_default=text("1000000000"),
+        comment=(
+            "The tenant's maximum price per call (micro-USD, after conversion): a declared price "
+            "above it is refused at save and at call. Within BRUTOR_TOOL_PRICE_CEILING_USD"
+        ),
+    )
+
     default_approval_window_seconds = Column(
         Integer,
         nullable=True,
@@ -301,8 +342,38 @@ class Tenant(Base):
             "(seconds). NULL = the platform default"
         ),
     )
+    default_approval_reminder_percent = Column(
+        SmallInteger,
+        nullable=True,
+        comment=(
+            "When a pending hold reminds its approvers if no group in the chain states it "
+            "(percent of its window, 1-99; 0 = no reminder). NULL = the platform default"
+        ),
+    )
+    default_approval_escalation_percent = Column(
+        SmallInteger,
+        nullable=True,
+        comment=(
+            "When a pending hold escalates to the system's owner and the approvers if no group "
+            "in the chain states it (percent of its window, 1-99; 0 = no escalation). "
+            "NULL = the platform default"
+        ),
+    )
     # The tenant's fallback for how long a human-approval hold stays
     # open (see `app/constants/approval_window.py`). 60 s .. 7 days.
+
+    # The bytes this tenant's held streamed responses may hold at once on
+    # one gateway process (`app/constants/response_hold.py`). Set by a system
+    # administrator; NULL is the installation's default (the gateway's
+    # environment).
+    acs_response_hold_tenant_bytes = Column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "Bytes, in memory and on disk, this tenant's held streamed responses may hold at once "
+            "on one gateway process (16777216 to 268435456). NULL = the installation's default"
+        ),
+    )
 
     # Security policy
     mfa_policy = Column(
@@ -311,6 +382,28 @@ class Tenant(Base):
         nullable=False,
         server_default="optional",
         comment="MFA enforcement: optional, required_admins, required_all"
+    )
+
+    # Who may create their own Portal account (Enterprise Edition; read by
+    # the Core Gateway's `/v1/portal/auth/register*`). `off`: nobody, every
+    # account is made by an administrator. `invite`: only a person holding
+    # an administrator's invitation. `verified_domain`: also anyone who
+    # proves an address at one of `portal_registration_domains`. `open`:
+    # anyone who proves an address. Every path but `off` proves the address
+    # before an account exists. See `app/services/portal_registration.py`.
+    portal_self_registration = Column(
+        String(20),
+        default="off",
+        nullable=False,
+        server_default="off",
+        comment="Portal self-registration: off, invite, verified_domain, open",
+    )
+    portal_registration_domains = Column(
+        JSONB(none_as_null=True),
+        default=list,
+        nullable=False,
+        server_default=text("'[]'"),
+        comment="Lower-case e-mail domains that may self-register under verified_domain",
     )
 
     # Billing plan label
@@ -506,6 +599,39 @@ class Tenant(Base):
             '(default_approval_window_seconds >= 60 AND default_approval_window_seconds <= 604800)',
             name='ck_tenants_default_approval_window',
         ),
+        CheckConstraint(
+            'default_approval_reminder_percent IS NULL OR (default_approval_reminder_percent >= 0 AND default_approval_reminder_percent <= 99)',
+            name='ck_tenants_default_approval_reminder',
+        ),
+        CheckConstraint(
+            'default_approval_escalation_percent IS NULL OR (default_approval_escalation_percent >= 0 AND default_approval_escalation_percent <= 99)',
+            name='ck_tenants_default_approval_escalation',
+        ),
+        CheckConstraint(
+            'default_approval_reminder_percent IS NULL OR default_approval_escalation_percent IS NULL '
+            'OR default_approval_reminder_percent = 0 OR default_approval_escalation_percent = 0 '
+            'OR default_approval_escalation_percent > default_approval_reminder_percent',
+            name='ck_tenants_default_approval_escalation_after_reminder',
+        ),
+        CheckConstraint(response_hold.BYTES_CHECK, name='ck_tenants_acs_response_hold_tenant_bytes'),
+        CheckConstraint(
+            "network_bound_keys_in_production IS NULL "
+            "OR jsonb_typeof(network_bound_keys_in_production) = 'object'",
+            name='ck_tenants_network_bound_keys',
+        ).ddl_if(dialect='postgresql'),
+        CheckConstraint('max_price_per_call_micros >= 0', name='ck_tenants_max_price_per_call'),
+        CheckConstraint(
+            "portal_self_registration IN ('off', 'invite', 'verified_domain', 'open')",
+            name='ck_tenants_portal_self_registration',
+        ),
+        # A domain-restricted sign-up names at least one domain: an empty
+        # allow-list under `verified_domain` would admit nobody and read as on.
+        CheckConstraint(
+            "jsonb_typeof(portal_registration_domains) = 'array' AND "
+            "(portal_self_registration <> 'verified_domain' "
+            "OR jsonb_array_length(portal_registration_domains) > 0)",
+            name='ck_tenants_portal_registration_domains',
+        ).ddl_if(dialect='postgresql'),
         # Unique constraints (name and domain must be globally unique)
         UniqueConstraint('name', name='uix_tenants_name'),
         UniqueConstraint('domain', name='uix_tenants_domain'),
@@ -716,8 +842,19 @@ class Tenant(Base):
             # not read back is only half-reachable.
             'assurance_capture_interval_hours': self.assurance_capture_interval_hours,
             'default_approval_window_seconds': self.default_approval_window_seconds,
+            'max_price_per_call_usd': (
+                None if self.max_price_per_call_micros is None
+                else format((Decimal(self.max_price_per_call_micros) / 1_000_000).normalize(), 'f')
+            ),
+            'default_approval_reminder_percent': self.default_approval_reminder_percent,
+            'default_approval_escalation_percent': self.default_approval_escalation_percent,
             'identity_policy_default': self.identity_policy_default,
             'ai_system_gate_policy': self.ai_system_gate_policy,
+            # Network-bound keys accepted in production (None: off).
+            'network_bound_keys_in_production': self.network_bound_keys_in_production,
+            'skills_mcp_extension': bool(self.skills_mcp_extension),
+            # The tenant's own hold limit (None: the installation's default).
+            'acs_response_hold_tenant_bytes': self.acs_response_hold_tenant_bytes,
 
             # Data residency
             'data_residency': self.data_residency,

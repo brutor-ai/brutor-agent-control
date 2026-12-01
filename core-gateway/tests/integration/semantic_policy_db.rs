@@ -8,6 +8,9 @@
 // service-level test can't host). The route glue + recursion guard are covered
 // by unit tests + compile.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use async_trait::async_trait;
 use sqlx::PgPool;
 
@@ -125,6 +128,7 @@ async fn enforce_block_policy_blocks_violation(pool: PgPool) {
     let judge = WordJudge { trigger: "ssn" };
     // Violating content → enforce+block → Block.
     let blocked = evaluate(
+        &cache,
         &pool,
         TENANT,
         &policies,
@@ -140,6 +144,7 @@ async fn enforce_block_policy_blocks_violation(pool: PgPool) {
 
     // Clean content → Allow.
     let allowed = evaluate(
+        &cache,
         &pool,
         TENANT,
         &policies,
@@ -168,6 +173,7 @@ async fn shadow_policy_records_but_does_not_block(pool: PgPool) {
         .unwrap();
     let judge = WordJudge { trigger: "ssn" };
     let out = evaluate(
+        &cache,
         &pool,
         TENANT,
         &policies,
@@ -209,6 +215,7 @@ async fn surface_scoping_and_tenant_default(pool: PgPool) {
     let judge = WordJudge { trigger: "ssn" };
     // Wrong surface (a2a_outbound) → policy does not apply → Allow.
     let other = evaluate(
+        &cache,
         &pool,
         TENANT,
         &policies,
@@ -222,6 +229,7 @@ async fn surface_scoping_and_tenant_default(pool: PgPool) {
     assert_eq!(other.decision, PolicyDecision::Allow);
     // Matching surface (chat_input) → blocks.
     let hit = evaluate(
+        &cache,
         &pool,
         TENANT,
         &policies,
@@ -233,4 +241,198 @@ async fn surface_scoping_and_tenant_default(pool: PgPool) {
     )
     .await;
     assert_eq!(hit.decision, PolicyDecision::Block);
+}
+
+// ---------------------------------------------------------------------------
+// The verdict cache: bounded, keyed on everything the judge sees, and
+// dropped when a tenant's policies change.
+// ---------------------------------------------------------------------------
+
+/// A judge that counts its calls and flags content containing "ssn".
+#[derive(Default)]
+struct CountingJudge {
+    calls: AtomicUsize,
+}
+#[async_trait]
+impl Judge for CountingJudge {
+    async fn evaluate(
+        &self,
+        _model: &str,
+        _constraint: &str,
+        content: &str,
+        _ctx: &PolicyContext,
+        _h: &[(String, String)],
+    ) -> Result<JudgeVerdict, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(JudgeVerdict {
+            violated: content.contains("ssn"),
+            reason: "counted".to_string(),
+        })
+    }
+}
+
+async fn judged(
+    cache: &SemanticPolicyCache,
+    pool: &PgPool,
+    judge: &CountingJudge,
+    content: &str,
+    ctx: &PolicyContext,
+) -> PolicyDecision {
+    let policies = cache
+        .get_policies(TENANT, Some("rg-sgp"), pool)
+        .await
+        .expect("load policies");
+    evaluate(
+        cache,
+        pool,
+        TENANT,
+        &policies,
+        content,
+        ctx,
+        judge,
+        &[],
+        Some(JUDGE_MODEL_NAME),
+    )
+    .await
+    .decision
+}
+
+async fn seed_block_policy(pool: &PgPool) {
+    common::seed_tenant(pool, TENANT).await;
+    common::seed_resource_group(pool, "rg-sgp", TENANT).await;
+    seed_chat_model(pool).await;
+    seed_policy(pool, "sgp-block", "enforce", "block", None).await;
+    bind_policy(pool, "sgp-block", "rg-sgp").await;
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_repeated_request_is_judged_once(pool: PgPool) {
+    seed_block_policy(&pool).await;
+    let cache = SemanticPolicyCache::new(60);
+    let judge = CountingJudge::default();
+    let c = ctx("a2a_outbound");
+    assert_eq!(
+        judged(&cache, &pool, &judge, "my ssn", &c).await,
+        PolicyDecision::Block
+    );
+    assert_eq!(
+        judged(&cache, &pool, &judge, "my ssn", &c).await,
+        PolicyDecision::Block
+    );
+    assert_eq!(
+        judge.calls.load(Ordering::SeqCst),
+        1,
+        "the second verdict comes from the cache"
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_verdict_is_never_reused_for_another_subject_or_action(pool: PgPool) {
+    // The judge's prompt names the subject and the action; a verdict for one
+    // subject is not the verdict for another.
+    seed_block_policy(&pool).await;
+    let cache = SemanticPolicyCache::new(60);
+    let judge = CountingJudge::default();
+    let c = ctx("a2a_outbound");
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    let other_subject = PolicyContext {
+        subject: Some("user:43".to_string()),
+        ..c.clone()
+    };
+    judged(&cache, &pool, &judge, "hello", &other_subject).await;
+    let other_action = PolicyContext {
+        action_type: Some("llm_call".to_string()),
+        ..c.clone()
+    };
+    judged(&cache, &pool, &judge, "hello", &other_action).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 3);
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_edited_constraint_is_judged_again(pool: PgPool) {
+    seed_block_policy(&pool).await;
+    let cache = SemanticPolicyCache::new(60);
+    let judge = CountingJudge::default();
+    let c = ctx("a2a_outbound");
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    sqlx::query(
+        "UPDATE semantic_policies SET constraint_text = 'no secrets at all' WHERE id = 'sgp-block'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // What the control plane's write publishes on the invalidation channel.
+    cache.invalidate_tenant(TENANT).await;
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    assert_eq!(
+        judge.calls.load(Ordering::SeqCst),
+        2,
+        "the old constraint's verdict must not answer for the new constraint",
+    );
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_policy_change_drops_the_tenants_verdicts_only(pool: PgPool) {
+    seed_block_policy(&pool).await;
+    let cache = SemanticPolicyCache::new(60);
+    let judge = CountingJudge::default();
+    let c = ctx("a2a_outbound");
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    // Another tenant's change keeps this tenant's verdict.
+    cache.invalidate_tenant("t-other").await;
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+    // This tenant's change drops it.
+    cache.invalidate_tenant(TENANT).await;
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 2);
+    // A full flush (the listener re-subscribed) drops it too.
+    cache.invalidate_all().await;
+    judged(&cache, &pool, &judge, "hello", &c).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 3);
+}
+
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_judge_error_is_never_cached(pool: PgPool) {
+    struct Failing(AtomicUsize);
+    #[async_trait]
+    impl Judge for Failing {
+        async fn evaluate(
+            &self,
+            _m: &str,
+            _c: &str,
+            _content: &str,
+            _ctx: &PolicyContext,
+            _h: &[(String, String)],
+        ) -> Result<JudgeVerdict, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("judge down".to_string())
+        }
+    }
+    seed_block_policy(&pool).await;
+    let cache = SemanticPolicyCache::new(60);
+    let judge = Arc::new(Failing(AtomicUsize::new(0)));
+    let policies = cache
+        .get_policies(TENANT, Some("rg-sgp"), &pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        evaluate(
+            &cache,
+            &pool,
+            TENANT,
+            &policies,
+            "hello",
+            &ctx("a2a_outbound"),
+            judge.as_ref(),
+            &[],
+            Some(JUDGE_MODEL_NAME),
+        )
+        .await;
+    }
+    assert_eq!(
+        judge.0.load(Ordering::SeqCst),
+        2,
+        "an error is asked again, never remembered"
+    );
 }

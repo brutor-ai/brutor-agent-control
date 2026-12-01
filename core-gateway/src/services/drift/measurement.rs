@@ -38,7 +38,9 @@ use sha2::{Digest, Sha256};
 /// service's inbound side does not read as the service failing.
 /// `m0005_first_prompt_context`: `first_prompt_tokens` is the first
 /// model call's context with cached tokens included, on every provider.
-pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0005_first_prompt_context";
+/// `m0006_declared_tool_spend`: a part's `cost_units` (and so a run's and a
+/// segment's cost) includes its calls' declared tool spend.
+pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0006_declared_tool_spend";
 
 /// sha256 over [`definitions`], normalised (comment lines dropped,
 /// whitespace collapsed) so a reformat or a comment does not trip it.
@@ -58,8 +60,31 @@ pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0005_first_prompt_context";
 /// Re-pinned without an entry: the run aggregate gained one column
 /// (`credential_steps`, the credential of each step) that no drift metric
 /// reads. No existing metric's value changes for the same traffic.
+///
+/// Re-pinned without an entry: the sample queries no longer filter
+/// out runs flagged as replays: the flag column is gone (replay writes no run). Nothing
+/// ever set it, so no sample changes and no metric's value changes.
+///
+/// Re-pinned without an entry: a new segment metric, `basis_deviation_rate`
+/// (learned only for a system that opts in), adds one column to both sample
+/// queries (`basis_deviation`, NULL on runs) and one arm to `series_for`, and
+/// the segment calls query selects the delegate's sealed basis for the
+/// segment's re-judgement. A new metric has no baseline to re-learn; no
+/// existing metric's value changes for the same traffic.
+///
+/// Re-pinned without an entry: each element of the run aggregate's
+/// `credential_steps` also carries the step's acting agent, so the run's
+/// credentials are rolled up by principal. No drift metric reads that
+/// column; no existing metric's value changes for the same traffic.
+///
+/// Re-pinned without an entry (the final merge): the two changes above
+/// together; neither changes a metric's value.
+///
+/// Re-pinned without an entry (the lint clean-up): nested `if`s of the
+/// measured functions became let-chains and an error type of `agent_impl`
+/// changed; no condition, order or value changes.
 pub const MEASUREMENT_DEFINITIONS_SHA256: &str =
-    "1a9709da47230534d94cdbb29c4560bb941cab57f6aff38102cd7513208ba12d";
+    "e2cd57e2767d5e3e2ef6e63cf836af76732f458bdd970cdc507a5b83344b801e";
 
 /// The text of a top-level `pub fn <name>` in `source`, up to the `}` that
 /// closes it at column 0.
@@ -185,6 +210,6 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_digit())
         );
-        assert_eq!(MEASUREMENT_REGISTRY_HEAD, "m0005_first_prompt_context");
+        assert_eq!(MEASUREMENT_REGISTRY_HEAD, "m0006_declared_tool_spend");
     }
 }

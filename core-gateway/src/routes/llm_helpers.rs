@@ -81,8 +81,9 @@ pub fn extract_cache_auth_headers(headers: &HeaderMap) -> Vec<(String, String)> 
 /// What the platform's embedding self-calls forward (the semantic cache's
 /// and the Knowledge Base's): the caller's credential and tenant, as
 /// [`extract_cache_auth_headers`], and the run — the signed delegation chain
-/// [`self_call_headers`] put in `headers`, so the embedding is recorded as a
-/// step of the caller's run.
+/// [`self_call_headers`] put in `headers` and the continuity carried beside
+/// it, so the embedding is recorded as a step of the caller's run, joined as
+/// the caller's request joined it.
 pub fn embedding_self_call_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     use crate::services::a2a_delegation as chain;
     forwarded(
@@ -94,6 +95,7 @@ pub fn embedding_self_call_headers(headers: &HeaderMap) -> Vec<(String, String)>
             chain::HEADER_SIG,
             chain::HEADER_ACTOR,
             chain::HEADER_SUBJECT,
+            crate::services::carried_continuity::HEADER,
         ],
     )
 }
@@ -105,17 +107,11 @@ pub fn embedding_self_call_headers(headers: &HeaderMap) -> Vec<(String, String)>
 /// At the depth ceiling the chain cannot be
 /// extended and the call carries none.
 pub fn judge_self_call_headers(
+    state: &crate::services::AppState,
     headers: &HeaderMap,
-    call_chain: &crate::services::a2a_delegation::CallChain,
-    current_task_id: ulid::Ulid,
-    tenant_key: &[u8],
+    run: &crate::services::run_identity::RunResolution,
 ) -> Vec<(String, String)> {
-    embedding_self_call_headers(&self_call_headers(
-        headers,
-        call_chain,
-        current_task_id,
-        tenant_key,
-    ))
+    embedding_self_call_headers(&self_call_headers(state, headers, run))
 }
 
 /// [`judge_self_call_headers`] for a surface that holds the child chain of
@@ -125,11 +121,12 @@ pub fn judge_self_call_headers(
 /// step cannot be extended, or has no id to fork from) forwards the
 /// credential alone.
 pub fn judge_self_call_headers_for_child(
+    state: &crate::services::AppState,
     headers: &HeaderMap,
+    run: &crate::services::run_identity::RunResolution,
     child: Option<&crate::services::a2a_delegation::CallChain>,
-    tenant_key: &[u8],
 ) -> Vec<(String, String)> {
-    embedding_self_call_headers(&with_child_chain(headers, child, tenant_key))
+    embedding_self_call_headers(&with_child_chain(state, headers, run, child))
 }
 
 fn forwarded(headers: &HeaderMap, also: &[&str]) -> Vec<(String, String)> {
@@ -154,35 +151,47 @@ fn forwarded(headers: &HeaderMap, also: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The request's headers as the platform's self-calls made for it see them:
-/// the caller's own, with the delegation chain of THIS request's step in
-/// place of whatever chain or run assertion arrived. A self-call that
-/// forwards them ([`embedding_self_call_headers`]) is verified by the
-/// embeddings route as a child of this step, so its audit row names the
-/// caller's run (`root_task_id`), this step as its parent and one more level
-/// of depth ("attributed").
+/// The request's headers as the platform's self-calls made for `run`'s
+/// step see them: the caller's own, with the delegation chain of THIS step
+/// in place of whatever chain or run assertion arrived, and beside it how
+/// the step joined its run (`services::carried_continuity`). A self-call
+/// that forwards them ([`embedding_self_call_headers`]) is verified by the
+/// receiving route as a child of this step, so its audit row names the
+/// caller's run (`root_task_id`), this step as its parent, one more level
+/// of depth ("attributed"), and the continuity the caller presented: the
+/// chain proves only that the gateway made the call, so a run without a
+/// handle never becomes a verified chain by way of a self-call.
 ///
-/// A chain that is already at the depth ceiling cannot be extended; the
-/// headers then carry no chain and the self-call is recorded as its own run.
+/// The child chain is issued for the caller's principal (chain format v3):
+/// it verifies only for the credential the self-call forwards, and only
+/// until it expires.
+///
+/// A chain that is already at the depth ceiling cannot be extended, a
+/// caller with no principal holds no chain, and a keyring that gives no
+/// carried-continuity key cannot say how the step joined its run; the
+/// headers then carry no chain and the self-call is recorded as its own run
+/// (never as a verified chain).
 pub fn self_call_headers(
+    state: &crate::services::AppState,
     headers: &HeaderMap,
-    call_chain: &crate::services::a2a_delegation::CallChain,
-    current_task_id: ulid::Ulid,
-    tenant_key: &[u8],
+    run: &crate::services::run_identity::RunResolution,
 ) -> HeaderMap {
     with_child_chain(
+        state,
         headers,
-        call_chain.fork_child(current_task_id).ok().as_ref(),
-        tenant_key,
+        run,
+        run.chain.fork_child(run.current_task_id).ok().as_ref(),
     )
 }
 
-/// `headers` with whatever chain or run assertion arrived replaced by
-/// `child`, signed; by none when there is no child.
+/// `headers` with whatever chain, carried continuity or run assertion
+/// arrived replaced by `child`, signed, with `run`'s carried continuity; by
+/// none when there is no child or no carried value can be made.
 fn with_child_chain(
+    state: &crate::services::AppState,
     headers: &HeaderMap,
+    run: &crate::services::run_identity::RunResolution,
     child: Option<&crate::services::a2a_delegation::CallChain>,
-    tenant_key: &[u8],
 ) -> HeaderMap {
     use crate::services::a2a_delegation as chain;
     let mut out = headers.clone();
@@ -194,15 +203,53 @@ fn with_child_chain(
         chain::HEADER_ACTOR,
         chain::HEADER_SUBJECT,
         chain::HEADER_RUN_ID,
+        crate::services::carried_continuity::HEADER,
     ] {
         out.remove(name);
     }
-    if let Some(child) = child {
-        for (name, value) in child.to_header_pairs(tenant_key) {
-            if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
-                out.insert(name, value);
-            }
-        }
+    let Some(child) = child else {
+        return out;
+    };
+    // Issued for the caller, whose credential the self-call presents: it
+    // verifies there and for no one else, and only until it expires. A
+    // caller with no principal holds no chain (as it holds no run handle):
+    // the self-call is its own run.
+    let Some(presenter) = run.principal_ref.as_deref().filter(|p| !p.is_empty()) else {
+        return out;
+    };
+    // No call-chain key, no chain: the self-call is its own run (fail closed).
+    let Some(chain_key) = crate::services::run_identity::chain_signing_key(state, &run.tenant_id)
+    else {
+        return out;
+    };
+    let mut pairs = child.to_header_pairs(&chain_key, &chain::Issue::now(Some(presenter)));
+    let chain_sig = pairs
+        .iter()
+        .find(|(name, _)| *name == chain::HEADER_SIG)
+        .map(|(_, sig)| sig.clone())
+        .unwrap_or_default();
+    // The caller's continuity, at the child's depth: the self-call's depth
+    // and parent are the chain's (the gateway forked it from this step), so
+    // its row names this step as its parent.
+    let carried = crate::services::carried_continuity::Carried {
+        depth_source: crate::services::run_identity::DepthSource::Chain,
+        ..run.carried()
+    };
+    let Some((carried_name, carried)) = run.carried_header(state, &chain_sig, &carried) else {
+        return out;
+    };
+    pairs.push((carried_name, carried));
+    // All or none: a chain without its carried value would read as a
+    // verified chain.
+    let Ok(values) = pairs
+        .into_iter()
+        .map(|(name, value)| axum::http::HeaderValue::from_str(&value).map(|v| (name, v)))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return out;
+    };
+    for (name, value) in values {
+        out.insert(name, value);
     }
     out
 }
@@ -210,12 +257,12 @@ fn with_child_chain(
 /// Extract `(server_config_id, tool_name)` pairs from a
 /// `/chat/completions` response body's `choices[0].message.tool_calls`.
 ///
-/// Returns an empty vec when the response did not invoke tools. The
-/// `server_config_id` slot is intentionally left blank for now —
-/// resolving tool-name → MCP-server requires a catalog lookup we
-/// haven't wired here yet, so per-server cache rules that target a
-/// *specific* server_config_id won't match responses from this path.
-/// Per-tool wildcards (`server_config_id = None`) still work.
+/// Returns an empty vec when the response did not invoke tools. A tool
+/// call names a tool and never its server, so the `server_config_id` slot
+/// is blank: the response cache resolves each tool to the server configs
+/// that expose it from the resource group's tool catalog, which it loads
+/// with the group's cache policy, and a rule that names a server matches
+/// there.
 pub fn extract_chat_tool_calls(response: &serde_json::Value) -> Vec<(String, String)> {
     let calls = response
         .get("choices")
@@ -240,6 +287,7 @@ pub fn extract_chat_tool_calls(response: &serde_json::Value) -> Vec<(String, Str
 
 /// Extract `(server_config_id, tool_name)` pairs from a `/responses`
 /// response body's `output` array (items of `type == "function_call"`).
+/// The server slot is blank, as in [`extract_chat_tool_calls`].
 pub fn extract_responses_tool_calls(response: &serde_json::Value) -> Vec<(String, String)> {
     let items = response.get("output").and_then(|o| o.as_array());
     let Some(items) = items else {
@@ -759,16 +807,33 @@ pub fn populate_group_id(
 mod tests {
     use super::*;
 
+    fn state() -> crate::services::AppState {
+        let url = "postgres://test:test@127.0.0.1:1/never_connected";
+        crate::services::AppState::new(
+            crate::config::AppConfig::for_test(url.to_string()),
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("connect_lazy never fails on a syntactically valid URL"),
+            None,
+            reqwest::Client::new(),
+            crate::services::telemetry::TelemetryState {
+                prometheus_handle: None,
+            },
+        )
+    }
+
     /// The platform's self-call for a request is a step of that request's
     /// run: the headers it forwards verify as a child of the request's step,
-    /// whatever chain or run assertion the caller sent, and carry the
-    /// caller's credential and tenant and nothing else of the caller's.
-    #[test]
-    fn a_self_call_forwards_the_callers_credential_and_the_requests_run() {
+    /// whatever chain or run assertion the caller sent, carry how the step
+    /// joined its run beside that chain, and carry the caller's credential
+    /// and tenant and nothing else of the caller's.
+    #[tokio::test]
+    async fn a_self_call_forwards_the_callers_credential_and_the_requests_run() {
         use crate::services::a2a_delegation::{
-            CallChain, DelegationChain, HEADER_PARENT, HEADER_ROOT, HEADER_RUN_ID,
+            DelegationChain, HEADER_PARENT, HEADER_ROOT, HEADER_RUN_ID, TraceContinuity,
         };
-        let key = b"tenant-key";
+        use crate::services::{carried_continuity, run_identity};
+        let state = state();
         let mut inbound = HeaderMap::new();
         inbound.insert("x-api-key", "sk-caller".parse().unwrap());
         inbound.insert("x-tenant-id", "t1".parse().unwrap());
@@ -776,24 +841,35 @@ mod tests {
         // What the caller sent about runs is not what the self-call carries.
         inbound.insert(HEADER_RUN_ID, "the-callers-label".parse().unwrap());
         inbound.insert(HEADER_ROOT, "forged".parse().unwrap());
+        inbound.insert(carried_continuity::HEADER, "v1.forged".parse().unwrap());
         inbound.insert(
             crate::constants::headers::X_BRUTOR_INTERNAL_EMBEDDING,
             "knowledge_base:forged".parse().unwrap(),
         );
 
-        let run = ulid::Ulid::new();
         let step = ulid::Ulid::new();
-        let headers = self_call_headers(&inbound, &CallChain::root(run), step, key);
+        let run = run_identity::RunResolution::minted(
+            "t1",
+            Some("api_key:k1"),
+            step,
+            TraceContinuity::Minted,
+        );
+        let headers = self_call_headers(&state, &inbound, &run);
         // The credential alone, for a surface that has no step to hang a
         // self-call on.
         let bare = extract_cache_auth_headers(&headers);
         assert_eq!(bare.len(), 2, "{bare:?}");
         // The judge's self-call carries the credential and the run, as the
         // embedding self-calls do.
-        let judge = judge_self_call_headers(&inbound, &CallChain::root(run), step, key);
-        assert_eq!(judge, embedding_self_call_headers(&headers));
-        assert!(judge.len() > 2, "{judge:?}");
+        let judge = judge_self_call_headers(&state, &inbound, &run);
         let forwarded = embedding_self_call_headers(&headers);
+        let names = |h: &[(String, String)]| {
+            let mut n: Vec<String> = h.iter().map(|(n, _)| n.clone()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&judge), names(&forwarded));
+        assert!(judge.len() > 2, "{judge:?}");
         let get = |name: &str| {
             forwarded
                 .iter()
@@ -809,17 +885,80 @@ mod tests {
             None,
             "a caller's claim to be the platform is never forwarded"
         );
-        assert_eq!(get(HEADER_ROOT), Some(run.to_string()));
+        assert_eq!(get(HEADER_ROOT), Some(step.to_string()));
         assert_eq!(get(HEADER_PARENT), Some(step.to_string()));
 
-        // The receiving route verifies it as a child of the step.
-        let verified = DelegationChain::parse_and_verify(get, key).expect("verifies");
-        assert_eq!(verified.root_task_id, run);
+        // The receiving route verifies it as a child of the step, presented
+        // by the caller whose credential the self-call carries.
+        let key = run_identity::chain_keys(&state, "t1");
+        let now = run_identity::now_secs();
+        let caller = Some("api_key:k1");
+        let verified = DelegationChain::parse_and_verify(get, &key, caller, now).expect("verifies");
+        assert_eq!(verified.root_task_id, step);
         assert_eq!(verified.parent_task_id, step);
         assert_eq!(verified.depth, 1);
-        // Another tenant's key does not verify it.
-        assert!(DelegationChain::parse_and_verify(get, b"other-tenant-key").is_err());
+        // Another tenant's key does not verify it; nor does anyone else
+        // presenting it, nor the caller once it expired.
+        let other = run_identity::chain_keys(&state, "t2");
+        assert!(DelegationChain::parse_and_verify(get, &other, caller, now).is_err());
+        assert!(DelegationChain::parse_and_verify(get, &key, Some("agent:upstream"), now).is_err());
+        assert!(DelegationChain::parse_and_verify(get, &key, None, now).is_err());
+        let late = now
+            + crate::services::a2a_delegation::chain_ttl_secs()
+            + crate::services::a2a_delegation::DELEGATION_FRESHNESS_LEEWAY_SECS as i64
+            + 5;
+        assert!(DelegationChain::parse_and_verify(get, &key, caller, late).is_err());
+
+        // Beside it, how the step joined its run (the caller's forged value
+        // replaced): no run, so the self-call is no verified chain.
+        let value = get(carried_continuity::HEADER).expect("a carried continuity");
+        let keys = carried_continuity::verifying_keys(&state.encryption, "t1").expect("keys");
+        let sig = get(crate::services::a2a_delegation::HEADER_SIG).expect("signed");
+        let carried = carried_continuity::verify_any(
+            &keys,
+            &sig,
+            Some("api_key:k1"),
+            &value,
+            run_identity::now_secs(),
+        )
+        .expect("the carried value verifies for the step's principal");
+        assert_eq!(carried.trace_continuity, TraceContinuity::Minted);
+        assert_eq!(
+            carried.depth_source,
+            run_identity::DepthSource::Chain,
+            "the self-call's depth is its chain's"
+        );
     }
+
+    /// A caller with no principal holds no chain: its self-calls carry none
+    /// (a chain issued for nobody would be read as spoofed), no carried
+    /// value, and nothing of what it sent about runs.
+    #[tokio::test]
+    async fn a_self_call_of_a_caller_with_no_principal_carries_no_chain() {
+        use crate::services::a2a_delegation::{
+            HEADER_ROOT, HEADER_RUN_ID, HEADER_SIG, TraceContinuity,
+        };
+        use crate::services::{carried_continuity, run_identity};
+        let state = state();
+        let mut inbound = HeaderMap::new();
+        inbound.insert("x-api-key", "sk-platform".parse().unwrap());
+        inbound.insert(HEADER_ROOT, "forged".parse().unwrap());
+        inbound.insert(HEADER_SIG, "forged".parse().unwrap());
+        inbound.insert(HEADER_RUN_ID, "label".parse().unwrap());
+        let run = run_identity::RunResolution::minted(
+            "t1",
+            None,
+            ulid::Ulid::new(),
+            TraceContinuity::Minted,
+        );
+        let headers = self_call_headers(&state, &inbound, &run);
+        assert!(headers.get(HEADER_ROOT).is_none());
+        assert!(headers.get(HEADER_SIG).is_none());
+        assert!(headers.get(HEADER_RUN_ID).is_none());
+        assert!(headers.get(carried_continuity::HEADER).is_none());
+        assert_eq!(headers.get("x-api-key").unwrap(), "sk-platform");
+    }
+
     use crate::models::proxy::{ChatCompletionRequest, ChatMessage};
     use serde_json::json;
 

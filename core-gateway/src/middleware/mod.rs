@@ -1,6 +1,8 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+// The RFC 6750 challenge of every 401: the refusal stated in it.
+pub mod bearer_challenge;
 pub mod cancellation_marker;
 /// Cross-origin policy: protocol routes open, the rest to configured origins.
 pub mod cors;

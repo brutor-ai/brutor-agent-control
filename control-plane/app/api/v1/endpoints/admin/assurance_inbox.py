@@ -10,12 +10,15 @@ and are individually admin-audited: dispositions are part of the assurance
 evidence chain.
 """
 
+import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import Field, ConfigDict
+from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
+from app.constants.integrations import ITEM_SOURCE_PATTERN
 from app.core.admin_user.dependencies import (
     resolve_tenant_id,
     get_audit_logger,
@@ -25,7 +28,10 @@ from app.core.admin_user.dependencies import (
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.logging_system import BrutorLogger
+from app.core.refusal import Refusal
+from app.composition.inbox import INBOX_CATEGORY_REGISTRY
 from app.database import get_db
+from app.database.models.admin import TenantAdmin
 from app.database.models.assurance_inbox import (
     INBOX_CATEGORIES,
     INBOX_DISPOSITIONS,
@@ -34,14 +40,24 @@ from app.database.models.assurance_inbox import (
     AssuranceInboxEvent,
     AssuranceInboxItem,
 )
+from app.database.names import same_name
+from app.services import admin_audit
 from app.services.assurance_inbox import AssuranceInboxService
 
 
-class InboxItemResponse(BaseModel):
+#: The `source` filter: items Brutor raised, items any partner posted.
+SOURCE_FILTER_NATIVE = "native"
+SOURCE_FILTER_EXTERNAL = "external"
+_ITEM_SOURCE = re.compile(ITEM_SOURCE_PATTERN)
+
+
+class InboxItemResponse(BrutorModel):
     id: str
     tenant_id: str
     ai_system_id: Optional[str] = None
     category: str
+    #: The title an extension category is shown under; None for a built-in one.
+    category_title: Optional[str] = None
     severity: str
     fingerprint: str
     title: str
@@ -57,9 +73,17 @@ class InboxItemResponse(BaseModel):
     resolution_note: Optional[str] = None
     resolved_at: Optional[str] = None
     resolved_by: Optional[str] = None
+    source: Optional[str] = Field(
+        None,
+        description="null = raised by Brutor; external:<source_name> = posted by a partner (not verified by Brutor)",
+    )
+    health_exempt: bool = Field(
+        False,
+        description="true = never counts toward health or review debt (a partner source whose policy does not affect health)",
+    )
 
 
-class InboxEventResponse(BaseModel):
+class InboxEventResponse(BrutorModel):
     id: str
     item_id: str
     at: Optional[str] = None
@@ -72,14 +96,27 @@ class InboxItemDetailResponse(InboxItemResponse):
     events: List[InboxEventResponse] = []
 
 
-class InboxListResponse(BaseModel):
+class InboxListResponse(BrutorModel):
     items: List[InboxItemResponse]
     total: int
     limit: int
     offset: int
 
 
-class InboxCountsResponse(BaseModel):
+class InboxCategoryResponse(BrutorModel):
+    name: str
+    #: How the category reads to a person. A built-in category has no
+    #: server-side title; the console labels it.
+    title: Optional[str] = None
+    severities: List[str]
+    builtin: bool
+
+
+class InboxCategoriesResponse(BrutorModel):
+    categories: List[InboxCategoryResponse]
+
+
+class InboxCountsResponse(BrutorModel):
     open: int
     acknowledged: int
     resolved: int
@@ -89,20 +126,34 @@ class InboxCountsResponse(BaseModel):
     open_info: int = 0
 
 
-class AssuranceInboxResolveRequest(BaseModel):
+class BulkAcknowledgeResponse(InboxCountsResponse):
+    #: How many items this request acknowledged: the open items of the
+    #: caller's tenant among those named. The rest are the counts after it.
+    acknowledged_now: int
+
+
+class AssuranceInboxResolveRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     disposition: str = Field(..., description="|".join(INBOX_DISPOSITIONS))
     note: str = Field(..., min_length=1, max_length=4000)
 
 
-class AssignRequest(BaseModel):
+class AssignRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     assignee: str = Field(..., min_length=1, max_length=255)
 
 
-class ReopenRequest(BaseModel):
+class ReopenRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     reason: str = Field(..., min_length=1, max_length=4000)
 
 
-class BulkAcknowledgeRequest(BaseModel):
+class BulkAcknowledgeRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     item_ids: List[str] = Field(..., min_length=1, max_length=200)
 
 
@@ -136,6 +187,13 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
         severity: Optional[str] = Query(None),
         category: Optional[str] = Query(None),
         ai_system_id: Optional[str] = Query(None),
+        source: Optional[str] = Query(
+            None,
+            description=(
+                "native (raised by Brutor), external (posted by any partner) or "
+                "external:<source_name> (posted by that partner)"
+            ),
+        ),
         tenant_id: Optional[str] = Query(
             None, description="Required for system admins; ignored for tenant admins"
         ),
@@ -161,13 +219,25 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
                 )
             q = q.filter(AssuranceInboxItem.severity == severity)
         if category is not None:
-            if category not in INBOX_CATEGORIES:
+            if not INBOX_CATEGORY_REGISTRY.is_known(category):
                 raise HTTPException(
                     status_code=422, detail=f"Unknown category '{category}'"
                 )
             q = q.filter(AssuranceInboxItem.category == category)
         if ai_system_id is not None:
             q = q.filter(AssuranceInboxItem.ai_system_id == ai_system_id)
+        if source is not None:
+            if source == SOURCE_FILTER_NATIVE:
+                q = q.filter(AssuranceInboxItem.source.is_(None))
+            elif source == SOURCE_FILTER_EXTERNAL:
+                q = q.filter(AssuranceInboxItem.source.isnot(None))
+            elif _ITEM_SOURCE.fullmatch(source):
+                q = q.filter(AssuranceInboxItem.source == source)
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unknown source '{source}': native, external or external:<source_name>",
+                )
         total = q.count()
         rows = (
             q.order_by(
@@ -183,6 +253,27 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
             limit=limit,
             offset=offset,
         )
+
+    @router.get(
+        "/categories",
+        response_model=InboxCategoriesResponse,
+        summary="Inbox categories: built-in, then extension-registered",
+    )
+    def list_categories(
+        _admin=Depends(get_current_admin),
+        _perm=Depends(require_permission(Permission.ASSURANCE_INBOX_READ)),
+    ) -> InboxCategoriesResponse:
+        categories = [
+            InboxCategoryResponse(name=n, severities=list(INBOX_SEVERITIES), builtin=True)
+            for n in INBOX_CATEGORIES
+        ]
+        categories += [
+            InboxCategoryResponse(
+                name=s.name, title=s.title, severities=list(s.severities), builtin=False
+            )
+            for s in INBOX_CATEGORY_REGISTRY.specs()
+        ]
+        return InboxCategoriesResponse(categories=categories)
 
     @router.get(
         "/counts", response_model=InboxCountsResponse, summary="Inbox badge counts"
@@ -260,31 +351,60 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
         "/{item_id}/assign",
         response_model=InboxItemResponse,
         summary="Assign an item to an admin",
+        description=(
+            "Assigns the item to an administrator of its tenant, by user name. Refused with 422 "
+            "`assignee_not_tenant_administrator` when no active tenant administrator of the item's "
+            "tenant has that user name, and with 409 for a resolved item."
+        ),
+        responses={422: {"description": "`assignee_not_tenant_administrator` (a coded refusal)"}},
     )
     def assign_item(
         item_id: str,
         body: AssignRequest,
+        request: Request,
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
-        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         _perm=Depends(require_permission(Permission.ASSURANCE_INBOX_MANAGE)),
     ) -> InboxItemResponse:
         admin, admin_type = admin_and_type
         tenant_id = _tenant_of(admin, admin_type, tenant_id)
         item = _get_item(db, tenant_id, item_id)
+        # A finding is handed to a person who can work it: an active
+        # administrator of the item's own tenant, named without regard to case.
+        assignee = (
+            db.query(TenantAdmin)
+            .filter(
+                TenantAdmin.tenant_id == item.tenant_id,
+                same_name(TenantAdmin.username, body.assignee),
+                TenantAdmin.is_active.is_(True),
+            )
+            .first()
+        )
+        if assignee is None:
+            raise Refusal(
+                422,
+                "assignee_not_tenant_administrator",
+                f"'{body.assignee}' is not an active administrator of this tenant; "
+                "an item is assigned to one of them.",
+                assignee=body.assignee,
+                tenant_id=item.tenant_id,
+            )
+        before = admin_audit.snapshot(item)
         try:
-            service.assign(db, item, admin=admin.username, assignee=body.assignee)
+            service.assign(db, item, admin=admin.username, assignee=assignee.username)
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
-        audit.log(
+        admin_audit.record(
+            request,
+            db,
+            admin,
+            admin_type,
             action="assurance_inbox.assign",
-            db=db,
-            admin=admin,
             resource_type="assurance_inbox_item",
-            resource_id=item.id,
-            tenant_id=tenant_id,
-            details={"assignee": body.assignee},
+            before=before,
+            after=item,
+            details={"assignee": assignee.username},
         )
         db.commit()
         return InboxItemResponse(**item.to_dict())
@@ -360,7 +480,7 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
 
     @router.post(
         "/bulk-acknowledge",
-        response_model=InboxCountsResponse,
+        response_model=BulkAcknowledgeResponse,
         summary="Acknowledge many items at once",
     )
     def bulk_acknowledge(
@@ -370,7 +490,7 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
         admin_and_type: tuple = Depends(get_current_admin),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
         _perm=Depends(require_permission(Permission.ASSURANCE_INBOX_MANAGE)),
-    ) -> InboxCountsResponse:
+    ) -> BulkAcknowledgeResponse:
         admin, admin_type = admin_and_type
         tenant_id = _tenant_of(admin, admin_type, tenant_id)
         acknowledged = 0
@@ -397,6 +517,6 @@ def create_assurance_inbox_router(logger: BrutorLogger) -> APIRouter:
             details={"requested": len(body.item_ids), "acknowledged": acknowledged},
         )
         db.commit()
-        return InboxCountsResponse(**service.counts(db, tenant_id=tenant_id))
+        return BulkAcknowledgeResponse(**service.counts(db, tenant_id=tenant_id), acknowledged_now=acknowledged)
 
     return router

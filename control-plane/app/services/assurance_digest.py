@@ -51,6 +51,10 @@ DEFAULT_DIGEST_HOUR = 8
 DEFAULT_DIGEST_TZ = "UTC"
 
 
+#: The check breaches a digest lists, most occurrences first; it says how many
+#: there were (`check_breaches_total`).
+TOP_BREACHES_LISTED = 5
+
 def digest_schedule(tenant: Optional[Tenant]) -> Dict[str, Any]:
     """The tenant's digest schedule: weekday/hour/timezone with RFC
     defaults (Monday 08:00 tenant-local; UTC when no timezone is set)."""
@@ -145,7 +149,6 @@ def build_digest(db: Session, tenant_id: str, week_start: date) -> Dict[str, Any
                 AISystemRun.ai_system_id.in_(system_ids),
                 AISystemRun.started_at >= start,
                 AISystemRun.started_at < end,
-                AISystemRun.is_replay.is_(False),
             )
             .group_by(AISystemRun.ai_system_id)
         }
@@ -229,16 +232,17 @@ def build_digest(db: Session, tenant_id: str, week_start: date) -> Dict[str, Any
     open_by_sev = _count_items(state=AssuranceInboxItem.state != "resolved")
 
     # Top check breaches of the week — inbox items, same rows MC shows.
+    # A ranking: the week's TOP_BREACHES_LISTED breaches by occurrences, and
+    # the count of every breach of the week beside it.
+    breaches = db.query(AssuranceInboxItem).filter(
+        AssuranceInboxItem.tenant_id == tenant_id,
+        AssuranceInboxItem.category == "check_breach",
+        AssuranceInboxItem.last_seen_at >= start,
+        AssuranceInboxItem.last_seen_at < end,
+    )
     breach_rows = (
-        db.query(AssuranceInboxItem)
-        .filter(
-            AssuranceInboxItem.tenant_id == tenant_id,
-            AssuranceInboxItem.category == "check_breach",
-            AssuranceInboxItem.last_seen_at >= start,
-            AssuranceInboxItem.last_seen_at < end,
-        )
-        .order_by(AssuranceInboxItem.occurrence_count.desc())
-        .limit(5)
+        breaches.order_by(AssuranceInboxItem.occurrence_count.desc(), AssuranceInboxItem.id)
+        .limit(TOP_BREACHES_LISTED)
         .all()
     )
 
@@ -277,6 +281,7 @@ def build_digest(db: Session, tenant_id: str, week_start: date) -> Dict[str, Any
             }
             for item in breach_rows
         ],
+        "check_breaches_total": breaches.count(),
         "systems": system_sections,
     }
 

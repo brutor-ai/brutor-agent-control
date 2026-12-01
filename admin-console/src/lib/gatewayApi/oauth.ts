@@ -11,12 +11,11 @@
  * call them on the client, not on this class.
  */
 
-import type { ApiBodyExactly, ApiResponse } from '../api/controlPlaneTypes';
-import {
+import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
+import type {
     OAuthTokensListResponse,
     OAuthTokenStatus,
     OAuthTokensRevokeResponse,
-    OAuthTokensBulkRevokeRequest,
 } from '../groupTypes';
 import { GatewayApiBase } from './base';
 
@@ -41,14 +40,18 @@ export class OAuthApi extends GatewayApiBase {
         idp_id?: string;
         gateway_user_id?: string;
         status?: OAuthTokenStatus;
+        /** Tokens per page (1 to 1000). */
         limit?: number;
+        /** Tokens to skip (the page's start). */
+        offset?: number;
     }): Promise<OAuthTokensListResponse> {
         const qs = new URLSearchParams();
         if (params?.mcp_server_id) qs.append('mcp_server_id', params.mcp_server_id);
         if (params?.idp_id) qs.append('idp_id', params.idp_id);
         if (params?.gateway_user_id) qs.append('gateway_user_id', params.gateway_user_id);
         if (params?.status) qs.append('status', params.status);
-        if (params?.limit) qs.append('limit', String(params.limit));
+        if (params?.limit !== undefined) qs.append('limit', String(params.limit));
+        if (params?.offset !== undefined) qs.append('offset', String(params.offset));
         const q = qs.toString();
         return this.request<OAuthTokensListResponse>(
             `/v1/admin/oauth-tokens${q ? `?${q}` : ''}`,
@@ -79,8 +82,8 @@ export class OAuthApi extends GatewayApiBase {
      *
      * POST /v1/admin/oauth-tokens/revoke-bulk
      */
-    async revokeOAuthTokensBulk(
-        filter: OAuthTokensBulkRevokeRequest,
+    async revokeOAuthTokensBulk<Sent>(
+        filter: ApiBodyExactly<'/v1/admin/oauth-tokens/revoke-bulk', 'post', Sent>,
     ): Promise<OAuthTokensRevokeResponse> {
         return this.request<OAuthTokensRevokeResponse>(
             `/v1/admin/oauth-tokens/revoke-bulk`,
@@ -134,12 +137,13 @@ export class OAuthApi extends GatewayApiBase {
         client_type: 'confidential' | 'public';
         supports_pkce?: boolean;
         allowed_grant_types?: string[];
+        token_audience?: string;
         description?: string;
     }): Promise<any> {
         try {
             return await this.request('/v1/admin/oauth-app-clients', {
                 method: 'POST',
-                body: JSON.stringify(clientData)
+                body: JSON.stringify(clientData satisfies ApiRequestBody<'/v1/admin/oauth-app-clients', 'post'>)
             });
         } catch (error) {
             this.errorReporter(error, {

@@ -81,8 +81,7 @@ async fn seed(pool: &PgPool, model_id: &str, model_name: &str, upstream: &str) -
 async fn make_token_priced(pool: &PgPool, model_id: &str, capabilities: Value) {
     sqlx::query(
         "UPDATE llm_model SET cost_per_image = NULL, cost_per_input_token = 5.0, \
-         cost_per_output_token = 30.0, capabilities = $2, \
-         additional_drop_params = '[\"response_format\", \"style\"]' WHERE id = $1",
+         cost_per_output_token = 30.0, capabilities = $2 WHERE id = $1",
     )
     .bind(model_id)
     .bind(capabilities)

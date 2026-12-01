@@ -49,25 +49,20 @@
 //!
 //! ## One place
 //!
-//! Every A2A route calls [`enforce`]; `tests/a2a_governance_guard.rs` refuses
-//! a route that does not, and a second evaluation anywhere else.
+//! Every A2A route asks the action gate (`services::action_gate`), which
+//! judges the policy ([`Policy::judge`]) with the caller's own grants and
+//! autonomy and raises one hold for both; `tests/a2a_governance_guard.rs`
+//! refuses a route that does not, and a second evaluation anywhere else.
 
-use axum::http::StatusCode;
 use globset::Glob;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::models::auth::AuthContext;
-use crate::services::SharedState;
-use crate::services::agent_approval;
-use crate::services::agent_authz;
-use crate::services::autonomy;
 use crate::services::cache::EffectiveGroupData;
-use crate::services::run_controls::RunScope;
 
 /// The action an A2A call is, to an agent's grants, to the autonomy gate and
 /// on an approval.
-const ACTION: &str = "a2a_call";
+pub const ACTION: &str = "a2a_call";
 
 /// The message a call is refused with when its policy cannot be loaded.
 pub const UNAVAILABLE_MESSAGE: &str =
@@ -348,277 +343,335 @@ pub async fn policy_for(
     ))
 }
 
-/// One A2A call, as the policy and the approval queue need it.
-pub struct Call<'a> {
-    pub tenant_id: &'a str,
-    pub auth_ctx: &'a AuthContext,
-    /// The agent card the call addresses: what an approval is asked for.
-    pub card_id: &'a str,
-    pub subject: Subject<'a>,
-    /// The run the call is a step of; a hold names it.
-    pub run: Option<RunScope>,
-    /// The request's approvals: the tokens it carries and the questions
-    /// its gates had answered (`agent_approval::RequestApprovals`).
-    pub approvals: &'a agent_approval::RequestApprovals,
-    /// The gates the request reaches after this route's (the skill a task
-    /// is dispatched to), whose holds are raised with this one.
-    pub downstream: Option<&'a dyn agent_approval::Downstream>,
-    /// A person already approved this call to this card: another gate of the
-    /// route asked for the approval and redeemed its one-time token. The
-    /// question is the same ("may this caller call this card"), so a hold
-    /// here is satisfied by it. (`approvals` knows the same thing; the route
-    /// states it so that the order of the two gates is visible there.)
-    pub approved: bool,
+/// What a hold the A2A policy asks for tells the person who answers.
+pub fn hold_metadata() -> Value {
+    serde_json::json!({
+        "held_by": "a2a_policy",
+        "policy": "capability.default_access=approval_required",
+    })
 }
 
-/// What the route does next.
-#[derive(Debug)]
-pub enum Outcome {
-    Proceed,
-    /// The policy refuses the call.
-    Refused(String),
-    /// The call is held for a person: the approval envelope and its status.
-    Held(StatusCode, Value),
-    /// The call needs an approval and the token it carries is not one.
-    TokenRefused(String),
-    /// The call needs an approval and the request for one could not be made.
-    HoldFailed(String),
-    /// As [`ActorOutcome::RefusedLater`].
-    RefusedLater(agent_approval::DownstreamRefusal),
+/// What an approval of one A2A call is for: the call the approver is shown
+/// (`call_arguments` of the hold) and the content its token is bound to.
+pub struct ApprovalSubject {
+    /// The card capability and the message, as an outbound hold shows them.
+    /// An inbound hold does not store it: the message is an outside caller's
+    /// input, which an input guardrail may redact before anything runs (the
+    /// skill hold behind it shows the input as the guardrail left it), and
+    /// the approval row never holds what a guardrail removes.
+    pub shown: Value,
+    /// The keyed digest the token is compared on
+    /// (`agent_approval::keyring_content_binding`).
+    pub binding: crate::services::agent_approval::ContentBinding,
 }
 
-/// Judge one A2A call by its policy and, where the policy holds it for a
-/// person, redeem the caller's approval or ask for one.
-pub async fn enforce(state: &SharedState, policy: &Policy, call: Call<'_>) -> Outcome {
-    if policy.is_empty() {
-        return Outcome::Proceed;
+/// The approval subject of a call to `card_id`'s `capability` carrying
+/// `message`, the message as the caller sent it.
+///
+/// An approval is for the message: the card, the capability, and what the
+/// message says and asks (its role, parts, metadata, `referenceTaskIds` and
+/// `extensions`). Not where it lands: `messageId` is drawn anew on every
+/// attempt, and the retry of a held message continues the task (and the
+/// context) its hold created, so `taskId` and `contextId` differ from the
+/// held attempt by design; the run the approval is bound to holds the task. The question an approval answers (card, action, run) names
+/// no content, so without the binding an approval of "summarise doc 1"
+/// let the same run send "wire funds" with its token. The digest is keyed:
+/// the approval row holds nothing from which a message a guardrail later
+/// redacts could be confirmed.
+pub fn approval_subject(
+    encryption: &crate::services::encryption::EncryptionService,
+    card_id: &str,
+    capability: Option<&str>,
+    message: &Value,
+) -> ApprovalSubject {
+    let mut content = message.clone();
+    if let Some(m) = content.as_object_mut() {
+        for placement in ["messageId", "taskId", "contextId"] {
+            m.remove(placement);
+        }
     }
-    let window_seconds = match policy.judge(&call.subject) {
-        Verdict::Allow => return Outcome::Proceed,
-        Verdict::Refuse(reason) => return Outcome::Refused(reason),
-        Verdict::Hold { window_seconds } => window_seconds,
-    };
-    if call.approved {
-        return Outcome::Proceed;
-    }
-    let ctx = agent_approval::ApprovalContext {
-        db: &state.db,
-        tenant_id: call.tenant_id,
-        surface: "a2a",
-        scope_ref: call.card_id,
-        capability_type: ACTION,
-        capability_name: call.card_id,
-        auth_ctx: call.auth_ctx,
-        groups: &[],
-        policy_window_seconds: window_seconds,
-        // This surface records no call arguments on the approval row.
-        call_arguments: None,
-        binding: None,
-        run: call.run.clone(),
-        extra_metadata: Some(serde_json::json!({
-            "held_by": "a2a_policy",
-            "policy": "capability.default_access=approval_required",
+    let binding = crate::services::agent_approval::keyring_content_binding(
+        encryption,
+        Some(&serde_json::json!({
+            "card": card_id,
+            "capability": capability,
+            "message": content,
         })),
-        run_clock: Some(&state.usage_state),
-        approvals: call.approvals,
-        downstream: call.downstream,
-    };
-    match agent_approval::require_or_enqueue(&ctx).await {
-        agent_approval::ApprovalOutcome::Proceed => Outcome::Proceed,
-        agent_approval::ApprovalOutcome::Envelope(status, body) => Outcome::Held(status, body),
-        agent_approval::ApprovalOutcome::Denied(reason) => Outcome::TokenRefused(reason),
-        agent_approval::ApprovalOutcome::Failed(reason) => Outcome::HoldFailed(reason),
-        agent_approval::ApprovalOutcome::Refused(refusal) => Outcome::RefusedLater(refusal),
+    );
+    ApprovalSubject {
+        shown: serde_json::json!({"capability": capability, "message": message}),
+        binding,
     }
 }
 
-// ---------------------------------------------------------------------------
-// The acting principal's own plane
-// ---------------------------------------------------------------------------
-
-/// One A2A call, as the caller's own authorization needs it.
-pub struct ActorCall<'a> {
-    pub tenant_id: &'a str,
-    pub auth_ctx: &'a AuthContext,
-    /// The agent card the call addresses: the target of an `a2a_call` grant.
-    pub card_id: &'a str,
-    /// The group whose AI System's autonomy judges a caller that is not an
-    /// agent.
-    pub group_id: Option<&'a str>,
-    /// The run the call is a step of; a hold names it.
-    pub run: Option<RunScope>,
-    /// The request's approvals: the tokens it carries and the questions
-    /// its gates had answered (`agent_approval::RequestApprovals`).
-    pub approvals: &'a agent_approval::RequestApprovals,
-    /// The gates the request reaches after this route's (the skill a task
-    /// is dispatched to), whose holds are raised with this one.
-    pub downstream: Option<&'a dyn agent_approval::Downstream>,
+/// The A2A protocol version a surface speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    /// The legacy `/v1/proxy/a2a` routes: the message is opaque JSON,
+    /// relayed as it is.
+    Legacy,
+    /// A2A v1.0.0: a `Message` with a role and typed parts.
+    V1,
 }
 
-/// What the route does next.
-#[derive(Debug)]
-pub enum ActorOutcome {
-    /// The caller may make the call.
-    Proceed {
-        /// A person approved this call to this card: the agent's grant asked
-        /// and the one-time token was redeemed. Hand it to [`Call::approved`].
-        approved: bool,
-        /// The agent is in dry-run mode and would have been refused or held:
-        /// the decision to record as a shadow row. The call proceeds.
-        shadow: Option<agent_authz::Outcome>,
-    },
-    /// The agent's grants refuse the call.
-    Denied(agent_authz::Outcome),
-    /// The agent's grant holds the call for a person.
-    Held {
-        status: StatusCode,
-        envelope: Value,
-        decision: agent_authz::Outcome,
-    },
-    /// The call needs an approval and the token it carries is not one. The
-    /// text is the answer.
-    TokenRefused(String),
-    /// The call needs an approval and the request for one could not be made.
-    HoldFailed {
-        reason: String,
-        decision: agent_authz::Outcome,
-    },
-    /// The agent's grants could not be read: the call is refused (fail
-    /// closed), as an engine failure and not as a decision nobody made.
-    Unavailable,
-    /// The call has to be held or carries a token, and a gate it reaches
-    /// after this route's (the skill a task is dispatched to) would refuse
-    /// it: refused now with that gate's answer, nothing held, no token
-    /// redeemed.
-    RefusedLater(agent_approval::DownstreamRefusal),
-    /// The caller is not an agent and its AI System's autonomy stops the
-    /// call (suspended or restricted).
-    AutonomyDenied {
-        reason: String,
-        resolution: autonomy::Resolution,
-    },
-}
-
-/// May this caller call this card? The caller's own plane, for every A2A
-/// route that does work, in one place.
-///
-/// * A caller that is an agent is judged by its grants for `a2a_call` on the
-///   card (`agent_authz::decide_for_agent`, whose last step is the autonomy
-///   gate of the agent's AI System). A grant that asks for an approval holds
-///   the call through the approval queue, or redeems the token of an
-///   approved one.
-/// * Any other caller has no grants; its group's AI System's autonomy still
-///   applies (`autonomy::enforce_for_group`): a suspended or restricted
-///   system stops A2A work however the caller authenticated.
-///
-/// It runs before [`enforce`], which is told when a person approved the call
-/// here (`ActorOutcome::Proceed::approved`), so the same question is not
-/// asked twice. `tests/a2a_governance_guard.rs` refuses a route that does
-/// work and does not come through here, and a copy of either gate in a route.
-pub async fn authorize_actor(state: &SharedState, call: ActorCall<'_>) -> ActorOutcome {
-    use agent_authz::Decision;
-    let Some(agent_id) = call.auth_ctx.actor_agent_id.as_deref() else {
-        return match autonomy::enforce_for_group(
-            &state.db,
-            call.tenant_id,
-            call.group_id,
-            ACTION,
-            &[],
-        )
-        .await
-        {
-            Some((autonomy::Verdict::Deny(reason), resolution)) => ActorOutcome::AutonomyDenied {
-                reason: reason.to_string(),
-                resolution,
-            },
-            _ => ActorOutcome::Proceed {
-                approved: false,
-                shadow: None,
-            },
-        };
+/// The message a policy attachment's transform of an outbound hop relays:
+/// the `message` member of the transformed `{"message": …}`, valid in the
+/// surface's version. An `Err` names what the surface cannot carry.
+pub fn relayed_message(transformed: &Value, version: Version) -> Result<Value, &'static str> {
+    let Some(object) = transformed.as_object() else {
+        return Err("the value is not {\"message\": …}");
     };
-    let decision = match agent_authz::decide_for_agent(
-        &state.db,
-        call.tenant_id,
-        agent_id,
-        ACTION,
-        call.card_id,
-        None,
-        None,
-        Some(&state.usage_state),
-        &[],
-    )
-    .await
+    let Some(message) = object.get("message") else {
+        return Err("the value is not {\"message\": …}");
+    };
+    if object.len() != 1 {
+        return Err("the value carries more than the message");
+    }
+    match version {
+        Version::Legacy => Ok(message.clone()),
+        Version::V1 => valid_v1_message(message).map(|()| message.clone()),
+    }
+}
+
+/// Whether `message` is an A2A v1 `Message`: an object with a role of the
+/// user or the agent and a list of typed parts (each carrying exactly one
+/// of `text`, `data`, `file`, `raw` or `url`).
+pub fn valid_v1_message(message: &Value) -> Result<(), &'static str> {
+    let Some(m) = message.as_object() else {
+        return Err("the message is not an object");
+    };
+    match m.get("role").and_then(Value::as_str) {
+        Some("ROLE_USER" | "ROLE_AGENT" | "user" | "agent") => {}
+        _ => return Err("the message's role is not the user's or the agent's"),
+    }
+    let Some(parts) = m.get("parts").and_then(Value::as_array) else {
+        return Err("the message has no parts");
+    };
+    for part in parts {
+        let Some(p) = part.as_object() else {
+            return Err("a part is not an object");
+        };
+        let typed = ["text", "data", "file", "raw", "url"]
+            .iter()
+            .filter(|k| p.contains_key(**k))
+            .count();
+        if typed != 1 {
+            return Err("a part is not one typed content");
+        }
+        if p.get("text").is_some_and(|t| !t.is_string()) {
+            return Err("a text part's text is not a string");
+        }
+    }
+    Ok(())
+}
+
+/// The kind of a relayed reply event (`kind`, or the A2A v1 `oneof` member
+/// it carries, or the JSON-RPC result's).
+pub fn event_kind(event: &Value) -> Option<&str> {
+    if let Some(k) = event.get("kind").and_then(Value::as_str) {
+        return Some(k);
+    }
+    if let Some(result) = event.get("result") {
+        return event_kind(result);
+    }
+    ["task", "message", "statusUpdate", "artifactUpdate", "msg"]
+        .into_iter()
+        .find(|k| event.get(*k).is_some())
+}
+
+/// Whether a transformed reply event can be relayed in place of `old`: the
+/// same kind of event, still an object (and, for A2A v1, a message stays a
+/// valid message).
+pub fn check_relayed_event(old: &Value, new: &Value, version: Version) -> Result<(), &'static str> {
+    if old.is_object() != new.is_object() {
+        return Err("the event is no longer of its shape");
+    }
+    if event_kind(old) != event_kind(new) {
+        return Err("the event's kind changed");
+    }
+    if version == Version::V1 {
+        for key in ["message", "msg"] {
+            if let Some(m) = new.get(key) {
+                valid_v1_message(m)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Declared task prices
+// ---------------------------------------------------------------------------
+
+/// The declared price of an A2A request at a card (`agent_cards.task_pricing`).
+///
+/// A task is charged once, on the request that creates it: a message that
+/// names no task. A message on an existing task, a read, a cancel or a
+/// subscription creates none and is not priceable. A request that continues
+/// a verified delegation chain arrives from a hop the sending gateway already
+/// charged at this card, so the receiving route does not charge it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPrice {
+    /// The task's price; `None`: the request is not priceable.
+    pub price: Option<crate::services::tool_pricing::ToolPrice>,
+    /// The card skill the task is for (the request's, else the card's only
+    /// skill); `default` when it names none.
+    pub item: String,
+}
+
+impl TaskPrice {
+    /// A request that creates no task (or was charged on another hop).
+    pub fn not_priceable() -> Self {
+        Self {
+            price: None,
+            item: String::new(),
+        }
+    }
+
+    /// What the request states to the run controls.
+    pub fn step_price<'a>(
+        &'a self,
+        card_id: &'a str,
+        card_name: &'a str,
+    ) -> crate::services::tool_pricing::StepPrice<'a> {
+        match self.price {
+            Some(price) => crate::services::tool_pricing::StepPrice::of(
+                crate::services::tool_pricing::PriceKind::A2aTask,
+                price,
+                card_id,
+                card_name,
+                &self.item,
+            ),
+            None => crate::services::tool_pricing::StepPrice::NotPriceable,
+        }
+    }
+}
+
+/// Whether an A2A message creates a task: it names no task (`taskId`, or
+/// `task_id` in the legacy dialect), at its top or inside `message`.
+pub fn message_creates_task(message: &Value) -> bool {
+    let names_task = |v: &Value| {
+        ["taskId", "task_id"]
+            .iter()
+            .any(|k| v.get(k).is_some_and(|t| !t.is_null()))
+    };
+    !(names_task(message) || message.get("message").is_some_and(names_task))
+}
+
+/// The card skill a message names (`metadata.skill_id`, at its top or inside
+/// `message`).
+pub fn message_skill_id(message: &Value) -> Option<&str> {
+    fn of(v: &Value) -> Option<&str> {
+        v.get("metadata")
+            .and_then(|m| m.get("skill_id"))
+            .and_then(Value::as_str)
+    }
+    of(message).or_else(|| message.get("message").and_then(of))
+}
+
+/// The ids of a card's skills (`skills[*].id`).
+pub fn card_skill_ids(card_json: &Value) -> Vec<&str> {
+    card_json
+        .get("skills")
+        .and_then(Value::as_array)
+        .map(|skills| {
+            skills
+                .iter()
+                .filter_map(|s| s.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The price of a request at a card whose compiled `task_pricing` is
+/// `pricing`: `creates_task` says whether the request creates a task,
+/// `skill_id` the card skill it names.
+pub fn task_price(
+    pricing: &crate::services::tool_pricing::CompiledTaskPricing,
+    card_json: &Value,
+    skill_id: Option<&str>,
+    creates_task: bool,
+) -> TaskPrice {
+    if !creates_task {
+        return TaskPrice::not_priceable();
+    }
+    let skills = card_skill_ids(card_json);
+    let skill = crate::services::tool_pricing::task_skill_id(skill_id, &skills);
+    TaskPrice {
+        price: Some(pricing.task(skill)),
+        item: skill.unwrap_or("default").to_owned(),
+    }
+}
+
+/// How a task-creating request went, for a price charged on success: a 2xx
+/// answer with no JSON-RPC error whose task did not fail or get rejected.
+pub fn task_answer(status: u16, body: &[u8]) -> crate::services::tool_pricing::Answer {
+    use crate::services::tool_pricing::Answer;
+    if !(200..300).contains(&status) {
+        return Answer::Error;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body)
+        && v.get("error").is_some_and(|e| !e.is_null())
     {
-        Ok(decision) => decision,
-        Err(e) => {
-            tracing::error!(error = %e, agent = %agent_id, card = %call.card_id, "a2a agent authz failed; failing closed");
-            return ActorOutcome::Unavailable;
-        }
-    };
-    if decision.decision == Decision::Allow {
-        return ActorOutcome::Proceed {
-            approved: false,
-            shadow: None,
-        };
+        return Answer::Error;
     }
-    if decision.dry_run {
-        return ActorOutcome::Proceed {
-            approved: false,
-            shadow: Some(decision),
-        };
-    }
-    if decision.decision == Decision::Deny {
-        return ActorOutcome::Denied(decision);
-    }
-    // The grant asks for a person. One shared lifecycle
-    // (`agent_approval::require_or_enqueue`): a valid one-time token is
-    // consumed and the call proceeds; otherwise a request is enqueued. The
-    // hold names its run, so the run ledger and the run clock count the wait.
-    let ctx = agent_approval::ApprovalContext {
-        db: &state.db,
-        tenant_id: call.tenant_id,
-        surface: "a2a",
-        scope_ref: call.card_id,
-        capability_type: ACTION,
-        capability_name: call.card_id,
-        auth_ctx: call.auth_ctx,
-        groups: &[],
-        // No policy on this plane states a window: the hold takes the group
-        // / tenant / platform default (`approval_window`).
-        policy_window_seconds: None,
-        // This surface records no call arguments on the approval row; `None`
-        // compares equal to the stored NULL.
-        call_arguments: None,
-        binding: None,
-        run: call.run.clone(),
-        extra_metadata: None,
-        run_clock: Some(&state.usage_state),
-        approvals: call.approvals,
-        downstream: call.downstream,
-    };
-    match agent_approval::require_or_enqueue(&ctx).await {
-        agent_approval::ApprovalOutcome::Proceed => ActorOutcome::Proceed {
-            approved: true,
-            shadow: None,
-        },
-        agent_approval::ApprovalOutcome::Envelope(status, envelope) => ActorOutcome::Held {
-            status,
-            envelope,
-            decision,
-        },
-        agent_approval::ApprovalOutcome::Denied(reason) => {
-            ActorOutcome::TokenRefused(format!("Approval token invalid: {reason}"))
-        }
-        agent_approval::ApprovalOutcome::Failed(reason) => {
-            ActorOutcome::HoldFailed { reason, decision }
-        }
-        agent_approval::ApprovalOutcome::Refused(refusal) => ActorOutcome::RefusedLater(refusal),
+    match crate::services::a2a_task_state::from_reply(body).as_deref() {
+        Some("failed" | "rejected") => Answer::Error,
+        _ => Answer::Success,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_transformed_hop_relays_a_valid_message_of_its_version() {
+        use super::{Version, relayed_message};
+        use serde_json::json;
+        let v1 = json!({"message": {"role": "ROLE_USER", "messageId": "m",
+            "parts": [{"text": "hi"}]}});
+        assert!(relayed_message(&v1, Version::V1).is_ok());
+        for bad in [
+            json!({"message": {"role": "robot", "parts": []}}),
+            json!({"message": {"role": "ROLE_USER"}}),
+            json!({"message": {"role": "ROLE_USER", "parts": [{"text": "a", "data": {}}]}}),
+            json!({"message": {"role": "ROLE_USER", "parts": [{"text": 3}]}}),
+            json!({"msg": {}}),
+            json!({"message": {}, "extra": 1}),
+            json!("text"),
+        ] {
+            assert!(relayed_message(&bad, Version::V1).is_err(), "{bad}");
+        }
+        assert_eq!(
+            relayed_message(&json!({"message": {"text": "x"}}), Version::Legacy).unwrap(),
+            json!({"text": "x"})
+        );
+    }
+
+    #[test]
+    fn a_transformed_reply_event_keeps_its_kind() {
+        use super::{Version, check_relayed_event};
+        use serde_json::json;
+        let old = json!({"kind": "status-update", "status": {}});
+        assert!(
+            check_relayed_event(&old, &json!({"kind": "status-update"}), Version::Legacy).is_ok()
+        );
+        assert!(
+            check_relayed_event(&old, &json!({"kind": "artifact-update"}), Version::Legacy)
+                .is_err()
+        );
+        assert!(check_relayed_event(&old, &json!("x"), Version::Legacy).is_err());
+        let v1 = json!({"msg": {"role": "ROLE_AGENT", "parts": [{"text": "a"}]}});
+        assert!(
+            check_relayed_event(
+                &v1,
+                &json!({"msg": {"role": "ROLE_AGENT", "parts": []}}),
+                Version::V1
+            )
+            .is_ok()
+        );
+        assert!(check_relayed_event(&v1, &json!({"msg": {"parts": []}}), Version::V1).is_err());
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -833,5 +886,54 @@ mod tests {
                 "Remote URL `https://x.example/a2a` is not in the agent card's allow-list".into()
             )
         );
+    }
+
+    #[test]
+    fn a_task_is_priced_once_on_the_request_that_creates_it() {
+        use crate::services::tool_pricing::{ChargeOn, Price, StepPrice, ToolPrice, compile_task};
+        let pricing = compile_task(Some(&serde_json::json!({
+            "currency": "USD", "default_per_task": 0.5,
+            "skills": {"fraud_screen": {"per_task": 1.2, "charge_on": "success"}}
+        })));
+        let card = serde_json::json!({"skills": [{"id": "fraud_screen"}, {"id": "ping"}]});
+        let new = serde_json::json!({"message": {"messageId": "m1", "metadata": {"skill_id": "fraud_screen"}}});
+        assert!(message_creates_task(&new));
+        let price = task_price(&pricing, &card, message_skill_id(&new), true);
+        assert_eq!(
+            price.price,
+            Some(ToolPrice::Priced(Price {
+                micros: 1_200_000,
+                charge_on: ChargeOn::Success,
+                list: crate::services::tool_pricing::ListPrice::usd(1_200_000),
+            }))
+        );
+        assert_eq!(price.item, "fraud_screen");
+        let follow_up = serde_json::json!({"message": {"messageId": "m2", "taskId": "t-1"}});
+        assert!(!message_creates_task(&follow_up));
+        let none = task_price(&pricing, &card, None, message_creates_task(&follow_up));
+        assert_eq!(none.step_price("c", "n"), StepPrice::NotPriceable);
+        let unnamed = task_price(&pricing, &card, None, true);
+        assert_eq!(unnamed.item, "default");
+    }
+
+    #[test]
+    fn a_failed_task_is_an_error_answer() {
+        use crate::services::tool_pricing::Answer;
+        assert_eq!(
+            task_answer(
+                200,
+                br#"{"task":{"status":{"state":"TASK_STATE_COMPLETED"}}}"#
+            ),
+            Answer::Success
+        );
+        assert_eq!(
+            task_answer(200, br#"{"task":{"status":{"state":"TASK_STATE_FAILED"}}}"#),
+            Answer::Error
+        );
+        assert_eq!(
+            task_answer(200, br#"{"jsonrpc":"2.0","id":1,"error":{"code":-1}}"#),
+            Answer::Error
+        );
+        assert_eq!(task_answer(502, b"{}"), Answer::Error);
     }
 }

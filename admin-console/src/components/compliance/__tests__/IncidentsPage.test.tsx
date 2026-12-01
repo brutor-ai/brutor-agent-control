@@ -35,6 +35,7 @@ vi.mock('../RecordDialog', () => ({
 }));
 
 import IncidentsPage from '../pages/IncidentsPage';
+import { pagedFleet } from '../../../test/aiSystemFleet';
 import type { ComplianceFramework, ComplianceIncident } from '../../../lib/complianceEvidenceTypes';
 
 const FRAMEWORKS = [
@@ -237,5 +238,15 @@ describe('IncidentsPage', () => {
         listComplianceIncidents.mockRejectedValueOnce(new Error('register down'));
         fireEvent.change(screen.getByTestId('incidents-status'), { target: { value: 'reported' } });
         expect(await screen.findByTestId('incidents-error')).toHaveTextContent('register down');
+    });
+
+    it('names an AI System past the first page, and offers it in the form', async () => {
+        fetchAISystems.mockImplementation(pagedFleet(650));
+        listComplianceIncidents.mockResolvedValue({ items: [{ ...INCIDENT, ai_system_id: 'sys-649' }], total: 1 });
+        render(<IncidentsPage {...props()} />);
+        const row = await screen.findByTestId('incident-row-inc-1');
+        await waitFor(() => expect(row).toHaveTextContent('System 649'));
+        fireEvent.click(screen.getByTestId('incidents-new'));
+        expect(within(screen.getByTestId('incident-form')).getByRole('option', { name: 'System 649' })).toBeInTheDocument();
     });
 });

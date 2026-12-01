@@ -24,6 +24,14 @@ The details:
 - an IPv4-mapped IPv6 address is the IPv4 address. `Forwarded`, `X-Real-IP`
   and the like are never read.
 
+A proxy missing from the list makes every caller the proxy. So a request
+that carries a forwarded header (`FORWARDED_HEADERS`, the client certificate's
+included) from a peer that is not a trusted proxy is detected
+(`untrusted_forwarding`) and logged at WARN, at most once a minute; with
+`BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED` it is refused with 400
+`forwarded_header_from_untrusted_peer`. The Core Gateway applies the same
+check (and counts and raises it in the Assurance Inbox).
+
 One implementation: `TrustedProxyMiddleware` (outermost, `app/app.py`)
 rewrites the ASGI scope (`client`, `scheme`, `Host`), and `client_ip` is the
 one helper every audit row, DCR and session reads the client's address
@@ -34,11 +42,32 @@ through. Uvicorn's and Gunicorn's own proxy-header handling is switched off
 from __future__ import annotations
 
 import ipaddress
+import json
+import logging
+import threading
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 from app import env_vars
+
+logger = logging.getLogger(__name__)
+
+# The headers a proxy sets to say who the caller is (an address or a client
+# certificate). From a peer that is not a trusted proxy, any of them means a
+# proxy that is not listed, or a caller writing its own. The Core Gateway's
+# list is the same.
+FORWARDED_HEADERS = (
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-forwarded-client-cert",
+)
+UNTRUSTED_FORWARDING_CODE = "forwarded_header_from_untrusted_peer"
+_LOG_INTERVAL_S = 60.0
 
 _Address = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 _Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
@@ -179,6 +208,87 @@ def resolve(peer: Optional[str], headers: Headers, trusted: Sequence[_Network]) 
     )
 
 
+@dataclass(frozen=True)
+class UntrustedForwarding:
+    """A forwarded header that came from a peer that is not a trusted proxy."""
+
+    header: str
+    peer: str
+
+
+def untrusted_forwarding(peer: Optional[str], headers: Headers, trusted: Sequence[_Network]) -> Optional[UntrustedForwarding]:
+    """The first of `FORWARDED_HEADERS` a request from `peer` carries when
+    `peer` is not a trusted proxy; None from a trusted proxy, without a peer,
+    or without such a header."""
+    if not peer:
+        return None
+    peer_address = _address(peer)
+    if _trusted(peer_address, trusted):
+        return None
+    present = {key.lower() for key, _ in headers}
+    for name in FORWARDED_HEADERS:
+        if name.encode() in present:
+            return UntrustedForwarding(name, str(peer_address) if peer_address is not None else peer)
+    return None
+
+
+class _Reports:
+    """When this process last logged the finding."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last: Optional[float] = None
+
+    def due(self, now: float) -> bool:
+        with self._lock:
+            if self._last is not None and now - self._last < _LOG_INTERVAL_S:
+                return False
+            self._last = now
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last = None
+
+
+_REPORTS = _Reports()
+
+
+def reset_reports() -> None:
+    """Forget when the finding was last logged (tests)."""
+    _REPORTS.reset()
+
+
+def _report(found: UntrustedForwarding) -> None:
+    if _REPORTS.due(time.monotonic()):
+        logger.warning(
+            "a request carried %s from %s, which is not in BRUTOR_TRUSTED_PROXIES: the header is "
+            "not believed and the caller is recorded as that address. If a proxy sits in front "
+            "of the Control Plane, list it in BRUTOR_TRUSTED_PROXIES. Reported at most once a "
+            "minute.",
+            found.header,
+            found.peer,
+        )
+
+
+async def _refuse(send) -> None:
+    body = json.dumps(
+        {
+            "detail": "the request carries a forwarded header from a peer that is not a trusted proxy "
+            "(BRUTOR_TRUSTED_PROXIES); send it directly, or through a listed proxy",
+            "code": UNTRUSTED_FORWARDING_CODE,
+        }
+    ).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 400,
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
 def _peer(scope) -> Optional[str]:
     client = scope.get("client")
     return client[0] if client else None
@@ -210,7 +320,17 @@ class TrustedProxyMiddleware:
             client = scope.get("client")
             if client:
                 headers = list(scope.get("headers") or [])
-                resolved = resolve(client[0], headers, _configured())
+                trusted = _configured()
+                found = untrusted_forwarding(client[0], headers, trusted)
+                if found is not None:
+                    _report(found)
+                    if env_vars.BRUTOR_TRUSTED_PROXIES_STRICT_ENABLED.flag():
+                        if scope["type"] == "http":
+                            await _refuse(send)
+                        else:
+                            await send({"type": "websocket.close", "code": 1008})
+                        return
+                resolved = resolve(client[0], headers, trusted)
                 port = client[1] if resolved.client == client[0] else 0
                 scope["client"] = (resolved.client, port)
                 if resolved.scheme:

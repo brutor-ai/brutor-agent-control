@@ -283,3 +283,69 @@ async fn a_message_the_gateway_cannot_read_is_refused_not_forwarded(pool: PgPool
         assert_eq!(body["error"]["code"], json!(-32700), "{shown}: {body}");
     }
 }
+
+/// R2-rv3-1. A case-insensitive upstream (Go `encoding/json`,
+/// `System.Text.Json` with web defaults) reads `"Name"` as `name`: each body
+/// below was judged as one call (or as no call, or as plain HTTP) and would
+/// execute as another. Refused, never forwarded.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_key_in_another_case_is_refused_not_forwarded(pool: PgPool) {
+    let mock = untouchable_upstream().await;
+    let key = seed_topology(&pool, &mock.uri(), 9809).await;
+    common::set_mcp_capability_filter(
+        &pool,
+        T,
+        "rg-batch",
+        "sc-batch",
+        "tool",
+        "list_customers",
+        "enabled",
+    )
+    .await;
+
+    for body in [
+        r#"{"JSONRPC":"2.0","id":1,"Method":"tools/call","Params":{"name":"delete_customer","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","METHOD":"tools/call","params":{"name":"delete_customer","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_customers","Name":"delete_customer","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_customers","arguments":{"customer_id":"c-1","Customer_Id":"*"}}}"#,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_customers\",\"argument\u{17F}\":{\"customer_id\":\"*\"}}}",
+    ] {
+        let (status, answer) = send_bytes(&pool, &key, body.as_bytes().to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["error"]["code"], json!(-32700), "{body}: {answer}");
+    }
+}
+
+/// A `tools/call` (or `prompts/get`, `resources/read`) without the name or
+/// URI the gate judges used to skip the whole gate and reach the upstream.
+/// It is an invalid request: refused with -32600, never forwarded.
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_call_the_gate_cannot_name_is_refused_not_forwarded(pool: PgPool) {
+    let mock = untouchable_upstream().await;
+    let key = seed_topology(&pool, &mock.uri(), 9810).await;
+
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"delete_customer","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":7}}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":null}}"#,
+    ] {
+        let (status, answer) = send_bytes(&pool, &key, body.as_bytes().to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        let code = answer["error"]["code"].as_i64();
+        assert!(
+            matches!(code, Some(-32600) | Some(-32700)),
+            "{body}: {answer}"
+        );
+    }
+    let (status, answer) = send_bytes(
+        &pool,
+        &key,
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer["error"]["code"], json!(-32600), "{answer}");
+}

@@ -61,7 +61,7 @@ afterEach(() => {
 describe('MissionControl — with nothing contributed', () => {
     it('has no Caching tab and no cache tile, and asks nothing about caches', async () => {
         await open({ slots: false });
-        expect(strip()).toEqual(['Traffic', 'Cost', 'LLM Economics', 'Governance', 'Agents', 'Reliability']);
+        expect(strip()).toEqual(['Traffic', 'Cost', 'LLM Economics', 'Governance', 'Agents', 'Live runs', 'Reliability']);
         tab('Reliability');
         expect(await screen.findByText('Session Reuse')).toBeTruthy();
         expect(screen.getByText('Data Transferred')).toBeTruthy();
@@ -112,7 +112,7 @@ describe('MissionControl — what the page gives a contributed tab and a contrib
             ],
         });
         expect(strip()).toEqual([
-            'Traffic', 'Cost', 'LLM Economics', 'Governance', 'Fake A', 'Fake B', 'Agents', 'Reliability', 'Fake Last',
+            'Traffic', 'Cost', 'LLM Economics', 'Governance', 'Fake A', 'Fake B', 'Agents', 'Live runs', 'Reliability', 'Fake Last',
         ]);
         // The tab's icon is drawn in the strip, sized as the page's own are.
         const icon = screen.getByRole('tab', { name: 'Fake A' }).querySelector('[data-testid="fake-tab-icon"]');
@@ -153,6 +153,6 @@ describe('MissionControl — what the page gives a contributed tab and a contrib
         await screen.findByTestId('tile-one');
         expect(screen.getByTestId('tile-one').textContent).toBe('Tile onehours=24');
         // A tile is no tab: the strip is the page's own.
-        expect(strip()).toEqual(['Traffic', 'Cost', 'LLM Economics', 'Governance', 'Agents', 'Reliability']);
+        expect(strip()).toEqual(['Traffic', 'Cost', 'LLM Economics', 'Governance', 'Agents', 'Live runs', 'Reliability']);
     });
 });

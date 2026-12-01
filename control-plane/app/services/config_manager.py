@@ -63,7 +63,7 @@ class ConfigManager:
         Returns:
             bool: True if all required variables are present and valid
         """
-        required_vars = [env_vars.JWT_SECRET, env_vars.DATABASE_URL, env_vars.ENCRYPTION_KEY]
+        required_vars = [env_vars.DATABASE_URL, env_vars.ENCRYPTION_KEY]
 
         missing_vars = [var.name for var in required_vars if not var.is_set()]
         weak_vars = []
@@ -76,8 +76,8 @@ class ConfigManager:
                 "Set these in your .env file or container environment"
             )
 
-        # The two secrets every token and every stored credential depend on.
-        for var in (env_vars.JWT_SECRET, env_vars.ENCRYPTION_KEY):
+        # The secret every stored credential depends on.
+        for var in (env_vars.ENCRYPTION_KEY,):
             value = var.exact()
             if value and len(value) < 32:
                 weak_vars.append(f"{var.name} (should be 32+ characters)")
@@ -94,12 +94,11 @@ class ConfigManager:
             )
 
         # A secret that still carries a template value is a public secret:
-        # every admin, portal and gateway token is signed with JWT_SECRET
-        # and every stored provider key is wrapped with ENCRYPTION_KEY.
+        # every stored provider key is wrapped with ENCRYPTION_KEY.
         # Refuse to start — the same rule the core proxy and the registry
         # apply, so the platform never comes up half-protected.
         placeholders = [
-            var.name for var in (env_vars.JWT_SECRET, env_vars.ENCRYPTION_KEY)
+            var.name for var in (env_vars.ENCRYPTION_KEY,)
             if var.exact() and is_placeholder_secret(var.exact())
         ]
         if placeholders:
@@ -137,21 +136,8 @@ class ConfigManager:
         return env_vars.BRUTOR_CONTROL_PLANE_PUBLIC_URL.string() or f"http://{self.get_listen_addr()}"
 
     # =========================================================================
-    # JWT & Encryption Configuration
+    # Encryption Configuration
     # =========================================================================
-
-    def get_jwt_secret(self) -> str:
-        """Get JWT secret (REQUIRED)"""
-        secret = env_vars.JWT_SECRET.exact()
-        if not secret:
-            raise ValueError(f"{env_vars.JWT_SECRET.name} must be set in environment")
-        return secret
-
-    def get_jwt_algorithm(self) -> str:
-        """Get JWT signing algorithm"""
-        from app.core.jwt_settings import jwt_algorithm
-
-        return jwt_algorithm()
 
     def get_encryption_key(self) -> str:
         """Get encryption key (REQUIRED)"""

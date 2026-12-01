@@ -6,9 +6,7 @@
 //! These exercise the DB-dependent decision logic of the new inbound
 //! OAuth `…/authorize` route and the rewritten discovery metadata:
 //!
-//!   * a **registered** (non-URL) client_id 302s straight to the IdP's
-//!     authorization endpoint with its query preserved (behavior
-//!     identical to the pre-bridge direct flow);
+//!   (every other client is bridged too: `facade_authorize_bridge.rs`);
 //!   * a **CIMD** (https URL) client_id needs Redis for bridge state —
 //!     without it the route fails closed (503) rather than silently
 //!     dropping the flow;
@@ -58,41 +56,6 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Option<String>, Stri
 
 fn authorize_uri(query: &str) -> String {
     format!("/v1/proxy/oauth/{MCP}/{IDP}/authorize?{query}")
-}
-
-#[sqlx::test(migrations = "tests/migrations")]
-async fn registered_client_passes_through_to_idp(pool: sqlx::PgPool) {
-    seed_tenant(&pool, TENANT).await;
-    seed_mcp_server(&pool, MCP, TENANT, "CIMD test").await;
-    seed_idp(
-        &pool,
-        IDP,
-        TENANT,
-        Some(IDP_AUTHORIZE),
-        Some("https://idp.test.local/register"),
-    )
-    .await;
-    let app = build_oauth_app(build_test_state(pool));
-
-    let (status, location, _) = get(
-        &app,
-        &authorize_uri(
-            "response_type=code&client_id=my-registered-client\
-             &redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&state=xyz&scope=openid",
-        ),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
-    let loc = location.expect("Location header");
-    assert!(
-        loc.starts_with(IDP_AUTHORIZE),
-        "should 302 to the IdP: {loc}"
-    );
-    // Original params preserved verbatim — the gateway is a pass-through here.
-    assert!(loc.contains("client_id=my-registered-client"), "{loc}");
-    assert!(loc.contains("state=xyz"), "{loc}");
-    assert!(loc.contains("scope=openid"), "{loc}");
 }
 
 #[sqlx::test(migrations = "tests/migrations")]
@@ -218,10 +181,10 @@ async fn metadata_advertises_bridge_when_idp_supports_dcr(pool: sqlx::PgPool) {
         cfg["client_id_metadata_document_supported"],
         serde_json::json!(true)
     );
-    // RFC 9207 stays off for the facade (authorize not proxied for iss).
+    // Every authorization response is sent by the facade, naming it.
     assert_eq!(
         cfg["authorization_response_iss_parameter_supported"],
-        serde_json::json!(false)
+        serde_json::json!(true)
     );
 }
 
@@ -244,4 +207,82 @@ async fn metadata_disables_cimd_without_idp_dcr(pool: sqlx::PgPool) {
         cfg["client_id_metadata_document_supported"],
         serde_json::json!(false)
     );
+}
+
+/// The CIMD document fetch runs on the unauthenticated authorize endpoint
+/// for a URL anyone names (R2-rv1-3): each fetch is counted per client
+/// address (and per document URL and tenant) before it is made, a refused
+/// destination is never fetched, and why a fetch failed is logged, never
+/// answered (no port or status oracle).
+#[sqlx::test(migrations = "tests/migrations")]
+async fn a_cimd_fetch_is_rate_limited_and_answers_a_fixed_error(pool: sqlx::PgPool) {
+    seed_tenant(&pool, TENANT).await;
+    seed_mcp_server(&pool, MCP, TENANT, "CIMD test").await;
+    seed_idp(
+        &pool,
+        IDP,
+        TENANT,
+        Some(IDP_AUTHORIZE),
+        Some("https://idp.test.local/register"),
+    )
+    .await;
+    let app = build_oauth_app(crate::common::build_test_state_with_redis(pool).await);
+    const PEER: &str = "198.51.100.23";
+    // A document URL the outbound policy refuses (NAT64 of 10.0.0.5), unique
+    // per run so the per-document window starts empty.
+    let doc = format!(
+        "https://[64:ff9b::a00:5]:{}/client.json",
+        std::process::id() % 60000 + 1
+    );
+    let mut r = crate::common::test_redis_manager().await;
+    let now = crate::common::db_now().unix_seconds();
+    for key in
+        brutor_gateway_core::routes::oauth::cimd_fetch_limit_keys(TENANT, Some(PEER), &doc, now)
+    {
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+    }
+    let uri = authorize_uri(&format!(
+        "response_type=code&client_id={}\
+         &redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&code_challenge=abc&code_challenge_method=S256",
+        url::form_urlencoded::byte_serialize(doc.as_bytes()).collect::<String>()
+    ));
+    let send = || {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("X-Tenant-ID", TENANT)
+            .body(Body::empty())
+            .unwrap();
+        let peer: std::net::SocketAddr = format!("{PEER}:40000").parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let retry = resp.headers().get("retry-after").is_some();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, retry, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    for _ in 0..30 {
+        let (status, _, body) = send().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("could not be fetched")
+                && !body.contains("refused by policy")
+                && !body.contains("10.0.0.5")
+                && !body.contains("a00:5"),
+            "a fixed text, no reason: {body}"
+        );
+    }
+    let (status, retry, body) = send().await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(retry, "a 429 says when to retry");
 }

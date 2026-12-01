@@ -4,6 +4,9 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import ReplicaAcknowledgementNote from './ReplicaAcknowledgementNote';
+import type { ReplicaAcknowledgement } from '../../lib/replicaAcknowledgement';
+import { refusalMessage } from '../../lib/serverRefusal';
 import {
     Gauge,
     Lock,
@@ -22,6 +25,7 @@ import {
     CounterKind,
     CounterListResponse,
     CounterScope,
+    isResettableCounterKind,
 } from '../../lib/systemOpsTypes';
 import {
     readFiltersFromUrl,
@@ -144,6 +148,8 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
     );
     const [confirm, setConfirm] = useState<ConfirmIntent | null>(null);
     const [actionInFlight, setActionInFlight] = useState(false);
+    // How the gateway instances answered the last reset or release.
+    const [actionResult, setActionResult] = useState<{ what: string; acknowledgement: ReplicaAcknowledgement } | null>(null);
 
     // Deep-link contract — keep the URL in sync as the
     // operator narrows their filters. The next bookmark / share gets
@@ -265,7 +271,7 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
     // ── Confirm + action handlers ────────────────────────────────
 
     const requestReset = (row: CounterEntry) => {
-        if (!canOperate) return;
+        if (!canOperate || !isResettableCounterKind(row.kind)) return;
         setConfirm({ kind: 'reset', row });
     };
     const requestRelease = (row: CounterEntry) => {
@@ -276,18 +282,23 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
     const executeConfirmed = useCallback(async () => {
         if (!confirm) return;
         setActionInFlight(true);
+        setActionResult(null);
         try {
             if (confirm.kind === 'reset') {
-                await gatewayClient.resetSystemCounter({
+                const kind = confirm.row.kind;
+                if (!isResettableCounterKind(kind)) return;
+                const answer = await gatewayClient.resetSystemCounter({
                     scope: confirm.row.group_id ? 'group' : 'tenant',
                     id: confirm.row.group_id ?? confirm.row.tenant_id,
-                    limit_types: [confirm.row.kind],
+                    limit_types: [kind],
                 });
+                setActionResult({ what: 'Counter reset', acknowledgement: answer.acknowledgement });
             } else {
-                await gatewayClient.releaseSystemCooldown({
+                const answer = await gatewayClient.releaseSystemCooldown({
                     scope: confirm.row.group_id ? 'group' : 'tenant',
                     id: confirm.row.group_id ?? confirm.row.tenant_id,
                 });
+                setActionResult({ what: 'Cooldown release', acknowledgement: answer.acknowledgement });
             }
             setConfirm(null);
             // Optimistic re-poll so the operator sees the effect
@@ -298,7 +309,10 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
             // operator actions are high-stakes, and a toast that's
             // already faded is a worse failure mode than a banner
             // on the confirm modal.
-            setError(errorMessage(e) || String(e));
+            // A refusal carries the Control Plane's sentence: no such
+            // subject in this tenant (404), or not sent to the instances, so
+            // nothing changed (503).
+            setError(refusalMessage(e, 'The action failed'));
         } finally {
             setActionInFlight(false);
         }
@@ -357,6 +371,14 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
                     Refresh
                 </button>
             </header>
+
+            {actionResult && (
+                <ReplicaAcknowledgementNote
+                    what={actionResult.what}
+                    acknowledgement={actionResult.acknowledgement}
+                    testId="system-counters-action-result"
+                />
+            )}
 
             {/* ── Filters ── */}
             <FilterBar
@@ -446,7 +468,7 @@ const SystemCountersPane: React.FC<Props> = ({ onTabChange: _onTabChange }) => {
                         Reset / Release.
                     </span>{' '}
                     These are <em>authoritative</em> &mdash; they
-                    reach every gateway replica in milliseconds. Use Reset to clear a stuck
+                    reach every gateway instance in milliseconds. Use Reset to clear a stuck
                     counter, Release to lift an active cooldown.
                 </div>
             </div>
@@ -722,13 +744,13 @@ const CounterRowView: React.FC<CounterRowViewProps> = ({
                     // also open the detail drawer underneath them.
                     onClick={e => e.stopPropagation()}
                 >
-                    <ActionButton
+                    {isResettableCounterKind(row.kind) && <ActionButton
                         label="Reset"
                         icon={<RotateCcw className="w-3.5 h-3.5" />}
                         canOperate={canOperate}
                         onClick={onReset}
                         testId={`system-counters-reset-${row.kind}-${row.subject_id ?? 'all'}`}
-                    />
+                    />}
                     <ActionButton
                         label="Release"
                         icon={<Snowflake className="w-3.5 h-3.5" />}
@@ -828,7 +850,7 @@ const DetailDrawer: React.FC<DetailDrawerProps> = ({ row, onClose }) => (
             />
             <div className="mt-4 text-xs text-tertiary border-t border-default pt-3 space-y-3">
                 <p>
-                    The gateway holds the authoritative state. The values above are aggregated from the last 60 seconds of usage — they may lag a fast burst by a few seconds. Reset and Release Cooldown reach every replica (typically
+                    The gateway holds the authoritative state. The values above are aggregated from the last 60 seconds of usage — they may lag a fast burst by a few seconds. Reset and Release Cooldown reach every instance (typically
                     under 50ms in production).
                 </p>
                 {/* Outbound deep links — bi-directional incident flow:
@@ -950,7 +972,7 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
                 <h4 className="text-base font-semibold">{title}</h4>
                 <p className="text-sm text-secondary">{summary}</p>
                 <p className="text-xs text-tertiary">
-                    This action is audited. It takes effect on every gateway replica.
+                    This action is audited. It takes effect on every gateway instance.
                 </p>
                 {error && (
                     <div

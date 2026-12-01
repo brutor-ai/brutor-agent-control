@@ -7,7 +7,7 @@ import React, { createContext, useContext, useEffect, useState, ReactNode } from
 import { useGateway } from '../hooks/useGateway';
 import { useAuth } from '../hooks/useAuth';
 import { useTheme } from '../hooks/useTheme';
-import { applyTenantBranding } from '../ui-style/react/index';
+import { applyTenantBranding } from '@brutor/ui-style';
 import { runBackground } from '../lib/asyncSafe';
 import { consoleName, PRODUCT_NAME } from '../app/productName';
 import { errorKind } from '../lib/narrow';

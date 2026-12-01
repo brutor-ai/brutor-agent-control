@@ -67,7 +67,6 @@ def approval_required_reach(
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id.in_(ids),
         AISystemRun.started_at >= since,
-        AISystemRun.is_replay.is_(False),
     ).group_by(AISystemRun.actor_type)
     recent = 0
     unbound_runs = 0

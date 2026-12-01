@@ -156,8 +156,7 @@ class TestCrud:
         row = _row(h, vs)
         assert (row["tenant_id"], row["enabled"]) == ("t1", True)
         assert [t["exposed_name"] for t in row["capabilities"]["tools"]] == ["renamed"]
-        assert row["capabilities"]["source_mapping"]["renamed"] == "up-t1"
-        assert row["capabilities"]["reverse_name_mapping"]["renamed"] == "read"
+        assert row["capabilities"]["mappings"]["tools"]["renamed"] == {"server_id": "up-t1", "capability_name": "read"}
         got = _audited(h, "t1", "virtual_server_create")
         assert got == before + 1 or got > 0
 
@@ -201,7 +200,7 @@ class TestCrud:
         vs = _vs(h)
         r = h.client.patch(f"{BASE}/{vs}", json={"capabilities": _caps("up2-t1", "write")}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
-        assert _row(h, vs)["capabilities"]["source_mapping"]["write"] == "up2-t1"
+        assert _row(h, vs)["capabilities"]["mappings"]["tools"]["write"]["server_id"] == "up2-t1"
 
     def test_delete_removes_it(self, h):
         vs = _vs(h)
@@ -240,12 +239,12 @@ class TestCapabilityEdits:
             assert r.status_code == 201, r.text
         caps = _row(h, vs)["capabilities"]
         assert caps["tools"] and caps["resources"] and caps["prompts"]
-        assert caps["source_mapping"]["extra"] == "up-t1", "the core routes tools/call by this map"
+        assert caps["mappings"]["tools"]["extra"]["server_id"] == "up-t1", "the core routes tools/call by this map"
         r = h.client.delete(f"{BASE}/{vs}/capabilities/source/up-t1", headers=t1)
         assert r.status_code == 200, r.text
         caps = _row(h, vs)["capabilities"]
         assert not caps["tools"] and not caps["resources"] and not caps["prompts"]
-        assert caps["source_mapping"] == {} and caps["reverse_name_mapping"] == {}
+        assert caps["mappings"]["tools"] == {}
 
     def test_removing_one_source_keeps_the_other(self, h):
         vs = _vs(h, caps={"tools": []})
@@ -255,4 +254,20 @@ class TestCapabilityEdits:
         assert h.client.delete(f"{BASE}/{vs}/capabilities/source/up-t1", headers=t1).status_code == 200
         caps = _row(h, vs)["capabilities"]
         assert [t["server_id"] for t in caps["tools"]] == ["up2-t1"]
-        assert caps["source_mapping"] == {"b": "up2-t1"}
+        assert caps["mappings"]["tools"] == {"b": {"server_id": "up2-t1", "capability_name": "b"}}
+
+    def test_removing_a_source_drops_its_resources_and_prompts_from_every_map(self, h):
+        vs = _vs(h, caps={"tools": []})
+        t1 = h.headers("t1")
+        for sid in ("up-t1", "up2-t1"):
+            assert h.client.post(f"{BASE}/{vs}/capabilities/resource?source_server_id={sid}"
+                                 f"&resource_uri=file:///{sid}", headers=t1).status_code == 201
+            assert h.client.post(f"{BASE}/{vs}/capabilities/prompt?source_server_id={sid}"
+                                 f"&prompt_name=p-{sid}", headers=t1).status_code == 201
+        caps = _row(h, vs)["capabilities"]
+        assert set(caps["mappings"]["resources"]) == {"file:///up-t1", "file:///up2-t1"}
+        assert caps["mappings"]["prompts"]["p-up-t1"] == {"server_id": "up-t1", "capability_name": "p-up-t1"}
+        assert h.client.delete(f"{BASE}/{vs}/capabilities/source/up-t1", headers=t1).status_code == 200
+        caps = _row(h, vs)["capabilities"]
+        assert set(caps["mappings"]["resources"]) == {"file:///up2-t1"}
+        assert set(caps["mappings"]["prompts"]) == {"p-up2-t1"}

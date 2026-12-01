@@ -8,9 +8,16 @@
 //!
 //! ```text
 //!   pending  ── submit ──▶  submitted  ── poll ──▶  succeeded
-//!                    │                       │
-//!                    └── failed              └── failed
+//!      │             │           │           │
+//!      │             └── failed  │           └── failed
+//!      │ cancel (not sent)       │ cancel
+//!      ▼                         ▼
+//!   cancelled  ◀── provider stopped ──  cancelling ── provider finished ──▶ succeeded
 //! ```
+//!
+//! A cancel reaches the provider: a job it has is `cancelling` until the
+//! provider has stopped it (`cancelled`) or says it had already finished
+//! (`succeeded`: the clip was made and billed, and is kept).
 //!
 //! Runs as a single tokio task that ticks every
 //! `VIDEO_PIPELINE_TICK_SECS`. Per tick:
@@ -33,6 +40,27 @@
 //! provider outage from running us through every queued row in
 //! one go.
 //!
+//! Every replica of the gateway runs this pipeline. A tick works on a row
+//! only while it holds the row's claim (`claimed_by`, `claim_expires_at`):
+//! it takes the claim with one conditional `UPDATE` before it calls the
+//! provider for the row and lets it go after, and no other tick takes a row
+//! whose claim has not expired. So a job is sent, polled and cancelled by
+//! one replica at a time, and never sent twice. A replica that stops while
+//! it holds a claim leaves it to expire ([`CLAIM_SECS`]); every provider
+//! call is bounded ([`MAX_CALL_SECS`]) so the work on a row ends before
+//! its claim does.
+//!
+//! A replica can still stop after the provider accepted a job and before it
+//! recorded the provider's id, and a submit's answer can be lost (no
+//! readable answer, a server error). fal's queue takes no idempotency key,
+//! so the pipeline records the submission (`submit_started_at`, and the body
+//! in `submit_input`) before it calls the provider. A job with a recorded
+//! submission and no provider id is never sent again: it is looked up in the
+//! provider's list of requests ([`VideoProvider::find_submitted`]); found,
+//! its id is recorded and the job goes on; not found within
+//! [`RECONCILE_WINDOW`], the job fails (or a cancel of it ends) without a
+//! second send.
+//!
 //! Provider abstraction: the [`VideoProvider`] trait wraps the
 //! two operations we need. fal.ai is the only first-class
 //! provider today (`FalProvider`). Replicate / Runway / Pika are
@@ -42,8 +70,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use brutor_time::{SignedDuration, UtcDateTime};
 use bytes::Bytes;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -59,10 +87,107 @@ pub const DEFAULT_TICK_SECS: u64 = 10;
 /// calls per tick.
 pub const MAX_BATCH: i64 = 25;
 
+/// How long a tick holds the claim on a row: longer than the provider calls
+/// of one row can take (a handful, each at most [`MAX_CALL_SECS`]).
+pub const CLAIM_SECS: f64 = 1800.0;
+
+/// The longest a single provider call of the pipeline may take: the model
+/// row's `timeout`, at most this.
+pub const MAX_CALL_SECS: u64 = 300;
+
+/// The bounded per-call timeout of a model row.
+fn call_timeout_secs(timeout: Option<f64>) -> u64 {
+    (timeout.unwrap_or(60.0).max(1.0) as u64).min(MAX_CALL_SECS)
+}
+
+/// The ids of up to [`MAX_BATCH`] rows in `status` no tick holds, oldest
+/// first by `order` (a column name of the table).
+async fn unclaimed(db: &PgPool, status: &str, order: &str) -> Result<Vec<String>, sqlx::Error> {
+    let sql = format!(
+        "SELECT id FROM video_generation_jobs \
+         WHERE status = $1 AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+         ORDER BY {order} ASC LIMIT $2"
+    );
+    // The text is built from constants only; every value is bound.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+        .bind(status)
+        .bind(MAX_BATCH)
+        .fetch_all(db)
+        .await
+}
+
+/// Take the claim on row `id` for `token`, if the row is still in
+/// `status` and no other tick holds it; the row's `columns`, or `None`. One
+/// statement: two replicas asking at once, one gets the row.
+async fn claim<T>(
+    db: &PgPool,
+    id: &str,
+    status: &str,
+    token: &str,
+    columns: &str,
+) -> Result<Option<T>, sqlx::Error>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
+    let sql = format!(
+        "UPDATE video_generation_jobs \
+         SET claimed_by = $2, claim_expires_at = NOW() + make_interval(secs => $3) \
+         WHERE id = $1 AND status = $4 \
+           AND (claim_expires_at IS NULL OR claim_expires_at <= NOW()) \
+         RETURNING {columns}"
+    );
+    // The text is built from constants only; every value is bound.
+    sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(id)
+        .bind(token)
+        .bind(CLAIM_SECS)
+        .bind(status)
+        .fetch_optional(db)
+        .await
+}
+
+/// Let go of the claim `token` holds on `held`, if any.
+async fn release(db: &PgPool, held: &mut Option<String>, token: &str) {
+    let Some(id) = held.take() else {
+        return;
+    };
+    let released = sqlx::query(
+        "UPDATE video_generation_jobs SET claimed_by = NULL, claim_expires_at = NULL \
+         WHERE id = $1 AND claimed_by = $2",
+    )
+    .bind(&id)
+    .bind(token)
+    .execute(db)
+    .await;
+    // Not let go: the claim expires on its own (`CLAIM_SECS`).
+    if let Err(e) = released {
+        crate::services::db_errors::record(&e);
+    }
+}
+
+/// A claim token of one tick's phase: no other tick has it.
+fn claim_token() -> String {
+    format!("video-{}", uuid::Uuid::new_v4().simple())
+}
+
+const PENDING_COLUMNS: &str = "id, tenant_id, model_id, prompt, resolution, duration_seconds, submit_started_at, submit_input";
+const SUBMITTED_COLUMNS: &str = "id, tenant_id, actor_id, chat_id, model_id, duration_seconds, \
+     provider_request_id, updated_at, submit_started_at, submit_input";
+
+/// How long after a submission began the provider's list is searched for
+/// it. An accepted request is listed well within it; one still not listed
+/// after it was not accepted, or cannot be told apart, and is not sent
+/// again either way.
+pub const RECONCILE_WINDOW: SignedDuration = SignedDuration::from_hours(1);
+
+/// How far before a recorded submission the provider's list is read from:
+/// the provider's clock and the database's may differ.
+const RECONCILE_SKEW: SignedDuration = SignedDuration::from_mins(5);
+
 /// After this long with no progress, a stuck `submitted` job is
 /// flagged `failed` so it stops eating poller cycles. Operators
 /// can re-submit by clearing the row.
-pub const STUCK_AFTER: ChronoDuration = ChronoDuration::hours(1);
+pub const STUCK_AFTER: SignedDuration = SignedDuration::from_hours(1);
 
 /// Default video retention — same 30 days as the rest of the
 /// Files-API media types.
@@ -77,6 +202,17 @@ pub struct SubmitOutcome {
     /// Upstream queue id. Saved into the row so the next tick
     /// can poll status.
     pub provider_request_id: String,
+}
+
+/// Why a submit did not give a provider id.
+#[derive(Debug)]
+pub enum SubmitError {
+    /// The provider did not take the job: it refused it, or nothing was
+    /// sent.
+    NotAccepted(String),
+    /// It may have: the answer was lost (no answer, a server error, one
+    /// that cannot be read). The job is looked up in the provider's list.
+    Unknown(String),
 }
 
 /// Outcome of a `poll_status` call.
@@ -96,19 +232,71 @@ pub enum StatusOutcome {
     Failed { error: String },
 }
 
+/// What the provider said to a cancel.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The job is stopped (or the provider no longer has it).
+    Cancelled,
+    /// The provider is stopping it; it may still finish. Poll to learn which.
+    Requested,
+    /// It had finished before the cancel arrived.
+    Finished,
+    /// The provider has no way to cancel a job: why.
+    Unsupported(&'static str),
+}
+
 /// Per-provider implementation. Keep it small — pipeline holds
 /// the DB and the row, providers only know how to talk to their
 /// own queue API.
 #[async_trait::async_trait]
 pub trait VideoProvider: Send + Sync {
-    async fn submit(&self, ctx: &ProviderCtx<'_>) -> Result<SubmitOutcome, String>;
+    /// The body [`submit`](Self::submit) sends for the job, recorded before
+    /// the call.
+    fn submit_input(&self, ctx: &ProviderCtx<'_>) -> Value;
+
+    /// Send the job, with the body [`submit_input`](Self::submit_input) gave.
+    async fn submit(
+        &self,
+        ctx: &ProviderCtx<'_>,
+        input: &Value,
+    ) -> Result<SubmitOutcome, SubmitError>;
+
+    /// The ids of the provider's requests for the model sent with `input`
+    /// since `since`, oldest first: where a submission whose answer was
+    /// lost went. An error when the list cannot be read whole.
+    async fn find_submitted(
+        &self,
+        ctx: &ProviderCtx<'_>,
+        input: &Value,
+        since: UtcDateTime,
+    ) -> Result<Vec<String>, String>;
 
     async fn poll(
         &self,
         ctx: &ProviderCtx<'_>,
         provider_request_id: &str,
     ) -> Result<StatusOutcome, String>;
+
+    /// Cancel the job at the provider.
+    async fn cancel(
+        &self,
+        ctx: &ProviderCtx<'_>,
+        provider_request_id: &str,
+    ) -> Result<CancelOutcome, String>;
 }
+
+/// The statement that cancels a video job, shared by every cancel route
+/// (the gateway's `DELETE /v1/proxy/llm/video/jobs/{id}` and the Control
+/// Plane's admin route, which runs the same SQL): a job not yet sent becomes
+/// `cancelled`, a job the provider has becomes `cancelling` and the pipeline
+/// cancels it there. A job whose submission was recorded and whose answer was
+/// lost may be at the provider: it is `cancelling`, and the pipeline finds it
+/// in the provider's list. Only an in-flight job changes.
+pub const CANCEL_SET_SQL: &str = "status = CASE WHEN status = 'pending' AND provider_request_id IS NULL \
+     AND submit_started_at IS NULL THEN 'cancelled' ELSE 'cancelling' END, \
+     completed_at = CASE WHEN status = 'pending' AND provider_request_id IS NULL \
+     AND submit_started_at IS NULL THEN CURRENT_TIMESTAMP ELSE completed_at END, \
+     updated_at = CURRENT_TIMESTAMP";
 
 /// Read-only view of the row + the model being used. Passed to
 /// provider adapters so they don't take a copy of the world.
@@ -152,8 +340,11 @@ pub async fn run_once(
     if let Err(err) = drive_pending(db, http, encryption).await {
         tracing::warn!("video pipeline: drive_pending failed: {err}");
     }
-    if let Err(err) = drive_submitted(db, storage, http, encryption).await {
+    if let Err(err) = drive_submitted(db, storage.clone(), http, encryption).await {
         tracing::warn!("video pipeline: drive_submitted failed: {err}");
+    }
+    if let Err(err) = drive_cancelling(db, storage, http, encryption).await {
+        tracing::warn!("video pipeline: drive_cancelling failed: {err}");
     }
 }
 
@@ -191,6 +382,8 @@ struct PendingRow {
     prompt: String,
     resolution: Option<String>,
     duration_seconds: Option<i32>,
+    submit_started_at: Option<UtcDateTime>,
+    submit_input: Option<Value>,
 }
 
 async fn drive_pending(
@@ -198,20 +391,17 @@ async fn drive_pending(
     http: &reqwest::Client,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
-    let rows: Vec<PendingRow> = sqlx::query_as(
-        r#"
-        SELECT id, tenant_id, model_id, prompt, resolution, duration_seconds
-        FROM video_generation_jobs
-        WHERE status = 'pending'
-        ORDER BY created_at ASC
-        LIMIT $1
-        "#,
-    )
-    .bind(MAX_BATCH)
-    .fetch_all(db)
-    .await?;
-
-    for row in rows {
+    let token = claim_token();
+    let mut held: Option<String> = None;
+    for candidate in unclaimed(db, "pending", "created_at").await? {
+        release(db, &mut held, &token).await;
+        let Some(row) =
+            claim::<PendingRow>(db, &candidate, "pending", &token, PENDING_COLUMNS).await?
+        else {
+            // Another replica has it, or it is no longer pending.
+            continue;
+        };
+        held = Some(row.id.clone());
         let Some(model_id) = row.model_id.clone() else {
             mark_failed(db, &row.id, "model_id is null").await;
             continue;
@@ -248,7 +438,13 @@ async fn drive_pending(
             }
         };
 
-        let api_key = model.decrypted_api_key(encryption);
+        let api_key = match model.decrypted_api_key(encryption) {
+            Ok(key) => key,
+            Err(refusal) => {
+                mark_failed(db, &row.id, &refusal).await;
+                continue;
+            }
+        };
         let ctx = ProviderCtx {
             http,
             model_provider: &model.provider,
@@ -258,15 +454,77 @@ async fn drive_pending(
             prompt: &row.prompt,
             resolution: row.resolution.as_deref(),
             duration_seconds: row.duration_seconds,
-            timeout_secs: model.timeout.unwrap_or(60.0) as u64,
+            timeout_secs: call_timeout_secs(model.timeout),
         };
 
-        match provider.submit(&ctx).await {
+        // A submission already recorded is never sent again: the provider's
+        // list says where it went.
+        if let Some(started) = row.submit_started_at {
+            match reconcile(
+                db,
+                provider.as_ref(),
+                &ctx,
+                &row.id,
+                started,
+                row.submit_input.as_ref(),
+            )
+            .await
+            {
+                Reconciliation::Found(id) => {
+                    tracing::info!(job_id = %row.id, provider_request_id = %id, "video job found at the provider");
+                }
+                Reconciliation::NotYet => {}
+                Reconciliation::Absent(why) => {
+                    mark_failed(
+                        db,
+                        &row.id,
+                        &format!(
+                            "{why}. It was not sent again, so that it is not made and billed \
+                             twice; submit it again if the provider has not made it."
+                        ),
+                    )
+                    .await;
+                }
+            }
+            continue;
+        }
+
+        let input = provider.submit_input(&ctx);
+        // Recorded before the call, under this tick's claim: after it, a
+        // stop of this replica leaves the job to be found, not resent.
+        let recorded = sqlx::query(
+            "UPDATE video_generation_jobs SET submit_started_at = NOW(), submit_input = $3 \
+             WHERE id = $1 AND claimed_by = $2 AND status = 'pending' \
+               AND submit_started_at IS NULL AND provider_request_id IS NULL",
+        )
+        .bind(&row.id)
+        .bind(&token)
+        .bind(&input)
+        .execute(db)
+        .await;
+        match recorded {
+            Ok(done) if done.rows_affected() == 1 => {}
+            // Cancelled, or taken by another tick, in between: not sent.
+            Ok(_) => continue,
+            Err(e) => {
+                crate::services::db_errors::record(&e);
+                continue;
+            }
+        }
+
+        match provider.submit(&ctx, &input).await {
             Ok(out) => {
+                // A cancel that came while the job was being sent: the
+                // provider has it now, so it is cancelled there
+                // (`cancelling`), whatever the cancel had recorded.
                 let _ = sqlx::query(
                     r#"
                     UPDATE video_generation_jobs
-                    SET status = 'submitted',
+                    SET status = CASE WHEN status = 'pending' THEN 'submitted'
+                                      WHEN status IN ('cancelled', 'cancelling') THEN 'cancelling'
+                                      ELSE status END,
+                        completed_at = CASE WHEN status = 'cancelled' THEN NULL
+                                            ELSE completed_at END,
                         provider_request_id = $1,
                         updated_at = NOW()
                     WHERE id = $2
@@ -282,7 +540,7 @@ async fn drive_pending(
                     "video job submitted"
                 );
             }
-            Err(err) => {
+            Err(SubmitError::NotAccepted(err)) => {
                 tracing::warn!(
                     job_id = %row.id,
                     provider = %model.provider,
@@ -290,9 +548,133 @@ async fn drive_pending(
                 );
                 mark_failed(db, &row.id, &format!("submit failed: {err}")).await;
             }
+            Err(SubmitError::Unknown(err)) => {
+                tracing::warn!(
+                    job_id = %row.id,
+                    provider = %model.provider,
+                    "video submit answer lost; the job is looked up at the provider: {err}"
+                );
+                let truncated: String = err.chars().take(500).collect();
+                let _ = sqlx::query("UPDATE video_generation_jobs SET error = $2 WHERE id = $1")
+                    .bind(&row.id)
+                    .bind(format!(
+                        "submitting: the provider's answer was lost ({truncated}); the job is \
+                         looked up in the provider's list, not sent again"
+                    ))
+                    .execute(db)
+                    .await;
+            }
         }
     }
+    release(db, &mut held, &token).await;
     Ok(())
+}
+
+/// What the provider's list said of a recorded submission.
+enum Reconciliation {
+    /// The provider has it: its id is recorded on the job.
+    Found(String),
+    /// Not listed yet: looked for again on a later tick.
+    NotYet,
+    /// Not listed within [`RECONCILE_WINDOW`], or the list cannot be read:
+    /// why.
+    Absent(String),
+}
+
+/// Find the job `job_id`, whose submission began at `started` with `input`,
+/// in the provider's list, and record the provider's id on it.
+async fn reconcile(
+    db: &PgPool,
+    provider: &dyn VideoProvider,
+    ctx: &ProviderCtx<'_>,
+    job_id: &str,
+    started: UtcDateTime,
+    input: Option<&Value>,
+) -> Reconciliation {
+    let past_window = UtcDateTime::now() - started > RECONCILE_WINDOW;
+    let Some(input) = input else {
+        return Reconciliation::Absent(
+            "the job's submission was recorded without its body, so the provider's list \
+             cannot be searched for it"
+                .into(),
+        );
+    };
+    match provider
+        .find_submitted(ctx, input, started - RECONCILE_SKEW)
+        .await
+    {
+        Ok(ids) => {
+            for id in ids {
+                match adopt(db, job_id, &id).await {
+                    Ok(true) => return Reconciliation::Found(id),
+                    // Another job's: the next one.
+                    Ok(false) => {}
+                    Err(e) => {
+                        crate::services::db_errors::record(&e);
+                        return Reconciliation::NotYet;
+                    }
+                }
+            }
+            if past_window {
+                Reconciliation::Absent(format!(
+                    "the provider's answer to this job's submission was lost, and the provider \
+                     lists no request of it {} minutes after it was sent",
+                    RECONCILE_WINDOW.as_mins()
+                ))
+            } else {
+                Reconciliation::NotYet
+            }
+        }
+        Err(err) if past_window => Reconciliation::Absent(format!(
+            "the provider's answer to this job's submission was lost, and its list of requests \
+             could not be read: {}",
+            err.chars().take(300).collect::<String>()
+        )),
+        Err(err) => {
+            tracing::warn!(
+                job_id,
+                "video job lookup at the provider failed (will retry): {err}"
+            );
+            Reconciliation::NotYet
+        }
+    }
+}
+
+/// Record provider request `id` on job `job_id`, unless a job has it
+/// already; whether it was recorded. Serialised per id, so two jobs never
+/// take the same request.
+async fn adopt(db: &PgPool, job_id: &str, id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("video-provider-request:{id}"))
+        .execute(&mut *tx)
+        .await?;
+    // A job records the request's own URL (`…/requests/{id}`) or its id.
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM video_generation_jobs \
+          WHERE provider_request_id = $1 \
+             OR right(provider_request_id, length($1) + 10) = '/requests/' || $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if taken {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let done = sqlx::query(
+        "UPDATE video_generation_jobs \
+         SET provider_request_id = $2, \
+             status = CASE WHEN status = 'pending' THEN 'submitted' ELSE status END, \
+             error = NULL, updated_at = NOW() \
+         WHERE id = $1 AND provider_request_id IS NULL",
+    )
+    .bind(job_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(done.rows_affected() == 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +690,9 @@ struct SubmittedRow {
     model_id: Option<String>,
     duration_seconds: Option<i32>,
     provider_request_id: Option<String>,
-    updated_at: DateTime<Utc>,
+    updated_at: UtcDateTime,
+    submit_started_at: Option<UtcDateTime>,
+    submit_input: Option<Value>,
 }
 
 async fn drive_submitted(
@@ -317,22 +701,17 @@ async fn drive_submitted(
     http: &reqwest::Client,
     encryption: &crate::services::encryption::EncryptionService,
 ) -> Result<(), sqlx::Error> {
-    let rows: Vec<SubmittedRow> = sqlx::query_as(
-        r#"
-        SELECT id, tenant_id, actor_id, chat_id, model_id, duration_seconds,
-               provider_request_id, updated_at
-        FROM video_generation_jobs
-        WHERE status = 'submitted'
-        ORDER BY updated_at ASC
-        LIMIT $1
-        "#,
-    )
-    .bind(MAX_BATCH)
-    .fetch_all(db)
-    .await?;
-
-    let now = Utc::now();
-    for row in rows {
+    let token = claim_token();
+    let mut held: Option<String> = None;
+    let now = UtcDateTime::now();
+    for candidate in unclaimed(db, "submitted", "updated_at").await? {
+        release(db, &mut held, &token).await;
+        let Some(row) =
+            claim::<SubmittedRow>(db, &candidate, "submitted", &token, SUBMITTED_COLUMNS).await?
+        else {
+            continue;
+        };
+        held = Some(row.id.clone());
         // Stuck-job tripwire — provider is silent for too long.
         if now - row.updated_at > STUCK_AFTER {
             mark_failed(db, &row.id, "no progress for 1h — flagging stuck").await;
@@ -378,7 +757,13 @@ async fn drive_submitted(
             }
         };
 
-        let api_key = model.decrypted_api_key(encryption);
+        let api_key = match model.decrypted_api_key(encryption) {
+            Ok(key) => key,
+            Err(refusal) => {
+                mark_failed(db, &row.id, &refusal).await;
+                continue;
+            }
+        };
         let ctx = ProviderCtx {
             http,
             model_provider: &model.provider,
@@ -388,7 +773,7 @@ async fn drive_submitted(
             prompt: "",
             resolution: None,
             duration_seconds: row.duration_seconds,
-            timeout_secs: model.timeout.unwrap_or(60.0) as u64,
+            timeout_secs: call_timeout_secs(model.timeout),
         };
 
         match provider.poll(&ctx, &provider_request_id).await {
@@ -461,7 +846,212 @@ async fn drive_submitted(
             }
         }
     }
+    release(db, &mut held, &token).await;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cancel at the provider
+// ---------------------------------------------------------------------------
+
+async fn drive_cancelling(
+    db: &PgPool,
+    storage: Arc<dyn Storage>,
+    http: &reqwest::Client,
+    encryption: &crate::services::encryption::EncryptionService,
+) -> Result<(), sqlx::Error> {
+    let token = claim_token();
+    let mut held: Option<String> = None;
+    let now = UtcDateTime::now();
+    for candidate in unclaimed(db, "cancelling", "updated_at").await? {
+        release(db, &mut held, &token).await;
+        let Some(row) =
+            claim::<SubmittedRow>(db, &candidate, "cancelling", &token, SUBMITTED_COLUMNS).await?
+        else {
+            continue;
+        };
+        held = Some(row.id.clone());
+        if row.provider_request_id.is_none() && row.submit_started_at.is_none() {
+            // Never sent: nothing at the provider.
+            mark_cancelled(db, &row.id, None).await;
+            continue;
+        }
+        if row.provider_request_id.is_some() && now - row.updated_at > STUCK_AFTER {
+            mark_cancelled(
+                db,
+                &row.id,
+                Some("the provider did not confirm the cancel within an hour; it may still have made and billed the clip"),
+            )
+            .await;
+            continue;
+        }
+        let model = match row.model_id.as_deref() {
+            Some(model_id) => match load_model(db, &row.tenant_id, model_id, encryption).await {
+                Ok(model) => model,
+                Err(e) => {
+                    crate::services::db_errors::record(&e);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let Some(model) = model else {
+            mark_cancelled(
+                db,
+                &row.id,
+                Some("the model was deleted, so the cancel could not be sent to the provider; it may still make and bill the clip"),
+            )
+            .await;
+            continue;
+        };
+        let provider = pick_provider(&model.provider);
+        let api_key = model.decrypted_api_key(encryption);
+        let (Some(provider), Ok(api_key)) = (provider, api_key) else {
+            mark_cancelled(
+                db,
+                &row.id,
+                Some("the model can no longer call its provider, so the cancel could not be sent; it may still make and bill the clip"),
+            )
+            .await;
+            continue;
+        };
+        if let Some(denied) = model.api_url.as_deref().and_then(outbound_denied) {
+            mark_cancelled(db, &row.id, Some(&denied)).await;
+            continue;
+        }
+        let ctx = ProviderCtx {
+            http,
+            model_provider: &model.provider,
+            model_name: &model.model_name,
+            api_url: model.api_url.as_deref(),
+            api_key: api_key.as_deref(),
+            prompt: "",
+            resolution: None,
+            duration_seconds: row.duration_seconds,
+            timeout_secs: call_timeout_secs(model.timeout),
+        };
+        // Sent, and the answer lost: the provider's list says whether there
+        // is anything to cancel.
+        let provider_request_id = match row.provider_request_id.clone() {
+            Some(id) => id,
+            None => {
+                let started = row.submit_started_at.unwrap_or(now);
+                match reconcile(
+                    db,
+                    provider.as_ref(),
+                    &ctx,
+                    &row.id,
+                    started,
+                    row.submit_input.as_ref(),
+                )
+                .await
+                {
+                    Reconciliation::Found(id) => id,
+                    Reconciliation::NotYet => continue,
+                    Reconciliation::Absent(why) => {
+                        mark_cancelled(
+                            db,
+                            &row.id,
+                            Some(&format!("{why}; nothing was cancelled there")),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+        };
+        match provider.cancel(&ctx, &provider_request_id).await {
+            Ok(CancelOutcome::Cancelled) => {
+                tracing::info!(job_id = %row.id, "video job cancelled at the provider");
+                mark_cancelled(db, &row.id, None).await;
+            }
+            Ok(CancelOutcome::Unsupported(why)) => mark_cancelled(db, &row.id, Some(why)).await,
+            // Stopping, or already finished: the provider's status says
+            // which way it went.
+            Ok(CancelOutcome::Requested | CancelOutcome::Finished) => {
+                match provider.poll(&ctx, &provider_request_id).await {
+                    Ok(StatusOutcome::InProgress) => {
+                        let _ = sqlx::query(
+                            "UPDATE video_generation_jobs SET updated_at = NOW() \
+                              WHERE id = $1 AND status = 'cancelling'",
+                        )
+                        .bind(&row.id)
+                        .execute(db)
+                        .await;
+                    }
+                    Ok(StatusOutcome::Completed {
+                        bytes,
+                        mime_type,
+                        duration_seconds,
+                    }) => {
+                        tracing::info!(job_id = %row.id, "video job finished before the cancel took effect");
+                        if let Err(err) = finalize_completed(
+                            db,
+                            storage.clone(),
+                            &row,
+                            &model,
+                            bytes,
+                            &mime_type,
+                            duration_seconds,
+                        )
+                        .await
+                        {
+                            mark_failed(db, &row.id, &format!("finalize: {err}")).await;
+                        } else {
+                            let _ = sqlx::query(
+                                "UPDATE video_generation_jobs SET error = $2 WHERE id = $1",
+                            )
+                            .bind(&row.id)
+                            .bind(CANCEL_TOO_LATE)
+                            .execute(db)
+                            .await;
+                        }
+                    }
+                    Ok(StatusOutcome::Failed { .. }) => mark_cancelled(db, &row.id, None).await,
+                    Err(err) => {
+                        tracing::warn!(job_id = %row.id, "video cancel: status read failed (will retry): {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(job_id = %row.id, "video cancel failed at the provider (will retry): {err}");
+                let truncated: String = err.chars().take(500).collect();
+                let _ = sqlx::query(
+                    "UPDATE video_generation_jobs SET error = $2 WHERE id = $1 AND status = 'cancelling'",
+                )
+                .bind(&row.id)
+                .bind(format!("cancelling: {truncated}"))
+                .execute(db)
+                .await;
+            }
+        }
+    }
+    release(db, &mut held, &token).await;
+    Ok(())
+}
+
+/// The note on a job whose cancel arrived after the provider had made the
+/// clip: it is kept (it was billed).
+pub const CANCEL_TOO_LATE: &str =
+    "the cancel arrived after the provider had finished the clip; it was billed and is kept";
+
+/// A cancelling job ends `cancelled`, with `note` when the provider could not
+/// be told (or did not confirm).
+async fn mark_cancelled(db: &PgPool, job_id: &str, note: Option<&str>) {
+    let _ = sqlx::query(
+        r#"
+        UPDATE video_generation_jobs
+        SET status = 'cancelled',
+            error = COALESCE($2, error),
+            updated_at = NOW(),
+            completed_at = NOW()
+        WHERE id = $1 AND status = 'cancelling'
+        "#,
+    )
+    .bind(job_id)
+    .bind(note)
+    .execute(db)
+    .await;
 }
 
 async fn finalize_completed(
@@ -473,7 +1063,7 @@ async fn finalize_completed(
     mime_type: &str,
     reported_duration: Option<f64>,
 ) -> Result<(), String> {
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let file_id = format!("file_{}", ulid::Ulid::new());
     let ext = ext_for_mime(mime_type);
     let key = ObjectKey::build(&row.tenant_id, MediaKind::Video, &file_id, &ext, now)
@@ -506,7 +1096,7 @@ async fn finalize_completed(
     .bind(&model.id)
     .bind(&row.actor_id)
     .bind(now)
-    .bind(now + ChronoDuration::days(DEFAULT_RETENTION_DAYS))
+    .bind(now + brutor_time::days(DEFAULT_RETENTION_DAYS))
     .execute(db)
     .await;
     if let Err(err) = res {
@@ -598,10 +1188,11 @@ async fn mark_failed(db: &PgPool, job_id: &str, error: &str) {
 #[derive(sqlx::FromRow)]
 struct ModelLite {
     id: String,
+    tenant_id: String,
     provider: String,
     model_name: String,
     api_url: Option<String>,
-    /// Fernet-encrypted at rest. Use `decrypted_api_key()` —
+    /// Sealed for its row at rest. Use `decrypted_api_key()` —
     /// never read this field directly.
     #[sqlx(rename = "api_key")]
     api_key_ciphertext: Option<String>,
@@ -617,14 +1208,35 @@ impl ModelLite {
     /// a plaintext bearer without going through here, and an
     /// `&EncryptionService` is non-trivial to fabricate, so a
     /// future contributor can't reintroduce the bug "by accident".
+    ///
+    /// `Err` when a stored key does not open for its row: the job is failed
+    /// with `provider_credential_missing`, never sent without its key or
+    /// with the stored value.
     fn decrypted_api_key(
         &self,
         enc: &crate::services::encryption::EncryptionService,
-    ) -> Option<String> {
-        enc.decrypt_optional(
-            self.api_key_ciphertext.as_deref(),
-            "video_pipeline:llm_model.api_key",
+    ) -> Result<Option<String>, String> {
+        let Some(stored) = self.api_key_ciphertext.as_deref().filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        enc.decrypt_row(
+            crate::services::encryption::Row::new(
+                "llm_model",
+                "api_key",
+                &self.id,
+                Some(&self.tenant_id),
+            ),
+            stored,
         )
+        .map(Some)
+        .map_err(|e| {
+            tracing::error!(model_id = %self.id, "the stored api_key of a video model does not open ({e})");
+            format!(
+                "provider_credential_missing: the stored credential of model '{}' cannot be \
+                 decrypted with this gateway's keyring; save it again",
+                self.id
+            )
+        })
     }
 }
 
@@ -667,7 +1279,7 @@ async fn load_model(
     // `pick_provider`'s string match.
     sqlx::query_as::<_, ModelLite>(
         r#"
-        SELECT m.id, p.key AS provider, m.model_name, m.api_url, m.api_key,
+        SELECT m.id, m.tenant_id, p.key AS provider, m.model_name, m.api_url, m.api_key,
                m.timeout, m.cost_per_video_second
         FROM llm_model m
         JOIN llm_providers p ON p.id = m.provider_id
@@ -694,30 +1306,8 @@ async fn load_model(
 fn pick_provider(name: &str) -> Option<Box<dyn VideoProvider>> {
     match name.to_lowercase().as_str() {
         "fal" | "fal_ai" => Some(Box::new(fal::FalProvider)),
-        // OpenAI's Sora 2 / Sora 2 Pro use the OpenAI base URL and
-        // the tenant's existing OpenAI API key — see
-        // `openai_multimodal_models_init.py` for the catalogue
-        // entries. Submit + poll lifecycle is OpenAI's `/v1/videos`
-        // queue, completely different shape from fal's queue.
-        "openai" => Some(Box::new(openai_sora::SoraProvider)),
         _ => None,
     }
-}
-
-/// Map a friendly resolution string ("720p", "1080p", "480p") to
-/// the WxH form OpenAI's `size` parameter expects on `/v1/videos`.
-/// Passes through anything that's already WxH or unknown so
-/// operators with a custom seed value don't get blocked here —
-/// Sora itself does the final validation and surfaces a clear
-/// error when the size isn't supported by the chosen tier.
-fn openai_size_for(resolution: Option<&str>) -> Option<String> {
-    let r = resolution?.trim().to_lowercase();
-    Some(match r.as_str() {
-        "480p" => "854x480".to_string(),
-        "720p" => "1280x720".to_string(),
-        "1080p" => "1920x1080".to_string(),
-        _ => r,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -729,31 +1319,29 @@ mod fal {
 
     pub struct FalProvider;
 
+    /// The most pages of fal's request list read for one lookup (100 a
+    /// page).
+    const MAX_LIST_PAGES: usize = 20;
+
+    /// The model's fal app path. `fal-ai/` is fal's namespace and stays; the
+    /// legacy `fal_ai/` prefix is metadata.
+    fn app_path(model_name: &str) -> &str {
+        model_name.strip_prefix("fal_ai/").unwrap_or(model_name)
+    }
+
+    /// Whether the input fal recorded holds every field the gateway sent,
+    /// with the same value (fal may add the app's defaults).
+    pub(super) fn input_matches(sent: &Value, recorded: &Value) -> bool {
+        match (sent.as_object(), recorded.as_object()) {
+            (Some(sent), Some(recorded)) => sent.iter().all(|(k, v)| recorded.get(k) == Some(v)),
+            _ => sent == recorded,
+        }
+    }
+
     #[async_trait::async_trait]
     impl VideoProvider for FalProvider {
-        async fn submit(&self, ctx: &ProviderCtx<'_>) -> Result<SubmitOutcome, String> {
-            let api_key = ctx
-                .api_key
-                .ok_or_else(|| "fal model has no api_key configured".to_string())?;
-            // model_name is e.g. "fal-ai/luma-dream-machine/ray-2-flash".
-            //
-            // FAL app slugs ARE namespaced under `fal-ai/...` (it's the
-            // canonical first path segment, not metadata). Stripping
-            // it leaves an unknown slug and FAL returns
-            // `Application not found`.
-            //
-            // The legacy `fal_ai/` prefix (underscore) IS
-            // metadata and should still be stripped:
-            // stored rows are normalised but this defends
-            // against any operator-typed slug that still carries it.
-            let path = ctx
-                .model_name
-                .strip_prefix("fal_ai/")
-                .unwrap_or(ctx.model_name);
-            let base = ctx.base()?;
-            let base = base.as_str();
-            let url = crate::services::providers::join_api_url(base, &format!("/{path}"));
-
+        fn submit_input(&self, ctx: &ProviderCtx<'_>) -> Value {
+            let path = app_path(ctx.model_name);
             let mut body = json!({ "prompt": ctx.prompt });
             if let Some(res) = ctx.resolution {
                 body["resolution"] = json!(res);
@@ -779,18 +1367,56 @@ mod fal {
                     json!(dur)
                 };
             }
+            body
+        }
+
+        async fn submit(
+            &self,
+            ctx: &ProviderCtx<'_>,
+            body: &Value,
+        ) -> Result<SubmitOutcome, SubmitError> {
+            // Nothing sent before the request leaves: a failure here is no
+            // acceptance.
+            let api_key = ctx.api_key.ok_or_else(|| {
+                SubmitError::NotAccepted("fal model has no api_key configured".to_string())
+            })?;
+            let base = ctx.base().map_err(SubmitError::NotAccepted)?;
+            let url = crate::services::providers::join_api_url(
+                &base,
+                &format!("/{}", app_path(ctx.model_name)),
+            );
 
             let resp = ctx
                 .http
                 .post(&url)
                 .header("Authorization", format!("Key {api_key}"))
-                .json(&body)
+                .json(body)
                 .timeout(Duration::from_secs(ctx.timeout_secs.max(30)))
                 .send()
                 .await
-                .map_err(|e| format!("submit send: {e}"))?;
+                // A request that was not built or not connected was not
+                // sent; once it left, fal may have taken it.
+                .map_err(|e| {
+                    let msg = format!("submit send: {e}");
+                    if e.is_builder() || e.is_connect() {
+                        SubmitError::NotAccepted(msg)
+                    } else {
+                        SubmitError::Unknown(msg)
+                    }
+                })?;
             let status = resp.status();
-            let text = resp.text().await.map_err(|e| format!("read: {e}"))?;
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| SubmitError::Unknown(format!("read: {e}")))?;
+            // A server error or a timeout at fal's edge says nothing of
+            // whether the queue took the job.
+            if status.is_server_error() || status.as_u16() == 408 {
+                return Err(SubmitError::Unknown(format!(
+                    "submit {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                )));
+            }
             if !status.is_success() {
                 // Surface the inner provider message verbatim
                 // when fal gives us one (safety / quota / auth /
@@ -799,12 +1425,13 @@ mod fal {
                 // ``{"error": {"message": "..."}}`` envelope as
                 // OpenAI for the most part.
                 if let Some(msg) = parse_provider_error_message(&text) {
-                    return Err(msg);
+                    return Err(SubmitError::NotAccepted(msg));
                 }
-                return Err(format!("submit {status}: {text}"));
+                return Err(SubmitError::NotAccepted(format!("submit {status}: {text}")));
             }
-            let parsed: Value =
-                serde_json::from_str(&text).map_err(|e| format!("parse submit: {e}"))?;
+            // Accepted, and the answer cannot be read: the job is fal's.
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|e| SubmitError::Unknown(format!("parse submit: {e}")))?;
             // Log the full submit URL + response body so operators
             // can see what URL fal handed us back. fal's recent
             // URL migrations have shifted some models to nested
@@ -822,7 +1449,9 @@ mod fal {
             let request_id = parsed
                 .get("request_id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "submit response missing request_id".to_string())?;
+                .ok_or_else(|| {
+                    SubmitError::Unknown("submit response missing request_id".to_string())
+                })?;
             // Fal's queue API returns `response_url` / `status_url`
             // alongside `request_id`; those URLs are the canonical
             // forward-compatible endpoints for this specific request.
@@ -846,6 +1475,105 @@ mod fal {
             Ok(SubmitOutcome {
                 provider_request_id: provider_id,
             })
+        }
+
+        /// fal's list of the model's requests (`GET /v1/models/requests/by-endpoint`
+        /// of its Platform API, with the inputs): fal's queue takes no
+        /// idempotency key, so this is where a submission whose answer was lost
+        /// is found. A request matches when its input holds every field the
+        /// gateway sent, with the same value.
+        async fn find_submitted(
+            &self,
+            ctx: &ProviderCtx<'_>,
+            input: &Value,
+            since: UtcDateTime,
+        ) -> Result<Vec<String>, String> {
+            let api_key = ctx
+                .api_key
+                .ok_or_else(|| "fal model has no api_key configured".to_string())?;
+            let base = crate::services::providers::upstream_base_for(
+                ctx.model_provider,
+                ctx.model_name,
+                ctx.api_url,
+                crate::services::providers::ProviderApi::VideoJobs,
+            )?;
+            let url =
+                crate::services::providers::join_api_url(&base, "/v1/models/requests/by-endpoint");
+            if let Some(denied) = outbound_denied(&url) {
+                return Err(denied);
+            }
+            let endpoint = app_path(ctx.model_name);
+            let start = since.to_rfc3339_opts(brutor_time::SecondsFormat::Secs, true);
+            let mut found: Vec<(String, String)> = Vec::new();
+            let mut cursor: Option<String> = None;
+            for _ in 0..MAX_LIST_PAGES {
+                let mut query: Vec<(&str, &str)> = vec![
+                    ("endpoint_id", endpoint),
+                    ("start", &start),
+                    ("expand", "payloads"),
+                    ("limit", "100"),
+                ];
+                if let Some(c) = cursor.as_deref() {
+                    query.push(("cursor", c));
+                }
+                let resp = ctx
+                    .http
+                    .get(&url)
+                    .query(&query)
+                    .header("Authorization", format!("Key {api_key}"))
+                    .timeout(Duration::from_secs(ctx.timeout_secs.max(15)))
+                    .send()
+                    .await
+                    .map_err(|e| format!("list send: {e}"))?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| format!("list read: {e}"))?;
+                if !status.is_success() {
+                    return Err(format!(
+                        "list {status}: {}",
+                        text.chars().take(300).collect::<String>()
+                    ));
+                }
+                let page: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("list parse: {e}"))?;
+                let items = page
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "list answer has no items".to_string())?;
+                for item in items {
+                    let (Some(id), Some(sent)) = (
+                        item.get("request_id").and_then(Value::as_str),
+                        item.get("json_input"),
+                    ) else {
+                        continue;
+                    };
+                    if input_matches(input, sent) {
+                        let at = item
+                            .get("sent_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        found.push((at, id.to_string()));
+                    }
+                }
+                let more = page
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                cursor = page
+                    .get("next_cursor")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                if !more {
+                    found.sort();
+                    return Ok(found.into_iter().map(|(_, id)| id).collect());
+                }
+                if cursor.is_none() {
+                    return Err("the list says there is more and gives no cursor".into());
+                }
+            }
+            Err(format!(
+                "the list holds more than {MAX_LIST_PAGES} pages of requests since the submission"
+            ))
         }
 
         async fn poll(
@@ -1059,208 +1787,62 @@ mod fal {
                 other => Err(format!("unknown fal status {other:?}: {text}")),
             }
         }
-    }
-}
 
-// ---------------------------------------------------------------------------
-// OpenAI Sora provider
-// ---------------------------------------------------------------------------
-//
-// Wire shape (Q2 2026, see https://platform.openai.com/docs/api-reference/videos):
-//
-//   POST   /v1/videos
-//          { "model": "sora-2", "prompt": "...", "size": "1280x720",
-//            "seconds": "8" }
-//          → 200 { "id": "video_…", "object": "video", "status": "queued",
-//                  "model": "sora-2", "created_at": …, … }
-//
-//   GET    /v1/videos/{id}
-//          → 200 { "id": …, "status": "queued"|"in_progress"|"completed"
-//                  |"failed", "error": { "message": "…" } | null,
-//                  "duration": <seconds>, "size": "WxH", … }
-//
-//   GET    /v1/videos/{id}/content?variant=video
-//          → 200, body = mp4 bytes
-//
-// `Authorization: Bearer <OPENAI_API_KEY>` on every call. The tenant's
-// existing OpenAI key is reused (the seed entry doesn't carry its own).
-mod openai_sora {
-    use super::*;
-
-    pub struct SoraProvider;
-
-    // The base is OpenAI's (`providers::upstream_base_for`) unless the
-    // model row's `api_url` points at a private mirror or a recording
-    // proxy.
-
-    #[async_trait::async_trait]
-    impl VideoProvider for SoraProvider {
-        async fn submit(&self, ctx: &ProviderCtx<'_>) -> Result<SubmitOutcome, String> {
-            let api_key = ctx.api_key.ok_or_else(|| {
-                "openai sora model has no api_key configured \
-                     (set OPENAI_API_KEY on the tenant or override on \
-                     the model row)"
-                    .to_string()
-            })?;
-            let base = ctx.base()?;
-            let base = base.as_str();
-            let url = crate::services::providers::join_api_url(base, "/videos");
-
-            // Build the request body. `size` and `seconds` are
-            // string-typed on the wire (OpenAI's choice); `seconds`
-            // is omitted when the caller didn't pin a duration so
-            // Sora can default per its own tier rules.
-            let mut body = json!({
-                "model": ctx.model_name,
-                "prompt": ctx.prompt,
-            });
-            if let Some(size) = openai_size_for(ctx.resolution) {
-                body["size"] = json!(size);
-            }
-            if let Some(dur) = ctx.duration_seconds {
-                body["seconds"] = json!(dur.to_string());
-            }
-
-            let resp = ctx
-                .http
-                .post(&url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .json(&body)
-                .timeout(Duration::from_secs(ctx.timeout_secs.max(30)))
-                .send()
-                .await
-                .map_err(|e| format!("submit send: {e}"))?;
-            let status = resp.status();
-            let text = resp.text().await.map_err(|e| format!("read: {e}"))?;
-            if !status.is_success() {
-                // Surface the inner provider message verbatim when
-                // OpenAI gives us one. Same helper the image and fal
-                // paths use; OpenAI's error envelope is the
-                // canonical `{"error":{"message":"…","code":"…"}}`
-                // shape that `parse_provider_error_message` is
-                // designed for.
-                if let Some(msg) = parse_provider_error_message(&text) {
-                    return Err(msg);
-                }
-                return Err(format!("submit {status}: {text}"));
-            }
-
-            let parsed: Value =
-                serde_json::from_str(&text).map_err(|e| format!("parse submit: {e}"))?;
-            let video_id = parsed
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "submit response missing id".to_string())?;
-            Ok(SubmitOutcome {
-                provider_request_id: video_id.to_string(),
-            })
-        }
-
-        async fn poll(
+        /// fal's queue cancel, `PUT …/requests/{id}/cancel`: `200` the queued
+        /// request was removed, `202` the running one was told to stop (it
+        /// may still finish), `400 ALREADY_COMPLETED`, `404` it is gone.
+        async fn cancel(
             &self,
             ctx: &ProviderCtx<'_>,
             provider_request_id: &str,
-        ) -> Result<StatusOutcome, String> {
+        ) -> Result<CancelOutcome, String> {
             let api_key = ctx
                 .api_key
-                .ok_or_else(|| "openai sora model has no api_key configured".to_string())?;
-            let base = ctx.base()?;
-            let base = base.as_str();
-            let status_url = crate::services::providers::join_api_url(
-                base,
-                &format!("/videos/{provider_request_id}"),
-            );
-
+                .ok_or_else(|| "fal model has no api_key configured".to_string())?;
+            let cancel_url = if provider_request_id.starts_with("http://")
+                || provider_request_id.starts_with("https://")
+            {
+                // The request's own URL (owner and app only, as fal
+                // requires for the cancel).
+                format!("{}/cancel", provider_request_id.trim_end_matches('/'))
+            } else {
+                // A bare id: fal's queue path is `{owner}/{app}`, without
+                // the model's sub-path (a longer path answers 405).
+                let path = ctx
+                    .model_name
+                    .strip_prefix("fal_ai/")
+                    .unwrap_or(ctx.model_name);
+                let app: Vec<&str> = path.split('/').take(2).collect();
+                crate::services::providers::join_api_url(
+                    &ctx.base()?,
+                    &format!("/{}/requests/{provider_request_id}/cancel", app.join("/")),
+                )
+            };
+            if let Some(denied) = outbound_denied(&cancel_url) {
+                return Err(denied);
+            }
             let resp = ctx
                 .http
-                .get(&status_url)
-                .header("Authorization", format!("Bearer {api_key}"))
+                .put(&cancel_url)
+                .header("Authorization", format!("Key {api_key}"))
                 .timeout(Duration::from_secs(ctx.timeout_secs.max(15)))
                 .send()
                 .await
-                .map_err(|e| format!("status send: {e}"))?;
-            let status_code = resp.status();
-            let text = resp.text().await.map_err(|e| format!("read: {e}"))?;
-            if !status_code.is_success() {
-                return Err(format!("status {status_code}: {text}"));
-            }
-            let parsed: Value =
-                serde_json::from_str(&text).map_err(|e| format!("parse status: {e}"))?;
-            let phase = parsed
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-
-            match phase {
-                "queued" | "in_progress" => Ok(StatusOutcome::InProgress),
-                "completed" => {
-                    // Download the rendered mp4 bytes. Sora exposes
-                    // `/v1/videos/{id}/content` with a `variant`
-                    // query param — `video` is the rendered clip,
-                    // `thumbnail` is a still. We only want the
-                    // clip; thumbnails are a separate feature we
-                    // can plumb later if needed.
-                    let content_url = crate::services::providers::join_api_url(
-                        base,
-                        &format!("/videos/{provider_request_id}/content?variant=video"),
-                    );
-                    let bytes_resp = ctx
-                        .http
-                        .get(&content_url)
-                        .header("Authorization", format!("Bearer {api_key}"))
-                        .timeout(Duration::from_secs(ctx.timeout_secs.max(120)))
-                        .send()
-                        .await
-                        .map_err(|e| format!("content send: {e}"))?;
-                    if !bytes_resp.status().is_success() {
-                        let body = bytes_resp.text().await.unwrap_or_default();
-                        return Err(format!("content fetch: {body}"));
-                    }
-                    let mime_type = bytes_resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("video/mp4")
-                        .to_string();
-                    let bytes = bytes_resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("content read: {e}"))?;
-
-                    // Sora's status payload reports the rendered
-                    // duration as a string-typed `seconds` field
-                    // (matching the submit param's wire type).
-                    // Try numeric, then string, then fall back to
-                    // the requested duration.
-                    let duration = parsed
-                        .get("seconds")
-                        .and_then(|v| v.as_f64())
-                        .or_else(|| {
-                            parsed
-                                .get("seconds")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse::<f64>().ok())
-                        })
-                        .or_else(|| parsed.get("duration").and_then(|v| v.as_f64()));
-
-                    Ok(StatusOutcome::Completed {
-                        bytes,
-                        mime_type,
-                        duration_seconds: duration,
-                    })
-                }
-                "failed" => {
-                    let err = parsed
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
-                        .unwrap_or("provider reported failure");
-                    Ok(StatusOutcome::Failed {
-                        error: err.to_string(),
-                    })
-                }
-                other => Err(format!("unknown openai sora status {other:?}: {text}")),
+                .map_err(|e| format!("cancel send: {e}"))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let phase = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            match (status, phase.as_str()) {
+                (200, _) | (404, _) => Ok(CancelOutcome::Cancelled),
+                (202, _) => Ok(CancelOutcome::Requested),
+                (400, "ALREADY_COMPLETED") => Ok(CancelOutcome::Finished),
+                _ => Err(format!(
+                    "cancel {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                )),
             }
         }
     }
@@ -1290,6 +1872,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// fal may record the input with its app's defaults added; a field the
+    /// gateway sent with another value, or not at all, is another request.
+    #[test]
+    fn a_fal_request_matches_when_it_holds_every_field_sent() {
+        let sent = json!({"prompt": "a red apple", "duration": 5});
+        assert!(fal::input_matches(
+            &sent,
+            &json!({"prompt": "a red apple", "duration": 5})
+        ));
+        assert!(fal::input_matches(
+            &sent,
+            &json!({"prompt": "a red apple", "duration": 5, "aspect_ratio": "16:9"})
+        ));
+        assert!(!fal::input_matches(
+            &sent,
+            &json!({"prompt": "a red apple", "duration": 9})
+        ));
+        assert!(!fal::input_matches(
+            &sent,
+            &json!({"prompt": "a red apple"})
+        ));
+        assert!(!fal::input_matches(&sent, &Value::Null));
+    }
+
     // ---- ModelLite typestate regression coverage. Pins the
     //     "you can only get the plaintext via decrypted_api_key"
     //     guarantee so a future contributor can't add a getter
@@ -1298,6 +1904,7 @@ mod tests {
     fn make_model(api_key_ciphertext: Option<String>) -> ModelLite {
         ModelLite {
             id: "llm-test".into(),
+            tenant_id: "ten-test".into(),
             provider: "fal_ai".into(),
             model_name: "fal_ai/fal-ai/luma-dream-machine".into(),
             api_url: None,
@@ -1307,59 +1914,72 @@ mod tests {
         }
     }
 
+    /// The row `make_model`'s key is sealed for.
+    fn row() -> crate::services::encryption::Row<'static> {
+        crate::services::encryption::Row::new("llm_model", "api_key", "llm-test", Some("ten-test"))
+    }
+
     #[test]
     fn decrypted_api_key_round_trips_real_ciphertext() {
         let enc = crate::services::encryption::EncryptionService::new("video-pipeline-test-key");
         let plaintext = "fal-real-key-uuid:secret-half";
-        let ciphertext = enc.encrypt(plaintext).unwrap();
+        let ciphertext = enc.encrypt_row(row(), plaintext).unwrap();
         let model = make_model(Some(ciphertext));
 
-        let recovered = model.decrypted_api_key(&enc);
+        let recovered = model.decrypted_api_key(&enc).unwrap();
         assert_eq!(recovered.as_deref(), Some(plaintext));
     }
 
+    /// A clear value in the column, a key of another installation, or one
+    /// sealed for another model is refused with `provider_credential_missing`
+    /// (the job is failed): never sent as stored, never sent without a key.
     #[test]
-    fn decrypted_api_key_returns_none_for_plaintext_in_encrypted_column() {
-        // Regression — the exact bug the user hit. If an operator
-        // (or an old pre-encryption seed) put plaintext into the
-        // api_key column, `decrypted_api_key` MUST return None
-        // rather than passing the plaintext through. The submit
-        // call site then sees `None` and short-circuits to a
-        // clear "no api_key configured" error rather than
-        // confusing the upstream provider with garbage.
+    fn decrypted_api_key_refuses_what_does_not_open_for_the_row() {
         let enc = crate::services::encryption::EncryptionService::new("any-key");
-        let model = make_model(Some("plaintext-fal-key".into()));
-        assert!(model.decrypted_api_key(&enc).is_none());
+        let other_install = crate::services::encryption::EncryptionService::new("another-key")
+            .encrypt_row(row(), "fal-key")
+            .unwrap();
+        let other_model = enc
+            .encrypt_row(
+                crate::services::encryption::Row::new(
+                    "llm_model",
+                    "api_key",
+                    "llm-other",
+                    Some("ten-test"),
+                ),
+                "fal-key",
+            )
+            .unwrap();
+        for stored in ["plaintext-fal-key".to_string(), other_install, other_model] {
+            let model = make_model(Some(stored.clone()));
+            let refusal = model.decrypted_api_key(&enc).unwrap_err();
+            assert!(
+                refusal.starts_with("provider_credential_missing"),
+                "{refusal}"
+            );
+            assert!(!refusal.contains(&stored));
+        }
     }
 
     #[test]
     fn decrypted_api_key_passes_none_through() {
         let enc = crate::services::encryption::EncryptionService::new("any-key");
-        let model = make_model(None);
-        assert!(model.decrypted_api_key(&enc).is_none());
+        assert_eq!(make_model(None).decrypted_api_key(&enc), Ok(None));
+        assert_eq!(
+            make_model(Some(String::new())).decrypted_api_key(&enc),
+            Ok(None)
+        );
     }
 
-    /// Compile-fence test. If anyone ever adds a public getter
-    /// that returns ciphertext (e.g. `pub fn api_key(&self) ->
-    /// Option<&str>`), this comment + the field's `pub(self)`
-    /// visibility flag means the change has to be deliberate.
-    /// We can't statically assert "no method named X exists" in
-    /// stable Rust, so this test just *uses* the safe accessor —
-    /// any change that breaks the safe accessor breaks this
-    /// test, and the discussion in the PR review catches the
-    /// regression. Belt-and-suspenders to the typestate.
+    /// The only accessor of the stored key opens it: the field is module
+    /// private, and this test uses the accessor, so removing or renaming it
+    /// is a visible refactor.
     #[test]
     fn modellite_safe_accessor_is_the_only_documented_path() {
         let enc = crate::services::encryption::EncryptionService::new("test");
-        let model = make_model(Some(enc.encrypt("k").unwrap()));
-        // The compiler accepts this:
-        let _ok: Option<String> = model.decrypted_api_key(&enc);
-        // The compiler MUST reject any attempt to read the
-        // ciphertext field directly from outside the module —
-        // `api_key_ciphertext` has module-private visibility
-        // (no `pub`). Anyone removing the `decrypted_api_key`
-        // method or changing the field name is performing a
-        // visible refactor, not a silent bug.
+        let model = make_model(Some(enc.encrypt_row(row(), "k").unwrap()));
+        let ok: Result<Option<String>, String> = model.decrypted_api_key(&enc);
+        assert_eq!(ok, Ok(Some("k".into())));
     }
 
     #[test]
@@ -1378,45 +1998,11 @@ mod tests {
     }
 
     #[test]
-    fn pick_provider_returns_some_for_openai() {
-        // Sora 2 / Sora 2 Pro both register under provider="openai".
-        assert!(pick_provider("openai").is_some());
-        assert!(pick_provider("OpenAI").is_some());
-    }
-
-    #[test]
     fn pick_provider_returns_none_for_unknown() {
+        // OpenAI's video API was shut down: no provider of that name.
+        assert!(pick_provider("openai").is_none());
         assert!(pick_provider("anthropic").is_none());
         assert!(pick_provider("").is_none());
-    }
-
-    #[test]
-    fn openai_size_maps_friendly_names_to_wxh() {
-        assert_eq!(openai_size_for(Some("720p")).as_deref(), Some("1280x720"));
-        assert_eq!(openai_size_for(Some("1080p")).as_deref(), Some("1920x1080"));
-        assert_eq!(openai_size_for(Some("480p")).as_deref(), Some("854x480"));
-    }
-
-    #[test]
-    fn openai_size_passes_through_wxh_form() {
-        // Unknown names pass through verbatim — Sora itself
-        // validates and returns a clear error if the size isn't
-        // supported by the chosen tier.
-        assert_eq!(
-            openai_size_for(Some("1920x1080")).as_deref(),
-            Some("1920x1080"),
-        );
-        assert_eq!(openai_size_for(Some("custom")).as_deref(), Some("custom"),);
-    }
-
-    #[test]
-    fn openai_size_handles_none_and_whitespace() {
-        assert!(openai_size_for(None).is_none());
-        // Trim + lowercase normalises operator-typo'd values.
-        assert_eq!(
-            openai_size_for(Some("  720P  ")).as_deref(),
-            Some("1280x720")
-        );
     }
 
     #[test]

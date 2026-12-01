@@ -69,14 +69,14 @@ def test_the_built_in_lists_have_these_sizes():
     """So that an entry cannot leave both editions unnoticed: Community here,
     Enterprise in `test_the_extension_has_these_entries`."""
     assert {kind: len(entries) for kind, entries in _builtin_lists().items()} == {
-        "routers": 80,
-        "startup": 13,
-        "shutdown": 1,
-        "install_seed": 9,
-        "tenant_provisioning": 15,
-        "permissions": 123,
-        "principals": 1,
-        "identity_protocols": 1,
+        "routers": 101,
+        "startup": 22,
+        "shutdown": 3,
+        "install_seed": 10,
+        "tenant_provisioning": 16,
+        "permissions": 140,
+        "principals": 3,
+        "identity_protocols": 2,
     }
 
 
@@ -99,7 +99,7 @@ def test_services_holds_no_enterprise_manager():
 
     names = {f.name for f in dataclasses.fields(Services)}
     assert names & {"docker_deploy_manager", "k8s_deploy_manager", "registry_manager"} == set()
-    assert len(names) == 14
+    assert len(names) == 13
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +116,7 @@ EXTENSION_FIELDS = (
     "principals",
     "hooks",
     "identity_protocols",
+    "inbox_categories",
 )
 
 

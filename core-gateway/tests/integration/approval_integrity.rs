@@ -20,7 +20,7 @@
 //! These drive `validate_approval_token` directly against a real row, because
 //! the properties are about the row transition, not the HTTP surface.
 
-use chrono::Duration;
+use brutor_time::SignedDuration;
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -29,6 +29,8 @@ use brutor_gateway_core::services::agent_approval::validate_approval_token;
 use crate::common;
 
 const T: &str = "t-approval";
+/// The run the seeded holds were raised in.
+const RUN: &str = "01JRUNAPPR0000000000000000";
 
 /// Insert an approved request holding `args`, and return its token.
 async fn seed_approved(
@@ -40,18 +42,20 @@ async fn seed_approved(
     let token = format!("apt_{id}");
     sqlx::query(
         "INSERT INTO tool_approval_requests \
-         (id, tenant_id, server_name, capability_type, capability_name, requester_type, \
+         (originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name, requester_type, \
           requester_group_id, call_arguments, request_metadata, status, approval_token, \
-          token_used, timeout_seconds, expires_at, resolved_at, created_at) \
-         VALUES ($1, $2, 'crm', 'tool', 'issue_refund', 'agent', 'g1', $3::json, \
+          token_used, timeout_seconds, expires_at, resolved_at, created_at, \
+          originating_trace_root_id) \
+         VALUES (0, $1, $2, 'crm', 'tool', 'issue_refund', 'agent', 'g1', $3::json, \
                  '{\"surface\": \"mcp\", \"agent_id\": \"agent-appr\"}'::json, 'approved', \
-                 $4, 'N', 300, now() + interval '1 hour', $5, now())",
+                 $4, 'N', 300, now() + interval '1 hour', $5, now(), $6)",
     )
     .bind(id)
     .bind(T)
     .bind(args.map(|a| a.to_string()))
     .bind(&token)
-    .bind(crate::common::db_now() - Duration::seconds(resolved_ago_secs))
+    .bind(crate::common::db_now() - SignedDuration::from_secs(resolved_ago_secs))
+    .bind(RUN)
     .execute(pool)
     .await
     .expect("seed approval");
@@ -91,6 +95,7 @@ async fn a_token_approved_for_one_argument_set_is_refused_for_another(pool: PgPo
         "tool",
         "issue_refund",
         Some(&replay),
+        RUN,
     )
     .await
     .expect_err("a different call must not be authorised by this token");
@@ -116,6 +121,7 @@ async fn the_approved_arguments_authorise_the_matching_call(pool: PgPool) {
         "tool",
         "issue_refund",
         Some(&args),
+        RUN,
     )
     .await
     .expect("the approved call must be authorised");
@@ -140,6 +146,7 @@ async fn key_order_does_not_change_whether_a_call_is_authorised(pool: PgPool) {
         "tool",
         "issue_refund",
         Some(&reordered),
+        RUN,
     )
     .await
     .expect("the same arguments in a different key order are the same call");
@@ -160,6 +167,7 @@ async fn a_one_time_token_cannot_be_spent_twice(pool: PgPool) {
         "tool",
         "issue_refund",
         Some(&args),
+        RUN,
     )
     .await
     .expect("first use is the authorised one");
@@ -172,6 +180,7 @@ async fn a_one_time_token_cannot_be_spent_twice(pool: PgPool) {
         "tool",
         "issue_refund",
         Some(&args),
+        RUN,
     )
     .await
     .expect_err("the second use must be refused");
@@ -200,6 +209,7 @@ async fn an_approval_nobody_spent_stops_being_valid(pool: PgPool) {
         "tool",
         "issue_refund",
         Some(&args),
+        RUN,
     )
     .await
     .expect_err("an hours-old approval must not still authorise the call");
@@ -222,7 +232,8 @@ async fn scope_and_capability_are_still_checked(pool: PgPool) {
             "other-server",
             "tool",
             "issue_refund",
-            Some(&args)
+            Some(&args),
+            RUN
         )
         .await
         .is_err(),
@@ -237,7 +248,8 @@ async fn scope_and_capability_are_still_checked(pool: PgPool) {
             "crm",
             "tool",
             "delete_account",
-            Some(&args)
+            Some(&args),
+            RUN
         )
         .await
         .is_err(),
@@ -266,6 +278,7 @@ async fn only_the_requester_can_redeem_an_approval(pool: PgPool) {
                 "tool",
                 "issue_refund",
                 Some(&args),
+                RUN,
             )
             .await
         }
@@ -306,11 +319,12 @@ async fn key_and_user_holds_bind_to_their_own_principal(pool: PgPool) {
     ] {
         sqlx::query(
             "INSERT INTO tool_approval_requests \
-             (id, tenant_id, server_name, capability_type, capability_name, requester_type, \
+             (originating_delegation_depth, id, tenant_id, server_name, capability_type, capability_name, requester_type, \
               requester_user_id, requester_api_key_id, requester_group_id, status, \
-              approval_token, token_used, timeout_seconds, expires_at, resolved_at, created_at) \
-             VALUES ($1, $2, 'crm', 'tool', 'issue_refund', $3, $4, $5, 'g1', 'approved', \
-                     $6, 'N', 300, now() + interval '1 hour', now(), now())",
+              approval_token, token_used, timeout_seconds, expires_at, resolved_at, created_at, \
+              originating_trace_root_id) \
+             VALUES (0, $1, $2, 'crm', 'tool', 'issue_refund', $3, $4, $5, 'g1', 'approved', \
+                     $6, 'N', 300, now() + interval '1 hour', now(), now(), $7)",
         )
         .bind(id)
         .bind(T)
@@ -318,6 +332,7 @@ async fn key_and_user_holds_bind_to_their_own_principal(pool: PgPool) {
         .bind(user)
         .bind(key)
         .bind(format!("apt_{id}"))
+        .bind(RUN)
         .execute(&pool)
         .await
         .unwrap();
@@ -332,7 +347,18 @@ async fn key_and_user_holds_bind_to_their_own_principal(pool: PgPool) {
     let v = |token: &'static str, c| {
         let pool = pool.clone();
         async move {
-            validate_approval_token(&pool, token, T, &c, "crm", "tool", "issue_refund", None).await
+            validate_approval_token(
+                &pool,
+                token,
+                T,
+                &c,
+                "crm",
+                "tool",
+                "issue_refund",
+                None,
+                RUN,
+            )
+            .await
         }
     };
     assert!(

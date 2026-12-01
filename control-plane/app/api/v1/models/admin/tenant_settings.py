@@ -12,9 +12,11 @@ settings of the installation, they are tenant management (Enterprise Edition,
 """
 
 import re
-from typing import Any, Dict, Optional
+from decimal import Decimal
+from typing import Any, Dict, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, StrictBool, model_validator
+from app.core.model_base import BrutorModel
 
 from app.api.v1.models.admin.identity_policy import IdentityPolicyDefaultModel
 from app.api.v1.models.admin.residency import DataResidencyProfile
@@ -23,7 +25,7 @@ from app.api.v1.models.admin.tenant_theme import TenantThemeConfig
 from app.services.mfa.policy import MfaPolicy
 
 
-class TenantSettingsUpdate(BaseModel):
+class TenantSettingsUpdate(BrutorModel):
     """Request model for updating the caller's own tenant.
 
     A field that is not declared here is refused (422), never dropped: a
@@ -118,8 +120,38 @@ class TenantSettingsUpdate(BaseModel):
         ),
     )
 
+    # The tenant's maximum price per call. Never empty: an explicit null is
+    # refused, like any value outside 0 .. the installation's ceiling.
+    max_price_per_call_usd: Optional[Union[Decimal, str]] = Field(
+        None,
+        description=(
+            "The highest price one call, read, get, invocation or task may declare, in US dollars "
+            "after conversion: a price table with a price above it is refused at save, and a call "
+            "priced above it is refused. From 0 to the installation's ceiling "
+            "(tool_price_ceiling_usd, BRUTOR_TOOL_PRICE_CEILING_USD), at most six decimals. "
+            "Raising it needs confirm_price_limit_raise: true; lowering it is refused while a "
+            "stored price is above the new value."
+        ),
+    )
+    confirm_price_limit_raise: Optional[bool] = Field(
+        None,
+        description="true confirms a raise of max_price_per_call_usd (409 price_limit_raise_unconfirmed without it).",
+    )
+
+    # Beta: the MCP Skills extension on the tenant's Agent Skills server.
+    skills_mcp_extension: Optional[StrictBool] = Field(
+        None,
+        description=(
+            "Beta. true: the tenant's Agent Skills server declares the MCP Skills extension "
+            "(io.modelcontextprotocol/skills, ext-skills v0.1.0) in server/discover and serves "
+            "skills/list, skills/get, resources/directory/read and resources/read of skill:// URIs, "
+            "only for versions a caller may use whose standard distribution is on and cleared by "
+            "admission. false (the default): none of it. Not null."
+        ),
+    )
+
     # The tenant's default approval window. Explicit-null clears it
-    # (back to the platform's 300 s), so it is handled like the two above.
+    # (back to the platform's day), so it is handled like the two above.
     default_approval_window_seconds: Optional[int] = Field(
         None,
         ge=60,
@@ -127,7 +159,27 @@ class TenantSettingsUpdate(BaseModel):
         description=(
             "Default seconds a human-approval hold stays open when neither the "
             "policy that raised it nor any Resource Group in its chain states a "
-            "window. Pass null for the platform default (300). 60 .. 604800 (7 days)."
+            "window. Pass null for the platform default (86400, a day). 60 .. 604800 (7 days)."
+        ),
+    )
+    default_approval_reminder_percent: Optional[int] = Field(
+        None,
+        ge=0,
+        le=99,
+        description=(
+            "When a pending hold reminds the people who can decide it, as a percent of its "
+            "window, where no Resource Group in its chain states it: 1 .. 99, 0 for no reminder. "
+            "Pass null for the platform default (50)."
+        ),
+    )
+    default_approval_escalation_percent: Optional[int] = Field(
+        None,
+        ge=0,
+        le=99,
+        description=(
+            "When a pending hold escalates to the AI System's owner and the tenant's approvers, "
+            "as a percent of its window, where no Resource Group in its chain states it: 1 .. 99, "
+            "later than the reminder; 0 for no escalation. Pass null for the platform default (80)."
         ),
     )
 
@@ -149,6 +201,22 @@ class TenantSettingsUpdate(BaseModel):
             "`max_user_key_ttl_days`, the longest a personal API key may live. It takes part "
             "in every group's effective identity policy, stricter wins. Pass null for no "
             "tenant default. Setting it also needs `identity_policy:manage`."
+        ),
+    )
+
+    # Validated by `update_tenant_record` (422 `network_bound_setting_invalid`),
+    # not by the type: every refusal carries the one code.
+    network_bound_keys_in_production: Optional[Any] = Field(
+        None,
+        description=(
+            "Network-bound keys accepted in production: null (off, the default) or "
+            "`{\"min_ipv4_prefix_length\": 28, \"min_ipv6_prefix_length\": 64}` (both optional, "
+            "28 to 32 and 64 to 128). On, the production floor of every AI System that is not high "
+            "risk accepts `bound_key` (an API key bound to networks at least that narrow, with an "
+            "expiry within 90 days) instead of workload identity, never personal keys; that "
+            "traffic is labelled network-attributed everywhere. The server adds `enabled_at` and "
+            "`enabled_by`, which a request may not send. Setting it also needs "
+            "`identity_policy:manage`."
         ),
     )
 
@@ -189,6 +257,12 @@ class TenantSettingsUpdate(BaseModel):
     )
 
     @model_validator(mode="after")
+    def _skills_mcp_extension_not_null(self):
+        if "skills_mcp_extension" in self.model_fields_set and self.skills_mcp_extension is None:
+            raise ValueError("skills_mcp_extension is true or false, never null")
+        return self
+
+    @model_validator(mode="after")
     def _google_drive_picker_shape(self):
         """Each value has its shape; an empty one is a clear (null). That
         the two end up set together is checked against the stored row
@@ -214,7 +288,16 @@ _GOOGLE_CLIENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.apps\.googleusercon
 _GOOGLE_API_KEY = re.compile(r"AIza[A-Za-z0-9_-]{35}")
 
 
-class TenantResponse(BaseModel):
+def _ceiling_usd() -> str:
+    from decimal import Decimal as _D
+
+    from app.services import currency_rates
+    from app.services.pricing import _numbers as n
+
+    return n.decimal_of(_D(currency_rates.ceiling_micros()) / n.MICROS_PER_USD)
+
+
+class TenantResponse(BrutorModel):
     """Response model for tenant details"""
     id: str
     name: str
@@ -249,8 +332,22 @@ class TenantResponse(BaseModel):
     # render current state, not just accept a write.
     assurance_capture_interval_hours: Optional[int] = None
     default_approval_window_seconds: Optional[int] = None
+    max_price_per_call_usd: Optional[str] = Field(
+        None, description="The tenant's maximum price per call, US dollars (a decimal string)."
+    )
+    tool_price_ceiling_usd: str = Field(
+        default_factory=lambda: _ceiling_usd(),
+        description="The installation's ceiling on the maximum price per call (BRUTOR_TOOL_PRICE_CEILING_USD), US dollars.",
+    )
+    default_approval_reminder_percent: Optional[int] = None
+    default_approval_escalation_percent: Optional[int] = None
     ai_system_gate_policy: Optional[Dict[str, Any]] = None
     identity_policy_default: Optional[Dict[str, Any]] = None
+    #: The stored "network-bound keys accepted in production" setting (the
+    #: two minimum prefix lengths, `enabled_at`, `enabled_by`), or null.
+    network_bound_keys_in_production: Optional[Dict[str, Any]] = None
+    #: Beta: the MCP Skills extension on the Agent Skills server (default off).
+    skills_mcp_extension: bool = False
 
     data_residency: Optional[DataResidencyProfile] = Field(
         None, description="Per-tenant residency enforcement profile (null = disabled)"
@@ -281,7 +378,7 @@ class CurrentTenantResponse(TenantResponse):
     )
 
 
-class NoCurrentTenant(BaseModel):
+class NoCurrentTenant(BrutorModel):
     """What a system administrator is answered: it belongs to no tenant.
     `id` is null and the three objects are empty."""
 

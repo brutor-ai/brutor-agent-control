@@ -19,7 +19,7 @@
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -29,7 +29,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use brutor_gateway_core::middleware;
 use brutor_gateway_core::routes;
 use brutor_gateway_core::services::SharedState;
-use brutor_gateway_core::services::agent_impl::{self, implementation_fingerprint};
+use brutor_gateway_core::services::agent_impl::{self, component_fingerprint};
 use brutor_gateway_core::services::drift::cause;
 use brutor_gateway_core::services::run_ledger::{finalize_run, finalized_by};
 
@@ -58,7 +58,8 @@ async fn impl_row(pool: &PgPool, tenant: &str, filter: &str) -> ImplRow {
           ORDER BY timestamp DESC LIMIT 1"
     );
     for _ in 0..80 {
-        let r: Option<ImplRow> = sqlx::query_as(&sql)
+        // The test's own SQL text.
+        let r: Option<ImplRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(tenant)
             .fetch_optional(pool)
             .await
@@ -474,8 +475,8 @@ async fn a2a_outbound_records_the_release_and_never_forwards_baggage(pool: PgPoo
         .await
         .expect("card url");
     sqlx::query(
-        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, enabled) \
-         VALUES ('cap-impl', 'card-impl', 'echo', 'noop', true)",
+        "INSERT INTO agent_card_capabilities (id, agent_card_id, capability_name, handler_type, handler_ref, enabled) \
+         VALUES ('cap-impl', 'card-impl', 'echo', 'multi_turn_demo', 'demo', true)",
     )
     .execute(&pool)
     .await
@@ -561,8 +562,8 @@ async fn a_verified_tokens_claims_outrank_every_declared_carrier(pool: PgPool) {
         &SoftwareClaims {
             iss: issuer.into(),
             sub: "spiffe://acme/impl".into(),
-            exp: (crate::common::db_now().timestamp() + 3600) as usize,
-            iat: crate::common::db_now().timestamp() as usize,
+            exp: (crate::common::db_now().unix_seconds() + 3600) as usize,
+            iat: crate::common::db_now().unix_seconds() as usize,
             aud: super::workload_identity::WL_AUDIENCE.into(),
             software_id: "Verified-Agent".into(),
             software_version: "1.4.2".into(),
@@ -583,12 +584,12 @@ async fn a_verified_tokens_claims_outrank_every_declared_carrier(pool: PgPool) {
         brutor_gateway_core::services::auth::authenticate_request(
             &headers,
             t,
-            "unused-gateway-jwt-secret-0123456789abcdef",
             &pool,
             &brutor_gateway_core::services::credential_verifier::CredentialVerifiers::community(
                 brutor_gateway_core::services::credential_verifier::RefuseUnregistered,
-            ),
-            None,
+            )
+            .with_session_keys(common::session_keys::session_keys()),
+            &crate::common::caller(None),
             true,
         )
         .await
@@ -617,7 +618,7 @@ async fn a_verified_tokens_claims_outrank_every_declared_carrier(pool: PgPool) {
 
 struct Step<'a> {
     root: &'a str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     group: &'a str,
     actor: Option<&'a str>,
     name: Option<&'a str>,
@@ -630,7 +631,7 @@ struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
-    fn new(root: &'a str, at: DateTime<Utc>, group: &'a str, actor: Option<&'a str>) -> Self {
+    fn new(root: &'a str, at: UtcDateTime, group: &'a str, actor: Option<&'a str>) -> Self {
         Step {
             root,
             at,
@@ -715,14 +716,14 @@ type RunImpl = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<String>,
+    Option<Value>,
     Option<String>,
 );
 
 async fn run_impl(pool: &PgPool, tenant: &str, root: &str) -> RunImpl {
     sqlx::query_as(
         "SELECT agent_impl_name, agent_impl_version, agent_impl_build, agent_impl_trust, \
-                implementation_fingerprint, client_label \
+                implementation_fingerprints, client_label \
            FROM ai_system_runs WHERE tenant_id = $1 AND root_task_id = $2",
     )
     .bind(tenant)
@@ -757,7 +758,7 @@ async fn a_run_carries_its_actors_release_fingerprint_and_label(pool: PgPool) {
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys-run").await;
     seed_agent(&pool, t, "agent-run").await;
-    let t0 = crate::common::db_now() - Duration::minutes(10);
+    let t0 = crate::common::db_now() - SignedDuration::from_mins(10);
     // First step carries no release; the second is the first carrying one.
     let mut s = Step::new("root-run", t0, "sys-run", Some("agent-run"));
     s.ua = Some(UA);
@@ -765,7 +766,7 @@ async fn a_run_carries_its_actors_release_fingerprint_and_label(pool: PgPool) {
     insert_step(&pool, t, s).await;
     let mut s = Step::new(
         "root-run",
-        t0 + Duration::seconds(1),
+        t0 + SignedDuration::from_secs(1),
         "sys-run",
         Some("agent-run"),
     )
@@ -779,7 +780,7 @@ async fn a_run_carries_its_actors_release_fingerprint_and_label(pool: PgPool) {
         t,
         Step::new(
             "root-run",
-            t0 + Duration::seconds(2),
+            t0 + SignedDuration::from_secs(2),
             "sys-run",
             Some("agent-run"),
         )
@@ -801,18 +802,23 @@ async fn a_run_carries_its_actors_release_fingerprint_and_label(pool: PgPool) {
         Some("python-httpx"),
         "the normalised label, not the raw UA"
     );
-    // No row's release came from clientInfo, so the MCP inputs are absent.
+    // No row's release came from clientInfo, so the MCP client is absent:
+    // per component, what the run presented.
+    let ua = component_fingerprint("user_agent.llm", &[Some(UA)]);
+    let instructions = component_fingerprint("instructions", &[Some("fp-instructions")]);
     assert_eq!(
         fp,
-        implementation_fingerprint(Some(UA), None, None, Some("fp-instructions")),
-        "the fingerprint is over the first UA, clientInfo and instruction fingerprint"
+        Some(json!({"instructions": [instructions], "user_agent.llm": [ua]})),
+        "the fingerprints are per component: the UA of the surface and the instructions"
     );
     let (count, rel_trust, fps) = release_row(&pool, t, "agent-run", "1.4.2")
         .await
         .expect("release row");
     assert_eq!(count, 1);
     assert_eq!(rel_trust, "declared");
-    assert_eq!(fps, json!([fp.unwrap()]));
+    let mut want = vec![ua, instructions];
+    want.sort();
+    assert_eq!(fps, json!(want));
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]
@@ -821,7 +827,7 @@ async fn release_counts_are_idempotent_on_reopen_and_move_on_change(pool: PgPool
     common::seed_tenant(&pool, t).await;
     seed_system(&pool, t, "sys-rel").await;
     seed_agent(&pool, t, "agent-rel").await;
-    let t0 = crate::common::db_now() - Duration::minutes(30);
+    let t0 = crate::common::db_now() - SignedDuration::from_mins(30);
     insert_step(
         &pool,
         t,
@@ -843,7 +849,7 @@ async fn release_counts_are_idempotent_on_reopen_and_move_on_change(pool: PgPool
         t,
         Step::new(
             "root-rel",
-            t0 + Duration::minutes(5),
+            t0 + SignedDuration::from_mins(5),
             "sys-rel",
             Some("agent-rel"),
         )
@@ -865,7 +871,7 @@ async fn release_counts_are_idempotent_on_reopen_and_move_on_change(pool: PgPool
         t,
         Step::new(
             "root-rel",
-            t0 - Duration::minutes(1),
+            t0 - SignedDuration::from_mins(1),
             "sys-rel",
             Some("agent-rel"),
         )
@@ -910,7 +916,7 @@ async fn a_segment_carries_the_delegates_release(pool: PgPool) {
     seed_system(&pool, t, "sys-service").await;
     seed_agent(&pool, t, "agent-caller").await;
     seed_agent(&pool, t, "agent-svc").await;
-    let t0 = crate::common::db_now() - Duration::minutes(10);
+    let t0 = crate::common::db_now() - SignedDuration::from_mins(10);
     insert_step(
         &pool,
         t,
@@ -927,7 +933,7 @@ async fn a_segment_carries_the_delegates_release(pool: PgPool) {
         t,
         Step::new(
             "root-seg",
-            t0 + Duration::seconds(1),
+            t0 + SignedDuration::from_secs(1),
             "sys-service",
             Some("agent-caller"),
         )
@@ -940,7 +946,7 @@ async fn a_segment_carries_the_delegates_release(pool: PgPool) {
         t,
         Step::new(
             "root-seg",
-            t0 + Duration::seconds(2),
+            t0 + SignedDuration::from_secs(2),
             "sys-service",
             Some("agent-svc"),
         )
@@ -992,9 +998,14 @@ async fn a_delegation_run_counts_toward_both_agents_releases_idempotently(pool: 
     seed_system(&pool, t, "sys-fraud").await;
     seed_agent(&pool, t, "agent-app").await;
     seed_agent(&pool, t, "agent-fraud").await;
-    let t0 = crate::common::db_now() - Duration::minutes(20);
+    let t0 = crate::common::db_now() - SignedDuration::from_mins(20);
     let step = |root: &'static str, secs: i64, group: &'static str, actor: &'static str| {
-        Step::new(root, t0 + Duration::seconds(secs), group, Some(actor))
+        Step::new(
+            root,
+            t0 + SignedDuration::from_secs(secs),
+            group,
+            Some(actor),
+        )
     };
     insert_step(
         &pool,
@@ -1071,7 +1082,7 @@ async fn a_delegation_run_counts_toward_both_agents_releases_idempotently(pool: 
         t,
         Step::new(
             "root-deleg",
-            t0 + Duration::milliseconds(500),
+            t0 + SignedDuration::from_millis(500),
             "sys-fraud",
             Some("agent-fraud"),
         )
@@ -1139,7 +1150,7 @@ async fn runs(pool: &PgPool, t: &str, sys: &str, agent: &str, entries: &[(i64, &
         let root = format!("root-{sys}-{i}");
         let mut s = Step::new(
             &root,
-            crate::common::db_now() - Duration::minutes(*minutes_ago),
+            crate::common::db_now() - SignedDuration::from_mins(*minutes_ago),
             sys,
             Some(agent),
         )
@@ -1173,7 +1184,7 @@ async fn drift_at_a_release_transition_is_attributed_to_the_release(pool: PgPool
         ],
     )
     .await;
-    let cp = crate::common::db_now() - Duration::minutes(45);
+    let cp = crate::common::db_now() - SignedDuration::from_mins(45);
     let rc = cause::find_release_change(&pool, t, sys, cp, false)
         .await
         .unwrap()
@@ -1213,7 +1224,7 @@ async fn a_new_fingerprint_on_an_unchanged_release_is_the_undeclared_change(pool
         ],
     )
     .await;
-    let cp = crate::common::db_now() - Duration::minutes(45);
+    let cp = crate::common::db_now() - SignedDuration::from_mins(45);
     let rc = cause::find_release_change(&pool, t, sys, cp, false)
         .await
         .unwrap()
@@ -1246,7 +1257,7 @@ async fn a_steady_release_explains_nothing(pool: PgPool) {
         &[(200, "1.0", UA), (100, "1.0", UA), (50, "1.0", UA)],
     )
     .await;
-    let cp = crate::common::db_now() - Duration::minutes(45);
+    let cp = crate::common::db_now() - SignedDuration::from_mins(45);
     assert!(
         cause::find_release_change(&pool, t, sys, cp, false)
             .await
@@ -1277,7 +1288,8 @@ async fn a_tier_a_check_on_agent_impl_version_works_end_to_end(pool: PgPool) {
          && run.agent_impl_name == \"screening-agent\" \
          && run.agent_impl_build == \"sha256:ab\" \
          && run.agent_impl_trust == \"declared\" \
-         && run.implementation_fingerprint.startsWith(\"sha256:\") \
+         && run.implementation_fingerprints[0].startsWith(\"sha256:\") \
+         && size(run.implementation_fingerprints) > 0 \
          && run.client_label == \"python-httpx\"";
     insert_check(
         &pool,
@@ -1298,7 +1310,7 @@ async fn a_tier_a_check_on_agent_impl_version_works_end_to_end(pool: PgPool) {
     )
     .await;
 
-    let t0 = crate::common::db_now() - Duration::minutes(10);
+    let t0 = crate::common::db_now() - SignedDuration::from_mins(10);
     let mut s = Step::new("root-chk", t0, "sys-chk", Some("agent-chk")).release(
         "screening-agent",
         "1.4.2",

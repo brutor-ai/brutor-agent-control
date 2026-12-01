@@ -83,14 +83,15 @@ describe('the lint rule of the edition boundary', () => {
 
     it('refuses a package only the Enterprise package declares, which one install would otherwise resolve here', async () => {
         const text = [
-            "import Editor from '@monaco-editor/react';",
-            "import * as monaco from 'monaco-editor';",
-            "import worker from 'monaco-editor/editor/editor.worker.js?worker';",
+            "import { EditorView } from '@codemirror/view';",
+            "import { yaml } from '@codemirror/lang-yaml';",
+            "import { parseDocument } from 'yaml';",
             "import Markdown from 'react-markdown';",
             "import gfm from 'remark-gfm';",
             "import JavaScriptObfuscator from 'javascript-obfuscator';",
             "import x from 'react-markdown-preview';",
             "import y from 'react';",
+            "import z from 'yaml-front-matter';",
         ].join('\n');
         expect(await refused(text)).toEqual([1, 2, 3, 4, 5, 6].map((line) => `${line}: no-restricted-imports (error)`));
         // In this package's build configuration too: the obfuscator is the Enterprise build's.

@@ -15,7 +15,7 @@
 //! limit, which must be one atomic admission across replicas (`README.md`,
 //! "Engineering rules", rule 8).
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
@@ -62,8 +62,8 @@ pub struct ReachRule {
 pub struct Breach {
     pub grp: String,
     pub distinct_records: i64,
-    pub first_at: DateTime<Utc>,
-    pub last_at: DateTime<Utc>,
+    pub first_at: UtcDateTime,
+    pub last_at: UtcDateTime,
     pub root_task_ids: Vec<String>,
 }
 
@@ -90,16 +90,22 @@ fn group_expr(group_by: &str) -> Option<&'static str> {
 /// Distinct records per group in `[since, now)`, only the groups over the
 /// limit. Refused attempts count: trying a record is reaching for it.
 pub fn breach_sql(expr: &str) -> String {
+    use crate::services::data_scope::{MATCHING_KID_SQL, RECORD_SQL};
     format!(
-        "SELECT grp, COUNT(DISTINCT record_ref) AS distinct_records, \
+        "WITH w AS (SELECT a.record_ref, a.record_ref_kid, a.record_refs, a.accessed_at, \
+                           a.root_task_id, {expr} AS grp \
+                      FROM ai_system_record_access a \
+                     WHERE a.tenant_id = $1 AND a.ai_system_id = $2 AND a.scope_key = $3 \
+                       AND a.accessed_at >= $4 AND a.record_ref IS NOT NULL), \
+              k AS ({MATCHING_KID_SQL}), \
+              x AS (SELECT w.grp, w.accessed_at, w.root_task_id, {RECORD_SQL} AS rec \
+                      FROM w LEFT JOIN k ON TRUE) \
+         SELECT grp, COUNT(DISTINCT rec) AS distinct_records, \
                 MIN(accessed_at) AS first_at, MAX(accessed_at) AS last_at, \
                 (ARRAY_AGG(DISTINCT root_task_id))[1:{NAMED_RUNS}] AS root_task_ids \
-           FROM (SELECT a.record_ref, a.accessed_at, a.root_task_id, {expr} AS grp \
-                   FROM ai_system_record_access a \
-                  WHERE a.tenant_id = $1 AND a.ai_system_id = $2 AND a.scope_key = $3 \
-                    AND a.accessed_at >= $4 AND a.record_ref IS NOT NULL) x \
+           FROM x \
           GROUP BY grp \
-         HAVING COUNT(DISTINCT record_ref) > $5 \
+         HAVING COUNT(DISTINCT rec) > $5 \
           ORDER BY distinct_records DESC"
     )
 }
@@ -116,7 +122,7 @@ pub fn metric_key(rule_id: &str, group: &str) -> String {
 pub async fn breaches(
     db: &PgPool,
     rule: &ReachRule,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 ) -> Result<Vec<Breach>, sqlx::Error> {
     let Some(expr) = group_expr(&rule.group_by) else {
         tracing::warn!(rule_id = %rule.id, group_by = %rule.group_by, "reach rule: unknown group_by; skipped");
@@ -126,11 +132,12 @@ pub async fn breaches(
         .group_by
         .strip_prefix(group_by::SCOPE_PREFIX)
         .unwrap_or("");
-    sqlx::query_as::<_, Breach>(&breach_sql(expr))
+    // The text is built from constants only; every value is bound.
+    sqlx::query_as::<_, Breach>(sqlx::AssertSqlSafe(breach_sql(expr)))
         .bind(&rule.tenant_id)
         .bind(&rule.ai_system_id)
         .bind(&rule.scope_key)
-        .bind(now - Duration::hours(i64::from(rule.window_hours)))
+        .bind(now - SignedDuration::from_hours(i64::from(rule.window_hours)))
         .bind(i64::from(rule.max_distinct))
         .bind(scope_key)
         .fetch_all(db)
@@ -208,7 +215,7 @@ const RULES_SQL: &str = "SELECT r.id, r.tenant_id, r.ai_system_id, \
   WHERE r.enabled AND g.is_active";
 
 /// One sweep over every enabled rule. Returns (rules checked, findings).
-pub async fn sweep(db: &PgPool, now: DateTime<Utc>) -> (usize, usize) {
+pub async fn sweep(db: &PgPool, now: UtcDateTime) -> (usize, usize) {
     let rules: Vec<ReachRule> = match sqlx::query_as(RULES_SQL).fetch_all(db).await {
         Ok(r) => r,
         Err(e) => {
@@ -234,7 +241,9 @@ pub async fn sweep(db: &PgPool, now: DateTime<Utc>) -> (usize, usize) {
             system_kind: rule.system_kind.clone(),
             autonomy_level: None,
             risk_tier: None,
+            frameworks: None,
             eligible_runs: 0,
+            delegate_basis_health: false,
         };
         for b in &list {
             let mut outcome = SweepOutcome::default();
@@ -246,9 +255,11 @@ pub async fn sweep(db: &PgPool, now: DateTime<Utc>) -> (usize, usize) {
     (rules.len(), found)
 }
 
-/// Remove accesses and run scopes past retention, in bounded batches.
-pub async fn prune(db: &PgPool, now: DateTime<Utc>) {
-    let cutoff = now - Duration::days(RETENTION_DAYS);
+/// Remove every access and run scope past retention, in bounded batches
+/// repeated until a batch is short (one batch a sweep fell behind whenever
+/// accesses came in faster than that).
+pub async fn prune(db: &PgPool, now: UtcDateTime) {
+    let cutoff = now - brutor_time::days(RETENTION_DAYS);
     for (table, col) in [
         ("ai_system_record_access", "accessed_at"),
         ("ai_system_run_scopes", "declared_at"),
@@ -257,9 +268,22 @@ pub async fn prune(db: &PgPool, now: DateTime<Utc>) {
             "DELETE FROM {table} WHERE ctid IN \
                (SELECT ctid FROM {table} WHERE {col} < $1 LIMIT {PRUNE_BATCH})"
         );
-        if let Err(e) = sqlx::query(&sql).bind(cutoff).execute(db).await {
-            crate::services::db_errors::record(&e);
-            tracing::warn!(error = %e, table, "reach sweep: prune failed");
+        loop {
+            // The text is built from constants only; every value is bound.
+            match sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(cutoff)
+                .execute(db)
+                .await
+            {
+                Ok(done) if done.rows_affected() < PRUNE_BATCH as u64 => break,
+                Ok(_) => {}
+                Err(e) => {
+                    // The next sweep takes it up again.
+                    crate::services::db_errors::record(&e);
+                    tracing::warn!(error = %e, table, "reach sweep: prune failed");
+                    break;
+                }
+            }
         }
     }
 }

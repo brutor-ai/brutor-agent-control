@@ -17,7 +17,6 @@ use crate::common;
 use crate::workload_identity as wl;
 
 const T: &str = "tenant-cred-facts";
-const SECRET: &str = "credential-facts-jwt-secret-0123456789abcdef";
 
 async fn authenticate(
     pool: &PgPool,
@@ -27,10 +26,10 @@ async fn authenticate(
     authenticate_request(
         &headers,
         T,
-        SECRET,
         pool,
-        &CredentialVerifiers::community(RefuseUnregistered),
-        None,
+        &CredentialVerifiers::community(RefuseUnregistered)
+            .with_session_keys(common::session_keys::session_keys()),
+        &crate::common::caller(None),
         require_auth,
     )
     .await
@@ -77,29 +76,26 @@ async fn each_credential_states_its_kind_level_and_reference(pool: PgPool) {
     let key_id = auth.api_key_id.clone().expect("key id");
     assert_eq!(auth.credential_ref, Some(format!("api_key:{key_id}")));
 
-    // A first-party service token (gateway session type): the platform's.
-    let now = common::db_now().timestamp();
+    // A token of the `gateway` session type, signed with the shared secret:
+    // no issuer mints one, and it is no credential (it used to be the
+    // platform's own, exempt from identity judgement). Only the platform
+    // service key above is the platform's.
+    let now = common::db_now().unix_seconds();
     let claims = serde_json::json!({
         "typ": "gateway", "user_id": "svc-1", "username": "service", "tenant_id": T,
         "exp": now + 600, "iat": now,
     });
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-    )
-    .expect("sign");
+    let token = common::session_keys::mint(&claims);
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-gateway-authorization",
         format!("Bearer {token}").parse().unwrap(),
     );
-    let auth = authenticate(&pool, headers, true)
-        .await
-        .expect("service token");
-    assert_eq!(auth.credential_kind, CredentialKind::PlatformService);
-    assert_eq!(auth.credential_assurance, None);
-    assert_eq!(auth.credential_ref.as_deref(), Some("gateway_token"));
+    let refused = authenticate(&pool, headers, true).await;
+    assert!(
+        refused.is_err(),
+        "a gateway-typed token authenticated: {refused:?}"
+    );
 
     // A workload token: level `workload`, named by its IdP and subject.
     let jwks = wl::mock_jwks("kid-cred").await;
@@ -121,7 +117,7 @@ async fn each_credential_states_its_kind_level_and_reference(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("membership");
-    let exp = (common::db_now().timestamp() + 600) as usize;
+    let exp = (common::db_now().unix_seconds() + 600) as usize;
     let token = wl::mint_token(issuer, "spiffe://acme/cred", "kid-cred", exp);
     let auth = authenticate(&pool, bearer(&token), true)
         .await

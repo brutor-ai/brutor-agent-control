@@ -2,77 +2,64 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-# VMCP capabilities normalization
+# Virtual MCP capabilities normalization
 
-The Virtual MCP server's `capabilities` JSON column carries both
-the operator's intent (which upstream tools to expose, optional
-rename/prefix/description-override) AND the runtime data the Rust
-proxy reads on every `tools/list` / `tools/call`. The runtime data
-is computed from intent — that computation lives here.
+A virtual server's `capabilities` JSON carries the operator's intent (which
+upstream tools, resources and prompts to expose, under which names, with which
+descriptions) and the runtime data the core reads on every list and every
+call. The runtime data is computed from the intent here, at save time: the
+core reads one fixed shape and never re-derives it, and a name collision is
+refused when the operator saves, not discovered when one entry silently
+shadows another at the next call.
 
-# Why normalize at write time, not at read time
-
-Two reasons:
-  1. The Rust proxy stays simple. It reads a fixed JSON shape per
-     virtual server; it doesn't re-derive `source_mapping` or look
-     up upstream tool defs on every request.
-  2. Validation. Operators set rename / prefix; we catch collisions
-     ("two tools end up with the same exposed_name") at save time
-     instead of at the next client `tools/list` (where the failure
-     mode is "one of the two tools silently shadows the other").
-
-# Input shape (what the admin UI POSTs)
+# Input (what the Admin Console sends)
 
     {
-      "tools": [
-        {
-          "server_id": "<upstream_mcp_server_id>",
-          "capability_name": "<upstream's tool name>",
-          "exposed_name": "<override>"          # optional
-          "description_override": "<text>"      # optional
-        },
-        ...
-      ],
-      "resources": [ ... ],
-      "prompts":   [ ... ],
-      "tool_name_prefix": "<optional VMCP-wide prefix>"
+      "tools":     [{"server_id", "capability_name", "exposed_name"?, "description_override"?}],
+      "resources": [ same ],    # capability_name and exposed_name are URIs
+      "prompts":   [ same ],
+      "name_prefix": "<optional>"
     }
 
-# Output shape (what gets stored on `virtual_servers.capabilities`)
-
-Same fields as input, plus per-tool `tool_def` snapshot and the
-two server-derived maps:
+# Output (stored on `virtual_servers.capabilities`)
 
     {
-      "tools": [
-        {
-          "server_id": "...",
-          "capability_name": "...",
-          "exposed_name": "<effective name>",   # always present after norm
-          "description_override": "...",        # if provided
-          "tool_def": { "name", "description", "inputSchema", ... }
-                                                # snapshot from upstream
-        }, ...
-      ],
-      "resources": [ ... ],
-      "prompts": [ ... ],
-      "tool_name_prefix": "...",
-      "source_mapping":        { "<exposed_name>": "<server_id>" },
-      "reverse_name_mapping":  { "<exposed_name>": "<capability_name>" }
+      "tools":     [{"server_id", "capability_name", "exposed_name",
+                     "description_override"?, "tool_def"?}],
+      "resources": [{..., "def"?}],
+      "prompts":   [{..., "def"?}],
+      "name_prefix": "...",                         # when set
+      "mappings": {
+        "tools":     {"<exposed_name>": {"server_id", "capability_name"}},
+        "resources": { ... },
+        "prompts":   { ... }
+      }
     }
 
-# Resource & prompt parity
+Every kind gets the same treatment:
 
-Resources are keyed by URI, prompts by name — the same mapping
-mechanic applies. For now this module fully normalizes tools and
-leaves resources/prompts as basic refs (no rename) — adding the
-override mechanic to those is a small extension once tools land.
+- The exposed name is the explicit `exposed_name`, else `name_prefix` + the
+  upstream name, else the upstream name. The prefix names tools and prompts;
+  a resource is named by its URI, and a prefix in front of a URI makes no URI,
+  so a resource is renamed only explicitly, and to an absolute URI.
+- The upstream definition is snapshotted (`tool_def` for a tool, `def` for a
+  resource or a prompt) so the core lists full MCP objects; the snapshot is
+  refreshed on every save. The core serves it under the exposed name, with
+  the description override when there is one.
+- `mappings.<kind>` routes a call of an exposed name to its upstream server
+  and its upstream name. Two entries of one kind with one exposed name are
+  refused, naming both. Names of different kinds never collide: a tool, a
+  resource and a prompt are called by different methods.
+- What a caller is shown and served is decided per upstream server by that
+  server's own access rules, and every call runs that server's pipeline
+  (access, guardrails, approvals, audit): the virtual server only renames.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -82,14 +69,25 @@ from app.database.models.mcp_server import MCPServer
 log = logging.getLogger("brutor-vmcp-normalizer")
 
 
-CAPABILITY_TYPES = ("tools", "resources", "prompts")
+KINDS = ("tools", "resources", "prompts")
+
+# The field an upstream item is named by, and the key its snapshot is
+# stored under, per kind.
+_NAME_FIELD = {"tools": "name", "resources": "uri", "prompts": "name"}
+_SNAPSHOT_KEY = {"tools": "tool_def", "resources": "def", "prompts": "def"}
+_SINGULAR = {"tools": "tool", "resources": "resource", "prompts": "prompt"}
+
+# The keys of the input; a normalized result is a valid input too.
+_ACCEPTED_KEYS = frozenset((*KINDS, "name_prefix", "mappings"))
+
+# RFC 3986 §3.1: an absolute URI starts with a scheme and a colon.
+_ABSOLUTE_URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:\S+$")
 
 
 class VMCPNormalizationError(ValueError):
-    """Raised when the input capabilities JSON can't be normalized —
-    duplicate exposed_names, references to non-existent upstream
-    servers, etc. The API endpoint translates this to HTTP 400.
-    """
+    """The capabilities cannot be normalized: an unknown key, a malformed
+    entry, an exposed name claimed twice, an upstream server that is not the
+    tenant's. The API endpoint answers it with 400."""
 
 
 def normalize_capabilities(
@@ -98,150 +96,88 @@ def normalize_capabilities(
     tenant_id: str,
     capabilities_input: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Normalize a capabilities JSON for storage on a VirtualServer.
+    """Normalize a virtual server's capabilities for storage.
 
-    Args:
-        db: SQLAlchemy session (used to look up upstream tool defs).
-        tenant_id: tenant scoping for the upstream lookup — never
-            cross-tenant.
-        capabilities_input: the operator's intent, shape above.
-
-    Returns the normalized capabilities ready to be written to
-    `virtual_servers.capabilities`. Raises VMCPNormalizationError
-    on validation failure.
-
-    Idempotent — running the normalizer on an already-normalized
-    JSON returns the same result (modulo refreshed `tool_def`
-    snapshots).
+    Upstream servers are looked up in `tenant_id` only. Idempotent: the
+    result normalizes to itself (snapshots refreshed).
     """
     capabilities_input = capabilities_input or {}
-    prefix = (capabilities_input.get("tool_name_prefix") or "").strip()
+    unknown = sorted(set(capabilities_input) - _ACCEPTED_KEYS)
+    if unknown:
+        raise VMCPNormalizationError(
+            f"Unknown capabilities key(s): {', '.join(unknown)}. "
+            f"Accepted: {', '.join(sorted(_ACCEPTED_KEYS))}."
+        )
+    prefix = (capabilities_input.get("name_prefix") or "").strip()
 
-    # Cache of upstream MCPServer rows we've looked up so a VMCP with
-    # 50 tools across 5 upstreams hits the DB only 5 times.
     upstream_cache: Dict[str, Optional[MCPServer]] = {}
 
-    def _get_upstream(server_id: str) -> Optional[MCPServer]:
-        if server_id in upstream_cache:
-            return upstream_cache[server_id]
-        server = (
-            db.query(MCPServer)
-            .filter(MCPServer.id == server_id)
-            .filter(MCPServer.tenant_id == tenant_id)
-            .first()
+    def get_upstream(server_id: str) -> Optional[MCPServer]:
+        if server_id not in upstream_cache:
+            upstream_cache[server_id] = (
+                db.query(MCPServer)
+                .filter(MCPServer.id == server_id, MCPServer.tenant_id == tenant_id)
+                .first()
+            )
+        return upstream_cache[server_id]
+
+    out: Dict[str, Any] = {}
+    mappings: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for kind in KINDS:
+        out[kind], mappings[kind] = _normalize_kind(
+            kind=kind,
+            items=capabilities_input.get(kind) or [],
+            prefix=prefix,
+            get_upstream=get_upstream,
         )
-        upstream_cache[server_id] = server
-        return server
-
-    # Walk tools first — they get the full override mechanic.
-    normalized_tools, source_mapping, reverse_name_mapping = _normalize_tools(
-        tools_input=capabilities_input.get("tools") or [],
-        prefix=prefix,
-        get_upstream=_get_upstream,
-    )
-
-    # Resources + prompts — basic refs, no rename in this sprint.
-    # Snapshot upstream defs the same way so the Rust list handler
-    # returns proper MCP entities rather than refs.
-    normalized_resources = _normalize_basic(
-        items=capabilities_input.get("resources") or [],
-        capability_type="resources",
-        get_upstream=_get_upstream,
-    )
-    normalized_prompts = _normalize_basic(
-        items=capabilities_input.get("prompts") or [],
-        capability_type="prompts",
-        get_upstream=_get_upstream,
-    )
-
-    out: Dict[str, Any] = {
-        "tools": normalized_tools,
-        "resources": normalized_resources,
-        "prompts": normalized_prompts,
-        "source_mapping": source_mapping,
-        "reverse_name_mapping": reverse_name_mapping,
-    }
     if prefix:
-        out["tool_name_prefix"] = prefix
+        out["name_prefix"] = prefix
+    out["mappings"] = mappings
     return out
 
 
-# ---------------------------------------------------------------------------
-# Internals
-# ---------------------------------------------------------------------------
-
-
-def _normalize_tools(
+def _normalize_kind(
     *,
-    tools_input: List[Any],
+    kind: str,
+    items: List[Any],
     prefix: str,
-    get_upstream,
-) -> Tuple[List[Dict[str, Any]], Dict[str, str], Dict[str, str]]:
-    """Process tools: apply prefix / rename overrides, snapshot
-    upstream tool defs, validate collisions, build maps."""
+    get_upstream: Callable[[str], Optional[MCPServer]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]:
+    singular = _SINGULAR[kind]
+    if not isinstance(items, list):
+        raise VMCPNormalizationError(f"'{kind}' must be a list")
     normalized: List[Dict[str, Any]] = []
-    source_mapping: Dict[str, str] = {}
-    reverse_name_mapping: Dict[str, str] = {}
+    mapping: Dict[str, Dict[str, str]] = {}
 
-    for raw in tools_input:
+    for raw in items:
         if not isinstance(raw, dict):
             raise VMCPNormalizationError(
-                f"Tool entry must be an object, got {type(raw).__name__}"
+                f"A {singular} entry must be an object, got {type(raw).__name__}"
             )
         server_id = raw.get("server_id")
         capability_name = raw.get("capability_name")
-        if not server_id or not capability_name:
+        if not isinstance(server_id, str) or not server_id or not isinstance(
+            capability_name, str
+        ) or not capability_name:
             raise VMCPNormalizationError(
-                f"Tool entry missing server_id or capability_name: {raw}"
+                f"A {singular} entry needs server_id and capability_name: {raw}"
             )
 
-        explicit_exposed = (raw.get("exposed_name") or "").strip()
-        if explicit_exposed:
-            exposed_name = explicit_exposed
-        elif prefix:
-            exposed_name = f"{prefix}{capability_name}"
-        else:
-            exposed_name = capability_name
+        exposed_name = _exposed_name(kind, raw, capability_name, prefix)
 
-        # Collision: two tool entries producing the same exposed
-        # name. Without this guard, one would silently shadow the
-        # other inside source_mapping (last write wins) and the
-        # operator would never see a failure.
-        if exposed_name in source_mapping:
-            existing_server = source_mapping[exposed_name]
+        claimed = mapping.get(exposed_name)
+        if claimed is not None:
             raise VMCPNormalizationError(
-                f"Exposed tool name '{exposed_name}' is claimed by two "
-                f"entries: server '{existing_server}' and server "
-                f"'{server_id}'. Set explicit `exposed_name` on one "
-                "of them to disambiguate."
+                f"Exposed {singular} name '{exposed_name}' is claimed by two entries: "
+                f"server '{claimed['server_id']}' and server '{server_id}'. Give one "
+                "of them an explicit exposed name."
             )
 
         upstream = get_upstream(server_id)
         if upstream is None:
             raise VMCPNormalizationError(
-                f"Upstream MCP server '{server_id}' not found in tenant. "
-                "Remove the orphan tool entry or re-add the server."
-            )
-
-        # Snapshot the upstream's tool def so the Rust list handler
-        # can return a proper MCP tool object (name, description,
-        # inputSchema) rather than a {server_id, capability_name}
-        # ref. The snapshot is refreshed on every VMCP save — out-
-        # of-band changes to the upstream propagate next time the
-        # operator opens + saves the VMCP.
-        upstream_tool_def = _find_in_upstream(
-            upstream_capabilities=upstream.capabilities or {},
-            capability_type="tools",
-            capability_name=capability_name,
-        )
-        if upstream_tool_def is None:
-            log.warning(
-                "Upstream tool def not in capability snapshot — VMCP "
-                "tools/list will use the ref-shaped fallback",
-                extra={
-                    "server_id": server_id,
-                    "capability_name": capability_name,
-                },
+                f"Upstream MCP server '{server_id}' not found in tenant. Remove the "
+                f"{singular} entry or add the server again."
             )
 
         entry: Dict[str, Any] = {
@@ -252,82 +188,48 @@ def _normalize_tools(
         description_override = (raw.get("description_override") or "").strip()
         if description_override:
             entry["description_override"] = description_override
-        if upstream_tool_def is not None:
-            entry["tool_def"] = upstream_tool_def
+        snapshot = _find_in_upstream(upstream.capabilities or {}, kind, capability_name)
+        if snapshot is None:
+            # Kept: the server may list it again at its next discovery. The
+            # core lists the entry by name until then.
+            log.warning(
+                "The virtual server's %s is not in the upstream's capability snapshot",
+                singular,
+                extra={"server_id": server_id, "capability_name": capability_name},
+            )
+        else:
+            entry[_SNAPSHOT_KEY[kind]] = snapshot
 
         normalized.append(entry)
-        source_mapping[exposed_name] = server_id
-        reverse_name_mapping[exposed_name] = capability_name
+        mapping[exposed_name] = {"server_id": server_id, "capability_name": capability_name}
 
-    return normalized, source_mapping, reverse_name_mapping
+    return normalized, mapping
 
 
-def _normalize_basic(
-    *,
-    items: List[Any],
-    capability_type: str,
-    get_upstream,
-) -> List[Dict[str, Any]]:
-    """Resources/prompts — snapshot upstream def but no rename
-    mechanic yet. Same validation around upstream existence."""
-    normalized: List[Dict[str, Any]] = []
-    for raw in items:
-        if not isinstance(raw, dict):
+def _exposed_name(kind: str, raw: Dict[str, Any], capability_name: str, prefix: str) -> str:
+    explicit = (raw.get("exposed_name") or "").strip()
+    if kind == "resources":
+        if explicit and not _ABSOLUTE_URI.match(explicit):
             raise VMCPNormalizationError(
-                f"{capability_type} entry must be an object, "
-                f"got {type(raw).__name__}"
+                f"Exposed resource name '{explicit}' must be an absolute URI "
+                "(a scheme, a colon, then the rest: file:///docs/readme.md)."
             )
-        server_id = raw.get("server_id")
-        capability_name = raw.get("capability_name")
-        if not server_id or not capability_name:
-            raise VMCPNormalizationError(
-                f"{capability_type} entry missing server_id or "
-                f"capability_name: {raw}"
-            )
-        upstream = get_upstream(server_id)
-        if upstream is None:
-            raise VMCPNormalizationError(
-                f"Upstream MCP server '{server_id}' not found in tenant."
-            )
-        upstream_def = _find_in_upstream(
-            upstream_capabilities=upstream.capabilities or {},
-            capability_type=capability_type,
-            capability_name=capability_name,
-        )
-        entry: Dict[str, Any] = {
-            "server_id": server_id,
-            "capability_name": capability_name,
-        }
-        if upstream_def is not None:
-            entry["def"] = upstream_def
-        normalized.append(entry)
-    return normalized
+        return explicit or capability_name
+    if explicit:
+        return explicit
+    return f"{prefix}{capability_name}" if prefix else capability_name
 
 
 def _find_in_upstream(
-    *,
-    upstream_capabilities: Dict[str, Any],
-    capability_type: str,
-    capability_name: str,
+    upstream_capabilities: Dict[str, Any], kind: str, capability_name: str
 ) -> Optional[Dict[str, Any]]:
-    """Look up the upstream MCP's capability snapshot for the named
-    tool/resource/prompt. Returns the raw entry dict from the
-    upstream's `capabilities` JSON or None if not found.
-
-    The upstream's capabilities are the raw `initialize` response —
-    `{"tools": [{"name": ..., "description": ..., "inputSchema": ...}]}`
-    — so we match by `name` (tools/prompts) or `uri` (resources).
-    """
-    items = upstream_capabilities.get(capability_type)
+    """The upstream's own definition of the named item: its stored discovery
+    result lists tools and prompts by `name`, resources by `uri`."""
+    items = upstream_capabilities.get(kind)
     if not isinstance(items, list):
         return None
-    if capability_type == "resources":
-        # Resources are keyed by URI in the MCP spec.
-        for item in items:
-            if isinstance(item, dict) and item.get("uri") == capability_name:
-                return item
-    else:
-        for item in items:
-            if isinstance(item, dict) and item.get("name") == capability_name:
-                return item
+    field = _NAME_FIELD[kind]
+    for item in items:
+        if isinstance(item, dict) and item.get(field) == capability_name:
+            return item
     return None

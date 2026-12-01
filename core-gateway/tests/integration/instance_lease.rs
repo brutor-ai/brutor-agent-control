@@ -36,8 +36,7 @@ use brutor_gateway_core::tasks::TaskContext;
 use crate::common::{self, connectable_config};
 
 pub async fn redis() -> redis::aio::ConnectionManager {
-    let url =
-        std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string());
+    let url = common::test_redis_url();
     let client = redis::Client::open(url.clone()).expect("TEST_REDIS_URL");
     redis::aio::ConnectionManager::new(client)
         .await

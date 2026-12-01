@@ -26,8 +26,12 @@ const DEFAULT_MAX_ENTRIES: u64 = 5_000;
 /// request pipeline uses.
 #[derive(Clone)]
 pub struct AgentSkillCache {
-    /// Skills by `{tenant_id}:{skill_id}` or `{tenant_id}:{skill_name}`
+    /// Skills by `{tenant_id}:{skill_id}`
     skills: Cache<String, Arc<AgentSkill>>,
+    /// The content description of a distributable version
+    /// (`skill_distribution`), by `{tenant_id}:{skill_id}:{content_hash}`:
+    /// what a version's content is, never who may receive it.
+    distribution: Cache<String, Arc<crate::services::skill_distribution::DistributionEntry>>,
     db: PgPool,
     /// Bumped by every invalidation; loads insert with [`insert_fresh`].
     generation: Generation,
@@ -40,6 +44,11 @@ impl AgentSkillCache {
         // note on `ModelCache::new`.
         Self {
             skills: Cache::builder()
+                .max_capacity(DEFAULT_MAX_ENTRIES)
+                .time_to_live(Duration::from_secs(DEFAULT_TTL_SECS))
+                .support_invalidation_closures()
+                .build(),
+            distribution: Cache::builder()
                 .max_capacity(DEFAULT_MAX_ENTRIES)
                 .time_to_live(Duration::from_secs(DEFAULT_TTL_SECS))
                 .support_invalidation_closures()
@@ -75,45 +84,42 @@ impl AgentSkillCache {
 
         let skill = Arc::new(skill);
         let g = &self.generation;
+        // By id only: a name is not a version (which version a name reaches
+        // depends on the caller's group, `skill_orchestrator::resolve_skill_for_group`).
         insert_fresh(&self.skills, key, skill.clone(), g, started).await;
-        // Also cache by name
-        let by_name = format!("{tenant_id}:{}", skill.name);
-        insert_fresh(&self.skills, by_name, skill.clone(), g, started).await;
 
         Ok(Some(skill))
     }
 
-    /// Get a skill by name (cached).
-    pub async fn get_skill_by_name(
+    /// The cached content description of version `skill_id` with
+    /// `content_hash`, if any.
+    pub async fn distribution_entry(
         &self,
         tenant_id: &str,
-        skill_name: &str,
-    ) -> Result<Option<Arc<AgentSkill>>, sqlx::Error> {
-        let key = format!("{tenant_id}:{skill_name}");
+        skill_id: &str,
+        content_hash: &str,
+    ) -> Option<Arc<crate::services::skill_distribution::DistributionEntry>> {
+        self.distribution
+            .get(&format!("{tenant_id}:{skill_id}:{content_hash}"))
+            .await
+    }
 
-        if let Some(skill) = self.skills.get(&key).await {
-            return Ok(Some(skill));
-        }
+    /// The invalidation generation to read a content description under:
+    /// take it BEFORE the database read.
+    pub fn distribution_generation(&self) -> u64 {
+        self.generation.current()
+    }
 
-        let started = self.generation.current();
-        let Some(skill) = sqlx::query_as::<_, AgentSkill>(
-            "SELECT * FROM agent_skills WHERE name = $1 AND tenant_id = $2 AND enabled = true",
-        )
-        .bind(skill_name)
-        .bind(tenant_id)
-        .fetch_optional(&self.db)
-        .await?
-        else {
-            return Ok(None);
-        };
-
-        let skill = Arc::new(skill);
-        let g = &self.generation;
-        insert_fresh(&self.skills, key, skill.clone(), g, started).await;
-        let by_id = format!("{tenant_id}:{}", skill.id);
-        insert_fresh(&self.skills, by_id, skill.clone(), g, started).await;
-
-        Ok(Some(skill))
+    /// Cache a content description read under generation `started`, unless
+    /// an invalidation came since (`insert_fresh`).
+    pub async fn insert_distribution_entry(
+        &self,
+        tenant_id: &str,
+        entry: Arc<crate::services::skill_distribution::DistributionEntry>,
+        started: u64,
+    ) {
+        let key = format!("{tenant_id}:{}:{}", entry.skill_id, entry.content_hash);
+        insert_fresh(&self.distribution, key, entry, &self.generation, started).await;
     }
 
     pub fn stats(&self) -> u64 {
@@ -135,10 +141,16 @@ impl ResourceCache for AgentSkillCache {
         // not carry: evict every entry holding this skill.
         let prefix = format!("{tenant_id}:");
         let id = resource_id.to_string();
+        let id_for_skills = id.clone();
         let _ = self
             .skills
-            .invalidate_entries_if(move |k, v| k.starts_with(&prefix) && v.id == id);
+            .invalidate_entries_if(move |k, v| k.starts_with(&prefix) && v.id == id_for_skills);
         self.skills.run_pending_tasks().await;
+        let prefix = format!("{tenant_id}:{resource_id}:");
+        let _ = self
+            .distribution
+            .invalidate_entries_if(move |k, _| k.starts_with(&prefix));
+        self.distribution.run_pending_tasks().await;
     }
 
     async fn invalidate_tenant(&self, tenant_id: &str) {
@@ -147,15 +159,21 @@ impl ResourceCache for AgentSkillCache {
         // See the matching note on `ModelCache::invalidate_tenant`.
         self.generation.bump();
         let prefix = format!("{tenant_id}:");
+        let distribution_prefix = prefix.clone();
         let _ = self
             .skills
             .invalidate_entries_if(move |k, _| k.starts_with(&prefix));
         self.skills.run_pending_tasks().await;
+        let _ = self
+            .distribution
+            .invalidate_entries_if(move |k, _| k.starts_with(&distribution_prefix));
+        self.distribution.run_pending_tasks().await;
     }
 
     async fn invalidate_all(&self) {
         self.generation.bump();
         self.skills.invalidate_all();
+        self.distribution.invalidate_all();
     }
 }
 
@@ -188,12 +206,16 @@ impl AgentSkillCache {
             status: "published".to_string(),
             enabled: true,
             metadata: None,
+            gateway_config: serde_json::json!({}),
             skill_md_content: None,
             execution_count: 0,
             last_executed_at: None,
             published_at: None,
             created_at: None,
             source_repo_id: None,
+            pricing: None,
+            trusted_fact_source: false,
+            content_hash: None,
         };
         self.skills
             .insert(format!("{tenant_id}:{skill_id}"), Arc::new(skill))

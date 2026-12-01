@@ -25,6 +25,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import GuardrailForm from '../components/guardrails/GuardrailForm';
+import { COMMUNITY_CHECK_SURFACES } from '../test/guardrails/checkSurfaces';
 import type { GuardrailProviderConfig, GuardrailProviderConfigRequest } from '../lib/guardrailTypes';
 
 const mockCreate = vi.fn().mockResolvedValue({ config: { id: 'gr-new' } });
@@ -104,7 +105,7 @@ const bedrockEntry = (config: Record<string, unknown> | null) => ({
 const STORED = { guardrail_id: 'gr-abc123', region: 'eu-west-1', aws_access_key_id: KEY_ID, aws_secret_access_key: SECRET, aws_session_token: TOKEN };
 
 function renderForm(config: unknown = null) {
-    render(<GuardrailForm config={config as never} providers={PROVIDERS as never} onClose={vi.fn()} onSave={vi.fn().mockResolvedValue(undefined)} />);
+    render(<GuardrailForm config={config as never} providers={PROVIDERS as never} checkSurfaces={COMMUNITY_CHECK_SURFACES} onClose={vi.fn()} onSave={vi.fn().mockResolvedValue(undefined)} />);
 }
 
 function openProviders() {
@@ -308,7 +309,7 @@ describe('GuardrailForm: a stored Bedrock entry, whose secrets the Control Plane
         mockUpdate.mockRejectedValueOnce(
             await thrownByClient(400, {
                 detail: {
-                    error: 'guardrail_provider_incomplete',
+                    code: 'guardrail_provider_incomplete',
                     message: 'Selected external providers are missing configuration.',
                     issues: ['An enabled Bedrock provider requires config.region — the AWS region of the guardrail.'],
                 },

@@ -49,7 +49,7 @@ import copy
 import hashlib
 import json
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from sqlalchemy.orm import Session
 
@@ -60,6 +60,7 @@ from app.database.models.agent_identity import (
 )
 from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
 from app.database.models.kb_collection import KbCollection, resource_group_kb_collections
+from app.database.models.ai_system_runtime_hooks import MODE_OFF, AISystemRuntimeHooks
 from app.database.models.ai_system_contract import (
     DEFAULT_AUTONOMY_LEVEL,
     hash_closure,
@@ -67,6 +68,7 @@ from app.database.models.ai_system_contract import (
 )
 from app.database.models.llm_model import LLModel
 from app.database.models.resource_group import (
+    RUN_CONTINUITY_OPTIONAL,
     ResourceGroup,
     resource_group_llm_models,
     resource_group_mcp_capabilities,
@@ -89,7 +91,21 @@ from app.database.models.server_config import ServerConfig
 #: `intended_client_labels` / `intended_client_systems`. Renaming a hashed key
 #: changes every closure's canonical JSON, so contracts minted at v2 are not
 #: hash-comparable with v3 closures — the version says so.
-CLOSURE_SCHEMA_VERSION = 3
+#: Bumped to 4 when the closure began to state every term a replay evaluates
+#: (the Core Gateway's `services/replay/contract.rs`; the shared statement is
+#: `core-gateway/tests/fixtures/replay_contract_terms.json`): each bound
+#: model's `model_name`, each bound server's `mcp_server_id` and
+#: `virtual_server_id`, each identity's `default_deny`, and each grant's
+#: `id`. A replay evaluates the contract it names and nothing live, so a term
+#: the contract does not state is a decision it cannot take; it refuses a
+#: contract below this version.
+#: Bumped to 5 when each bound skill began to declare its `version` and
+#: `content_hash` (the digest of the version's content manifest): the
+#: identity the Core Gateway checks the skill it resolved against
+#: (`services/skill_contract.rs`), so a version the contract does not name is
+#: detected. Every skill entry gained two hashed keys, so v4 closures are not
+#: hash-comparable with v5 ones.
+CLOSURE_SCHEMA_VERSION = 5
 
 #: Matches the Rust walk's bound. A cycle in `parent_group_id` should be
 #: impossible, but "should be" is not a reason to write an unbounded loop
@@ -211,6 +227,9 @@ def _llm_models(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]
             {
                 "id": r.llm_model_id,
                 "name": getattr(model, "name", None),
+                # What a call asks for: a recorded completion names the model
+                # by `name` or by its provider model name.
+                "model_name": getattr(model, "model_name", None),
                 "provider_id": getattr(model, "provider_id", None),
                 "bound_via": r.resource_group_id,
                 "inherited": r.resource_group_id != chain[0].id,
@@ -233,6 +252,7 @@ def _mcp_servers(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]
             ServerConfig.id.in_({r.server_config_id for r in rows})
         )
     }
+    prices = _server_prices(db, configs.values())
     out = []
     for r in rows:
         cfg = configs.get(r.server_config_id)
@@ -240,12 +260,126 @@ def _mcp_servers(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]
             {
                 "id": r.server_config_id,
                 "name": getattr(cfg, "name", None),
+                # The server a call reaches through this binding (a recorded
+                # MCP step names it, not the binding's config).
+                "mcp_server_id": getattr(cfg, "mcp_server_id", None),
+                "virtual_server_id": getattr(cfg, "virtual_server_id", None),
                 "bound_via": r.resource_group_id,
                 "inherited": r.resource_group_id != chain[0].id,
                 "limits": r.limits or {},
+                **prices.get(r.server_config_id, {}),
             }
         )
-    return _dedupe_nearest_first(out, chain)
+    out = _dedupe_nearest_first(out, chain)
+    _mark_server_fact_trust(db, out)
+    return out
+
+
+def _mark_server_fact_trust(db: Session, entries: List[Dict[str, Any]]) -> None:
+    """Whether run policies may rely on each server's results, on its entry.
+
+    Only when it says something: `trusted_fact_source` when the server is a
+    trusted fact source, `tool_fact_trust` (by tool) when it has per-tool
+    overrides, and then the server's name, which a fact source's action
+    names. A server with neither keeps its entry, and its system its hash.
+    """
+    from app.database.models.mcp_server import MCPServer
+    from app.database.models.mcp_server_tool_fact_trust import MCPServerToolFactTrust
+
+    ids = {e["mcp_server_id"] for e in entries if e.get("mcp_server_id")}
+    if not ids:
+        return
+    servers = {
+        s.id: s for s in db.query(MCPServer).filter(MCPServer.id.in_(ids))
+    }
+    overrides: Dict[str, List[Dict[str, Any]]] = {}
+    for row in (
+        db.query(MCPServerToolFactTrust)
+        .filter(MCPServerToolFactTrust.mcp_server_id.in_(ids))
+        .all()
+    ):
+        overrides.setdefault(row.mcp_server_id, []).append(
+            {"tool_name": row.tool_name, "trusted": bool(row.trusted)}
+        )
+    for entry in entries:
+        server = servers.get(entry.get("mcp_server_id"))
+        if server is None:
+            continue
+        tools = sorted(overrides.get(server.id, []), key=lambda t: t["tool_name"].encode())
+        if not server.trusted_fact_source and not tools:
+            continue
+        entry["mcp_server_name"] = server.name
+        if server.trusted_fact_source:
+            entry["trusted_fact_source"] = True
+        if tools:
+            entry["tool_fact_trust"] = tools
+
+
+def _server_prices(db: Session, configs) -> Dict[str, Dict[str, Any]]:
+    """`{server config id: its price terms}`, only for configs that have any.
+
+    A declared price is a contract term: lowering one lets more calls fit
+    under the same cost ceiling. A config of an MCP server with a price table
+    carries it as `tool_pricing`; a virtual server's config carries, per
+    backing server with a table, what the virtual server maps of it as
+    `backing_tool_pricing` (a virtual call is priced by its backing server).
+    Conditional, so a system bound to no priced server keeps its canonical
+    JSON and hash.
+    """
+    from app.database.models.mcp_server import MCPServer
+    from app.database.models.virtual_server import VirtualServer
+    from app.services.pricing import mcp_pricing
+
+    configs = list(configs)
+    virtual_ids = {c.virtual_server_id for c in configs if getattr(c, "virtual_server_id", None)}
+    virtuals = (
+        {v.id: v for v in db.query(VirtualServer).filter(VirtualServer.id.in_(virtual_ids))}
+        if virtual_ids else {}
+    )
+    # What each virtual server maps, per backing server and kind.
+    mapped: Dict[str, Dict[str, Dict[str, set]]] = {}
+    for vid, virtual in virtuals.items():
+        caps = virtual.capabilities or {}
+        per_backing: Dict[str, Dict[str, set]] = {}
+        for kind in ("tools", "resources", "prompts"):
+            for ref in caps.get(kind) or []:
+                if isinstance(ref, dict) and ref.get("server_id") and ref.get("capability_name"):
+                    per_backing.setdefault(ref["server_id"], {}).setdefault(kind, set()).add(
+                        ref["capability_name"]
+                    )
+        mapped[vid] = per_backing
+    server_ids = {c.mcp_server_id for c in configs if getattr(c, "mcp_server_id", None)}
+    for per_backing in mapped.values():
+        server_ids.update(per_backing)
+    tables = (
+        {
+            sid: table
+            for sid, table in db.query(MCPServer.id, MCPServer.tool_pricing).filter(
+                MCPServer.id.in_(server_ids)
+            )
+        }
+        if server_ids else {}
+    )
+    out: Dict[str, Dict[str, Any]] = {}
+    for cfg in configs:
+        if getattr(cfg, "mcp_server_id", None):
+            form = mcp_pricing.closure_form(tables.get(cfg.mcp_server_id))
+            if form is not None:
+                out[cfg.id] = {"tool_pricing": form}
+        elif getattr(cfg, "virtual_server_id", None):
+            backing: Dict[str, Any] = {}
+            for sid, kinds in sorted(mapped.get(cfg.virtual_server_id, {}).items()):
+                form = mcp_pricing.closure_form(
+                    tables.get(sid),
+                    only_tools=sorted(kinds.get("tools", ())),
+                    only_prompts=sorted(kinds.get("prompts", ())),
+                    with_resources=bool(kinds.get("resources")),
+                )
+                if form is not None:
+                    backing[sid] = form
+            if backing:
+                out[cfg.id] = {"backing_tool_pricing": backing}
+    return out
 
 
 def _skills(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]:
@@ -266,6 +400,11 @@ def _skills(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]:
             {
                 "id": r.agent_skill_id,
                 "name": getattr(skill, "name", None),
+                # The exact content approved: the version and the SHA-256 of
+                # its content manifest (None for a draft, whose content has
+                # no identity yet: the gateway reads that as undeclared).
+                "version": getattr(skill, "version", None),
+                "content_hash": getattr(skill, "content_hash", None),
                 "bound_via": r.resource_group_id,
                 "inherited": r.resource_group_id != chain[0].id,
                 "limits": r.limits or {},
@@ -274,9 +413,43 @@ def _skills(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]:
                 # (`determine_approval_required`), so an approver signs it.
                 # Conditional, so a skill without one keeps its canonical JSON.
                 **({"approval_required": True} if skill and skill.is_approval_required() else {}),
+                # The skill's declared price per invocation: a contract term
+                # (lowering it lets more invocations fit under a cost
+                # ceiling). Conditional, so an unpriced skill keeps its JSON.
+                **_skill_price(skill),
+                # Whether run policies may rely on its outputs. Conditional,
+                # so an untrusted skill keeps its canonical JSON.
+                **({"trusted_fact_source": True} if skill and skill.trusted_fact_source else {}),
             }
         )
     return _dedupe_nearest_first(out, chain)
+
+
+def _skill_price(skill: Optional[AgentSkill]) -> Dict[str, Any]:
+    from app.services.pricing import skill_pricing
+
+    form = skill_pricing.closure_form(getattr(skill, "pricing", None)) if skill else None
+    return {"pricing": form} if form is not None else {}
+
+
+def _card_prices(db: Session, tenant_id: str, card_ids) -> Dict[str, Dict[str, Any]]:
+    """`{agent card id: its task prices in the closure's form}` for the cards
+    that have a table. A card's task price is what a delegation to it costs
+    the run, so it is a term of every system that delegates to the card."""
+    from app.database.models.agent_card import AgentCard
+    from app.services.pricing import task_pricing
+
+    ids = {c for c in card_ids if c}
+    if not ids:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for cid, table in db.query(AgentCard.id, AgentCard.task_pricing).filter(
+        AgentCard.tenant_id == tenant_id, AgentCard.id.in_(ids)
+    ):
+        form = task_pricing.closure_form(table)
+        if form is not None:
+            out[cid] = form
+    return out
 
 
 def _mcp_capability_gates(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
@@ -380,6 +553,10 @@ def _agent_entry(member: ResourceGroupAgentMember, agent: Optional[AgentIdentity
         "role": member.role,
         "enforcement_mode": getattr(agent, "enforcement_mode", None),
         "autonomy_level": getattr(agent, "autonomy_level", None),
+        # Whether an action no grant matches is denied: as much a term of
+        # what the agent may do as any grant. An identity row that cannot be
+        # read is the restrictive value, as the column defaults.
+        "default_deny": bool(getattr(agent, "default_deny", True)) if agent is not None else True,
     }
     # The implementation declaration is part of what an
     # approver signs: which software this identity must be, which of its
@@ -422,7 +599,18 @@ def _agent_grants(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
 
     Sorted, so two identical configurations always hash identically.
     """
-    return agent_grants_for_systems(db, system.tenant_id, [system.id]).get(system.id, [])
+    grants = agent_grants_for_systems(db, system.tenant_id, [system.id]).get(system.id, [])
+    # An `a2a_call` grant names the card a delegation reaches: the card's
+    # task price is what each task created there costs the run, so the
+    # entry carries it (conditional: an unpriced card keeps the entry's JSON).
+    prices = _card_prices(
+        db, system.tenant_id,
+        [g["target"] for g in grants if g.get("action_type") == "a2a_call"],
+    )
+    for g in grants:
+        if g.get("action_type") == "a2a_call" and g.get("target") in prices:
+            g["task_pricing"] = prices[g["target"]]
+    return grants
 
 
 def agent_grants_for_systems(
@@ -466,6 +654,9 @@ def agent_grants_for_systems(
     out: Dict[str, List[Dict[str, Any]]] = {}
     for g in grants:
         entry = {
+            # The id is a term: a grant's rate is counted per grant, so a
+            # grant deleted and re-created starts its count again.
+            "id": g.id,
             "agent_id": g.agent_id,
             "agent_name": names.get(g.agent_id),
             "action_type": g.action_type,
@@ -536,10 +727,11 @@ def _related_ids(relationship, attr: str = "id") -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-# Volatile bookkeeping that must not move a contract hash: WHO touched a row
-# and WHEN says nothing about what the control does.
+# Volatile bookkeeping that must not move a contract hash: WHO touched a row,
+# WHEN, and how many times (a row's `revision`, which every save raises)
+# says nothing about what the control does.
 _AUDIT_KEYS = frozenset(
-    {"created_at", "updated_at", "created_by", "updated_by", "last_used_at"}
+    {"created_at", "updated_at", "created_by", "updated_by", "last_used_at", "revision"}
 )
 
 
@@ -677,6 +869,7 @@ def _dependencies(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
         )
         .all()
     )
+    card_prices = _card_prices(db, system.tenant_id, [e.agent_card_id for e in edges])
     out: List[Dict[str, Any]] = []
     for e in edges:
         entry: Dict[str, Any] = {
@@ -706,6 +899,11 @@ def _dependencies(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
         # without them keeps its canonical JSON.
         if e.expected_outcomes is not None:
             entry["expected_outcomes"] = sorted(e.expected_outcomes)
+        # The delegate's task price: what each task created at its card
+        # costs this system's runs. Conditional: an unpriced card keeps the
+        # edge's canonical JSON.
+        if e.agent_card_id in card_prices:
+            entry["task_pricing"] = card_prices[e.agent_card_id]
         out.append(entry)
     out.sort(
         key=lambda d: (
@@ -715,6 +913,41 @@ def _dependencies(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
         )
     )
     return out
+
+
+def _runtime_hooks(db: Session, system: ResourceGroup) -> Optional[Dict[str, Any]]:
+    """The system's runtime hook settings: how its agents' in-process
+    actions are decided (the mode), the host tools it declares and what it
+    requires of their coverage. The system's own row (one per AI System, not
+    inherited). None when there is no row, or the row declares nothing (mode
+    `off`, no tools, no coverage policy).
+
+    Only the runtime hooks feature writes the table; in the Community
+    Edition it is empty and this is always None. Read here, in the one
+    closure of both editions, so that declaring hooks drifts the contract
+    and the frozen contract a replay evaluates carries them.
+    """
+    row = (
+        db.query(AISystemRuntimeHooks)
+        .filter(
+            AISystemRuntimeHooks.tenant_id == system.tenant_id,
+            AISystemRuntimeHooks.group_id == system.id,
+        )
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    tools = copy.deepcopy(row.declared_host_tools) or []
+    coverage = copy.deepcopy(row.coverage_policy) or None
+    if row.mode == MODE_OFF and not tools and not coverage:
+        return None
+    # A set of tools: the hash must not depend on the order they were
+    # declared in.
+    tools = sorted(
+        tools,
+        key=lambda t: (str(t.get("name")) if isinstance(t, dict) else "", json.dumps(t, sort_keys=True)),
+    )
+    return {"mode": row.mode, "declared_host_tools": tools, "coverage_policy": coverage}
 
 
 def resolve_closure(db: Session, system: ResourceGroup) -> Dict[str, Any]:
@@ -784,6 +1017,26 @@ def resolve_closure(db: Session, system: ResourceGroup) -> Dict[str, Any]:
     }
     if envelope:
         closure["operating_envelope"] = envelope
+    # How strictly the system's steps must prove they belong to their run:
+    # the STORED value (the production default follows the stage, which is
+    # not here either, and a replay derives it from the stage it evaluates).
+    # Conditional (the envelope's reason): a system that declares nothing
+    # beyond `optional` keeps its canonical JSON and its hash; declaring a
+    # stricter value drifts the contract once.
+    if system.run_continuity and system.run_continuity != RUN_CONTINUITY_OPTIONAL:
+        closure["run_continuity"] = system.run_continuity
+    # Whether its calls must present their skill activation handle, and how
+    # long an activation stays usable. Conditional for the same reason: the
+    # defaults keep the canonical JSON and the hash.
+    from app.database.models.resource_group import (
+        SKILL_ACTIVATION_OPTIONAL,
+        SKILL_ACTIVATION_TTL_DEFAULT_SECS,
+    )
+
+    activation = system.skill_activation or SKILL_ACTIVATION_OPTIONAL
+    activation_ttl = system.skill_activation_ttl_secs or SKILL_ACTIVATION_TTL_DEFAULT_SECS
+    if activation != SKILL_ACTIVATION_OPTIONAL or activation_ttl != SKILL_ACTIVATION_TTL_DEFAULT_SECS:
+        closure["skill_activation"] = {"mode": activation, "ttl_secs": activation_ttl}
     # The outcome catalogue: how a run may end and which ends
     # count toward the baseline. Normalised (sorted by id, variants sorted)
     # so identical catalogues hash identically. Conditional for the
@@ -808,6 +1061,12 @@ def resolve_closure(db: Session, system: ResourceGroup) -> Dict[str, Any]:
     # keeps its canonical JSON; turning enforcement on drifts it once.
     if system.enforce_accepted_callers:
         closure["ai_system"]["enforce_accepted_callers"] = True
+    # Whether the gateway REFUSES a skill version this contract does not
+    # declare (otherwise it flags it). Signed with the contract, so the
+    # gateway enforces what was approved. Conditional: off keeps the
+    # canonical JSON.
+    if system.enforce_declared_skills:
+        closure["ai_system"]["enforce_declared_skills"] = True
     # How long a human has to decide a hold this system raises (the
     # group chain's min-wins window; the tenant / platform fallback is not
     # the system's declaration). Conditional (the envelope's reason): a
@@ -819,6 +1078,28 @@ def resolve_closure(db: Session, system: ResourceGroup) -> Dict[str, Any]:
     approval_window = chain_min(system)
     if approval_window is not None:
         closure["approval_window_seconds"] = approval_window
+    # When its pending holds remind their approvers and escalate to its
+    # owner: the chain's earliest stated shares (0 = none). Conditional for
+    # the same reason: a chain that states neither keeps its canonical
+    # JSON; stating one drifts the contract once, since an approver signs
+    # how oversight is chased as well as how long it may take.
+    from app.constants.approval_window import chain_percent
+
+    oversight_chain = [system, *reversed(system.get_ancestors())]
+    reminders = {
+        key: chain_percent((g.id, getattr(g, column)) for g in oversight_chain)[0]
+        for key, column in (("reminder_percent", "approval_reminder_percent"),
+                            ("escalation_percent", "approval_escalation_percent"))
+    }
+    if any(v is not None for v in reminders.values()):
+        closure["approval_reminders"] = reminders
+
+    # How long a dispatched A2A step waits for its task's terminal state
+    # before its event is final error: it decides when a run policy may stop
+    # treating the step as pending. Present only when set, so a system on the
+    # platform default keeps its hash.
+    if system.a2a_pending_timeout_seconds is not None:
+        closure["a2a_pending_timeout_seconds"] = system.a2a_pending_timeout_seconds
 
     # Same conditional treatment as the envelope above, for the same reason:
     # adding this key unconditionally would rewrite the canonical JSON of
@@ -859,7 +1140,346 @@ def resolve_closure(db: Session, system: ResourceGroup) -> Dict[str, Any]:
     data_scope = _data_scope(db, system)
     if data_scope:
         closure["data_scope"] = data_scope
+
+    # The rules over what happened earlier in a run, the facts they read and
+    # the agent cards trusted to provide them. Conditional like
+    # `data_scope`: a system without them keeps its canonical JSON.
+    run_policies = _run_policies(db, system)
+    if run_policies:
+        closure["run_policies"] = run_policies
+    fact_extractors = _fact_extractors(db, system)
+    if fact_extractors:
+        closure["fact_extractors"] = fact_extractors
+    trusted_cards = _trusted_agent_cards(db, system, agent_grants, fact_extractors, run_policies)
+    if trusted_cards:
+        closure["trusted_agent_cards"] = trusted_cards
+    # Runtime hooks, conditional like `agent_grants`: a system that declares
+    # none (every Community system) keeps its canonical JSON; declaring a
+    # mode, host tools or a coverage policy drifts it once, and the next
+    # version covers them.
+    runtime_hooks = _runtime_hooks(db, system)
+    if runtime_hooks:
+        closure["runtime_hooks"] = runtime_hooks
     return closure
+
+
+#: The members of a stored run policy the closure normalises. A corrupt one
+#: is named by one of these and never by its value.
+RUN_POLICY_CLOSURE_MEMBERS = (
+    "id", "kind", "effect", "mode", "enabled", "applies_to", "event", "invalidated_by", "n", "sum", "max", "sides",
+    "per", "outcome", "match", "max_age_seconds", "correlate", "within", "message", "allow", "during", "condition",
+)
+
+
+class RunPolicyCorrupt(ValueError):
+    """A stored run policy the closure cannot normalise whole: a required
+    member missing, or one of the wrong shape. The closure fails closed: a
+    digest that left the rule out would cover terms the gateway does not
+    enforce as shown. The message names the member from
+    `RUN_POLICY_CLOSURE_MEMBERS` and never carries a stored value;
+    `policy_id` (set by the resolver) says which row to repair."""
+
+    code = "run_policy_corrupt"
+
+    def __init__(self, member: str, policy_id: Optional[str] = None):
+        if member not in RUN_POLICY_CLOSURE_MEMBERS:
+            raise ValueError("run_policy_corrupt: the member is outside the closed vocabulary")
+        self.member = member
+        self.policy_id = policy_id
+        super().__init__(
+            f"{self.code}: a stored run policy has no well-formed {member}; no contract can cover it"
+        )
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _pairs_ok(value: Any) -> bool:
+    """A `correlate`: one pair or a non-empty list of pairs."""
+    pairs = value if isinstance(value, list) else [value]
+    return bool(pairs) and all(isinstance(pair, dict) for pair in pairs)
+
+
+def _condition_ok(value: Any) -> bool:
+    from app.services.run_policy_conditions import text_ok
+
+    return text_ok(value)
+
+
+def _matcher_ok(matcher: Any, *, correlate: bool = False) -> bool:
+    """The shape `_normal_matcher` reads: an action and a phase, a non-empty
+    list of provenances (an empty one is not the default), non-empty `where`
+    conditions (each an object, an `in` a list), its condition text and, for
+    `invalidated_by`, its pairs. A null where a value belongs is not the
+    member left out."""
+    if not isinstance(matcher, dict) or not _is_text(matcher.get("action")) or not _is_text(matcher.get("phase")):
+        return False
+    if "provenance" in matcher and not (
+        isinstance(matcher["provenance"], list) and matcher["provenance"]
+        and all(_is_text(v) for v in matcher["provenance"])
+    ):
+        return False
+    if "where" in matcher:
+        conds = matcher["where"] if isinstance(matcher["where"], list) else [matcher["where"]]
+        if not conds or not all(isinstance(c, dict) and ("in" not in c or isinstance(c["in"], list)) for c in conds):
+            return False
+    if "condition" in matcher and not _condition_ok(matcher["condition"]):
+        return False
+    return not (correlate and "correlate" in matcher and not _pairs_ok(matcher["correlate"]))
+
+
+def _during_ok(value: Any) -> bool:
+    """The skill selector as the grammar writes it: a skill name or a glob of
+    one, and an optional version content hash; nothing else."""
+    from app.services.run_policies import CONTENT_HASH_PATTERN, SKILL_GLOB_PATTERN
+
+    return (
+        isinstance(value, dict) and set(value) <= {"skill", "content_hash"}
+        and _is_text(value.get("skill")) and SKILL_GLOB_PATTERN.fullmatch(value["skill"]) is not None
+        and ("content_hash" not in value
+             or (_is_text(value["content_hash"]) and CONTENT_HASH_PATTERN.fullmatch(value["content_hash"]) is not None))
+    )
+
+
+def _allow_ok(value: Any) -> bool:
+    """A `confines` allow-list: 1 to 64 distinct canonical actions or globs."""
+    from app.services.run_policies import CONFINES_ALLOW_MAX
+    from app.services.run_policy_grammar import is_action_glob
+
+    return (
+        isinstance(value, list) and 1 <= len(value) <= CONFINES_ALLOW_MAX
+        and all(is_action_glob(a) for a in value) and len(set(value)) == len(value)
+    )
+
+
+def _sorted_scalars(values: List[Any]) -> List[Any]:
+    from app.services.run_policy_grammar import jcs
+
+    return sorted(values, key=lambda v: jcs(v).encode())
+
+
+def _normal_matcher(matcher: Dict[str, Any], *, correlate: bool = False) -> Dict[str, Any]:
+    """An event matcher in its one form: the default provenance written out
+    and sorted, `where` a list with its `in` values sorted, the freshness
+    members kept, and (`invalidated_by`) `correlate` a list."""
+    from app.services.run_policy_grammar import as_list
+
+    out: Dict[str, Any] = {
+        "action": matcher["action"],
+        "phase": matcher["phase"],
+        "provenance": sorted(matcher.get("provenance") or ["gateway_observed"], key=lambda s: s.encode()),
+    }
+    if "where" in matcher:
+        conds = []
+        for cond in as_list(matcher["where"]):
+            cond = dict(cond)
+            if "in" in cond:
+                cond["in"] = _sorted_scalars(cond["in"])
+            conds.append(cond)
+        out["where"] = conds
+    for key in ("fresh_until", "max_age", "condition"):
+        if key in matcher:
+            out[key] = matcher[key]
+    if correlate and "correlate" in matcher:
+        out["correlate"] = [dict(pair) for pair in as_list(matcher["correlate"])]
+    return out
+
+
+def run_policy_entry(rule: Dict[str, Any]) -> Dict[str, Any]:
+    """The closure entry `{id, kind, effect, mode, enabled, definition}` of a
+    run policy, in the one normal form of all eight kinds: absent optionals
+    omitted (never null), the default provenance and the mode written out,
+    `correlate` and `where` lists, `in` values, ruleset patterns and a
+    `confines`' allow-list sorted, `max` a canonical decimal string and
+    `within` in its largest units. Every member the gateway compiles is in
+    it: a `confines`' `allow`, the `during` skill selector of any kind, the
+    rule's `condition` and each matcher's, byte for byte. Two saves of the
+    same rule hash identically; a change to any of them moves the digest."""
+    from app.services.run_policies import REQUIRED_MEMBERS, canonical_max
+    from app.services.run_policy_grammar import as_list, within_seconds
+
+    kind = rule.get("kind")
+    if not _is_text(kind) or kind not in REQUIRED_MEMBERS:
+        raise RunPolicyCorrupt("kind")
+    # A stored rule was validated whole when it was written. One that is not
+    # (a member missing or of another shape) fails the closure: it is never
+    # left out of the digest, which would then not cover it.
+    # A `confines` applies only while a skill is active: without `during`
+    # the gateway compiles it as unreadable.
+    for member in ("id", "effect") + REQUIRED_MEMBERS[kind] + (("during",) if kind == "confines" else ()):
+        if member not in rule:
+            raise RunPolicyCorrupt(member)
+    # Members the gateway refuses on the kind (an allow-list outside a
+    # `confines`; a condition on one, judged on the step alone): stored,
+    # the gateway compiles the rule as unreadable, so no digest covers it.
+    if "allow" in rule and kind != "confines":
+        raise RunPolicyCorrupt("allow")
+    if "condition" in rule and kind == "confines":
+        raise RunPolicyCorrupt("condition")
+    for member, ok in (("id", _is_text), ("effect", _is_text), ("mode", _is_text),
+                       ("enabled", lambda v: isinstance(v, bool)), ("message", _is_text),
+                       ("correlate", _pairs_ok), ("max_age_seconds", _is_int), ("n", _is_int), ("sum", _is_text),
+                       ("applies_to", lambda v: isinstance(v, dict) and _is_text(v.get("action"))),
+                       ("event", _matcher_ok), ("per", _matcher_ok),
+                       ("invalidated_by", lambda v: _matcher_ok(v, correlate=True)),
+                       ("sides", lambda v: isinstance(v, list) and len(v) == 2 and all(_matcher_ok(x) for x in v)),
+                       ("outcome", lambda v: isinstance(v, dict) and _is_text(v.get("dependency"))
+                        and _is_text(v.get("id"))),
+                       ("within", lambda v: within_seconds(v) is not None),
+                       ("max", lambda v: canonical_max(v) is not None),
+                       ("allow", _allow_ok), ("during", _during_ok), ("condition", _condition_ok)):
+        if member in rule and not ok(rule[member]):
+            raise RunPolicyCorrupt(member)
+    if "match" in rule:
+        match = rule["match"]
+        record = match.get("record") if isinstance(match, dict) else None
+        if not (
+            isinstance(record, dict) and _is_text(record.get("kind")) and _is_text(record.get("action_arg"))
+            and ("version_arg" not in record or _is_text(record["version_arg"]))
+            and ("ruleset" not in match or (isinstance(match["ruleset"], list) and match["ruleset"]
+                                            and all(_is_text(v) for v in match["ruleset"])))
+        ):
+            raise RunPolicyCorrupt("match")
+
+    definition: Dict[str, Any] = {}
+    if "applies_to" in rule:
+        definition["applies_to"] = {"action": rule["applies_to"]["action"]}
+    if "during" in rule:
+        definition["during"] = {k: rule["during"][k] for k in ("skill", "content_hash") if k in rule["during"]}
+    if kind == "confines":
+        # A set: a step must match one of its patterns, in any order.
+        definition["allow"] = sorted(rule["allow"], key=lambda s: s.encode())
+    if "condition" in rule:
+        definition["condition"] = rule["condition"]
+    if kind in ("requires", "forbids_after", "at_most", "sum_at_most"):
+        definition["event"] = _normal_matcher(rule["event"])
+    if kind == "requires" and "invalidated_by" in rule:
+        definition["invalidated_by"] = _normal_matcher(rule["invalidated_by"], correlate=True)
+    if kind == "at_most":
+        definition["n"] = rule["n"]
+    elif kind == "sum_at_most":
+        definition["sum"] = rule["sum"]
+        definition["max"] = canonical_max(rule["max"])
+    elif kind == "exclusive":
+        definition["sides"] = [_normal_matcher(side) for side in rule["sides"]]
+    elif kind == "once_per":
+        definition["per"] = _normal_matcher(rule["per"])
+    elif kind == "consumes":
+        definition["outcome"] = {"dependency": rule["outcome"]["dependency"], "id": rule["outcome"]["id"]}
+        record = {k: rule["match"]["record"][k] for k in ("kind", "action_arg", "version_arg")
+                  if k in rule["match"]["record"]}
+        normal: Dict[str, Any] = {"record": record}
+        if "ruleset" in rule["match"]:
+            normal["ruleset"] = sorted(rule["match"]["ruleset"], key=lambda s: s.encode())
+        definition["match"] = normal
+        if "max_age_seconds" in rule:
+            definition["max_age_seconds"] = rule["max_age_seconds"]
+    if "correlate" in rule:
+        definition["correlate"] = [dict(pair) for pair in as_list(rule["correlate"])]
+    if "within" in rule:
+        seconds = within_seconds(rule["within"])
+        hours, rest = divmod(seconds, 3600)
+        minutes, secs = divmod(rest, 60)
+        definition["within"] = "PT" + (f"{hours}H" if hours else "") + (f"{minutes}M" if minutes else "") + (
+            f"{secs}S" if secs else "")
+    if "message" in rule:
+        definition["message"] = rule["message"]
+    return {
+        "id": rule["id"], "kind": kind, "effect": rule["effect"], "mode": rule.get("mode", "audit"),
+        "enabled": rule.get("enabled", True), "definition": json.loads(_jcs(definition)),
+    }
+
+
+def _jcs(value: Any) -> str:
+    from app.services.run_policy_grammar import jcs
+
+    return jcs(value)
+
+
+def _run_policies(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
+    """The system's run policies by id in their one normal form: what each
+    decides, never its version or a time (a version moves with every write, a
+    term only with a change)."""
+    from app.database.models.run_policy import RunPolicy
+    from app.services.run_policies import rule_of
+
+    rows = (
+        db.query(RunPolicy)
+        .filter(RunPolicy.tenant_id == system.tenant_id, RunPolicy.group_id == system.id)
+        .all()
+    )
+    entries = []
+    for r in sorted(rows, key=lambda r: r.id.encode()):
+        try:
+            entries.append(run_policy_entry({**rule_of(r), "enabled": bool(r.enabled)}))
+        except RunPolicyCorrupt as exc:
+            exc.policy_id = r.id
+            raise
+    return entries
+
+
+def _fact_extractors(db: Session, system: ResourceGroup) -> List[Dict[str, Any]]:
+    """The facts the system reads from results, by action and phase."""
+    from app.database.models.run_fact_extractor import RunFactExtractor
+
+    rows = (
+        db.query(RunFactExtractor)
+        .filter(
+            RunFactExtractor.tenant_id == system.tenant_id,
+            RunFactExtractor.group_id == system.id,
+        )
+        .all()
+    )
+    return [
+        {"action": r.action, "phase": r.phase, "facts": copy.deepcopy(list(r.facts or []))}
+        for r in sorted(rows, key=lambda r: (r.action.encode(), r.phase.encode()))
+    ]
+
+
+def _trusted_agent_cards(
+    db: Session,
+    system: ResourceGroup,
+    agent_grants: List[Dict[str, Any]],
+    fact_extractors: List[Dict[str, Any]],
+    run_policies: List[Dict[str, Any]],
+) -> List[str]:
+    """The agent cards this system calls or reads facts from (its `a2a_call`
+    grants, its `a2a:` extractors and policy actions) that are trusted fact
+    sources, sorted by name."""
+    from sqlalchemy import or_
+
+    from app.database.models.agent_card import AgentCard
+
+    # An a2a_call grant names the card by its id; an action names it by name.
+    card_ids = set(a2a_call_targets(agent_grants))
+    names: Set[str] = set()
+    actions = [e["action"] for e in fact_extractors]
+    for policy in run_policies:
+        definition = policy.get("definition") or {}
+        for member in ("applies_to", "event", "invalidated_by"):
+            action = (definition.get(member) or {}).get("action")
+            if isinstance(action, str):
+                actions.append(action)
+    for action in actions:
+        if action.startswith("a2a:") and "*" not in action and "?" not in action:
+            names.add(action[len("a2a:"):])
+    if not names and not card_ids:
+        return []
+    rows = (
+        db.query(AgentCard.name)
+        .filter(
+            AgentCard.tenant_id == system.tenant_id,
+            or_(AgentCard.id.in_(card_ids), AgentCard.name.in_(names)),
+            AgentCard.trusted_fact_source.is_(True),
+        )
+        .all()
+    )
+    return sorted({r.name for r in rows}, key=lambda n: n.encode())
 
 
 def _data_scope(db: Session, system: ResourceGroup) -> Optional[Dict[str, Any]]:
@@ -924,6 +1544,8 @@ def resolve_and_hash(db: Session, system: ResourceGroup) -> tuple[Dict[str, Any]
 
 __all__ = [
     "CLOSURE_SCHEMA_VERSION",
+    "RUN_POLICY_CLOSURE_MEMBERS",
+    "RunPolicyCorrupt",
     "DEFAULT_AUTONOMY_LEVEL",
     "MAX_HIERARCHY_DEPTH",
     "a2a_call_targets",

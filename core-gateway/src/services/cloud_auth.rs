@@ -9,23 +9,61 @@
 use serde::{Deserialize, Serialize};
 
 /// Parsed provider credentials from the encrypted `provider_config` JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ProviderCredentials {
     // AWS IAM
     pub aws_access_key_id: Option<String>,
     pub aws_secret_access_key: Option<String>,
     pub aws_region: Option<String>,
     pub aws_session_token: Option<String>,
+    // Amazon Bedrock batch inference (`services::cloud_batch`): the IAM
+    // service role Bedrock assumes to read the input and write the output,
+    // and the two S3 locations (`s3://bucket/prefix`).
+    pub aws_batch_role_arn: Option<String>,
+    pub aws_batch_input_s3_uri: Option<String>,
+    pub aws_batch_output_s3_uri: Option<String>,
+    /// The KMS key Bedrock encrypts the output with; S3's default when unset.
+    pub aws_batch_output_kms_key_id: Option<String>,
 
-    // Azure AD
+    // Microsoft Entra ID (`services::azure_entra`)
+    /// `client_secret`, `client_certificate`, `managed_identity` or
+    /// `workload_identity`.
+    pub azure_auth_method: Option<String>,
     pub azure_client_id: Option<String>,
     pub azure_client_secret: Option<String>,
+    /// PEM: the certificate, then its private key.
+    pub azure_client_certificate: Option<String>,
     pub azure_tenant_id: Option<String>,
+    /// One of `azure_entra::AUTHORITY_HOSTS`; the global cloud when unset.
+    pub azure_authority_host: Option<String>,
+    /// `<resource>/.default`; `azure_entra::DEFAULT_SCOPE` when unset.
+    pub azure_scope: Option<String>,
 
     // GCP Service Account
     pub gcp_project_id: Option<String>,
     pub gcp_location: Option<String>,
     pub gcp_credentials_json: Option<String>,
+    // Vertex AI batch prediction (`services::cloud_batch`): the two Cloud
+    // Storage locations (`gs://bucket/prefix`).
+    pub gcp_batch_input_gcs_uri: Option<String>,
+    pub gcp_batch_output_gcs_uri: Option<String>,
+}
+
+/// Names the fields that are set, never a value: the struct holds secrets.
+impl std::fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = serde_json::to_value(self).unwrap_or_default();
+        let set: Vec<&str> = value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        f.debug_struct("ProviderCredentials")
+            .field("set", &set)
+            .finish()
+    }
 }
 
 /// The `auth_type` values that say a row's credential is a cloud identity
@@ -110,12 +148,7 @@ mod tests {
             aws_secret_access_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
             aws_region: Some("us-west-2".into()),
             aws_session_token: Some("FwoGZXIvYXdzE...".into()),
-            azure_client_id: None,
-            azure_client_secret: None,
-            azure_tenant_id: None,
-            gcp_project_id: None,
-            gcp_location: None,
-            gcp_credentials_json: None,
+            ..Default::default()
         }
     }
 

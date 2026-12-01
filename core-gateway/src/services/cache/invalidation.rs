@@ -161,7 +161,7 @@ pub const BUILTIN_INVALIDATION_HANDLERS: &[InvalidationHandler] = &[
     },
     InvalidationHandler {
         name: "agent_skill",
-        resource_types: &["skill", "agent_skill"],
+        resource_types: &["skill", "agent_skill", "skill_version"],
         feature: None,
         handle: agent_skill,
         flush: None,
@@ -178,6 +178,13 @@ pub const BUILTIN_INVALIDATION_HANDLERS: &[InvalidationHandler] = &[
         resource_types: &["ai_system_dependency"],
         feature: None,
         handle: ai_system_dependency,
+        flush: None,
+    },
+    InvalidationHandler {
+        name: "run_policy",
+        resource_types: &["run_policy"],
+        feature: None,
+        handle: run_policy,
         flush: None,
     },
     InvalidationHandler {
@@ -215,6 +222,41 @@ pub const BUILTIN_INVALIDATION_HANDLERS: &[InvalidationHandler] = &[
         handle: membership,
         flush: None,
     },
+    InvalidationHandler {
+        name: "agent_identity",
+        resource_types: &["agent_identity"],
+        feature: None,
+        handle: agent_identity,
+        flush: None,
+    },
+    InvalidationHandler {
+        name: "idp_server",
+        resource_types: &["idp_server"],
+        feature: None,
+        handle: idp_server,
+        flush: Some(forget_every_key_set),
+    },
+    InvalidationHandler {
+        name: "agent_certificate_denial",
+        resource_types: &["agent_certificate_denial"],
+        feature: None,
+        handle: agent_certificate_denial,
+        flush: None,
+    },
+    InvalidationHandler {
+        name: "issuer_signing_key",
+        resource_types: &["issuer_signing_key"],
+        feature: None,
+        handle: issuer_signing_key,
+        flush: None,
+    },
+    InvalidationHandler {
+        name: "integration_credential",
+        resource_types: &["integration_credential"],
+        feature: None,
+        handle: integration_credential,
+        flush: Some(forget_every_integration_credential),
+    },
 ];
 
 fn model_or_routing_group<'a>(
@@ -249,11 +291,38 @@ fn mcp_server<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> Ha
     })
 }
 
+/// A skill version changed (`skill`, `agent_skill`: the id is the version's
+/// row; its status too: publish, deprecate, archive, revoke), or which
+/// version a name reaches did (`skill_version`: the id is the skill NAME; a
+/// pin or the tenant's active version moved), so every version of the
+/// tenant's goes. The gateway resolves a name and checks a version's status
+/// in Postgres on every call (`skill_lifecycle`), so no cached entry decides
+/// what is served; this keeps the caches that describe skills current.
 fn agent_skill<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> HandlerFuture<'a> {
     Box::pin(async move {
-        inv.skill_cache.invalidate(&msg.tenant_id, &msg.id).await;
+        if msg.resource_type == "skill_version" {
+            inv.skill_cache.invalidate_tenant(&msg.tenant_id).await;
+        } else {
+            inv.skill_cache.invalidate(&msg.tenant_id, &msg.id).await;
+        }
         // Skill changes can affect group effective skill lists
         inv.group_cache.invalidate_tenant(&msg.tenant_id).await;
+    })
+}
+
+/// A run policy or fact extractor of an AI System changed: its compiled
+/// set is dropped (the message's id is the AI System; `*` or none, every set
+/// of the tenant). Control also moves the system's epoch on the shared store
+/// before it publishes, so a replica that misses this message reloads on
+/// its next step.
+fn run_policy<'a>(_inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        // `*` (a fact-source trust change) and no id: every AI System of
+        // the tenant.
+        let system = (!msg.id.is_empty() && msg.id != "*").then_some(msg.id.as_str());
+        crate::services::run_policy::sets()
+            .invalidate(&msg.tenant_id, system)
+            .await;
     })
 }
 
@@ -385,6 +454,100 @@ fn membership<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> Ha
         inv.model_cache.invalidate_tenant(&msg.tenant_id).await;
         inv.mcp_cache.invalidate_tenant(&msg.tenant_id).await;
         inv.skill_cache.invalidate_tenant(&msg.tenant_id).await;
+    })
+}
+
+/// An agent identity changed (created, edited, disabled, revoked, deleted;
+/// `id` is the agent's): the tokens verified as that agent go, workload and
+/// Brutor tokens alike, so its next request is verified again and a fallen
+/// agent stops authenticating. Nothing else is cached of an agent: its
+/// standing behind an API key, its grants and its memberships are read per
+/// request. (The reconnect flush clears the cache whole.)
+fn agent_identity<'a>(
+    _inv: &'a CacheInvalidator,
+    msg: &'a InvalidationMessage,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        crate::services::verified_token_cache::invalidate_agent(&msg.tenant_id, &msg.id);
+    })
+}
+
+/// An identity provider changed (`id` is the `idp_servers` row's): the
+/// workload tokens it vouched for go, and so does its key set, so its next
+/// token is verified against the provider as it is now.
+fn idp_server<'a>(inv: &'a CacheInvalidator, msg: &'a InvalidationMessage) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        crate::services::verified_token_cache::invalidate_issuer(&msg.tenant_id, &msg.id);
+        crate::services::workload_identity::forget_jwks(&msg.id);
+        // Its trust bundles (sources, grace, quorum, a distrust or a
+        // re-trust) are read again now; the 30 s safety poll bounds a
+        // missed notification.
+        if let Some(state) = &inv.state {
+            state.pop.bundles().notify_changed();
+        }
+    })
+}
+
+/// A certificate an administrator denied (or a denial removed) in a tenant
+/// (`id` is the `agent_certificate_denials` row's): the deny list is read
+/// again now, so the next request of an open connection with that
+/// certificate is refused; the 30 s safety poll bounds a missed
+/// notification.
+fn agent_certificate_denial<'a>(
+    inv: &'a CacheInvalidator,
+    _msg: &'a InvalidationMessage,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state.pop.bundles().notify_changed();
+        }
+    })
+}
+
+/// A session issuer key was staged, activated, retired or removed (`id` is
+/// the `issuer_signing_keys` row's): the issuer keys are read again now
+/// (`SessionIssuerKeys::notify_changed`); the 30 s poll bounds a missed
+/// notification.
+fn issuer_signing_key<'a>(
+    inv: &'a CacheInvalidator,
+    _msg: &'a InvalidationMessage,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state.credential_verifiers.session_keys().notify_changed();
+        }
+    })
+}
+
+/// An integration credential changed (created, renewed, revoked, suspended
+/// or reinstated; `id` is the row's): the tenant's `mtls` credential lookups
+/// of the mTLS listener's partner route go, so its next finding is judged on
+/// the row as it is now.
+fn integration_credential<'a>(
+    inv: &'a CacheInvalidator,
+    msg: &'a InvalidationMessage,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state.integration_forward.forget_tenant(&msg.tenant_id);
+        }
+    })
+}
+
+/// The reconnect flush of `integration_credential`: every lookup goes.
+fn forget_every_integration_credential<'a>(inv: &'a CacheInvalidator) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        if let Some(state) = &inv.state {
+            state.integration_forward.forget_all();
+        }
+    })
+}
+
+/// The reconnect flush of `idp_server`: the verified tokens go with the
+/// group cache's own flush; the key sets are this handler's.
+fn forget_every_key_set<'a>(_inv: &'a CacheInvalidator) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        crate::services::workload_identity::forget_every_jwks();
     })
 }
 

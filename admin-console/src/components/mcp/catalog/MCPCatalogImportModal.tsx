@@ -207,7 +207,7 @@ const MCPCatalogImportModal: React.FC<MCPCatalogImportModalProps> = ({ isOpen, o
             const importTimeout = installer?.timeoutMs;
             const result: CatalogImportResponse = await gatewayClient.importMCPCatalogEntry(
                 entry.id,
-                importRequest as Record<string, unknown>,
+                importRequest,
                 { timeout: importTimeout },
             );
 

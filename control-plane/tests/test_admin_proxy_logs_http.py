@@ -267,14 +267,14 @@ def _limited_admin(h, *, perms, username="viewer"):
     """A tenant admin holding exactly `perms`; returns bearer headers."""
     from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
     from app.database.models.admin import TenantRole, TenantRolePermission
-    from tests.admin_endpoint_harness import JWT_SECRET, PASSWORD
+    from tests.admin_endpoint_harness import PASSWORD
 
     def fn(s):
         role = TenantRole(id=f"role-{username}", tenant_id="t1", name=username, description="", is_system=False)
         s.add(role); s.flush()
         for p in perms:
             s.add(TenantRolePermission(id=f"perm-{uuid.uuid4().hex[:10]}", role_id=role.id, permission=p))
-        UnifiedAuthService(jwt_secret=JWT_SECRET).create_tenant_admin(
+        UnifiedAuthService().create_tenant_admin(
             username=username, email=f"{username}@t1.example", password=PASSWORD,
             tenant_id="t1", db=s, role_id=role.id,
         )

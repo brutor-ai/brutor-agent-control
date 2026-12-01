@@ -28,9 +28,10 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
 from sqlalchemy import (
-    Column, String, Integer, Float, DateTime, Text,
+    BigInteger, CheckConstraint, Column, String, Integer, Float, DateTime, Text,
     Index, ForeignKey, JSON
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -333,6 +334,27 @@ class BatchJob(Base):
         comment="Estimated total cost in USD (at batch pricing, typically 50% off)"
     )
 
+    # What the batch reserved against its run and budgets before it was
+    # submitted (its estimated maximum) and what has settled as results
+    # arrived, in micro-USD.
+    reserved_cost_micros = Column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "Cost reserved against the run and budgets before submission (micro-USD): "
+            "the batch's estimated maximum; NULL = nothing reserved"
+        ),
+    )
+
+    settled_cost_micros = Column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "Cost settled against the reservation as results arrive (micro-USD); "
+            "NULL = nothing settled yet"
+        ),
+    )
+
     # =========================================================================
     # ERROR HANDLING
     # =========================================================================
@@ -353,6 +375,15 @@ class BatchJob(Base):
         JSON,
         nullable=True,
         comment="Structured error details from the provider"
+    )
+
+    run_event_parked = Column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        comment=(
+            "The job's model-call step in its run's history, pending until the job's results are fetched or "
+            "the job ends ({parked, due_ms}; NULL once completed, or for a system that keeps no history)"
+        ),
     )
 
     # =========================================================================
@@ -405,6 +436,21 @@ class BatchJob(Base):
 
         # Provider correlation: "Find our record for this provider batch ID"
         Index('ix_batch_job_provider_batch_id', 'provider_batch_id'),
+
+        CheckConstraint(
+            "run_event_parked IS NULL OR (jsonb_typeof(run_event_parked) = 'object' "
+            "AND jsonb_typeof(run_event_parked->'parked') = 'object' "
+            "AND jsonb_typeof(run_event_parked->'due_ms') = 'number')",
+            name="ck_batch_jobs_run_event_parked",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "reserved_cost_micros IS NULL OR reserved_cost_micros >= 0",
+            name="ck_batch_jobs_reserved_cost_nonneg",
+        ),
+        CheckConstraint(
+            "settled_cost_micros IS NULL OR settled_cost_micros >= 0",
+            name="ck_batch_jobs_settled_cost_nonneg",
+        ),
 
         {
             'comment': 'Batch processing jobs with provider-agnostic lifecycle tracking'

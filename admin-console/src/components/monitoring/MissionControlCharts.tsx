@@ -19,9 +19,18 @@ import {
     Tooltip, Legend, ResponsiveContainer, PieLabelRenderProps
 } from 'recharts';
 import {
-    Brain, DollarSign, Hash
+    Brain, Cpu, DollarSign, Hash, Wrench
 } from 'lucide-react';
 import { bucketRequestsBySurface } from '../../lib/proxyTypeBuckets';
+import {
+    COST_SERIES_DIMENSIONS,
+    costSeriesDimensionLabel,
+    costSeriesKeyLabel,
+    isCostSeriesDimension,
+    type CostBreakdown,
+    type CostSeriesDimension,
+} from '../../lib/costBreakdown';
+import { PRICE_KINDS, formatChargedUsd, priceKindLabel } from '../../lib/declaredPrices';
 import { TABLE_TH_TYPE, TABLE_THEAD, TABLE_TBODY } from '../ui/tableStyles';
 import { bucketDaily } from '../../lib/timeBuckets';
 
@@ -898,8 +907,13 @@ const COMPOSITION_PALETTE = [
  * RG Usage). Bands sum to the real total because the backend folds the
  * tail into "other" rather than dropping it.
  */
-export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null }> =
-    React.memo(({ series }) => {
+export const CostCompositionChart: React.FC<{
+    series: CostSeriesResponse | null;
+    /** The dimension chosen; with `onDimensionChange`, the chart offers the choice. */
+    dimension?: CostSeriesDimension;
+    onDimensionChange?: (dimension: CostSeriesDimension) => void;
+}> =
+    React.memo(({ series, dimension, onDimensionChange }) => {
     const flat = React.useMemo(() => {
         if (!series || series.data.length === 0) return null;
         const keys = series.keys.map(k => k.key);
@@ -912,10 +926,29 @@ export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null 
         return { keys, grain, rows };
     }, [series]);
 
+    const selector = dimension !== undefined && onDimensionChange ? (
+        <label className="flex items-center gap-1.5 text-xs font-normal text-muted">
+            <span>Split by</span>
+            <select
+                aria-label="Cost composition by"
+                value={dimension}
+                onChange={(e) => { if (isCostSeriesDimension(e.target.value)) onDimensionChange(e.target.value); }}
+                className="px-2 py-1 text-xs bg-surface border border-default rounded-md text-default"
+            >
+                {COST_SERIES_DIMENSIONS.map((d) => (
+                    <option key={d.value} value={d.value}>{d.label}</option>
+                ))}
+            </select>
+        </label>
+    ) : null;
+
     if (!series || !flat) {
         return (
             <div className="bg-surface p-5 rounded-lg border">
-                <h4 className="text-sm font-semibold text-default mb-3">Cost Composition Over Time</h4>
+                <div className="flex items-center justify-between mb-3">
+                    <h4 className="text-sm font-semibold text-default">Cost Composition Over Time</h4>
+                    {selector}
+                </div>
                 <div className="h-[240px] flex items-center justify-center">
                     <p className="text-sm text-muted">No cost data for this period</p>
                 </div>
@@ -923,7 +956,7 @@ export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null 
         );
     }
 
-    const nameOf = new Map(series.keys.map(k => [k.key, k.name]));
+    const nameOf = new Map(series.keys.map(k => [k.key, costSeriesKeyLabel(series.dimension, k.key, k.name)]));
     const fmtBucket = (d: string) =>
         flat.grain === 'Monthly'
             ? new Date(d + '-01T00:00:00Z').toLocaleDateString(undefined, { month: 'short', year: '2-digit' })
@@ -931,12 +964,15 @@ export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null 
 
     return (
         <div className="bg-surface p-5 rounded-lg border" data-testid="mc-cost-composition">
-            <h4 className="text-sm font-semibold text-default mb-1">
-                Cost Composition Over Time
-                <span className="ml-2 text-xs font-normal text-muted">
-                    by {series.dimension} · {flat.grain.toLowerCase()} buckets
-                </span>
-            </h4>
+            <div className="flex items-center justify-between mb-1">
+                <h4 className="text-sm font-semibold text-default">
+                    Cost Composition Over Time
+                    <span className="ml-2 text-xs font-normal text-muted">
+                        by {costSeriesDimensionLabel(series.dimension)} · {flat.grain.toLowerCase()} buckets
+                    </span>
+                </h4>
+                {selector}
+            </div>
             <ResponsiveContainer width="100%" height={240}>
                 <AreaChart data={flat.rows}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
@@ -947,7 +983,7 @@ export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null 
                         itemStyle={tooltipItemStyle}
                         labelStyle={tooltipLabelStyle}
                         formatter={(value: number, key: string) => [
-                            `$${value.toFixed(2)}`, nameOf.get(key) ?? key,
+                            formatChargedUsd(value), nameOf.get(key) ?? key,
                         ]}
                         labelFormatter={fmtBucket}
                     />
@@ -973,3 +1009,115 @@ export const CostCompositionChart: React.FC<{ series: CostSeriesResponse | null 
     );
 });
 CostCompositionChart.displayName = 'CostCompositionChart';
+
+// ── Cost change against the preceding window ───────────────────
+
+/**
+ * The change of a cost against the preceding equal window: ▲/▼ with the
+ * percentage, "new" for spend where there was none, nothing where there is
+ * no preceding window or no change worth showing.
+ */
+export const CostDeltaChip: React.FC<{ cost: number; prev?: number | null }> = ({ cost, prev }) => {
+    if (prev === undefined || prev === null) return null;
+    if (prev === 0) {
+        if (cost === 0) return null;
+        return (
+            <span className="text-[10px] font-semibold px-1 py-0.5 rounded bg-sky-100 text-sky-700"
+                title="No spend in the preceding window — new spend">new</span>
+        );
+    }
+    const pct = ((cost - prev) / prev) * 100;
+    if (Math.abs(pct) < 0.05) return null;
+    const up = pct > 0;
+    return (
+        <span
+            className={`text-[10px] font-semibold px-1 py-0.5 rounded ${
+                up ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'
+            }`}
+            title={`Previous window: ${formatChargedUsd(prev)}`}
+        >
+            {up ? '▲' : '▼'}{Math.abs(pct) >= 100 ? Math.round(Math.abs(pct)) : Math.abs(pct).toFixed(1)}%
+        </span>
+    );
+};
+
+// ── Model / tool split ─────────────────────────────────────────
+
+/** Where the governed figures come from: said wherever the split is shown. */
+export const GOVERNED_COST_SOURCE_NOTE =
+    'Governed cost is read from the audit log: it matches the run ledger and includes failed priced calls';
+
+const plural = (n: number, one: string, many: string): string => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/**
+ * Model spend and declared tool spend side by side, the tool side by price
+ * kind (tool calls, resource reads, prompt gets, skill invocations, A2A
+ * tasks) with its failed and unpriced calls. An unpriced call is counted,
+ * never charged; a failed priced call is charged once dispatched.
+ */
+export const CostResourceTypeTiles: React.FC<{ breakdown: CostBreakdown }> = ({ breakdown }) => {
+    const { model, tool } = breakdown.by_resource_type;
+    const prev = breakdown.previous?.by_resource_type ?? null;
+    const kinds = [
+        ...PRICE_KINDS,
+        ...Object.keys(tool.by_kind).filter((k) => !(PRICE_KINDS as readonly string[]).includes(k)).sort(),
+    ].filter((k) => {
+        const figures = tool.by_kind[k];
+        return figures !== undefined && (figures.requests > 0 || figures.cost > 0 || figures.unpriced > 0);
+    });
+    return (
+        <div className="mb-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="bg-surface rounded-lg border p-4" data-testid="mc-cost-model">
+                    <div className="text-xs text-muted mb-1 flex items-center gap-1"><Cpu className="w-3 h-3" /> <span>Model</span></div>
+                    <div className="text-2xl font-bold text-default flex items-center gap-2">
+                        {formatChargedUsd(model.cost)}
+                        <CostDeltaChip cost={model.cost} prev={prev?.model.cost} />
+                    </div>
+                    <div className="text-xs text-muted mt-1">
+                        {plural(model.requests, 'request', 'requests')}
+                        {model.failed > 0 && <> &middot; {model.failed.toLocaleString()} failed</>}
+                        {' '}&middot; model calls at their provider prices
+                    </div>
+                </div>
+                <div className="bg-surface rounded-lg border p-4" data-testid="mc-cost-tool">
+                    <div className="text-xs text-muted mb-1 flex items-center gap-1"><Wrench className="w-3 h-3" /> <span>Tool</span></div>
+                    <div className="text-2xl font-bold text-default flex items-center gap-2">
+                        {formatChargedUsd(tool.cost)}
+                        <CostDeltaChip cost={tool.cost} prev={prev?.tool.cost} />
+                    </div>
+                    <div className="text-xs text-muted mt-1">
+                        {plural(tool.requests, 'call', 'calls')} at declared prices
+                        {tool.failed > 0 && <> &middot; {tool.failed.toLocaleString()} failed</>}
+                        {tool.unpriced > 0 && (
+                            <span className="text-amber-700" title="Dispatched calls with no declared price: counted, not charged">
+                                {' '}&middot; {tool.unpriced.toLocaleString()} unpriced
+                            </span>
+                        )}
+                    </div>
+                    <div className="mt-3" data-testid="mc-cost-tool-kinds">
+                        {kinds.length === 0 ? (
+                            <p className="text-xs text-muted">No declared-price calls in this period</p>
+                        ) : (
+                            <ul className="space-y-1">
+                                {kinds.map((k) => {
+                                    const figures = tool.by_kind[k];
+                                    return (
+                                        <li key={k} className="flex items-center justify-between text-xs">
+                                            <span className="text-secondary">{priceKindLabel(k)}</span>
+                                            <span className="text-muted">
+                                                {formatChargedUsd(figures.cost)} &middot; {figures.requests.toLocaleString()}
+                                                {figures.unpriced > 0 && <span className="text-amber-700"> &middot; {figures.unpriced.toLocaleString()} unpriced</span>}
+                                            </span>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
+                    </div>
+                </div>
+            </div>
+            <p className="text-xs text-muted mt-2">{GOVERNED_COST_SOURCE_NOTE}</p>
+        </div>
+    );
+};

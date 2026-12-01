@@ -132,6 +132,8 @@ describe('IdPServersTab', () => {
 
         // A 200 saying "not connected" is a failure.
         gateway.testExistingIdP.mockResolvedValueOnce({ connected: false, error: 'TLS handshake' });
+        // The button stays disabled until the first test has settled; a click on it does nothing.
+        await waitFor(() => expect(within(rowOf('Okta')).getByTitle('Test Connection')).toBeEnabled());
         fireEvent.click(within(rowOf('Okta')).getByTitle('Test Connection'));
         await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Connection Test Failed', 'TLS handshake'));
 
@@ -216,8 +218,9 @@ describe('IdPServersTab: deleting an OIDC provider', () => {
         await waitFor(() =>
             expect(toast.success).toHaveBeenCalledWith('Identity Provider Deleted', 'Okta has been deleted successfully.'),
         );
-        expect(gateway.fetchIdPConfigs).toHaveBeenCalledTimes(2);
-        expect(screen.queryByPlaceholderText('Enter "Okta"')).toBeNull();
+        await waitFor(() => expect(gateway.fetchIdPConfigs).toHaveBeenCalledTimes(2));
+        // The dialog closes once the delete has settled, after the toast.
+        await waitFor(() => expect(screen.queryByPlaceholderText('Enter "Okta"')).toBeNull());
     });
 
     it('shows a refused delete inline and keeps the dialog open', async () => {
@@ -240,7 +243,7 @@ describe('IdPServersTab: deleting an OIDC provider', () => {
         gateway.deleteIdPConfig.mockRejectedValue(
             await thrownByClient(409, {
                 detail: {
-                    message,
+                    code: 'in_use', message,
                     used_by: {
                         oauth_app_clients: [{ id: 'c1', name: 'Billing app' }],
                         mcp_servers: [{ id: 'm1', name: 'Jira' }, { id: 'm2', name: 'Wiki' }],

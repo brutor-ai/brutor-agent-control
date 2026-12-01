@@ -9,6 +9,7 @@
   {"id": "mcp-config", "component": "ServerConfigTab", "flag": "mcp_servers", "disabledName": "MCP Servers", "padded": false},
   {"id": "idp", "component": "IdPServersTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "agent-skills", "component": "AgentSkillsTab", "flag": "agent_skills", "disabledName": "Skills", "padded": false},
+  {"id": "exchange-rates", "component": "ExchangeRatesTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "agent-skill-sources", "component": "SkillSourcesTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "guardrails", "component": "GuardrailsTab", "flag": "guardrails", "disabledName": "Guardrails", "padded": false},
   {"id": "argument-policies", "component": "ArgumentPoliciesTab", "flag": null, "disabledName": null, "padded": false},
@@ -48,5 +49,6 @@
   {"id": "system-tasks", "component": "SystemConsoleTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "system-sessions", "component": "SystemConsoleTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "system-logs", "component": "SystemConsoleTab", "flag": null, "disabledName": null, "padded": false},
+  {"id": "system-usage-dead-letters", "component": "SystemConsoleTab", "flag": null, "disabledName": null, "padded": false},
   {"id": "system-maintenance", "component": "SystemConsoleTab", "flag": null, "disabledName": null, "padded": false}
 ]

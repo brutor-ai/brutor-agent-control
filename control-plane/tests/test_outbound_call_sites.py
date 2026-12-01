@@ -21,8 +21,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.logging_system import BrutorLogger
+from tests import siblings
 
 DEAD = "http://localhost:9"
+DEAD_TLS = "https://localhost:9"
 SETTING = "BRUTOR_OUTBOUND_ALLOW_HOSTS"
 
 
@@ -129,14 +131,15 @@ async def test_an_agent_card_fetch_is_refused_with_400():
 
 @pytest.mark.parametrize("backend", ["webhook", "splunk_hec"])
 def test_an_audit_export_destination_is_refused(backend):
+    # https: a plain-http destination is refused before the outbound policy is asked.
     from app.services.audit_export import backends
 
     if backend == "webhook":
-        ok, error = backends.send_webhook(b"x", url=f"{DEAD}/hook", timeout_seconds=5)
+        ok, error = backends.send_webhook(b"x", url=f"{DEAD_TLS}/hook", timeout_seconds=5)
     else:
         import gzip
 
-        ok, error = backends.send_splunk_hec(gzip.compress(b'{"a":1}\n'), url=f"{DEAD}/services/collector/event", token="t",
+        ok, error = backends.send_splunk_hec(gzip.compress(b'{"a":1}\n'), url=f"{DEAD_TLS}/services/collector/event", token="t",
                                              timeout_seconds=5)
     assert ok is False
     assert SETTING in error
@@ -145,9 +148,19 @@ def test_an_audit_export_destination_is_refused(backend):
 # ── MCP registries (aiohttp) ────────────────────────────────────────────────
 
 
+def _enterprise_package():
+    """The two call sites below are the Enterprise package's: not installed (a Community install),
+    the test is `absent` (`tests/siblings.py`), a failure where every sibling is required."""
+    try:
+        import brutor_enterprise  # noqa: F401
+    except ImportError:
+        siblings.absent("the Enterprise package (brutor_enterprise) is not installed")
+
+
+
 @pytest.mark.parametrize("url", [DEAD, "http://127.0.0.1:9"])
 async def test_a_registry_request_is_refused_with_400(url):
-    pytest.importorskip("brutor_enterprise")
+    _enterprise_package()
     from fastapi import HTTPException
 
     from brutor_enterprise.mcp_registry.services.registry.mcp_registry_manager import MCPRegistryManager
@@ -164,7 +177,7 @@ async def test_a_registry_request_is_refused_with_400(url):
 
 
 async def test_a_runner_machine_test_reports_the_refusal():
-    pytest.importorskip("brutor_enterprise")
+    _enterprise_package()
     from brutor_enterprise.deployment.services.llm_adapter.deploy.dmr_deployment_adapter import DMRAdapter
 
     result = await DMRAdapter().test_connection(DEAD)

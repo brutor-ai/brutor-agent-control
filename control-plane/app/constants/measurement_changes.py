@@ -130,6 +130,18 @@ REGISTRY: Tuple[MeasurementChange, ...] = (
         ),
         introduced_in_version="0.11.31",
     ),
+    MeasurementChange(
+        id="m0006_declared_tool_spend",
+        metric_keys=("cost_per_run",),
+        bases=("runs", "segments"),
+        reason=(
+            "A run's and a segment's cost now include the declared price of the tools, "
+            "resources, prompts, skills and agent tasks it called, beside its model cost. "
+            "A system whose calls carry declared prices reads as costlier for the same "
+            "work; cost_per_run is measured differently; what the system does did not change."
+        ),
+        introduced_in_version="0.11.33",
+    ),
 )
 
 #: The newest entry — the core pins the same id beside the hash of its

@@ -22,6 +22,7 @@ const gatewayClient = {
     updateSkillSource: vi.fn(),
     deleteSkillSource: vi.fn(),
     refreshSkillSource: vi.fn(),
+    testSkillSourceCredential: vi.fn(),
 };
 const gateway = { gatewayClient };
 
@@ -42,6 +43,9 @@ const IDLE = {
     sync_error: null,
     discovered_skill_count: 4,
     last_synced_at: '2026-07-01T00:00:00Z',
+    credential: { state: 'not_set', ref: null, token_kind: null, scope: null, checked_at: null, error: null },
+    last_sync_credential_ref: 'anonymous',
+    platform_token_allowed: false,
 };
 const FAILED = {
     ...IDLE,
@@ -56,6 +60,44 @@ const FAILED = {
     last_synced_at: null,
 };
 const SYNCING = { ...IDLE, id: 's-3', name: 'Busy', status: 'syncing' };
+const PRIVATE_VALID = {
+    ...IDLE,
+    id: 's-4',
+    name: 'Private',
+    repo_url: 'https://github.com/acme/private-skills',
+    credential: {
+        state: 'valid',
+        ref: 'skc-valid-ref',
+        token_kind: 'fine-grained personal access token',
+        scope: {
+            repository: 'acme/private-skills',
+            repository_private: true,
+            permissions: ['pull'],
+            token_scopes: null,
+            expires_at: '2027-01-01 00:00:00 UTC',
+        },
+        checked_at: '2026-11-20T10:00:00Z',
+        error: null,
+    },
+    last_sync_credential_ref: 'skc-valid-ref',
+};
+const PRIVATE_INVALID = {
+    ...PRIVATE_VALID,
+    id: 's-5',
+    name: 'Revoked',
+    credential: {
+        ...PRIVATE_VALID.credential,
+        state: 'invalid',
+        error: 'GitHub rejected the credential (401): it is wrong, expired or revoked',
+    },
+};
+const LISTED = {
+    ...IDLE,
+    id: 's-6',
+    name: 'Listed',
+    repo_url: 'https://github.com/anthropics/skills',
+    platform_token_allowed: true,
+};
 
 const NAME = 'Anthropic example skills';
 const REPO = 'https://github.com/anthropics/skill-examples';
@@ -81,6 +123,7 @@ describe('SkillSourcesTab', () => {
         gatewayClient.updateSkillSource.mockResolvedValue({});
         gatewayClient.deleteSkillSource.mockResolvedValue({});
         gatewayClient.refreshSkillSource.mockResolvedValue({});
+        gatewayClient.testSkillSourceCredential.mockResolvedValue(PRIVATE_VALID);
 
         pollTick = null;
         const realSetInterval = window.setInterval.bind(window);
@@ -166,7 +209,7 @@ describe('SkillSourcesTab', () => {
                 }),
             );
             await waitFor(() => expect(gatewayClient.listSkillSources).toHaveBeenCalledTimes(2));
-            expect(screen.queryByText('Register skill source')).toBeNull();
+            await waitFor(() => expect(screen.queryByText('Register skill source')).toBeNull());
         });
 
         it('sends everything the operator set', async () => {
@@ -310,6 +353,98 @@ describe('SkillSourcesTab', () => {
             await load();
             fireEvent.click(within(rowOf('Examples')).getByTitle('Delete'));
             expect(await screen.findByText('in use')).toBeTruthy();
+        });
+    });
+
+    describe('credential', () => {
+        function tokenField(): HTMLInputElement {
+            return screen.getByLabelText<HTMLInputElement>(/^GitHub token/);
+        }
+
+        it('shows each state: not set, valid with its scope, invalid with its reason', async () => {
+            await load([IDLE, PRIVATE_VALID, PRIVATE_INVALID, LISTED]);
+            expect(within(rowOf('Examples')).getByText('Not set')).toBeTruthy();
+
+            const valid = within(rowOf('Private'));
+            expect(valid.getByText('Valid')).toBeTruthy();
+            expect(valid.getByText('fine-grained personal access token')).toBeTruthy();
+            expect(valid.getByText('Reads acme/private-skills (private) · pull')).toBeTruthy();
+            expect(valid.getByText('Expires 2027-01-01 00:00:00 UTC')).toBeTruthy();
+
+            const invalid = within(rowOf('Revoked'));
+            expect(invalid.getByText('Invalid')).toBeTruthy();
+            expect(invalid.getByText(/GitHub rejected the credential/)).toBeTruthy();
+
+            expect(within(rowOf('Listed')).getByText('Not set · platform token (allow-listed public repository)')).toBeTruthy();
+        });
+
+        it('sends a token typed at registration, in a password field', async () => {
+            await load();
+            fireEvent.click(screen.getByRole('button', { name: 'Register source' }));
+            expect(tokenField().type).toBe('password');
+            fireEvent.change(screen.getByPlaceholderText(NAME), { target: { value: 'New' } });
+            fireEvent.change(screen.getByPlaceholderText(REPO), { target: { value: 'https://github.com/a/b' } });
+            fireEvent.change(tokenField(), { target: { value: 'github_pat_test' } });
+            fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+            await waitFor(() =>
+                expect(gatewayClient.createSkillSource).toHaveBeenCalledWith(
+                    expect.objectContaining({ github_token: 'github_pat_test' }),
+                ),
+            );
+        });
+
+        it('never shows the stored token, keeps it when the field is left empty, and rotates it when one is typed', async () => {
+            await load([PRIVATE_VALID]);
+            fireEvent.click(within(rowOf('Private')).getByTitle('Edit'));
+            await screen.findByText('Edit skill source');
+            expect(tokenField().value).toBe('');
+            expect(screen.getByText(/Leave empty to keep the stored token/)).toBeTruthy();
+
+            fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+            await waitFor(() => expect(gatewayClient.updateSkillSource).toHaveBeenCalledTimes(1));
+            expect(gatewayClient.updateSkillSource.mock.calls[0][1]).not.toHaveProperty('github_token');
+            expect(gatewayClient.updateSkillSource.mock.calls[0][1]).not.toHaveProperty('clear_github_token');
+
+            fireEvent.click(within(rowOf('Private')).getByTitle('Edit'));
+            await screen.findByText('Edit skill source');
+            fireEvent.change(tokenField(), { target: { value: 'github_pat_rotated' } });
+            fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+            await waitFor(() => expect(gatewayClient.updateSkillSource).toHaveBeenCalledTimes(2));
+            expect(gatewayClient.updateSkillSource.mock.calls[1][1]).toMatchObject({ github_token: 'github_pat_rotated' });
+        });
+
+        it('removes the stored token on request', async () => {
+            await load([PRIVATE_VALID]);
+            fireEvent.click(within(rowOf('Private')).getByTitle('Edit'));
+            await screen.findByText('Edit skill source');
+            fireEvent.click(screen.getByRole('checkbox', { name: /^Remove the stored token/ }));
+            expect(tokenField().disabled).toBe(true);
+            fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+            await waitFor(() =>
+                expect(gatewayClient.updateSkillSource).toHaveBeenCalledWith(
+                    's-4',
+                    expect.objectContaining({ clear_github_token: true }),
+                ),
+            );
+            expect(gatewayClient.updateSkillSource.mock.calls[0][1]).not.toHaveProperty('github_token');
+        });
+
+        it('tests the stored credential again and shows the answer', async () => {
+            gatewayClient.testSkillSourceCredential.mockResolvedValue(PRIVATE_INVALID);
+            await load([PRIVATE_VALID]);
+            fireEvent.click(within(rowOf('Private')).getByTitle('Edit'));
+            await screen.findByText('Edit skill source');
+            fireEvent.click(screen.getByRole('button', { name: 'Test credential' }));
+            await waitFor(() => expect(gatewayClient.testSkillSourceCredential).toHaveBeenCalledWith('s-4'));
+            expect(await screen.findByText(/Invalid: GitHub rejected the credential/)).toBeTruthy();
+        });
+
+        it('offers no test and no removal without a stored credential', async () => {
+            await load([IDLE]);
+            fireEvent.click(within(rowOf('Examples')).getByTitle('Edit'));
+            await screen.findByText('Edit skill source');
+            expect(screen.queryByRole('button', { name: 'Test credential' })).toBeNull();
+            expect(screen.queryByRole('checkbox', { name: /^Remove the stored token/ })).toBeNull();
         });
     });
 

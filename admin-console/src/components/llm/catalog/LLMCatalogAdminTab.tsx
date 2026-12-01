@@ -113,6 +113,8 @@ function entryToFormModel(entry: LLMCatalogEntry | null): LLModelConfig | null {
         // Cost (catalog default names → instance names)
         cost_per_input_token: entry.default_cost_per_input_token ?? undefined,
         cost_per_output_token: entry.default_cost_per_output_token ?? undefined,
+        batch_cost_per_input_token: entry.batch_cost_per_input_token ?? null,
+        batch_cost_per_output_token: entry.batch_cost_per_output_token ?? null,
         default_max_tokens: entry.max_output_tokens ?? undefined,
         capabilities,
         // Capability flags (best-effort from the entry's capabilities blob)
@@ -306,6 +308,8 @@ const LLMCatalogAdminTab: React.FC = () => {
                         modelData.cost_per_input_token ?? null,
                     default_cost_per_output_token:
                         modelData.cost_per_output_token ?? null,
+                    batch_cost_per_input_token: modelData.batch_cost_per_input_token ?? null,
+                    batch_cost_per_output_token: modelData.batch_cost_per_output_token ?? null,
                     recommended: modelData.recommended ?? false,
                     deprecated: modelData.deprecated ?? false,
                     ...capabilityFields,
@@ -325,6 +329,8 @@ const LLMCatalogAdminTab: React.FC = () => {
                         modelData.cost_per_input_token ?? null,
                     default_cost_per_output_token:
                         modelData.cost_per_output_token ?? null,
+                    batch_cost_per_input_token: modelData.batch_cost_per_input_token ?? null,
+                    batch_cost_per_output_token: modelData.batch_cost_per_output_token ?? null,
                     recommended: modelData.recommended ?? false,
                     deprecated: modelData.deprecated ?? false,
                     ...capabilityFields,

@@ -16,6 +16,14 @@ one place a data-protection officer can read the answer:
   behaviour; ``redacted`` runs every stored body through the local PII
   redactor at write time, independent of whether a PII guardrail is
   configured for the request; ``none`` stores no body or header text.
+* ``store_skill_content`` — whether proxy-log rows of skill traffic keep
+  the skill's content in their bodies at all: the SKILL.md a load returns,
+  a resource it reads, a rendered template, and a script's arguments and
+  output. Off by default (and with no policy): those rows keep their
+  content digests (sealed before anything is dropped), sizes, ids and
+  verdicts, never the content. On: ``store_bodies`` applies to them as to
+  every other row. The same applies to the arguments an execution records
+  (``agent_skill_executions.execution_context.input_params``).
 * ``body_days`` — after this many days, bodies and headers are removed from
   rows that keep their hashes and counters. Bodies are not covered by the
   audit hash chain, so this never breaks verification.
@@ -32,7 +40,8 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
+from app.core.model_base import BrutorModel
 
 StoreBodies = Literal["full", "redacted", "none"]
 
@@ -43,13 +52,22 @@ STORE_BODIES_NONE = "none"
 MAX_RETENTION_DAYS = 3650
 
 
-class DataRetentionPolicy(BaseModel):
+class DataRetentionPolicy(BrutorModel):
     store_bodies: StoreBodies = Field(
         STORE_BODIES_FULL,
         description=(
             "What the proxy stores for request/response bodies and headers: "
             "'full' (as received), 'redacted' (local PII redaction applied at "
             "write time, independent of guardrails), or 'none'."
+        ),
+    )
+    store_skill_content: bool = Field(
+        False,
+        description=(
+            "Whether rows of skill traffic store the skill's content (SKILL.md, resource "
+            "bodies, rendered templates, script arguments and output) in their bodies. "
+            "Off by default: only digests, sizes and verdicts are kept. On: store_bodies "
+            "applies to them."
         ),
     )
     body_days: Optional[int] = Field(

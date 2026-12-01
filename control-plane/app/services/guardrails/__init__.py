@@ -2,23 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Guardrails Service Package
-
-Unified content safety layer for LLM, MCP, and Agent Skill proxy surfaces.
+Guardrails in the control plane: configuration, provider secrets, provider
+connection probes, the built-in tool-metadata injection baseline, and the
+transport of the admin Test to the gateway. Guardrails are evaluated only in
+the Core Gateway.
 """
-
-from app.services.guardrails.guardrails_service import (
-    GuardrailsService,
-    GuardrailCheckResult,
-    GuardrailAction,
-    GuardrailSurface,
-    Violation,
-)
-
-__all__ = [
-    "GuardrailsService",
-    "GuardrailCheckResult",
-    "GuardrailAction",
-    "GuardrailSurface",
-    "Violation",
-]

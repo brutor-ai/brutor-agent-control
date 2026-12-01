@@ -650,9 +650,9 @@ class AssetRegistryService:
 
         if asset_kind == ASSET_KIND_SKILL:
             # Skills carry no icon blob — they reference a Lucide icon by
-            # name in their metadata. Emit a `lucide:{name}` sentinel the
-            # UI maps to the corresponding glyph.
-            get_meta = getattr(row, "get_metadata_value", None)
+            # name in their gateway settings. Emit a `lucide:{name}`
+            # sentinel the UI maps to the corresponding glyph.
+            get_meta = getattr(row, "get_gateway_value", None)
             icon_name = get_meta("icon_name") if callable(get_meta) else None
             if icon_name:
                 return f"lucide:{icon_name}"

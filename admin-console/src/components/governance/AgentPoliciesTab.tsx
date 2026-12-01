@@ -21,9 +21,22 @@ import { useToast } from '../common/Toast';
 import InfoBanner from '../common/InfoBanner';
 import {
     AgentIdentity, AgentGrant,
-    GRANT_ACTION_TYPES, GRANT_EFFECTS, GrantActionType, GrantEffect,
+    GRANT_EFFECTS, GrantEffect, grantActionTypesOf,
 } from '../../lib/agentIdentityTypes';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
+import {
+    EMPTY_CONSTRAINT_DRAFT,
+    constraintFieldProblems,
+    constraintsFromDraft,
+    describeConstraints,
+    grantConstraintVocabularyOf,
+    mcpToolServersOf,
+    type ConstraintDraft,
+    type McpToolServer,
+    type GrantConstraintVocabulary,
+} from '../../lib/grantConstraints';
+import GrantConstraintsEditor from './GrantConstraintsEditor';
+import McpToolTargetPicker from './McpToolTargetPicker';
 import { errorMessage } from '../../lib/narrow';
 
 const effectClass = (e: string) =>
@@ -40,8 +53,28 @@ const AgentPoliciesTab: React.FC = () => {
     const [grantsLoading, setGrantsLoading] = useState(false);
 
     // New-grant row state.
-    const [actionType, setActionType] = useState<GrantActionType>('llm_call');
+    // The action types a new grant may have: the Control Plane answers
+    // them with the grants. undefined until answered; null when it did not say.
+    const [actionTypes, setActionTypes] = useState<string[] | null | undefined>(undefined);
+    const [actionType, setActionType] = useState('');
+    const chosenType = actionTypes?.includes(actionType) ? actionType : (actionTypes?.[0] ?? '');
+    // The constraints a grant of each action type takes, answered with the
+    // grants: undefined until answered; null when it did not say.
+    const [constraintVocabulary, setConstraintVocabulary] = useState<GrantConstraintVocabulary | null | undefined>(undefined);
+    const [constraintsOpen, setConstraintsOpen] = useState(false);
+    const [constraintDraft, setConstraintDraft] = useState<ConstraintDraft>(EMPTY_CONSTRAINT_DRAFT);
+    const [constraintProblems, setConstraintProblems] = useState<Record<string, string[]>>({});
+    const constraintKeys = constraintVocabulary?.keys[chosenType] ?? [];
+    // The tenant's MCP servers and their tools, answered with the grants: an
+    // `mcp_tool` grant names one server's tool (`<server id>/<tool>`), picked
+    // server first, never a bare tool name that would reach every server.
+    const [mcpServers, setMcpServers] = useState<McpToolServer[] | null>(null);
+    const isMcp = chosenType === 'mcp_tool';
     const [target, setTarget] = useState('*');
+    const [mcpTarget, setMcpTarget] = useState('');
+    // A new picker for each grant: the one that picked the last starts again.
+    const [pickerKey, setPickerKey] = useState(0);
+    const grantTarget = isMcp ? mcpTarget : (target || '*');
     const [effect, setEffect] = useState<GrantEffect>('allow');
 
     const load = useCallback(async () => {
@@ -65,6 +98,9 @@ const AgentPoliciesTab: React.FC = () => {
         try {
             const g = await gatewayClient.listAgentGrants(agentId);
             setGrants(g.grants || []);
+            setActionTypes(grantActionTypesOf(g));
+            setConstraintVocabulary(grantConstraintVocabularyOf(g));
+            setMcpServers(mcpToolServersOf(g));
         } catch (err) { toast.error('Failed to load grants', errorMessage(err, '') || undefined); }
         finally { setGrantsLoading(false); }
     }, [gatewayClient, toast]);
@@ -73,13 +109,33 @@ const AgentPoliciesTab: React.FC = () => {
     useEffect(() => { if (selected) runBackground(loadGrants(selected.id), 'load grants'); else setGrants([]); }, [selected, loadGrants]);
 
     const addGrant = async () => {
-        if (!gatewayClient || !selected) return;
+        if (!gatewayClient || !selected || !chosenType || !grantTarget) return;
+        // Only the constraints the chosen action type takes are sent.
+        const constraints = constraintVocabulary ? constraintsFromDraft(constraintDraft, constraintKeys) : null;
         try {
-            await gatewayClient.addAgentGrant(selected.id, { action_type: actionType, target: target || '*', effect });
+            await gatewayClient.addAgentGrant(selected.id, {
+                action_type: chosenType,
+                target: grantTarget,
+                effect,
+                ...(constraints ? { constraints } : {}),
+            });
             toast.success('Grant added');
             setTarget('*');
+            setMcpTarget('');
+            setPickerKey((k) => k + 1);
+            setConstraintDraft(EMPTY_CONSTRAINT_DRAFT);
+            setConstraintProblems({});
             await loadGrants(selected.id);
-        } catch (err) { toast.error('Add grant failed', errorMessage(err, '') || undefined); }
+        } catch (err) {
+            const problems = constraintFieldProblems(err);
+            if (problems) {
+                setConstraintProblems(problems);
+                setConstraintsOpen(true);
+                toast.error('Add grant failed', 'The Control Plane refused these constraints: see each one below.');
+                return;
+            }
+            toast.error('Add grant failed', errorMessage(err, '') || undefined);
+        }
     };
 
     const delGrant = async (gid: string) => {
@@ -123,7 +179,9 @@ const AgentPoliciesTab: React.FC = () => {
                 <p>
                     A policy is a set of <strong>grants</strong> on an agent identity — "<em>actions, not
                     access</em>". Each grant says an <strong>action type</strong> (LLM call, MCP tool, A2A
-                    call, skill exec) on a <strong>target</strong> (glob; <code>*</code> = any) is{' '}
+                    call, skill exec) on a <strong>target</strong> (glob; <code>*</code> = any; an MCP tool is named with its
+                    server, <code>&lt;server&gt;/&lt;tool&gt;</code>, so a tool of the same name on another server is another
+                    target) is{' '}
                     <span className="text-green-700 font-medium">allowed</span>,{' '}
                     <span className="text-red-600 font-medium">denied</span>, or{' '}
                     <span className="text-yellow-600 font-medium">approval-required</span>. With{' '}
@@ -210,15 +268,71 @@ const AgentPoliciesTab: React.FC = () => {
 
                                 {/* Add grant */}
                                 <div className="flex flex-wrap items-end gap-2">
-                                    <select value={actionType} onChange={e => setActionType(e.target.value as GrantActionType)} className="border border-strong rounded px-2 py-1.5 text-sm bg-surface">
-                                        {GRANT_ACTION_TYPES.map(a => <option key={a} value={a}>{a}</option>)}
+                                    {/* The action types the Control Plane answered with the grants. */}
+                                    <select
+                                        value={chosenType}
+                                        onChange={e => setActionType(e.target.value)}
+                                        disabled={!actionTypes || actionTypes.length === 0}
+                                        aria-label="Action type"
+                                        data-testid="grant-action-type"
+                                        className="border border-strong rounded px-2 py-1.5 text-sm bg-surface"
+                                    >
+                                        {(actionTypes ?? []).map(a => <option key={a} value={a}>{a}</option>)}
                                     </select>
-                                    <input value={target} onChange={e => setTarget(e.target.value)} placeholder="target (glob, * = any)" className="border border-strong rounded px-2 py-1.5 text-sm bg-surface flex-1 min-w-[140px] min-h-0 min-w-0" />
+                                    {isMcp ? (
+                                        <McpToolTargetPicker key={pickerKey} servers={mcpServers ?? []} value={mcpTarget} onChange={setMcpTarget} />
+                                    ) : (
+                                        <input value={target} onChange={e => setTarget(e.target.value)} placeholder="target (glob, * = any)" aria-label="Target" className="border border-strong rounded px-2 py-1.5 text-sm bg-surface flex-1 min-w-[140px] min-h-0 min-w-0" />
+                                    )}
                                     <select value={effect} onChange={e => setEffect(e.target.value as GrantEffect)} className="border border-strong rounded px-2 py-1.5 text-sm bg-surface">
                                         {GRANT_EFFECTS.map(e2 => <option key={e2} value={e2}>{e2}</option>)}
                                     </select>
-                                    <button onClick={asyncHandler(addGrant, 'click')} className="px-3 py-1.5 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded flex items-center gap-1"><Plus className="w-3 h-3" /> Add grant</button>
+                                    <button onClick={asyncHandler(addGrant, 'click')} disabled={!chosenType || !grantTarget} data-testid="grant-add" className="px-3 py-1.5 text-sm text-white bg-primary-500 hover:bg-primary-600 rounded flex items-center gap-1 disabled:opacity-50"><Plus className="w-3 h-3" /> Add grant</button>
                                 </div>
+                                {isMcp && (
+                                    <p className="text-xs text-muted" data-testid="grant-mcp-target-note">
+                                        An MCP grant names a server and its tool: a tool of the same name on another server is not
+                                        covered. The built-in system servers (Agent Skills, Web Search) are listed with the others:
+                                        an agent with no grant on their tools is refused them, and they are not listed to it.
+                                        {mcpServers === null && ' The Control Plane did not list the servers, so no MCP grant can be added here.'}
+                                    </p>
+                                )}
+                                {constraintVocabulary && chosenType && (
+                                    <div>
+                                        <button
+                                            type="button"
+                                            onClick={() => setConstraintsOpen((o) => !o)}
+                                            aria-expanded={constraintsOpen}
+                                            className="text-xs text-primary-700 hover:underline"
+                                            data-testid="grant-constraints-toggle"
+                                        >
+                                            {constraintsOpen ? 'Hide constraints' : 'Constraints (optional)'}
+                                        </button>
+                                        {constraintsOpen && (
+                                            <div className="mt-2">
+                                                <GrantConstraintsEditor
+                                                    actionType={chosenType}
+                                                    keys={constraintKeys}
+                                                    riskClasses={constraintVocabulary.riskClasses}
+                                                    draft={constraintDraft}
+                                                    onChange={setConstraintDraft}
+                                                    problems={constraintProblems}
+                                                />
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                                {constraintVocabulary === null && (
+                                    <p className="text-xs text-muted" data-testid="grant-constraints-unknown">
+                                        The Control Plane did not say which constraints a grant may carry, so grants are added without
+                                        constraints here.
+                                    </p>
+                                )}
+                                {actionTypes === null && (
+                                    <p className="text-xs text-red-700" data-testid="grant-action-types-unknown">
+                                        The Control Plane did not say which action types a grant may have, so none can be added. Refresh to ask again.
+                                    </p>
+                                )}
 
                                 {/* Grant list */}
                                 <div className="space-y-1">
@@ -235,9 +349,9 @@ const AgentPoliciesTab: React.FC = () => {
                                                 <code className="text-xs">{g.action_type}</code>{' '}
                                                 <ArrowRight className="w-3 h-3 inline text-muted" />{' '}
                                                 <code className="text-xs">{g.target}</code>
-                                                {g.constraints && Object.keys(g.constraints).length > 0 && (
-                                                    <span className="ml-2 text-[11px] text-muted font-mono">
-                                                        {JSON.stringify(g.constraints)}
+                                                {describeConstraints(g.constraints).length > 0 && (
+                                                    <span className="block text-[11px] text-muted" data-testid={`grant-constraints-${g.id}`}>
+                                                        {describeConstraints(g.constraints).join(' · ')}
                                                     </span>
                                                 )}
                                             </span>

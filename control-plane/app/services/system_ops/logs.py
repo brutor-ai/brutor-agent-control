@@ -13,24 +13,16 @@ Why this exists at all:
     fresh DEBUG inside three seconds".
 
 How persistence works:
-    We persist the override on the existing `scheduler_runtime_state`
-    table, keying with `scheduler_name = f"logger:{module}"`. There's
-    no dedicated `runtime_log_levels` table yet — the migration footprint
-    is kept small, and the
-    `scheduler_runtime_state` table is intentionally key/value-ish
-    (PK is the name, the row carries paused/by/at metadata that maps
-    cleanly to "level/by/at" semantics). When the table grows a
-    sibling, we'll migrate this back out — the public functions here
-    are the abstraction barrier so callers don't care.
-
-    Trade-off: `paused` is a boolean we don't need. We always set it
-    to TRUE on a level override so a future glance at the table
-    surfaces a single row per overridden module instead of two
-    semantic states. The level itself rides in `paused_by` (which is
-    a string column already wide enough to hold "DEBUG"). Hacky on
-    purpose — the alternative is "ship a one-column migration just
-    so log-level overrides have an aesthetically pleasing schema",
-    which moves zero shipping velocity for the on-call team.
+    A level set for every replica (`scope: all`) is stored in
+    `runtime_log_levels`: the logger name, the level, who set it and when.
+    Every replica applies the stored levels when it starts
+    (`apply_persisted_log_levels`, a startup step) and then every
+    `SYNC_INTERVAL_SECONDS` applies a stored level that changed since it
+    last looked (`sync_loop`), so a change made on another replica reaches
+    this one within seconds. A level set for this replica only
+    (`scope: self`) changes this process and is not stored: stored, a
+    restart would spread it to every replica. It holds until a level for
+    the same logger is stored again.
 
 How runtime mutation works:
     `set_log_level(module, level)` calls `logging.getLogger(module)
@@ -64,10 +56,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.logging_system import BrutorLogger
-from app.database.models.scheduler_runtime_state import SchedulerRuntimeState
+from app.database.models.runtime_log_level import RuntimeLogLevel
 
 
 logger = BrutorLogger(__name__)
@@ -147,15 +140,13 @@ KNOWN_LOG_MODULES: Tuple[str, ...] = (
 )
 
 
-def _scheduler_key(module: str) -> str:
-    """Persisted PK for a log-level override row.
+_UPSERT = {"postgresql": pg_insert, "sqlite": sqlite_insert}
 
-    `logger:<module>` is the convention; we deliberately use a colon
-    delimiter because it can't collide with any scheduler name (which
-    are bare ASCII tokens per KNOWN_SCHEDULERS) — so a clean LIKE
-    `logger:%` query can hoist out just the log-level rows.
-    """
-    return f"logger:{module}"
+#: How often a replica looks for a stored level another replica changed.
+SYNC_INTERVAL_SECONDS = 5.0
+
+# The stored rows this process has applied: module -> (level, set_at).
+_applied_rows: Dict[str, Tuple[str, Any]] = {}
 
 
 def _normalise_level(level: str) -> Tuple[str, int]:
@@ -214,59 +205,42 @@ def set_log_level(
     module: str,
     level: str,
     actor_id: Optional[str] = None,
+    persist: bool = True,
 ) -> Dict[str, Any]:
-    """Mutate the Python logger for `module` to `level` and persist.
+    """Set the Python logger `module` to `level` in this process and, with
+    `persist`, store it for every replica.
 
     Args:
-        db: Open SQLAlchemy session. The persisted row commits inside
-            this function so a partial-failure on the local logger
-            mutation still leaves the DB consistent (the override is
-            durable; the in-memory mutation will be replayed at boot).
-        module: Python logger name. May be one of `KNOWN_LOG_MODULES`
-            or any other dotted name — open enum, like the rest of
-            the System Console actions.
-        level: One of `CANONICAL_LEVELS` or an alias accepted by
-            `_LEVEL_ALIASES`.
-        actor_id: Admin id requesting the change. Persisted into the
-            row's `paused_by` column so the audit row + persisted
-            override agree on attribution. None when the call comes
-            from the NOTIFY listener replaying a peer's mutation.
+        db: Open SQLAlchemy session; the stored row commits here.
+        module: Python logger name: one of `KNOWN_LOG_MODULES` or any other.
+        level: One of `CANONICAL_LEVELS` or an alias of `_LEVEL_ALIASES`.
+        actor_id: Id of the administrator; stored as `set_by`.
+        persist: Store the level (`scope: all`). False: this process only.
 
     Returns:
-        Effective-state dict — `{module, level, effective_level_int,
-        applied_at}` — so the endpoint can echo back what actually
-        landed (after alias normalisation).
+        `{module, level, effective_level_int, applied_at}`, after alias
+        normalisation. An unknown level raises ValueError before anything
+        changes.
     """
     display, level_int = _normalise_level(level)
 
-    # 1. Mutate in-memory. This is what the next log record from any
-    # code that holds a logger by this name will dispatch against.
-    py_logger = logging.getLogger(module)
-    py_logger.setLevel(level_int)
-
-    # 2. Persist. Upsert keyed on the synthetic `logger:<module>` PK.
-    # `paused` is forced TRUE so a row's mere existence flags it as
-    # a runtime override (vs. the default of no row + level=NOTSET).
-    # The level itself rides in `paused_by`; see the module docstring
-    # for the rationale — we'd rather hack one column than ship a
-    # micro-migration mid-phase.
     now = datetime.now(timezone.utc)
-    stmt = pg_insert(SchedulerRuntimeState).values(
-        scheduler_name=_scheduler_key(module),
-        paused=True,
-        paused_at=now,
-        paused_by=display,
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[SchedulerRuntimeState.scheduler_name],
-        set_={
-            "paused": True,
-            "paused_at": now,
-            "paused_by": display,
-        },
-    )
-    db.execute(stmt)
-    db.commit()
+    if persist:
+        insert = _UPSERT[db.get_bind().dialect.name]
+        values = {"module": module, "level": display, "set_by": actor_id, "set_at": now}
+        stmt = insert(RuntimeLogLevel).values(**values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[RuntimeLogLevel.module],
+            set_={"level": display, "set_by": actor_id, "set_at": now},
+        )
+        db.execute(stmt)
+        db.commit()
+
+    logging.getLogger(module).setLevel(level_int)
+    if persist:
+        row = db.get(RuntimeLogLevel, module)
+        if row is not None:
+            _applied_rows[module] = (row.level, row.set_at)
 
     logger.info(
         "runtime log level applied",
@@ -275,6 +249,7 @@ def set_log_level(
             "level": display,
             "level_int": level_int,
             "actor_id": actor_id,
+            "stored": persist,
         },
     )
 
@@ -286,43 +261,68 @@ def set_log_level(
     }
 
 
-def get_log_levels(db: Session) -> List[Dict[str, Any]]:
-    """Effective log level for every module in `KNOWN_LOG_MODULES`,
-    augmented with any modules that have a persisted override row
-    but aren't in the curated list.
-
-    The effective level is read from `logging.getLogger(...).getEffectiveLevel()`
-    so the response always reflects what's actually dispatching right
-    now, even if the persisted row drifted (manual DB edit, replay
-    glitch on boot).
-
-    Why not just project the DB rows? Because what an on-call cares
-    about is "what will the next log call dispatch against?" — not
-    "what does the DB think the override is?". When those diverge,
-    the live state wins; the persisted state is reconciliation
-    bookkeeping. The UI surfaces both: `level` is the live effective
-    level, `override_level` (when present) is the persisted row
-    value, and the operator sees a yellow dot if they disagree.
-    """
-    # Snapshot persisted overrides keyed on the bare module name so
-    # the merge below is O(n) over the union of known + persisted.
-    persisted: Dict[str, SchedulerRuntimeState] = {}
-    rows = (
-        db.execute(
-            select(SchedulerRuntimeState).where(
-                SchedulerRuntimeState.scheduler_name.like("logger:%"),
+def apply_persisted_log_levels(db: Session, *, changed_only: bool = False) -> Dict[str, str]:
+    """Apply stored levels to this process's loggers: all of them (at
+    start), or with `changed_only` those whose level or time changed since
+    this process last applied them (the sync loop). Returns
+    `{module: level}` of what was applied; a stored value that is not a
+    level is logged and skipped."""
+    applied: Dict[str, str] = {}
+    for row in db.execute(select(RuntimeLogLevel)).scalars().all():
+        stamp = (row.level, row.set_at)
+        if changed_only and _applied_rows.get(row.module) == stamp:
+            continue
+        _applied_rows[row.module] = stamp
+        try:
+            display, level_int = _normalise_level(row.level)
+        except ValueError:
+            logger.warning(
+                "stored log level is not a level; skipped",
+                context={"module": row.module, "level": str(row.level)[:16]},
             )
-        )
-        .scalars()
-        .all()
-    )
-    for row in rows:
-        bare = row.scheduler_name.removeprefix("logger:")
-        persisted[bare] = row
+            continue
+        logging.getLogger(row.module).setLevel(level_int)
+        applied[row.module] = display
+    return applied
 
-    # Union: curated list first (so the UI order is stable), then any
-    # ad-hoc overrides the on-call set on modules outside the curated
-    # set.
+
+async def sync_loop(session_factory, every: float = SYNC_INTERVAL_SECONDS) -> None:
+    """Apply, every `every` seconds, the stored levels that changed: a
+    level stored by another replica reaches this one. A failed look is
+    logged and the next one carries on."""
+    import asyncio
+
+    def once() -> Dict[str, str]:
+        db = session_factory()
+        try:
+            return apply_persisted_log_levels(db, changed_only=True)
+        finally:
+            db.close()
+
+    while True:
+        await asyncio.sleep(every)
+        try:
+            applied = await asyncio.to_thread(once)
+        except Exception as exc:  # noqa: BLE001 - the next look carries on
+            logger.warning("stored log levels could not be read", context={"error": type(exc).__name__})
+            continue
+        if applied:
+            logger.info("stored log levels applied", context={"levels": applied})
+
+
+def get_log_levels(db: Session) -> List[Dict[str, Any]]:
+    """Effective log level for every module in `KNOWN_LOG_MODULES`, plus
+    every module with a stored level.
+
+    `level` is read from the logger (`getEffectiveLevel()`): what the next
+    log call dispatches against. `override_level`, `override_at` and
+    `override_by` are the stored row's (None without one); the console
+    marks a module whose live level differs from its stored one.
+    """
+    persisted: Dict[str, RuntimeLogLevel] = {
+        row.module: row for row in db.execute(select(RuntimeLogLevel)).scalars().all()
+    }
+
     union: List[str] = list(KNOWN_LOG_MODULES)
     for name in persisted:
         if name not in union:
@@ -330,28 +330,15 @@ def get_log_levels(db: Session) -> List[Dict[str, Any]]:
 
     result: List[Dict[str, Any]] = []
     for name in union:
-        py_logger = logging.getLogger(name)
-        effective_int = py_logger.getEffectiveLevel()
-        entry: Dict[str, Any] = {
+        effective_int = logging.getLogger(name).getEffectiveLevel()
+        row = persisted.get(name)
+        result.append({
             "module": name,
             "level": _level_to_display(effective_int),
             "effective_level_int": effective_int,
             "is_curated": name in KNOWN_LOG_MODULES,
-            "override_level": None,
-            "override_at": None,
-            "override_by": None,
-        }
-        row = persisted.get(name)
-        if row is not None:
-            entry["override_level"] = row.paused_by
-            entry["override_at"] = (
-                row.paused_at.isoformat() if row.paused_at else None
-            )
-            # `paused_by` is reused for the level value (see module
-            # docstring); attribution is therefore not captured per-
-            # row. The audit log carries who-did-what — this surface
-            # is a "what's overridden?" snapshot, not a forensic
-            # one.
-            entry["override_by"] = None
-        result.append(entry)
+            "override_level": row.level if row is not None else None,
+            "override_at": row.set_at.isoformat() if row is not None and row.set_at else None,
+            "override_by": row.set_by if row is not None else None,
+        })
     return result

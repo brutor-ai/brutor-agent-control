@@ -31,7 +31,8 @@ vi.mock('../../components/monitoring/MissionControlDashboard', () => {
 
 import { AppShell } from '../../App';
 import { communityComposition } from '../../test/communityComposition';
-import { TENANT_ADMIN, TOKEN } from '../../test/controlPlane';
+import { CSRF, TENANT_ADMIN } from '../../test/controlPlane';
+import { forgetSession } from '../../lib/gatewayApi/base';
 import { fill, submit } from '../../test/users/tenantAdminProfile';
 
 const REFUSAL = {
@@ -39,16 +40,26 @@ const REFUSAL = {
     message: "This account's password was generated for it and must be changed first: POST /v1/admin/users/me/change-password.",
 };
 /** The routes the Control Plane answers such an account. */
-const ALLOWED = new Set(['POST /v1/admin/users/me/change-password', 'POST /v1/admin/users/logout', 'GET /v1/admin/users/me', 'POST /v1/admin/users/tenant/login']);
+const ALLOWED = new Set([
+    'POST /v1/admin/users/me/change-password',
+    'POST /v1/admin/users/logout',
+    'GET /v1/admin/users/me',
+    'GET /v1/admin/session',
+    'POST /v1/admin/users/tenant/login',
+]);
 
 const plane = {
     /** Whether the account still owes the change. */
     owes: true,
     /** Whether the sign-in answer says so (a stale console might not be told). */
     loginSays: true,
+    /** Whether the browser holds the session cookie. */
+    session: false,
     requests: [] as string[],
     changeBodies: [] as unknown[],
 };
+
+const NO_SESSION = { detail: { code: 'session_required', message: 'Authentication token required: sign in.' } };
 
 const json = (payload: unknown, status = 200) =>
     Promise.resolve(new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } }));
@@ -63,10 +74,16 @@ function stubFetch(): void {
         const admin = { ...TENANT_ADMIN, password_change_required: plane.owes };
         if (route === 'POST /v1/admin/users/tenant/login') {
             const says = plane.loginSays && plane.owes;
-            return json({ access_token: TOKEN, admin: { ...admin, password_change_required: says }, tenant_id: 'acme', password_change_required: says });
+            plane.session = true;
+            return json({ csrf_token: CSRF, admin: { ...admin, password_change_required: says }, tenant_id: 'acme', password_change_required: says });
         }
+        if (!plane.session) return json(NO_SESSION, 401);
+        if (route === 'GET /v1/admin/session') return json({ admin_type: 'tenant', tenant_id: 'acme', expires_at: null, csrf_token: CSRF });
         if (route === 'GET /v1/admin/users/me') return json(admin);
-        if (route === 'POST /v1/admin/users/logout') return json({ message: 'Logged out' });
+        if (route === 'POST /v1/admin/users/logout') {
+            plane.session = false;
+            return json({ message: 'Logged out' });
+        }
         if (route === 'POST /v1/admin/users/me/change-password') {
             plane.changeBodies.push(JSON.parse(typeof init?.body === 'string' ? init.body : 'null'));
             plane.owes = false;
@@ -103,8 +120,10 @@ const shell = () => document.querySelector('.app-shell');
 beforeEach(() => {
     plane.owes = true;
     plane.loginSays = true;
+    plane.session = false;
     plane.requests = [];
     plane.changeBodies = [];
+    forgetSession();
     localStorage.clear();
     stubFetch();
     for (const method of ['log', 'warn', 'error', 'info', 'debug'] as const) {
@@ -129,7 +148,7 @@ describe('an administrator who must change its password', () => {
         // Only what the Control Plane answers such an account was asked.
         expect(plane.requests.filter((route) => !ALLOWED.has(route))).toEqual([]);
         // Still signed in: nothing was refused, so nothing signed it out.
-        expect(localStorage.getItem('gateway_auth_token')).toBe(TOKEN);
+        expect(plane.session).toBe(true);
         expect(plane.requests).not.toContain('POST /v1/admin/users/logout');
     });
 
@@ -141,9 +160,8 @@ describe('an administrator who must change its password', () => {
         await waitFor(() => expect(shell()).not.toBeNull());
         expect(plane.changeBodies).toEqual([{ current_password: 'generated-once', new_password: 'a-new-password' }]);
         expect(screen.queryByRole('heading', { name: 'Change your password' })).toBeNull();
-        expect(localStorage.getItem('gateway_auth_token')).toBe(TOKEN);
+        expect(plane.session).toBe(true);
         expect(plane.requests).not.toContain('POST /v1/admin/users/logout');
-        expect(JSON.parse(localStorage.getItem('gateway_user') ?? '{}')).toMatchObject({ password_change_required: false });
     });
 
     it('is taken there by the 403 of any route, when the sign-in did not say so', async () => {
@@ -158,11 +176,8 @@ describe('an administrator who must change its password', () => {
         expect(plane.requests.slice(refusedAt).filter((route) => !ALLOWED.has(route))).toEqual([]);
     });
 
-    it('a stored session whose /me says so opens on the change-password screen', async () => {
-        localStorage.setItem('gateway_auth_token', TOKEN);
-        localStorage.setItem('gateway_user', JSON.stringify(TENANT_ADMIN));
-        localStorage.setItem('gateway_admin_type', 'tenant');
-        localStorage.setItem('gateway_tenant_id', 'acme');
+    it('a session whose /me says so opens on the change-password screen', async () => {
+        plane.session = true;
         render(<AppShell composition={communityComposition()} />);
         await changeScreen();
         await settled();
@@ -175,7 +190,7 @@ describe('an administrator who must change its password', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
         await screen.findByPlaceholderText('Enter your username');
         expect(plane.requests).toContain('POST /v1/admin/users/logout');
-        expect(localStorage.getItem('gateway_auth_token')).toBeNull();
+        expect(plane.session).toBe(false);
     });
 
     it('a refused change says why and stays on the screen', async () => {

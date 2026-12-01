@@ -196,28 +196,28 @@ pub fn inject_routing_headers(upstream: &mut reqwest::header::HeaderMap, body: &
     }
 
     let method_name = HeaderName::from_static(mp::headers::METHOD);
-    if !upstream.contains_key(&method_name) {
-        if let Ok(v) = HeaderValue::from_str(method) {
-            upstream.insert(method_name, v);
-        }
+    if !upstream.contains_key(&method_name)
+        && let Ok(v) = HeaderValue::from_str(method)
+    {
+        upstream.insert(method_name, v);
     }
 
     let name_header = HeaderName::from_static(mp::headers::NAME);
-    if !upstream.contains_key(&name_header) {
-        if let Some(target) = body_name_for_method(method, body) {
-            // ASCII targets go verbatim; anything else gets the spec's
-            // base64 sentinel encoding.
-            let value = if target.is_ascii() {
-                target
-            } else {
-                format!(
-                    "=?base64?{}?=",
-                    base64::engine::general_purpose::STANDARD.encode(target.as_bytes())
-                )
-            };
-            if let Ok(v) = HeaderValue::from_str(&value) {
-                upstream.insert(name_header, v);
-            }
+    if !upstream.contains_key(&name_header)
+        && let Some(target) = body_name_for_method(method, body)
+    {
+        // ASCII targets go verbatim; anything else gets the spec's
+        // base64 sentinel encoding.
+        let value = if target.is_ascii() {
+            target
+        } else {
+            format!(
+                "=?base64?{}?=",
+                base64::engine::general_purpose::STANDARD.encode(target.as_bytes())
+            )
+        };
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            upstream.insert(name_header, v);
         }
     }
 }

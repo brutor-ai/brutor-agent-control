@@ -237,7 +237,9 @@ async fn messages_response_carries_the_run_root(pool: PgPool) {
     )
     .await;
 
-    let app = common::build_anthropic_app(common::build_test_state(pool.clone()));
+    let state = common::build_test_state(pool.clone());
+    common::install_issuing_keyring(&state).await;
+    let app = common::build_anthropic_app(state);
     let req = common::build_post_request(
         "/v1/messages",
         json!({
@@ -259,7 +261,10 @@ async fn messages_response_carries_the_run_root(pool: PgPool) {
     let body_str = body_to_string(response.into_body()).await;
     assert_eq!(status, StatusCode::OK, "body={body_str}");
     let root = root.expect("/v1/messages must return x-brutor-run-id");
-    assert!(!root.is_empty());
+    assert!(
+        root.starts_with("brr_v1."),
+        "a caller with a principal is handed a run handle: {root}"
+    );
 
     drop(mock);
 }

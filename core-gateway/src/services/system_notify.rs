@@ -51,13 +51,25 @@
 //!
 //! | Channel | In gateway-core |
 //! |---|---|
-//! | `counters:reset` | partial — cooldown release for `model` scope; counter drop still needs a typed `UsageState::reset_scope` |
+//! | `counters:reset` | wired — a reset (`UsageState::reset_scope`) or a cooldown release (`clear_cooldown_scope`): one atomic script on the shared counters, then this replica's own state; every replica acknowledges on `system:ack` |
+//! | `redis:recycle` | wired — this replica's Redis connection is closed on the server and reopened (`UsageState::recycle_store`); acknowledged on `system:ack` |
 //! | `cache:stats:request` | wired — snapshots the in-process layers and publishes one reply for this instance; a composition that runs several instances installs its own answer ([`CacheStatsResponder`]) |
 //! | `cache:invalidate` | wired — dispatches by `layer` to the matching in-process cache |
 //! | `maintenance` | wired — drops the cached `tenants.maintenance_mode` row so the gate re-reads it |
 //! | `scheduler:trigger` / `pause` / `resume` | **advisory** — the core's periodic loops have no pause flag to set; the audit row is written and the loops keep running |
 //! | `session:revoke` | **advisory** — portal JWTs are stateless and validated by signature + expiry, so there is nothing in this process to evict; revocation needs a denylist the portal auth path consults (not built) |
 //! | `log_level` | **advisory** — the tracing subscriber is installed with a fixed `EnvFilter` and no reload handle |
+//!
+//! ## Acknowledgements
+//!
+//! An action that changes state the replicas hold (`counters:reset`,
+//! `redis:recycle`) carries a `correlation_id`, and every replica answers it
+//! on [`CHANNEL_SYSTEM_ACK`] with what it did ([`SystemAckPayload`]). The
+//! control plane counts the live replicas before it publishes (the
+//! application names of their listener connections,
+//! `usage_state::store::count_live_replicas`), collects the answers until
+//! each has answered or its deadline passes, and only then writes the
+//! action's audit row, with the count.
 //!
 //! Advisory is not the same as lost: every one of these is paired
 //! with a durable `system_operations` row on the control-plane side,
@@ -97,6 +109,11 @@ pub const CHANNEL_MAINTENANCE: &str = "brutor:maintenance";
 // listen on REQUEST only; the control plane listens on REPLY only.
 pub const CHANNEL_CACHE_STATS_REQUEST: &str = "brutor:cache:stats:request";
 pub const CHANNEL_CACHE_STATS_REPLY: &str = "brutor:cache:stats:reply";
+/// Reopen every replica's Redis connection. Acknowledged.
+pub const CHANNEL_REDIS_RECYCLE: &str = "brutor:redis:recycle";
+/// Every replica's answer to an acknowledged action ([`SystemAckPayload`]).
+/// Published here, listened to by the control plane only.
+pub const CHANNEL_SYSTEM_ACK: &str = "brutor:system:ack";
 
 /// Full registry of channels the listener subscribes to.
 ///
@@ -120,6 +137,7 @@ pub const CHANNELS: &[&str] = &[
     CHANNEL_LOG_LEVEL,
     CHANNEL_MAINTENANCE,
     CHANNEL_CACHE_STATS_REQUEST,
+    CHANNEL_REDIS_RECYCLE,
 ];
 
 // ---------------------------------------------------------------------------
@@ -143,24 +161,57 @@ pub const CHANNELS: &[&str] = &[
 /// fanout cost.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CountersResetPayload {
-    /// Subject the counter is keyed on — `"tenant" | "group" | "user" |
-    /// "api_key" | "model"`. Forwarded verbatim from the admin UI.
+    /// Names the action: what every replica's acknowledgement carries, and
+    /// what makes the shared-counter script run once for the action.
+    pub correlation_id: String,
+    /// Subject the counter is keyed on — `"tenant" | "group" | "api_key" |
+    /// "model" | "mcp_server"` (`usage_state::scope_ops`).
     pub scope: String,
     /// Identifier of the scoped subject. Shape depends on `scope`.
     pub id: String,
-    /// Subset of buckets to drop. Absent (`None`) = reset every
-    /// bucket the listener can find for the scope.
+    /// Kinds of limit to reset. Absent (`None`) = every kind.
     #[serde(default)]
     pub limit_types: Option<Vec<String>>,
-    /// Tenant the action targets. The listener pre-filters on this
-    /// when it constructs the bucket key — a cross-tenant sysadmin
-    /// reset never bleeds counter state across tenant boundaries.
-    #[serde(default)]
-    pub tenant_id: Option<String>,
+    /// Tenant the action targets: every key the action drops is the
+    /// tenant's, so a reset never crosses tenants.
+    pub tenant_id: String,
     /// When `true`, the action is a cooldown release, not a counter
     /// reset. `limit_types` is ignored in that case.
     #[serde(default)]
     pub release_cooldown: Option<bool>,
+}
+
+/// Payload for `brutor:redis:recycle`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedisRecyclePayload {
+    pub correlation_id: String,
+}
+
+/// One replica's answer to an acknowledged action, on
+/// [`CHANNEL_SYSTEM_ACK`]. Mirrors `SystemAckPayload` in the control plane's
+/// `notify.py`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SystemAckPayload {
+    pub correlation_id: String,
+    /// `counters_reset`, `cooldown_release` or `redis_recycle`.
+    pub action: &'static str,
+    /// This replica's id (unique per process), as its listener connection's
+    /// application name carries it.
+    pub instance_id: String,
+    /// Whether the replica carried the action out.
+    pub applied: bool,
+    /// A reset or a release: what it did on the shared counters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<crate::services::cache::usage_state::scope_ops::SharedOutcome>,
+    /// A reset or a release: the keys dropped from the replica's own state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_removed: Option<u64>,
+    /// A recycle: the connection's server-side id before and after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recycle: Option<crate::services::cache::usage_state::scope_ops::RecycleOutcome>,
+    /// Why it was not carried out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Payload for `brutor:cache:stats:request` — what the control plane
@@ -231,6 +282,38 @@ impl std::fmt::Display for CacheStatsResponderTaken {
 }
 
 impl std::error::Error for CacheStatsResponderTaken {}
+
+/// The name an extension gives this instance in the answers that describe
+/// one instance (the proof-of-possession capabilities): the member and its
+/// value. A Community state holds none: it is one instance, and its answers
+/// name none. Set once, before the state is shared.
+#[derive(Clone, Debug, Default)]
+pub struct InstanceName {
+    named: Option<(&'static str, String)>,
+}
+
+impl InstanceName {
+    /// Name this instance `value` under the answer member `member`, for the
+    /// Enterprise feature that makes several instances a deployment.
+    /// Refused when a name is set already.
+    pub fn set(&mut self, member: &'static str, value: String) -> Result<(), InstanceNamed> {
+        if self.named.is_some() {
+            return Err(InstanceNamed);
+        }
+        self.named = Some((member, value));
+        Ok(())
+    }
+
+    /// The member and the name, when an extension named this instance.
+    pub fn get(&self) -> Option<(&'static str, &str)> {
+        self.named.as_ref().map(|(m, v)| (*m, v.as_str()))
+    }
+}
+
+/// The instance is named already.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("this instance is named already")]
+pub struct InstanceNamed;
 
 /// Who answers the statistics request. A Community
 /// state holds nobody: the listener publishes one reply for the one
@@ -370,7 +453,9 @@ impl SystemNotifyListener {
                     return;
                 }
 
-                let mut listener = match PgListener::connect(&self.database_url).await {
+                // The connection carries this replica's application name:
+                // the control plane counts the live replicas by it.
+                let mut listener = match self.connect().await {
                     Ok(l) => l,
                     Err(e) => {
                         tracing::warn!(
@@ -444,6 +529,19 @@ impl SystemNotifyListener {
         })
     }
 
+    /// Open the listener on a connection named after this replica
+    /// (`usage_state::store::application_name`). A connection the listener
+    /// loses is reopened from the same options, under the same name.
+    async fn connect(&self) -> Result<PgListener, sqlx::Error> {
+        use std::str::FromStr;
+        let options = sqlx::postgres::PgConnectOptions::from_str(&self.database_url)?
+            .application_name(&self.state.usage_state.store().identity().application_name());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        PgListener::connect_with(&pool).await
+    }
+
     /// Route one notification to the right per-channel handler.
     ///
     /// Pulled out as an associated fn so the unit tests can exercise
@@ -459,6 +557,10 @@ impl SystemNotifyListener {
         match channel {
             CHANNEL_COUNTERS_RESET => match serde_json::from_str::<CountersResetPayload>(payload) {
                 Ok(p) => handle_counters_reset(state, p).await,
+                Err(e) => log_decode_failure(channel, payload, e),
+            },
+            CHANNEL_REDIS_RECYCLE => match serde_json::from_str::<RedisRecyclePayload>(payload) {
+                Ok(p) => handle_redis_recycle(state, p).await,
                 Err(e) => log_decode_failure(channel, payload, e),
             },
             CHANNEL_CACHE_STATS_REQUEST => {
@@ -519,80 +621,156 @@ impl SystemNotifyListener {
 // Per-channel handlers
 // ---------------------------------------------------------------------------
 
-/// Reset a counter bucket (or release a cooldown) in `UsageState`.
-///
-/// `UsageState`'s public surface today exposes:
-///   - `set_cooldown` / `clear_cooldown` for the model cooldown family
-///   - `arm_cooldown` / `cooldown_remaining` for the MCP cooldown family
-///   - per-counter Redis keys (`brutor:rpm:*`, `brutor:tpm:*`, ...) but
-///     without a public "drop these keys" method
-///
-/// For the cooldown release path we delegate directly. For a counter
-/// reset we drop the affected Redis keys via the redis handle on
-/// AppState. The matrix of (scope × kind → key) lives in
-/// `usage_state.rs`; this function builds the same key shapes so we
-/// stay one mutation away from a misalignment if either side
-/// changes.
-async fn handle_counters_reset(state: &SharedState, p: CountersResetPayload) {
+/// Carry out a counter reset or a cooldown release
+/// (`usage_state::scope_ops`) and acknowledge it.
+pub async fn handle_counters_reset(state: &SharedState, p: CountersResetPayload) {
     let release = p.release_cooldown.unwrap_or(false);
-
-    if release {
-        // Cooldown release. The proxy's cooldown registry is keyed
-        // on the subject id — for `model` scope this is the
-        // model id; for `group` / `tenant` / `user` / `api_key`
-        // the same id flows through `arm_cooldown(scope_key, _)`
-        // calls in the MCP rate-limit path. Clearing both
-        // namespaces (`brutor:cooldown:<id>` for LLM, derived
-        // from `arm_cooldown` for MCP) keeps the operator's
-        // mental model simple: "Release Cooldown" means "all
-        // cooldowns I might be holding against this subject".
-        match p.scope.as_str() {
-            "model" => {
-                state.usage_state.clear_cooldown(&p.id).await;
-                tracing::info!(
-                    scope = "model",
-                    id = %p.id,
-                    "Cleared LLM model cooldown via NOTIFY"
-                );
-            }
-            scope => {
-                // MCP cooldowns are stored under
-                // `brutor:mcp:cd:<scope_key>` by
-                // `UsageState::arm_cooldown`. We don't currently
-                // expose a public `clear_cooldown_scope` — landing
-                // a typed clear on UsageState is tracked separately
-                // so this listener stays the only call site that
-                // needs to know the key shape. For now, log the
-                // intent so the operator action is visible in
-                // metrics even though the proxy-side mutation is
-                // deferred.
-                tracing::warn!(
-                    scope = scope,
-                    id = %p.id,
-                    tenant_id = ?p.tenant_id,
-                    "Cooldown release for non-model scope: UsageState mutation pending — \
-                     audit row written, NOTIFY received, but no public clear API yet."
-                );
-            }
+    let action = if release {
+        "cooldown_release"
+    } else {
+        "counters_reset"
+    };
+    let ack = match apply_counters_reset(state, &p, release).await {
+        Ok(outcome) => {
+            tracing::info!(
+                action,
+                scope = %p.scope,
+                id = %p.id,
+                tenant_id = %p.tenant_id,
+                correlation_id = %p.correlation_id,
+                ?outcome,
+                "System Operations action carried out"
+            );
+            ack_of(state, &p.correlation_id, action, |a| {
+                a.applied = outcome.applied();
+                if let crate::services::cache::usage_state::scope_ops::SharedOutcome::Unreachable {
+                    error,
+                } = &outcome.shared
+                {
+                    a.error = Some(error.clone());
+                }
+                a.shared = Some(outcome.shared.clone());
+                a.local_removed = Some(outcome.local_removed);
+            })
         }
-        return;
-    }
+        Err(e) => {
+            tracing::warn!(action, scope = %p.scope, id = %p.id, error = %e, "System Operations action refused");
+            ack_of(state, &p.correlation_id, action, |a| a.error = Some(e))
+        }
+    };
+    publish_ack(state, &ack).await;
+}
 
-    // Counter reset. The current public UsageState API doesn't
-    // expose a "drop these keys" method; the limit_types matrix
-    // and Redis-key shapes live private inside `usage_state.rs`.
-    // Adding a typed `reset_scope` on UsageState is the next
-    // landing — keeping the dispatch arm here so the wiring is in
-    // place. Until that lands, the cooldown side-channel of the
-    // same NOTIFY (when the proxy organically expires a key on
-    // its own TTL) is the operator-visible recovery path.
-    tracing::info!(
-        scope = %p.scope,
-        id = %p.id,
-        tenant_id = ?p.tenant_id,
-        limit_types = ?p.limit_types,
-        "Counter reset NOTIFY received — UsageState mutation deferred to typed reset API."
-    );
+async fn apply_counters_reset(
+    state: &SharedState,
+    p: &CountersResetPayload,
+    release: bool,
+) -> Result<crate::services::cache::usage_state::scope_ops::ScopeOutcome, String> {
+    use crate::services::cache::usage_state::scope_ops::{Family, ScopeSelector, Subject};
+    let mut sel = ScopeSelector::parse(&p.tenant_id, &p.scope, &p.id).map_err(|e| e.to_string())?;
+    if sel.subject == Subject::Tenant {
+        sel.tenant_groups =
+            sqlx::query_scalar("SELECT id FROM resource_groups WHERE tenant_id = $1")
+                .bind(&p.tenant_id)
+                .fetch_all(&state.db)
+                .await
+                .map_err(|e| format!("the tenant's resource groups cannot be read: {e}"))?;
+    }
+    if release {
+        if let Subject::Model(model) = &sel.subject {
+            state.router_state.clear_cooldown(model);
+        }
+        return Ok(state
+            .usage_state
+            .clear_cooldown_scope(&p.correlation_id, &sel)
+            .await);
+    }
+    let families = match &p.limit_types {
+        None => None,
+        Some(kinds) => Some(
+            kinds
+                .iter()
+                .map(|k| Family::parse(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?,
+        ),
+    };
+    Ok(state
+        .usage_state
+        .reset_scope(&p.correlation_id, &sel, families.as_deref())
+        .await)
+}
+
+/// Reopen this replica's Redis connection and acknowledge it.
+pub async fn handle_redis_recycle(state: &SharedState, p: RedisRecyclePayload) {
+    let ack = match state.usage_state.recycle_store().await {
+        Ok(r) => {
+            tracing::warn!(
+                correlation_id = %p.correlation_id,
+                previous_client_id = r.previous_client_id,
+                client_id = r.client_id,
+                "Redis connection recycled by an operator"
+            );
+            ack_of(state, &p.correlation_id, "redis_recycle", |a| {
+                a.applied = true;
+                a.recycle = Some(r);
+            })
+        }
+        Err(e) => {
+            tracing::error!(correlation_id = %p.correlation_id, error = %e, "Redis connection recycle failed");
+            ack_of(state, &p.correlation_id, "redis_recycle", |a| {
+                a.error = Some(e.to_string())
+            })
+        }
+    };
+    publish_ack(state, &ack).await;
+}
+
+/// This replica's acknowledgement of `correlation_id`, not applied until
+/// `fill` says otherwise.
+fn ack_of(
+    state: &SharedState,
+    correlation_id: &str,
+    action: &'static str,
+    fill: impl FnOnce(&mut SystemAckPayload),
+) -> SystemAckPayload {
+    let identity = state.usage_state.store().identity();
+    let mut ack = SystemAckPayload {
+        correlation_id: correlation_id.to_string(),
+        action,
+        instance_id: identity.instance_id().to_string(),
+        applied: false,
+        shared: None,
+        local_removed: None,
+        recycle: None,
+        error: None,
+    };
+    fill(&mut ack);
+    ack
+}
+
+/// Publish an acknowledgement. A failed publish is logged: the control plane
+/// then reports the replica as not having answered.
+pub async fn publish_ack(state: &SharedState, ack: &SystemAckPayload) {
+    let body = match serde_json::to_string(ack) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(error = %e, "acknowledgement could not be serialised");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(CHANNEL_SYSTEM_ACK)
+        .bind(&body)
+        .execute(&state.db)
+        .await
+    {
+        tracing::error!(
+            error = %e,
+            correlation_id = %ack.correlation_id,
+            "acknowledgement could not be published; the console reports this replica as silent"
+        );
+    }
 }
 
 /// Drop a layer's cached entries in this process.
@@ -947,7 +1125,10 @@ mod tests {
             // REPLY is deliberately NOT (we publish on it but
             // don't want to wake ourselves on our own replies).
             CHANNEL_CACHE_STATS_REQUEST,
+            CHANNEL_REDIS_RECYCLE,
+            // CHANNEL_SYSTEM_ACK is published, never listened to.
         ];
+        assert!(!CHANNELS.contains(&CHANNEL_SYSTEM_ACK));
         for c in expected {
             assert!(
                 CHANNELS.contains(c),
@@ -969,45 +1150,87 @@ mod tests {
     #[test]
     fn counters_payload_decodes_full_shape() {
         let json = r#"{
+            "correlation_id":"c0ffee00c0ffee00",
             "scope":"group",
             "id":"grp_abc",
-            "limit_types":["rpm","itpm"],
+            "limit_types":["llm_request_rate","llm_input_tokens"],
             "tenant_id":"tnt_xyz"
         }"#;
         let p: CountersResetPayload = serde_json::from_str(json).expect("decode");
+        assert_eq!(p.correlation_id, "c0ffee00c0ffee00");
         assert_eq!(p.scope, "group");
         assert_eq!(p.id, "grp_abc");
         assert_eq!(
             p.limit_types.as_deref(),
-            Some(["rpm".to_string(), "itpm".to_string()].as_slice())
+            Some(
+                [
+                    "llm_request_rate".to_string(),
+                    "llm_input_tokens".to_string()
+                ]
+                .as_slice()
+            )
         );
-        assert_eq!(p.tenant_id.as_deref(), Some("tnt_xyz"));
+        assert_eq!(p.tenant_id, "tnt_xyz");
         assert!(p.release_cooldown.is_none());
     }
 
     #[test]
-    fn counters_payload_decodes_minimal_shape() {
-        // "reset everything I can find for this subject" — what
-        // the admin UI emits when no `limit_types` is selected.
-        let json = r#"{"scope":"model","id":"gpt-4o"}"#;
+    fn counters_payload_names_its_action_and_its_tenant() {
+        // "reset everything for this subject": no `limit_types`.
+        let json = r#"{"correlation_id":"c1","scope":"model","id":"m1","tenant_id":"t1"}"#;
         let p: CountersResetPayload = serde_json::from_str(json).expect("decode");
-        assert_eq!(p.scope, "model");
-        assert_eq!(p.id, "gpt-4o");
         assert!(p.limit_types.is_none());
-        assert!(p.tenant_id.is_none());
+        // Without the action's id or the tenant there is nothing to
+        // acknowledge, and nothing a reset could be confined to.
+        for partial in [
+            r#"{"scope":"model","id":"m1","tenant_id":"t1"}"#,
+            r#"{"correlation_id":"c1","scope":"model","id":"m1"}"#,
+        ] {
+            assert!(serde_json::from_str::<CountersResetPayload>(partial).is_err());
+        }
     }
 
     #[test]
     fn counters_payload_decodes_cooldown_release() {
         let json = r#"{
+            "correlation_id":"c2",
             "scope":"model",
             "id":"claude-opus-4",
+            "tenant_id":"t1",
             "release_cooldown":true
         }"#;
         let p: CountersResetPayload = serde_json::from_str(json).expect("decode");
         assert_eq!(p.scope, "model");
         assert_eq!(p.id, "claude-opus-4");
         assert_eq!(p.release_cooldown, Some(true));
+    }
+
+    /// The acknowledgement's wire shape: what the control plane's collector
+    /// reads.
+    #[test]
+    fn an_acknowledgement_carries_the_replica_and_what_it_did() {
+        use crate::services::cache::usage_state::scope_ops::SharedOutcome;
+        let ack = SystemAckPayload {
+            correlation_id: "c1".into(),
+            action: "counters_reset",
+            instance_id: "abc".into(),
+            applied: true,
+            shared: Some(SharedOutcome::AlreadyApplied { removed: 4 }),
+            local_removed: Some(0),
+            recycle: None,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&ack).unwrap(),
+            serde_json::json!({
+                "correlation_id": "c1",
+                "action": "counters_reset",
+                "instance_id": "abc",
+                "applied": true,
+                "shared": {"outcome": "already_applied", "removed": 4},
+                "local_removed": 0,
+            })
+        );
     }
 
     #[test]

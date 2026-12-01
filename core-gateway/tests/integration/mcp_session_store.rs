@@ -14,7 +14,9 @@
 //!   resolves as absent;
 //! * with the store unreachable the request still succeeds on its
 //!   per-request carriers, the session carrier is absent, and the failure is
-//!   counted.
+//!   counted — where the installation's limits go on without the store
+//!   (`divide_by_replicas`); under the default `refuse` the same outage
+//!   refuses the call (503, `limits_unavailable`) before any session is read.
 //!
 //! Needs a real Redis: `TEST_REDIS_URL`, defaulting to the local Redis on
 //! logical DB 15 (CI provides a service container). Unreachable is a
@@ -36,9 +38,11 @@ use brutor_gateway_core::config::AppConfig;
 use brutor_gateway_core::services::agent_impl::{
     Release, SESSION_IDLE, SESSION_KEY_PREFIX, SessionScope, SessionStore,
 };
+use brutor_gateway_core::services::cache::usage_state::store::WithoutRedis;
 use brutor_gateway_core::services::telemetry::TelemetryState;
 use brutor_gateway_core::services::{AppState, SharedState};
 
+use super::frozen_redis::frozen_redis;
 use crate::common;
 
 /// Where the tests' Redis is: `TEST_REDIS_URL`, else the conventional local
@@ -47,10 +51,8 @@ use crate::common;
 /// end of the test. An unreachable Redis FAILS the test — a skipped
 /// cross-replica test proves nothing.
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| DEFAULT_TEST_REDIS_URL.to_string())
+    common::test_redis_url()
 }
-
-const DEFAULT_TEST_REDIS_URL: &str = "redis://127.0.0.1:6379/15";
 
 async fn connect(url: &str) -> redis::aio::ConnectionManager {
     let client = redis::Client::open(url).expect("redis url");
@@ -61,7 +63,17 @@ async fn connect(url: &str) -> redis::aio::ConnectionManager {
 
 /// One replica: its own `AppState` over its own Redis connection.
 async fn replica(pool: &PgPool, redis: redis::aio::ConnectionManager) -> SharedState {
-    let config = AppConfig::for_test("postgresql://placeholder/replaced".to_string());
+    replica_in(pool, redis, WithoutRedis::Refuse).await
+}
+
+/// One replica whose limits, with the store unreachable, do as `mode` says.
+async fn replica_in(
+    pool: &PgPool,
+    redis: redis::aio::ConnectionManager,
+    mode: WithoutRedis,
+) -> SharedState {
+    let mut config = AppConfig::for_test("postgresql://placeholder/replaced".to_string());
+    config.limits_without_redis = mode;
     let telemetry = TelemetryState {
         prometheus_handle: None,
     };
@@ -264,8 +276,16 @@ async fn a_session_bound_on_one_replica_names_its_calls_on_another(pool: PgPool)
 #[tokio::test]
 async fn a_read_refreshes_the_idle_ttl_and_an_expired_session_is_absent() {
     let url = redis_url();
-    let a = SessionStore::new(Some(connect(&url).await));
-    let b = SessionStore::new(Some(connect(&url).await));
+    let a = SessionStore::new(Some(
+        brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+            connect(&url).await,
+        ),
+    ));
+    let b = SessionStore::new(Some(
+        brutor_gateway_core::services::cache::usage_state::store::StoreConn::standalone(
+            connect(&url).await,
+        ),
+    ));
     let mut h = axum::http::HeaderMap::new();
     let tenant = format!("t-ttl-{}", uuid::Uuid::new_v4().simple());
     h.insert("x-tenant-id", HeaderValue::from_str(&tenant).unwrap());
@@ -319,7 +339,7 @@ async fn a_read_refreshes_the_idle_ttl_and_an_expired_session_is_absent() {
 
 /// A Redis that accepts connections and answers every command with an
 /// error — the store is "configured but failing".
-async fn failing_redis() -> String {
+pub async fn failing_redis() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -381,7 +401,50 @@ async fn with_the_store_down_the_call_succeeds_on_its_own_carriers_and_is_counte
     let session = format!("sess-{}", uuid::Uuid::new_v4().simple());
     let mock = upstream(&session).await;
     let key = topology(&pool, &t, &mock.uri(), 9902).await;
-    let down = replica(&pool, connect(&failing_redis().await).await).await;
+    // The store stops answering (a paused Redis): every command runs out of
+    // its deadline.
+    let relay = frozen_redis().await;
+    let refusing = replica(&pool, relay.manager().await).await;
+    let down = replica_in(&pool, relay.manager().await, WithoutRedis::DivideByReplicas).await;
+    relay.freeze();
+    // Under the default `refuse` the outage refuses the call: its limits
+    // cannot be checked (the limits store is the same Redis).
+    let resp = common::build_mcp_proxy_app(refusing)
+        .oneshot(mcp(
+            &key,
+            &t,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &[
+                ("mcp-session-id", &session),
+                ("x-correlation-id", "store-down-refused"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "fail closed"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["limit_type"], "limits_unavailable", "{body}");
+    // Where the limits go on without the store, the session store's outage
+    // never fails the request: the limits store's watch sees the outage and
+    // the durable ledger is read as their base, as the gateway's watch task
+    // does on each beat.
+    assert!(
+        !down.usage_state.watch_store(&pool).await,
+        "the store is down"
+    );
+    assert!(down.usage_state.store().is_degraded());
+    brutor_gateway_core::services::usage::read_ledger_for_degraded_admission(
+        &pool,
+        &down.usage_state,
+    )
+    .await;
     assert!(down.mcp_sessions.is_shared());
     let app = common::build_mcp_proxy_app(down.clone());
 

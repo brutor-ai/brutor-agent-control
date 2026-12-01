@@ -30,9 +30,6 @@ use brutor_gateway_core::routes;
 use brutor_gateway_core::services::telemetry::TelemetryState;
 use brutor_gateway_core::services::{AppState, SharedState};
 
-/// The JWT secret used across all integration tests.
-pub const TEST_JWT_SECRET: &str = "test-jwt-secret-for-integration-tests-min32chars!!";
-
 /// The encryption key used across all integration tests (must be exactly 32 bytes).
 pub const TEST_ENCRYPTION_KEY: &str = "test-encryption-key-32-chars-ok!";
 
@@ -113,16 +110,21 @@ pub async fn create_test_state_with(
     let config = AppConfig {
         listen_addr: "127.0.0.1:0".to_string(),
         metrics_listen_addr: "127.0.0.1:0".to_string(),
-        cors_origins: brutor_gateway_core::middleware::cors::parse_origins(None),
+        cors_origins: vec![
+            "http://localhost:3001".to_string(),
+            "http://localhost:3002".to_string(),
+        ],
         trusted_proxies: Default::default(),
         public_url: "http://localhost:8100".to_string(),
+        tls: Default::default(),
         database_url: db_url,
         db_pool_size: 2,
-        jwt_secret: TEST_JWT_SECRET.to_string(),
-        jwt_algorithm: "HS256".to_string(),
+        tool_price_ceiling_usd: 100_000,
         jwt_expires_in: 3600,
+        oauth_refresh_token_lifetime_secs: 30 * 24 * 3600,
         encryption_key: TEST_ENCRYPTION_KEY.to_string(),
         redis_url: None,
+        extra_ca_pem: None,
         default_mcp_timeout_secs: 30,
         guardrail_cache_ttl_secs: 60,
         mcp_request_state_max_bytes: 64 * 1024,
@@ -159,6 +161,18 @@ pub async fn create_test_state_with(
         // production thresholds. Tests don't exercise the alert
         // firing window.
         pool_saturation_sustained_secs: 60,
+        limits_without_redis: Default::default(),
+        a2a_demo_handlers_enabled: false,
+        audit_loss_policy: brutor_gateway_core::services::audit_admission::LossPolicy::FailClosed,
+        audit_wal_dir: None,
+        audit_wal_max_bytes: 1024 * 1024 * 1024,
+        audit_admission_wait: std::time::Duration::from_millis(1000),
+        network_classification: Default::default(),
+        integration_forward: None,
+        spool_max_items: brutor_gateway_core::services::usage_spool::DEFAULT_MAX_ITEMS,
+        usage_dead_letter_ttl: std::time::Duration::from_secs(
+            brutor_gateway_core::services::usage_spool::DEFAULT_DEAD_LETTER_TTL_SECS,
+        ),
     };
 
     let telemetry = TelemetryState {
@@ -167,10 +181,9 @@ pub async fn create_test_state_with(
 
     let http_client = reqwest::Client::new();
 
-    compose(
-        AppState::new(config, db_pool, None, http_client, telemetry),
-        extensions,
-    )
+    let state = AppState::new(config, db_pool, None, http_client, telemetry);
+    session_keys::install(state.credential_verifiers.session_keys());
+    compose(state, extensions)
 }
 
 /// The composition seam of these binaries:
@@ -251,14 +264,12 @@ pub fn create_app_with(
 }
 
 /// A running test server with its base URL and the underlying shared state.
-#[allow(dead_code)]
 pub struct TestApp {
     pub base_url: String,
     pub state: SharedState,
     pub client: reqwest::Client,
 }
 
-#[allow(dead_code)]
 impl TestApp {
     /// Send a GET request to the given path (relative to base URL).
     pub async fn get(&self, path: &str) -> reqwest::Response {
@@ -386,34 +397,25 @@ pub async fn serve(state: SharedState, app: Router) -> TestApp {
     }
 }
 
-/// Generate a Gateway JWT suitable for portal endpoint authentication.
-///
-/// The token is signed with `TEST_JWT_SECRET` using HS256 and contains
-/// standard portal claims.
+/// A portal session suitable for portal endpoint authentication, signed
+/// with the test Portal issuer key (`support/session_keys.rs`).
 pub fn make_test_jwt(user_id: i32, username: &str, tenant_id: &str) -> String {
-    use jsonwebtoken::{EncodingKey, Header, encode};
-
     // The shape every issuer mints: `typ` and a `jti`. Without them a portal
-    // route refuses the token, and the cases that sign in with it failed
-    // whenever an end user existed in the shared database.
-    let claims = serde_json::json!({
+    // route refuses the token.
+    session_keys::mint(serde_json::json!({
         "typ": "portal",
         "jti": uuid::Uuid::new_v4().to_string(),
         "user_id": user_id.to_string(),
         "tenant_id": tenant_id,
         "username": username,
         "user_type": "end_user",
-        "exp": (chrono::Utc::now().timestamp() + 3600) as u64,
-        "iat": chrono::Utc::now().timestamp() as u64,
-    });
-
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
-    )
-    .expect("Failed to encode test JWT")
+        "exp": brutor_time::UtcDateTime::now().unix_seconds() + 3600,
+        "iat": brutor_time::UtcDateTime::now().unix_seconds(),
+    }))
 }
+
+#[path = "support/session_keys.rs"]
+pub mod session_keys;
 
 /// Panic-safe per-test cleanup: runs `job` against the test database when
 /// dropped, on test pass or failure.
@@ -479,6 +481,30 @@ impl Drop for DbCleanupGuard {
 /// pool (rather than going through `spawn_app`) can still guarantee the
 /// tables exist — otherwise it passes or fails on whether some other test
 /// binary happened to run first.
+/// Create tenant `id` (active, not suspended) if it does not exist, with
+/// every column the real `tenants` table declares NOT NULL without a
+/// default, so it inserts into a database cloned from the stamped template
+/// as well as into the permissive schema [`ensure_test_schema`] creates.
+///
+/// A test that writes tenant-scoped rows seeds its own tenant with this. A
+/// fresh database holds no tenant at all — [`ensure_test_schema`] adds
+/// `default` only when it builds the schema itself, never to a complete
+/// one — so a test that assumed one passed only on a database some earlier
+/// run had left a tenant in.
+pub async fn seed_tenant(pool: &sqlx::PgPool, id: &str) {
+    sqlx::query(
+        "INSERT INTO tenants (id, name, display_name, primary_contact_email, \
+         is_active, is_default, is_trial, suspended, features, settings) \
+         VALUES ($1, $1, $1, 'admin@test.local', true, false, false, false, \
+                 '{}'::json, '{}'::json) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("seed_tenant");
+}
+
 pub async fn ensure_test_schema(pool: &sqlx::PgPool) {
     // Once per process. Several binaries call this from `test_pool()`, which
     // every test invokes — without this the DDL below would run once per
@@ -709,14 +735,21 @@ async fn ensure_test_schema_inner(pool: sqlx::PgPool) {
             icon_url character varying(2048),
             card_json json NOT NULL,
             supported_interfaces json,
-            signatures json,
             extensions json,
             protocol_version character varying(8) DEFAULT '0.3'::character varying NOT NULL,
             extended_card_json json,
             tenant_limits json,
             tenant_governance json,
-            signature text,
-            signature_algorithm character varying(32),
+            signed_card_json jsonb,
+            signature_kid character varying(255),
+            require_signed_cards boolean,
+            partner_jwks_url character varying(2048),
+            serving_agent_id character varying(255),
+            task_pricing jsonb,
+            outcome_signing_jwks jsonb,
+            trusted_fact_source boolean DEFAULT false NOT NULL,
+            skill_settings jsonb,
+            region character varying(32),
             signed_by character varying(255),
             signed_at timestamp with time zone,
             trust_tier character varying(32) DEFAULT 'unsigned'::character varying NOT NULL,
@@ -745,8 +778,16 @@ async fn ensure_test_schema_inner(pool: sqlx::PgPool) {
             handler_type character varying(32),
             handler_ref character varying(255),
             extensions json,
+            risk_classes jsonb,
             enabled boolean DEFAULT true NOT NULL,
             created_at timestamp with time zone DEFAULT now() NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS tenant_a2a_settings (
+            tenant_id character varying(255) PRIMARY KEY,
+            require_signed_cards boolean DEFAULT false NOT NULL,
+            updated_at timestamp with time zone DEFAULT now() NOT NULL,
+            updated_by character varying(255)
         );
 
         CREATE TABLE IF NOT EXISTS resource_group_agent_cards (

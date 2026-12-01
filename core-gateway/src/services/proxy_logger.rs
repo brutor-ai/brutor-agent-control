@@ -1,12 +1,285 @@
 // Copyright 2026 Brutor AI Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-use chrono::Utc;
+use brutor_time::UtcDateTime;
 use sha2::{Digest, Sha256};
 
 use crate::models::auth::{AuthContext, AuthType};
 use crate::models::db::{ProxyLogInsert, ProxyMetricInsert};
 use crate::services::a2a_delegation::{CallChain, TraceContinuity};
+
+/// The grant a credential exchange ran: the closed set of
+/// `constants::proxy_subtype::CREDENTIAL_EXCHANGES`, as a type. A writer of
+/// an exchange's row names its grant with this, never with a subtype string,
+/// so no exchange row can carry any other subtype (a refusal's above all:
+/// the OAuth surface is one the evidence writer does not seal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredentialGrant {
+    /// A token exchange (`POST /v1/auth/token`).
+    TokenExchange,
+    /// The MCP OAuth proxy redeeming an authorization code.
+    AuthorizationCode,
+    /// The MCP OAuth proxy refreshing a credential.
+    RefreshToken,
+    /// The gateway acquiring an MCP server's service token.
+    ClientCredentials,
+    /// A request to the MCP OAuth proxy's token endpoint whose grant was not
+    /// read yet.
+    TokenRequest,
+}
+
+impl CredentialGrant {
+    /// Every grant, in the order of `CREDENTIAL_EXCHANGES`.
+    pub const ALL: [CredentialGrant; 5] = [
+        CredentialGrant::TokenExchange,
+        CredentialGrant::AuthorizationCode,
+        CredentialGrant::RefreshToken,
+        CredentialGrant::ClientCredentials,
+        CredentialGrant::TokenRequest,
+    ];
+
+    /// The row's `proxy_subtype`.
+    pub const fn subtype(self) -> &'static str {
+        use crate::constants::proxy_subtype as st;
+        match self {
+            CredentialGrant::TokenExchange => st::TOKEN_EXCHANGE,
+            CredentialGrant::AuthorizationCode => st::AUTHORIZATION_CODE,
+            CredentialGrant::RefreshToken => st::REFRESH_TOKEN,
+            CredentialGrant::ClientCredentials => st::CLIENT_CREDENTIALS,
+            CredentialGrant::TokenRequest => st::TOKEN_REQUEST,
+        }
+    }
+
+    /// The grant a subtype names, `None` for any other subtype.
+    pub fn from_subtype(subtype: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|g| g.subtype() == subtype)
+    }
+
+    /// The OAuth `grant_type` this grant is, with the token endpoint's own
+    /// spelling: the MCP OAuth proxy's form names the grant it runs.
+    pub fn from_grant_type(grant_type: &str) -> Option<Self> {
+        [
+            CredentialGrant::AuthorizationCode,
+            CredentialGrant::RefreshToken,
+            CredentialGrant::ClientCredentials,
+        ]
+        .into_iter()
+        .find(|g| g.subtype() == grant_type)
+    }
+
+    /// A grant of the OAuth flow, recorded as the row's `oauth_flow_type` too.
+    pub const fn is_oauth_flow(self) -> bool {
+        matches!(
+            self,
+            CredentialGrant::AuthorizationCode
+                | CredentialGrant::RefreshToken
+                | CredentialGrant::ClientCredentials
+        )
+    }
+}
+
+/// Type the audit row of a credential exchange (issued, refused or
+/// interrupted) by the grant it ran: `proxy_subtype` is the grant's subtype,
+/// and for a grant of the OAuth flow (authorization code, refresh, client
+/// credentials) `oauth_flow_type` is the same. The row records the minting
+/// of a credential, not a call: the control plane's identity views leave it
+/// out of an AI System's calls by this subtype.
+pub fn mark_credential_grant(log: &mut ProxyLogInsert, grant: CredentialGrant) {
+    log.proxy_subtype = Some(grant.subtype().to_string());
+    if grant.is_oauth_flow() {
+        log.oauth_flow_type = Some(grant.subtype().to_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A credential exchange in flight
+// ---------------------------------------------------------------------------
+
+/// The window of the bound on interrupted exchanges' rows.
+pub const INTERRUPTED_EXCHANGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most interrupted-exchange rows for one caller (tenant and address) in
+/// one window.
+pub const INTERRUPTED_EXCHANGE_ROWS_PER_CALLER: usize = 20;
+/// The most interrupted-exchange rows for one tenant in one window.
+pub const INTERRUPTED_EXCHANGE_ROWS_PER_TENANT: usize = 600;
+
+/// The `error_message` of an interrupted exchange's row.
+pub const INTERRUPTED_EXCHANGE_MESSAGE: &str = "The request was dropped before this credential \
+     exchange finished (the client disconnected, or the gateway stopped serving it): its outcome \
+     was not recorded. A credential may have been issued.";
+
+fn interrupted_bound() -> &'static crate::services::row_bound::RowBound {
+    static BOUND: std::sync::OnceLock<crate::services::row_bound::RowBound> =
+        std::sync::OnceLock::new();
+    BOUND.get_or_init(|| {
+        crate::services::row_bound::RowBound::new(crate::services::row_bound::Limits {
+            what: "interrupted credential exchanges",
+            window: INTERRUPTED_EXCHANGE_WINDOW,
+            per_caller: INTERRUPTED_EXCHANGE_ROWS_PER_CALLER,
+            per_tenant: INTERRUPTED_EXCHANGE_ROWS_PER_TENANT,
+            max_tracked: 10_000,
+        })
+    })
+}
+
+/// A credential exchange in flight, typed by its subtype from the moment its
+/// route (or, where the grant is read from the body, its grant) is
+/// classified, not when it completes.
+///
+/// The exchange writes its own row when it completes, issued or refused, and
+/// then calls [`Self::finish`]. If the request is dropped first (the client
+/// disconnects, a timeout or the gateway's shutdown drops the handler's
+/// future), dropping this writes the exchange's row as interrupted
+/// (`error_type` `interrupted`, `custom_metadata.interrupted`), with the
+/// subtype it was classified with: the identity views leave it out of an AI
+/// System's calls like every other row of the exchange. A row with no
+/// tenant to record it under is not written. These rows are bounded per
+/// caller and per tenant (`services::row_bound`): a caller that drops
+/// requests at any rate cannot grow the audit chain without limit.
+///
+/// A gateway process that is killed writes nothing on drop; its admitted
+/// calls are recorded as interrupted by the next process, from the call's
+/// intent, which carries the same classification
+/// (`services::audit_admission::classify_route`).
+pub struct ExchangeInFlight {
+    state: crate::services::SharedState,
+    grant: CredentialGrant,
+    started: std::time::Instant,
+    auth: AuthContext,
+    endpoint: String,
+    server_id: Option<String>,
+    idp_server_id: Option<String>,
+    correlation_id: String,
+    armed: bool,
+}
+
+impl ExchangeInFlight {
+    /// The exchange `grant` begins, for the caller `auth` (as far as it is
+    /// known), on `endpoint` as its rows name it.
+    pub fn begin(
+        state: &crate::services::SharedState,
+        grant: CredentialGrant,
+        auth: AuthContext,
+        endpoint: impl Into<String>,
+        correlation_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            grant,
+            started: std::time::Instant::now(),
+            auth,
+            endpoint: endpoint.into(),
+            server_id: None,
+            idp_server_id: None,
+            correlation_id: correlation_id.into(),
+            armed: true,
+        }
+    }
+
+    /// The MCP server and identity provider the exchange is for.
+    pub fn for_server(mut self, server_id: &str, idp_server_id: &str) -> Self {
+        self.server_id = Some(server_id.to_owned());
+        self.idp_server_id = Some(idp_server_id.to_owned());
+        self
+    }
+
+    /// The subtype the exchange is classified with.
+    pub fn grant(&self) -> CredentialGrant {
+        self.grant
+    }
+
+    /// The grant is read: the exchange is classified by it from here on.
+    pub fn classify(&mut self, grant: CredentialGrant) {
+        self.grant = grant;
+    }
+
+    /// The caller is known (authenticated, or resolved further).
+    pub fn set_caller(&mut self, auth: AuthContext) {
+        self.auth = auth;
+    }
+
+    /// The exchange completed: it wrote its own row, or had none to write.
+    pub fn finish(mut self) {
+        self.armed = false;
+    }
+
+    /// The row of the exchange as interrupted, `None` without a tenant.
+    pub fn interrupted_row(&self) -> Option<ProxyLogInsert> {
+        if self.auth.tenant_id.is_empty() {
+            return None;
+        }
+        let mut log = build_proxy_log(
+            crate::constants::proxy::OAUTH,
+            &self.auth,
+            "POST",
+            &self.endpoint,
+            None,
+            self.server_id.as_deref(),
+            0,
+            self.started.elapsed().as_millis() as f64,
+            false,
+            Some(INTERRUPTED_EXCHANGE_MESSAGE),
+            &self.correlation_id,
+        );
+        mark_credential_grant(&mut log, self.grant);
+        log.error_type = Some(crate::services::background_writer::INTERRUPTED.to_string());
+        log.idp_server_id = self.idp_server_id.clone();
+        log.resource_group_id = self.auth.resolved_group_id.clone();
+        apply_auth_event(&mut log);
+        let mut meta = match log.custom_metadata.take() {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        meta.insert("interrupted".into(), serde_json::json!(true));
+        log.custom_metadata = Some(serde_json::Value::Object(meta));
+        Some(log)
+    }
+}
+
+impl Drop for ExchangeInFlight {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        metrics::counter!("brutor_credential_exchanges_interrupted_total", "grant" => self.grant.subtype())
+            .increment(1);
+        let Some(mut log) = self.interrupted_row() else {
+            tracing::info!(
+                grant = self.grant.subtype(),
+                "credential exchange dropped before its tenant was known: nothing to record"
+            );
+            return;
+        };
+        match interrupted_bound().admit(
+            &log.tenant_id,
+            log.client_ip.as_deref(),
+            std::time::Instant::now(),
+        ) {
+            crate::services::row_bound::Admit::Count => {
+                metrics::counter!("brutor_credential_exchange_interruptions_unrecorded_total")
+                    .increment(1);
+            }
+            crate::services::row_bound::Admit::Write { unrecorded_before } => {
+                if unrecorded_before > 0
+                    && let Some(m) = log.custom_metadata.as_mut().and_then(|m| m.as_object_mut())
+                {
+                    m.insert(
+                        "interruptions_unrecorded_before".into(),
+                        unrecorded_before.into(),
+                    );
+                }
+                tracing::info!(
+                    tenant_id = %log.tenant_id,
+                    grant = self.grant.subtype(),
+                    "credential exchange interrupted: recorded"
+                );
+                self.state
+                    .background_writer
+                    .write_proxy_log(self.state.db.clone(), log);
+            }
+        }
+    }
+}
 
 /// Build a proxy log entry from request/response data.
 pub fn build_proxy_log(
@@ -45,7 +318,7 @@ pub fn build_proxy_log(
         id: crate::services::evidence::request::take_reserved_log_id(proxy_type)
             .unwrap_or_else(|| ulid::Ulid::new().to_string()),
         tenant_id: auth.tenant_id.clone(),
-        timestamp: Utc::now(),
+        timestamp: UtcDateTime::now(),
         proxy_type: proxy_type.to_string(),
         proxy_subtype: None,
         skill_id: None,
@@ -259,6 +532,8 @@ pub fn build_proxy_log(
                 ))
             }
         },
+        // Set by the writer from the stored bodies (`data_retention`).
+        pii_placeholder_kids: None,
         autonomy_level: None,
         autonomy_provenance: None,
         // The approval that authorised this call, recorded by the
@@ -294,6 +569,24 @@ pub fn build_proxy_log(
         credential_assurance: None,
         credential_ref: None,
         credential_policy_outcome: None,
+        tool_cost_usd: None,
+        tool_unpriced: None,
+        priced_kind: None,
+        tool_charge_waived: None,
+        tool_list_currency: None,
+        tool_list_price: None,
+        tool_fx_rate: None,
+        network: Default::default(),
+        outcome_basis: None,
+        outcome_basis_clear: None,
+        outcome_basis_conformance: None,
+        run_policy_decisions: None,
+        run_policy_decision_records: Vec::new(),
+        run_events: Vec::new(),
+        delegate_event: None,
+        run_history_level: None,
+        run_history_events: None,
+        run_history_incomplete: false,
     };
     stamp_credential(&mut log, auth);
     // The caller's implementation release and client
@@ -445,14 +738,23 @@ pub fn apply_call_chain(
 ) {
     log.root_task_id = Some(chain.root_task_id.to_string());
     log.current_task_id = Some(current_task_id.to_string());
-    log.parent_task_id = if chain.depth > 0 {
+    // Only a step whose depth a verified chain gives names a parent: a
+    // verified chain's, or a self-call's (a child the gateway forked from its
+    // caller's step, carried at the caller's continuity: depth source
+    // `chain`, `carried_continuity`). A step at a depth it did not present on
+    // a chain (a handle's, or its delegated floor's) has none.
+    let chain_depth = continuity == TraceContinuity::Verified
+        || crate::middleware::run_end::depth_source() == Some("chain");
+    log.parent_task_id = if chain_depth && chain.depth > 0 {
         Some(chain.parent_task_id.to_string())
     } else {
         None
     };
     log.delegation_depth = Some(chain.depth as i32);
     log.trace_root_kind = root_kind.map(str::to_owned);
-    log.trace_continuity = Some(continuity.as_str().to_owned());
+    log.trace_continuity = Some(continuity.as_str().to_owned()); // A model call's row of a history-keeping AI System: the id its run's
+    // history names, and its run-policy decisions.
+    crate::services::run_controls::stamp_model_row(log);
 }
 
 /// Decide which `trace_root_kind` to stamp on a root span. Called once
@@ -638,20 +940,20 @@ pub fn instruction_fingerprint(body: &serde_json::Value) -> Option<String> {
     if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
         for m in msgs {
             let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role == "system" || role == "developer" {
-                if let Some(t) = m.get("content").and_then(text_of) {
-                    parts.push(t);
-                }
+            if (role == "system" || role == "developer")
+                && let Some(t) = m.get("content").and_then(text_of)
+            {
+                parts.push(t);
             }
         }
     }
     if let Some(t) = body.get("system").and_then(text_of) {
         parts.push(t);
     }
-    if let Some(si) = body.get("systemInstruction") {
-        if let Some(t) = si.get("parts").and_then(text_of).or_else(|| text_of(si)) {
-            parts.push(t);
-        }
+    if let Some(si) = body.get("systemInstruction")
+        && let Some(t) = si.get("parts").and_then(text_of).or_else(|| text_of(si))
+    {
+        parts.push(t);
     }
     if parts.is_empty() {
         return None;
@@ -677,11 +979,11 @@ pub fn populate_llm_request_fields(log: &mut ProxyLogInsert, body: &serde_json::
     log.llm_function_calling = Some(
         body.get("tools")
             .and_then(|v| v.as_array())
-            .map_or(false, |a| !a.is_empty())
+            .is_some_and(|a| !a.is_empty())
             || body
                 .get("functions")
                 .and_then(|v| v.as_array())
-                .map_or(false, |a| !a.is_empty()),
+                .is_some_and(|a| !a.is_empty()),
     );
 }
 
@@ -705,9 +1007,8 @@ pub fn build_proxy_metric(
     llm_data: Option<serde_json::Value>,
     mcp_data: Option<serde_json::Value>,
 ) -> ProxyMetricInsert {
-    let now = Utc::now();
-    use chrono::Datelike;
-    use chrono::Timelike;
+    let now = UtcDateTime::now();
+    use brutor_time::UtcDateTime;
 
     let user_agent_hash = user_agent.map(|ua| {
         let mut hasher = Sha256::new();
@@ -742,7 +1043,7 @@ pub fn build_proxy_metric(
         llm_data,
         mcp_data,
         request_hour: now.hour() as i32,
-        request_day_of_week: now.weekday().num_days_from_monday() as i32,
+        request_day_of_week: now.days_from_monday() as i32,
     }
 }
 
@@ -766,10 +1067,10 @@ pub fn scrub_approval_tokens(log: &mut ProxyLogInsert) {
         &mut log.response_body_preview,
         &mut log.error_message,
     ] {
-        if let Some(body) = text.as_mut() {
-            if body.contains("approval_token") {
-                *body = scrub_approval_token_values(body);
-            }
+        if let Some(body) = text.as_mut()
+            && body.contains("approval_token")
+        {
+            *body = scrub_approval_token_values(body);
         }
     }
 }
@@ -848,8 +1149,235 @@ pub fn call_context_tokens(log: &ProxyLogInsert) -> Option<i32> {
     )
 }
 
+/// `proxy_logs.error_type` of a credential binding refusal.
+pub const CREDENTIAL_BINDING_ERROR_TYPE: &str = "credential_binding";
+
+/// The one refused row of a governed request whose agent's credential
+/// binding does not admit the form it presented: on the surface of the
+/// request's route (outside the evidence surfaces, an authentication row),
+/// status 403, `access_denied`, `error_type` `credential_binding`, the
+/// presented credential's kind and level, outcome `refused`, the acting
+/// group. Queued, written at the next flush (one per request).
+pub fn record_binding_refusal(auth: &AuthContext, sentence: &str) {
+    let (route, label, method) = crate::services::refused_agent_credential::current_request()
+        .unwrap_or_else(|| {
+            (
+                None,
+                crate::services::refused_agent_credential::ENDPOINT.to_string(),
+                None,
+            )
+        });
+    let (proxy_type, endpoint) = match route {
+        Some(route) => (route.proxy_type, route.label),
+        None => (crate::constants::proxy::OAUTH, label),
+    };
+    let mut log = build_proxy_log(
+        proxy_type,
+        auth,
+        method.as_deref().unwrap_or("AUTH"),
+        &endpoint,
+        None,
+        None,
+        403,
+        0.0,
+        false,
+        Some(sentence),
+        &ulid::Ulid::new().to_string(),
+    );
+    log.proxy_subtype = Some(crate::constants::proxy_subtype::ACCESS_DENIED.to_string());
+    log.error_type = Some(CREDENTIAL_BINDING_ERROR_TYPE.to_string());
+    log.credential_policy_outcome = Some(
+        crate::services::identity_policy::Outcome::Refused
+            .as_str()
+            .to_string(),
+    );
+    log.resource_group_id = auth.resolved_group_id.clone();
+    crate::services::refused_agent_credential::record_binding_refusal(log);
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{CredentialGrant, ExchangeInFlight};
+    use crate::constants::proxy_subtype;
+
+    #[test]
+    fn the_credential_grants_are_exactly_the_credential_exchanges() {
+        assert_eq!(
+            CredentialGrant::ALL.map(CredentialGrant::subtype),
+            proxy_subtype::CREDENTIAL_EXCHANGES
+        );
+        for grant in CredentialGrant::ALL {
+            assert_eq!(CredentialGrant::from_subtype(grant.subtype()), Some(grant));
+        }
+        // No refusal subtype is a grant: an exchange row cannot carry one.
+        for refusal in [
+            proxy_subtype::ACCESS_DENIED,
+            proxy_subtype::AGENT_AUTHZ_BLOCK,
+            proxy_subtype::AUTONOMY_BLOCK,
+            "",
+        ] {
+            assert_eq!(CredentialGrant::from_subtype(refusal), None, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn every_grant_is_listed_once_in_all() {
+        // An exhaustive match, no wildcard arm: a grant added to the enum
+        // does not compile here until it is given its place in `ALL` (and so
+        // in `CREDENTIAL_EXCHANGES`, which the test above pins `ALL` to).
+        const fn position(grant: CredentialGrant) -> usize {
+            match grant {
+                CredentialGrant::TokenExchange => 0,
+                CredentialGrant::AuthorizationCode => 1,
+                CredentialGrant::RefreshToken => 2,
+                CredentialGrant::ClientCredentials => 3,
+                CredentialGrant::TokenRequest => 4,
+            }
+        }
+        for (i, grant) in CredentialGrant::ALL.into_iter().enumerate() {
+            assert_eq!(position(grant), i, "{grant:?}");
+        }
+        let subtypes: std::collections::BTreeSet<_> =
+            CredentialGrant::ALL.map(CredentialGrant::subtype).into();
+        assert_eq!(subtypes.len(), CredentialGrant::ALL.len());
+    }
+
+    #[test]
+    fn the_exchange_writers_take_a_grant_never_a_subtype_string() {
+        // These coercions compile only while every writer of an exchange's
+        // row is typed by `CredentialGrant`: a `&str` grant parameter (which
+        // could carry any subtype, a refusal's included) is a build error,
+        // in debug and release builds alike.
+        let _mark: fn(&mut crate::models::db::ProxyLogInsert, CredentialGrant) =
+            super::mark_credential_grant;
+        let _classify: fn(&mut ExchangeInFlight, CredentialGrant) = ExchangeInFlight::classify;
+        let _grant: fn(&ExchangeInFlight) -> CredentialGrant = ExchangeInFlight::grant;
+        let _begin = |state: &crate::services::SharedState,
+                      grant: CredentialGrant,
+                      auth: crate::models::auth::AuthContext|
+         -> ExchangeInFlight {
+            ExchangeInFlight::begin(state, grant, auth, "/e", "c-1")
+        };
+        let _token_exchange: CredentialGrant = crate::services::token_service::exchange::GRANT;
+        assert_eq!(
+            crate::services::token_service::exchange::PROXY_SUBTYPE,
+            proxy_subtype::TOKEN_EXCHANGE
+        );
+    }
+
+    #[test]
+    fn no_credential_exchange_check_is_a_debug_assertion() {
+        // A check that ran only in debug builds (`debug_assert!`) guarded the
+        // grant before the type did; it must not come back in its place, and
+        // the OAuth routes (a surface the evidence writer does not seal) name
+        // their grant through the type, never a `proxy_subtype` string.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for file in ["src/services/proxy_logger.rs", "src/routes/oauth.rs"] {
+            let src = std::fs::read_to_string(root.join(file)).expect("read source");
+            let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+            for (at, _) in src.match_indices("debug_assert") {
+                let window = &src[at..(at + 400).min(src.len())];
+                assert!(
+                    !window.contains("CREDENTIAL_EXCHANGES")
+                        && !window.contains("credential exchange"),
+                    "{file}: a credential-exchange check that release builds skip"
+                );
+            }
+            for typed_by_string in ["grant: &'static str", "grant: &str"] {
+                assert!(!src.contains(typed_by_string), "{file}: {typed_by_string}");
+            }
+        }
+        let oauth = std::fs::read_to_string(root.join("src/routes/oauth.rs")).expect("read");
+        let oauth = oauth.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(
+            !oauth.contains("proxy_subtype"),
+            "src/routes/oauth.rs names a proxy_subtype: its rows' grant is a CredentialGrant"
+        );
+    }
+
+    #[test]
+    fn a_release_build_types_the_grant_too() {
+        // The same rows in every build: nothing about the grant depends on
+        // `debug_assertions` (this test is run with `--release` as well).
+        for grant in CredentialGrant::ALL {
+            let mut log = super::build_proxy_log(
+                crate::constants::proxy::OAUTH,
+                &test_auth(),
+                "POST",
+                "/token",
+                None,
+                None,
+                200,
+                0.0,
+                true,
+                None,
+                "c-1",
+            );
+            super::mark_credential_grant(&mut log, grant);
+            assert!(
+                proxy_subtype::CREDENTIAL_EXCHANGES
+                    .contains(&log.proxy_subtype.as_deref().unwrap()),
+                "{grant:?} (debug_assertions = {})",
+                cfg!(debug_assertions)
+            );
+        }
+    }
+
+    #[test]
+    fn the_token_endpoint_reads_only_the_oauth_flow_grants() {
+        assert_eq!(
+            CredentialGrant::from_grant_type("authorization_code"),
+            Some(CredentialGrant::AuthorizationCode)
+        );
+        assert_eq!(
+            CredentialGrant::from_grant_type("refresh_token"),
+            Some(CredentialGrant::RefreshToken)
+        );
+        assert_eq!(
+            CredentialGrant::from_grant_type("client_credentials"),
+            Some(CredentialGrant::ClientCredentials)
+        );
+        for other in [
+            "token_exchange",
+            "token_request",
+            "password",
+            "Authorization_Code",
+            " refresh_token",
+            "",
+        ] {
+            assert_eq!(CredentialGrant::from_grant_type(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_oauth_flow_grant_types_the_flow_and_no_other_does() {
+        for grant in CredentialGrant::ALL {
+            let mut log = super::build_proxy_log(
+                crate::constants::proxy::OAUTH,
+                &test_auth(),
+                "POST",
+                "/token",
+                None,
+                None,
+                200,
+                0.0,
+                true,
+                None,
+                "c-1",
+            );
+            super::mark_credential_grant(&mut log, grant);
+            assert_eq!(log.proxy_subtype.as_deref(), Some(grant.subtype()));
+            let flow = log.oauth_flow_type.as_deref();
+            if grant.is_oauth_flow() {
+                assert_eq!(flow, Some(grant.subtype()), "{grant:?}");
+            } else {
+                assert_eq!(flow, None, "{grant:?}");
+            }
+        }
+        assert!(!CredentialGrant::TokenExchange.is_oauth_flow());
+        assert!(!CredentialGrant::TokenRequest.is_oauth_flow());
+    }
+
     #[test]
     fn an_approval_token_value_is_replaced_wherever_the_key_is() {
         for (logged, scrubbed) in [

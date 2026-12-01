@@ -3,6 +3,7 @@
     "app/services/ai_system_closure.py": {
       "permanent": true,
       "uses": [
+        "model:AISystemRuntimeHooks",
         "model:KbCollection",
         "model:resource_group_kb_collections"
       ]

@@ -23,8 +23,6 @@ Run: pytest tests/test_admin_rbac_endpoints.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -53,9 +51,9 @@ from app.database.models.admin import (
     TenantRolePermission,
 )
 from app.database.models.tenant import Tenant
+from app.database.models.issuer_signing_key import IssuerSigningKey
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 # Tables we need for the RBAC router. EndUser is pulled in transitively by
 # TenantService.check_quota — listed so create_all stands it up.
@@ -74,6 +72,7 @@ REQUIRED_TABLES = [
     TenantAdminSession.__table__,
     SystemAdminAuditLog.__table__,
     TenantAdminAuditLog.__table__,
+    IssuerSigningKey.__table__,
 ]
 
 
@@ -124,7 +123,7 @@ def build_harness():
 
     # Seed a system admin and two tenants with default "Tenant Admin" roles
     # so every test starts from a known state.
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         harness_extras().seed_principals(auth, setup, "Secret123!")
@@ -133,6 +132,10 @@ def build_harness():
         _create_tenant_admin_role(setup, t1.id, Permission)
         _create_tenant_admin_role(setup, t2.id, Permission)
         setup.commit()
+        # The sign-in issuer's key, as the start makes it.
+        from app.services.issuer_keys import ensure_active_keys
+
+        ensure_active_keys(setup)
     finally:
         setup.close()
 
@@ -1049,7 +1052,11 @@ class TestAnAdminCannotRaiseTheirOwnPermissions:
             s.close()
 
     def test_roles_assign_still_works_on_someone_else(self, harness):
-        _, _, token = self._limited_admin(harness, [Permission.ROLES_ASSIGN.value])
+        # The role handed out holds only what the caller holds
+        # (tests/test_grant_only_what_you_hold.py).
+        _, _, token = self._limited_admin(
+            harness, [Permission.ROLES_ASSIGN.value, Permission.MCP_SERVER_READ.value]
+        )
         other = harness.create_tenant_admin("t1", "carol", "carol@t1.example")
         role = self._custom_role(harness, [Permission.MCP_SERVER_READ.value])
         r = harness.client.patch(

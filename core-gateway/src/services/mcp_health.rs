@@ -111,6 +111,12 @@ const LLM_SQL: HealthSql = HealthSql {
                     WHERE id = $1 AND tenant_id = $2",
 };
 
+impl Default for McpHealthUpdater {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl McpHealthUpdater {
     /// Create a new health updater with an empty tracking map.
     pub fn new() -> Self {

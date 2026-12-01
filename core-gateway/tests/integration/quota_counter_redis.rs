@@ -19,7 +19,7 @@
 use brutor_gateway_core::services::cache::usage_state::{QuotaWindow, UsageState};
 
 fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_string())
+    crate::common::test_redis_url()
 }
 
 async fn state() -> UsageState {

@@ -40,6 +40,7 @@ pub mod provider_cache;
 pub mod skill_cache;
 pub mod usage_state;
 
+use crate::services::cache::usage_state::store::StoreConn;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -224,7 +225,7 @@ pub struct CacheInvalidator {
     /// Redis-resident pieces of the prompt-cache state (sticky pins,
     /// Gemini cache pointers). `None` is tolerated — the listener
     /// only updates the in-process caches in that case.
-    pub redis: Option<redis::aio::ConnectionManager>,
+    pub redis: Option<StoreConn>,
     /// What a message of each resource type evicts (`invalidation.rs`). The
     /// built-in handlers, and whatever an extension registered after them.
     pub handlers: InvalidationRegistry,
@@ -239,11 +240,14 @@ impl CacheInvalidator {
     /// A hard failure to even open the client (bad URL, DNS) still
     /// aborts the task — there's no point retrying a malformed
     /// config.
-    pub fn spawn(self, redis_url: String, shutdown: CancellationToken) {
+    pub fn spawn(self, redis_url: String, extra_ca: Option<Vec<u8>>, shutdown: CancellationToken) {
         tokio::spawn(async move {
             tracing::info!("Cache invalidation listener starting on {INVALIDATION_CHANNEL}");
 
-            let client = match redis::Client::open(redis_url.as_str()) {
+            let client = match crate::services::extra_ca::redis_client_with(
+                redis_url.as_str(),
+                extra_ca.as_deref(),
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("Failed to connect to Redis for cache invalidation: {e}");
@@ -325,21 +329,7 @@ impl CacheInvalidator {
                                         }
                                     };
 
-                                    match serde_json::from_str::<InvalidationMessage>(&payload) {
-                                        Ok(inv) => {
-                                            tracing::debug!(
-                                                resource_type = %inv.resource_type,
-                                                action = %inv.action,
-                                                tenant_id = %inv.tenant_id,
-                                                id = %inv.id,
-                                                "Cache invalidation received"
-                                            );
-                                            self.handle_invalidation(&inv).await;
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("Failed to parse invalidation message: {e}");
-                                        }
-                                    }
+                                    self.handle_payload(&payload).await;
                                 }
                                 None => {
                                     tracing::warn!(
@@ -377,6 +367,7 @@ impl CacheInvalidator {
         self.argument_policy_cache.invalidate_all().await;
         self.agent_card_cache.invalidate_all().await;
         crate::services::run_budget::invalidate_all();
+        crate::services::run_policy::sets().invalidate_all();
         if let Some(ref state) = self.state {
             state.semantic_policy_cache.invalidate_all().await;
             state.maintenance_cache.invalidate(None);
@@ -408,6 +399,25 @@ impl CacheInvalidator {
     /// Answer one message: every handler registered for its type, in order,
     /// and for a type nobody registered the broad eviction that was the `_`
     /// arm of the `match` this used to be (see `invalidation.rs`).
+    /// One message as it arrived on the channel: parsed, then dispatched.
+    async fn handle_payload(&self, payload: &str) {
+        match serde_json::from_str::<InvalidationMessage>(payload) {
+            Ok(inv) => {
+                tracing::debug!(
+                    resource_type = %inv.resource_type,
+                    action = %inv.action,
+                    tenant_id = %inv.tenant_id,
+                    id = %inv.id,
+                    "Cache invalidation received"
+                );
+                self.handle_invalidation(&inv).await;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to parse invalidation message: {e}");
+            }
+        }
+    }
+
     async fn handle_invalidation(&self, msg: &InvalidationMessage) {
         let mut answered = false;
         for handler in self.handlers.handlers_for(&msg.resource_type) {
@@ -1410,10 +1420,10 @@ mod tests {
             RECORDED_HANDLERS
         );
         // No built-in handler belongs to an Enterprise feature.
-        // (The full composition's seventeen — these and the extensions' —
+        // (The full composition's twenty-three — these and the extensions' —
         // are recorded in the Enterprise workspace.)
         assert!(RECORDED_HANDLERS.iter().all(|row| row.contains(": -: ")));
-        assert_eq!(RECORDED_HANDLERS.len(), 11);
+        assert_eq!(RECORDED_HANDLERS.len(), 17);
     }
 
     /// `builtin()` copies the list without the checks `register` makes, so

@@ -15,11 +15,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import type { ResourceGroup } from '../../../../lib/groupTypes';
+import { GatewayAPIError } from '../../../../lib/gatewayApi/base';
 
 const fetchIdentityPolicy = vi.fn();
+const rotateGroupAPIKey = vi.fn();
+const updateGroupAPIKeyNetworks = vi.fn();
 const granted = new Set<string>();
 const gateway = {
-    gatewayClient: { fetchIdentityPolicy },
+    gatewayClient: { fetchIdentityPolicy, rotateGroupAPIKey, updateGroupAPIKeyNetworks },
     fetchGroupAPIKeys: vi.fn(),
     fetchGroupAPIKeyUsage: vi.fn(),
     revokeAPIKey: vi.fn(),
@@ -31,7 +34,8 @@ const confirm = vi.fn();
 vi.mock('../../../../hooks/useGateway', () => ({ useGateway: () => gateway }));
 vi.mock('../../../../hooks/useAuth', () => ({ useAuth: () => ({ hasPermission: (permission: string) => granted.has(permission) }) }));
 vi.mock('../../../common/ConfirmationDialog', () => ({ useConfirm: () => confirm }));
-vi.mock('../CreateGroupKeyModal', () => ({
+vi.mock('../CreateGroupKeyModal', async (actual) => ({
+    ...(await actual<typeof import('../CreateGroupKeyModal')>()),
     default: (p: { onKeyCreated: (k: unknown) => void; onClose: () => void; group: { id: string } }) => (
         <div data-testid="create-modal">
             {p.group.id}
@@ -214,11 +218,24 @@ describe('GroupAPIKeysTab', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
         expect(writeText).toHaveBeenCalledWith(expected);
-        expect(await screen.findByText('Copied!')).toBeInTheDocument();
+        expect(await screen.findByText('Copied')).toBeInTheDocument();
+        // The shared dialog: the secret is in its one place.
+        expect(screen.getByTestId('new-key-secret')).toHaveTextContent(expected);
 
         fireEvent.click(screen.getByRole('button', { name: 'Done' }));
         expect(screen.queryByText('API Key Created Successfully')).toBeNull();
         vi.unstubAllGlobals();
+    });
+
+    // A key belongs to one resource group and acts in it only: child groups
+    // do not inherit it, and their callers need a key of their own group.
+    it('the explainer says a key acts in its own group only', async () => {
+        await open();
+        fireEvent.click(screen.getByTitle('About API Keys'));
+        const about = screen.getByText('About Group API Keys').closest('.fixed') as HTMLElement;
+        expect(about).toHaveTextContent('Acts in this group only: child groups do not inherit it');
+        expect(about).not.toHaveTextContent(/descendant groups/i);
+        expect(about).not.toHaveTextContent(/follow the group hierarchy/i);
     });
 
     it('opens and closes the explainer, and Refresh reloads', async () => {
@@ -263,6 +280,16 @@ describe('GroupAPIKeysTab', () => {
             expect(screen.queryByTestId('key-warning-old')).not.toBeInTheDocument();
         });
 
+        it('the warning opens Governance → Identity, where the policy and its exceptions are', async () => {
+            granted.add('identity_policy:read');
+            fetchIdentityPolicy.mockResolvedValue(policy({}));
+            const onOpenIdentity = vi.fn();
+            render(<GroupAPIKeysTab group={GROUP} onOpenIdentity={onOpenIdentity} />);
+            const warning = await screen.findByTestId('key-warning-live');
+            fireEvent.click(within(warning).getByRole('button', { name: 'Governance → Identity' }));
+            expect(onOpenIdentity).toHaveBeenCalledTimes(1);
+        });
+
         it('says the key is refused now when the policy enforces a higher level', async () => {
             granted.add('identity_policy:read');
             fetchIdentityPolicy.mockResolvedValue(policy({ lifecycle_stage: 'active', effective: production }));
@@ -285,5 +312,107 @@ describe('GroupAPIKeysTab', () => {
             await waitFor(() => expect(fetchIdentityPolicy).toHaveBeenCalled());
             expect(screen.queryByTestId('key-warning-live')).not.toBeInTheDocument();
         });
+    });
+});
+
+describe('GroupAPIKeysTab: bound keys and rotation', () => {
+    const BOUND = key('bound', {
+        expires_at: '2027-01-01T00:00:00Z',
+        allowed_cidrs: ['10.1.2.16/28', '2001:db8:1:2::/64'],
+        reachable_level: 'bound_key',
+        last_used_ip: '10.1.2.17',
+        last_used_network: '10.1.2.0/24',
+        last_used_network_class: 'private',
+    });
+    const ROTATING = key('rotating', { expires_at: '2026-11-20T10:00:00Z', rotation_overlap_until: '2026-11-20T10:00:00Z' });
+    const lowered = { mode: 'enforce', min_assurance: 'bound_key', allow_user_keys: false, allowed_issuers: null, max_token_lifetime_s: 3600, max_key_ttl_days: 90, network_findings_include_workload: false, key_refused_network_classes: [] };
+    const fields = Object.keys(lowered);
+    const loweredPolicy = {
+        group_id: 'rg-1', group_name: 'eng', is_ai_system: true, lifecycle_stage: 'active', eu_ai_act_risk_tier: null,
+        attributed_to_ai_system: true, policy: null, effective: lowered, inherited_floor: lowered,
+        sources: Object.fromEntries(fields.map((f) => [f, f === 'min_assurance' ? { kind: 'lifecycle', group_id: 'rg-1', stage: 'active', lowered_by_tenant_setting: true } : { kind: 'default' }])),
+        max_user_key_ttl_days: 90,
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        granted.clear();
+        gateway.fetchGroupAPIKeys.mockResolvedValue({ keys: [LIVE, BOUND, ROTATING] });
+        gateway.fetchGroupAPIKeyUsage.mockResolvedValue({ active_keys: 3, total_usage: 9 });
+        updateGroupAPIKeyNetworks.mockResolvedValue({});
+        rotateGroupAPIKey.mockResolvedValue({
+            successor: { id: 'k2', name: 'live', key_prefix: 'p', expires_at: null },
+            secret: 'pk.secret',
+            predecessor: { id: 'live', expires_at: '2026-11-20T10:00:00Z', rotation_overlap_until: '2026-11-20T10:00:00Z' },
+        });
+    });
+
+    afterEach(() => {
+        cleanup();
+        vi.restoreAllMocks();
+    });
+
+    it('badges a bound key network-attributed, and lists its networks and where it was last used', async () => {
+        await open();
+        expect(rowOf('bound').getByTestId('key-level-bound')).toHaveTextContent('bound_key · network-attributed');
+        expect(rowOf('live').getByTestId('key-level-live')).toHaveTextContent(/^key$/);
+        expect(rowOf('bound').getByTestId('key-networks-bound')).toHaveTextContent('10.1.2.16/28, 2001:db8:1:2::/64');
+        expect(rowOf('bound').getByTestId('key-last-network-bound')).toHaveTextContent('10.1.2.17 (10.1.2.0/24)');
+        // The class of the last network, as the gateway recorded it.
+        expect(rowOf('bound').getByTestId('key-last-network-class-bound')).toHaveTextContent('Private (RFC 1918, ULA)');
+        expect(rowOf('live').queryByTestId('key-last-network-class-live')).toBeNull();
+    });
+
+    it('says a rotated key expires at the end of its overlap', async () => {
+        await open();
+        expect(rowOf('rotating').getByTestId('key-rotating-rotating')).toHaveTextContent(/expires at .* \(rotating\)/);
+        // A key being rotated is rotated once.
+        expect(rowOf('rotating').queryByTitle('Rotate key')).not.toBeInTheDocument();
+    });
+
+    it('under a lowered production floor a bound key is met and a plain key refused', async () => {
+        granted.add('identity_policy:read');
+        fetchIdentityPolicy.mockResolvedValue(loweredPolicy);
+        await open();
+        expect(await screen.findByTestId('key-warning-live')).toHaveTextContent(/refused now.*bound key/i);
+        expect(screen.queryByTestId('key-warning-bound')).not.toBeInTheDocument();
+    });
+
+    it('rotates a key and reloads the list, the new secret shown once', async () => {
+        await open();
+        fireEvent.click(rowOf('live').getByTitle('Rotate key'));
+        fireEvent.click(within(screen.getByRole('dialog', { name: 'Rotate API key' })).getByRole('button', { name: 'Rotate key' }));
+        expect(await screen.findByTestId('rotated-secret')).toHaveTextContent('pk.secret');
+        expect(rotateGroupAPIKey).toHaveBeenCalledWith('live', { overlap_hours: 24, expires_at: null });
+        await waitFor(() => expect(gateway.fetchGroupAPIKeys).toHaveBeenCalledTimes(2));
+    });
+
+    it('edits the networks of a key, and unbinds it with an empty list', async () => {
+        await open();
+        fireEvent.click(rowOf('bound').getByTitle('Edit allowed networks'));
+        const field = screen.getByLabelText(/Allowed networks/);
+        expect(field).toHaveValue('10.1.2.16/28\n2001:db8:1:2::/64');
+        fireEvent.change(field, { target: { value: '10.1.2.32/28' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save networks' }));
+        await waitFor(() => expect(updateGroupAPIKeyNetworks).toHaveBeenCalledWith('bound', ['10.1.2.32/28']));
+        await waitFor(() => expect(gateway.fetchGroupAPIKeys).toHaveBeenCalledTimes(2));
+
+        fireEvent.click(rowOf('bound').getByTitle('Edit allowed networks'));
+        fireEvent.change(screen.getByLabelText(/Allowed networks/), { target: { value: '' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save networks' }));
+        await waitFor(() => expect(updateGroupAPIKeyNetworks).toHaveBeenLastCalledWith('bound', null));
+    });
+
+    it('a network edit the policy refuses says why and keeps the dialog open', async () => {
+        updateGroupAPIKeyNetworks.mockRejectedValue(
+            new GatewayAPIError('refused', 422, undefined, { detail: { code: 'key_network_binding_required', message: 'm' } }),
+        );
+        await open();
+        fireEvent.click(rowOf('bound').getByTitle('Edit allowed networks'));
+        fireEvent.change(screen.getByLabelText(/Allowed networks/), { target: { value: '' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save networks' }));
+        expect(await screen.findByText(/needs allowed networks and an expiry date/)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Save networks' })).toBeInTheDocument();
     });
 });

@@ -23,8 +23,6 @@ Run: pytest tests/test_resource_group_membership_primary.py -v
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production")
-os.environ.setdefault("JWT_ALGORITHM", "HS256")
 os.environ.setdefault("ENCRYPTION_KEY", "a" * 44 + "=")
 
 import uuid
@@ -49,6 +47,7 @@ from sqlalchemy.pool import StaticPool
 def _compile_jsonb_for_sqlite(type_, compiler, **kw):  # pragma: no cover - test plumbing
     return "JSON"
 
+from tests.issuer_tokens import install_issuer_keys
 from app.core.admin_user.permissions import Permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
@@ -74,7 +73,6 @@ from app.database.models.tenant import Tenant
 from app.services.usage_limit_enforcer import UsageLimitEnforcer
 
 
-JWT_SECRET = os.environ["JWT_SECRET"]
 
 
 # Import every database module so SQLAlchemy registers their
@@ -105,6 +103,7 @@ def harness():
         future=True,
     )
     Base.metadata.create_all(bind=engine)
+    install_issuer_keys(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
     def override_get_db():
@@ -129,7 +128,7 @@ def harness():
 
     client = TestClient(app)
 
-    auth = UnifiedAuthService(jwt_secret=JWT_SECRET)
+    auth = UnifiedAuthService()
     setup = SessionFactory()
     try:
         # Tenant + role with all admin permissions so we can drive

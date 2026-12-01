@@ -20,11 +20,6 @@ Bedrock models are disabled by default (require AWS credentials to activate).
 from app.constants.llm import LLModelMode, LLModelProvider
 
 
-# Parameters that Bedrock's Anthropic provider doesn't support
-BEDROCK_ANTHROPIC_DROPS = ["presence_penalty", "frequency_penalty", "logprobs",
-                            "logit_bias", "top_logprobs"]
-
-
 def get_models():
     return [
 
@@ -42,7 +37,6 @@ def get_models():
             ),
             "usage": "Production chat, coding, agents",
             "default_max_tokens": 8192,
-            "additional_drop_params": BEDROCK_ANTHROPIC_DROPS,
             "cost_per_input_token": 2.0,
             "cost_per_output_token": 10.0,
             "supports_vision": True,
@@ -69,7 +63,6 @@ def get_models():
             ),
             "usage": "High-volume chat, classification, extraction",
             "default_max_tokens": 8192,
-            "additional_drop_params": BEDROCK_ANTHROPIC_DROPS,
             "cost_per_input_token": 0.1,
             "cost_per_output_token": 0.5,
             "supports_vision": True,
@@ -96,7 +89,6 @@ def get_models():
             ),
             "usage": "Deep analysis, complex agentic work",
             "default_max_tokens": 8192,
-            "additional_drop_params": BEDROCK_ANTHROPIC_DROPS,
             "cost_per_input_token": 4.0,
             "cost_per_output_token": 20.0,
             "supports_vision": True,
@@ -120,7 +112,6 @@ def get_models():
             "default_max_tokens": 8192,
             "cost_per_input_token": 5.0,
             "cost_per_output_token": 25.0,
-            "additional_drop_params": BEDROCK_ANTHROPIC_DROPS,
             "capabilities": {
                 "context_window": 1000000,
                 "modalities": ["text", "vision"],
@@ -143,7 +134,6 @@ def get_models():
             "default_max_tokens": 8192,
             "cost_per_input_token": 3.0,
             "cost_per_output_token": 15.0,
-            "additional_drop_params": BEDROCK_ANTHROPIC_DROPS,
             "capabilities": {
                 "context_window": 1000000,
                 "modalities": ["text", "vision"],

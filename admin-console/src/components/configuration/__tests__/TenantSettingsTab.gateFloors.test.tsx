@@ -41,7 +41,7 @@ const VOCABULARY = {
         { key: 'workload_identity_enforced', label: 'Machine callers authenticate with workload identity' },
     ],
     immutable_floors: [
-        { condition: "eu_ai_act_risk_tier == 'high'", always_required: ['human_approval'], note: 'Re-added by the gate after any tenant override.' },
+        { condition: "eu_ai_act_risk_tier in ('high', 'unacceptable') or korea.classification in ('high_impact')", always_required: ['human_approval'], note: 'Re-added by the gate after any tenant override.' },
         { condition: "to_stage == 'active'", transitions: ['approved->active', 'deprecated->active'], always_required: ['workload_identity_enforced'], note: 'Re-added by the gate after any tenant override.' },
     ],
     current_policy: null,
@@ -62,7 +62,7 @@ describe('TenantSettingsTab: the gate requirements a tenant cannot relax', () =>
         render(<TenantSettingsTab initialSubTab="assurance" />);
         const floors = await screen.findAllByTestId('gate-immutable-floor');
         expect(floors).toHaveLength(2);
-        expect(floors[0]).toHaveTextContent('On a high-risk system');
+        expect(floors[0]).toHaveTextContent('On a high-risk system (risk tier high or unacceptable, or Korea: high_impact)');
         expect(floors[0]).toHaveTextContent('human_approval');
         expect(floors[1]).toHaveTextContent('On every way into active (approved->active, deprecated->active)');
         expect(floors[1]).toHaveTextContent('workload_identity_enforced');

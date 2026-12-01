@@ -22,6 +22,7 @@ import {
     Sliders,
     Gauge,
     FileClock,
+    Coins,
 } from 'lucide-react';
 import { oauthPairingOf, pairedIdpsInWords, serverIdpPairing } from '../../../../lib/oauthPairing';
 import { MCPServerConfig } from '../../../../lib/types.ts';
@@ -33,11 +34,16 @@ import OAuthDiscoveryDisplay from './oauth/OAuthDiscoveryDisplay.tsx';
 import MCPLimitsForm from '../../../groups/subtabs/MCPLimitsForm.tsx';
 import MCPGovernanceForm from '../../../groups/subtabs/MCPGovernanceForm.tsx';
 import AuditInfoTab from '../../../common/AuditInfoTab';
+import FactSourceTrustToggle from '../../../common/FactSourceTrustToggle';
+import ToolFactTrustTable from './ToolFactTrustTable';
 import { asyncHandler } from '../../../../lib/asyncSafe';
 import { useSlot, type ImportedServer } from '../../../../app/slots';
 import StoredTokenField from '../../../common/StoredTokenField';
 import { serverTokenForCreate, serverTokenForUpdate } from '../../../../lib/mcpServerToken';
-import { errorKind } from '../../../../lib/narrow';
+import { errorKind, errorMessage, getString } from '../../../../lib/narrow';
+import { SERVICE_TOKEN_AUTH_TYPE, serviceClientOptions, type ServiceClientOption } from '../../../../lib/serviceClient';
+import { TOOL_PRICING_INVALID, pricingRefusalOf, type PricingRefusal } from '../../../../lib/declaredPrices';
+import ToolPricingEditor, { type ToolPricingChange } from './ToolPricingEditor';
 import { governanceApprovalTimeoutProblem } from '../../../../lib/approvalTimeout';
 import { withoutRefused } from '../../../../lib/refusedSettings';
 import {
@@ -128,6 +134,30 @@ interface ConnectionTestResult {
     idp_id?: string;                        // IdP ID (existing or suggested)
 }
 
+type FormTab = 'general' | 'audit' | 'advanced' | 'limits' | 'policies' | 'pricing';
+
+/** One tab of the form's left nav. */
+const NavItem: React.FC<{
+    id: FormTab;
+    label: string;
+    icon: React.ReactNode;
+    activeTab: FormTab;
+    onSelect: (id: FormTab) => void;
+}> = ({ id, label, icon, activeTab, onSelect }) => (
+    <button
+        type="button"
+        onClick={() => onSelect(id)}
+        className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
+            activeTab === id
+                ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
+                : 'text-secondary hover:text-default hover:bg-surface-alt'
+        }`}
+    >
+        {icon}
+        <span>{label}</span>
+    </button>
+);
+
 const ServerForm: React.FC<ServerFormProps> = ({
                                                    server,
                                                    onSave,
@@ -168,7 +198,6 @@ const ServerForm: React.FC<ServerFormProps> = ({
             // (unspecified). Operator sets explicitly if their
             // tenants need region pinning.
             region: '',
-            enable_health_check: false,
         } as MCPServerConfig;
     });
 
@@ -189,7 +218,12 @@ const ServerForm: React.FC<ServerFormProps> = ({
     const hasStoredToken = !!server?.has_auth_token;
     const [isSubmitting, setIsSubmitting] = useState(false);
     // Left-nav tab (mirrors the LLM model form's layout).
-    const [activeTab, setActiveTab] = useState<'general' | 'audit' | 'advanced' | 'limits' | 'policies'>('general');
+    const [activeTab, setActiveTab] = useState<FormTab>('general');
+    // The declared prices as edited on the Pricing tab: null until they are
+    // touched (a save then sends none, and the stored table stays as it
+    // is), and the Control Plane's refusal of the last save's table.
+    const [pricing, setPricing] = useState<ToolPricingChange | null>(null);
+    const [pricingRefusal, setPricingRefusal] = useState<PricingRefusal | null>(null);
     const [discoverCapabilities, setDiscoverCapabilities] = useState(true);
     // Import sources come from the `mcp-server-form.import` slot; this is
     // the id of the one whose dialog is open.
@@ -218,7 +252,37 @@ const ServerForm: React.FC<ServerFormProps> = ({
     const {
         gatewayClient,
         createIdPConfig,
+        fetchOAuthAppClients,
     } = useGateway();
+
+    // The clients a service-token server may name (auth type
+    // `oauth_client_credentials`): loaded when that auth type is chosen.
+    // Null until loaded; the clients of the server's identity provider when
+    // the form has one.
+    const isServiceTokenServer = formData.auth_type === SERVICE_TOKEN_AUTH_TYPE;
+    const [serviceClients, setServiceClients] = useState<ServiceClientOption[] | null>(null);
+    const [serviceClientsError, setServiceClientsError] = useState<string | null>(null);
+    const serviceClientIdp = isServiceTokenServer && !formData.service_oauth_client_id ? formData.idp_id ?? null : null;
+    useEffect(() => {
+        if (!isServiceTokenServer) return;
+        let current = true;
+        fetchOAuthAppClients({ active_only: true })
+            .then((listing) => {
+                if (!current) return;
+                setServiceClients(serviceClientOptions(listing));
+                setServiceClientsError(null);
+            })
+            .catch((error: unknown) => {
+                if (current) setServiceClientsError(errorMessage(error, 'Failed to load the OAuth App Clients'));
+            });
+        return () => {
+            current = false;
+        };
+    }, [isServiceTokenServer, fetchOAuthAppClients]);
+    const offeredServiceClients = (serviceClients ?? []).filter(
+        (c) => !serviceClientIdp || c.idpId === serviceClientIdp || c.id === formData.service_oauth_client_id,
+    );
+    const chosenServiceClient = (serviceClients ?? []).find((c) => c.id === formData.service_oauth_client_id) ?? null;
 
     // What the Control Plane states of the server as it is stored
     // (`oauth_pairing`). It is about the stored server: it stops applying
@@ -267,6 +331,8 @@ const ServerForm: React.FC<ServerFormProps> = ({
     useEffect(() => {
         setMaxConcurrentText(maxConcurrentRequestsText(server?.max_concurrent_requests));
         setSaveRefusal(null);
+        setPricing(null);
+        setPricingRefusal(null);
         if (server) {
             setFormData(server);
             setDiscoverCapabilities(false);
@@ -330,10 +396,10 @@ const ServerForm: React.FC<ServerFormProps> = ({
                 userinfo_endpoint: idpConfig.userinfo_endpoint,
                 revocation_endpoint: idpConfig.revocation_endpoint,
                 introspection_endpoint: idpConfig.introspection_endpoint,
-                scopes_supported: idpConfig.scopes_supported || [],
-                response_types_supported: idpConfig.response_types_supported || [],
-                grant_types_supported: idpConfig.grant_types_supported || [],
-                token_endpoint_auth_methods: idpConfig.token_endpoint_auth_methods || [],
+                scopes_supported: (idpConfig.scopes_supported as string[] | undefined) || [],
+                response_types_supported: (idpConfig.response_types_supported as string[] | undefined) || [],
+                grant_types_supported: (idpConfig.grant_types_supported as string[] | undefined) || [],
+                token_endpoint_auth_methods: (idpConfig.token_endpoint_auth_methods as string[] | undefined) || [],
                 supports_pkce: idpConfig.supports_pkce ?? true,
                 supports_refresh_tokens: idpConfig.refreshToken,
                 supports_client_credentials: false,
@@ -563,14 +629,17 @@ const ServerForm: React.FC<ServerFormProps> = ({
             formData.timeout >= 1 &&
             formData.timeout <= 300 &&
             maxConcurrent !== undefined &&
+            (!isServiceTokenServer || !!formData.service_oauth_client_id) &&
             (!formData.mcp_endpoint_path || formData.mcp_endpoint_path.startsWith('/'));
     };
 
     // An approval timeout the Control Plane refuses is not sent: Save stays off while there is one.
     const timeoutProblem = governanceApprovalTimeoutProblem(formData.tenant_governance);
 
+    const pricingValid = pricing?.valid ?? true;
     const canSubmit = isFormValid() &&
         timeoutProblem === null &&
+        pricingValid &&
         (connectionTestPassed ||
             (testResult?.status === 'warning') ||
             !!server) &&
@@ -596,9 +665,14 @@ const ServerForm: React.FC<ServerFormProps> = ({
             return;
         }
 
-        // The token is named only as far as this save changes it.
-        const { auth_token: _neverHeld, ...withoutToken } = formData;
+        // The token is named only as far as this save changes it, and the
+        // declared prices only when they were edited: the stored table is
+        // the Control Plane's normalised form (in US dollars, with what it
+        // was declared as), not what an operator sends.
+        const { auth_token: _neverHeld, tool_pricing: _storedPrices, ...withoutPrices } = formData;
         void _neverHeld;
+        void _storedPrices;
+        const withoutToken: MCPServerConfig = pricing === null ? withoutPrices : { ...withoutPrices, tool_pricing: pricing.table };
         const token = server
             ? serverTokenForUpdate({
                   authType: formData.auth_type,
@@ -612,13 +686,24 @@ const ServerForm: React.FC<ServerFormProps> = ({
             withoutToken.tenant_limits == null
                 ? withoutToken
                 : { ...withoutToken, tenant_limits: withoutRefused('mcp_limits', withoutToken.tenant_limits) };
+        // A service-token server names its client and takes the client's
+        // identity provider; any other auth type sends no client (null
+        // clears a stored one).
+        const withServiceClient: MCPServerConfig = isServiceTokenServer
+            ? {
+                  ...withLimits,
+                  service_oauth_client_id: formData.service_oauth_client_id ?? null,
+                  ...(chosenServiceClient ? { idp_id: chosenServiceClient.idpId } : {}),
+              }
+            : { ...withLimits, service_oauth_client_id: null };
         // Empty is sent as null: the Control Plane's default.
-        const sendable: MCPServerConfig = { ...withLimits, max_concurrent_requests: maxConcurrent ?? null };
+        const sendable: MCPServerConfig = { ...withServiceClient, max_concurrent_requests: maxConcurrent ?? null };
         const toSave: MCPServerConfig = token === undefined ? sendable : { ...sendable, auth_token: token };
 
         setIsSubmitting(true);
         setTokenRefusal(null);
         setSaveRefusal(null);
+        setPricingRefusal(null);
         try {
             await onSave(toSave, discoverCapabilities);
             toast.success(
@@ -632,6 +717,12 @@ const ServerForm: React.FC<ServerFormProps> = ({
             // A save that named a token: the refusal is also shown at the field.
             if (token) setTokenRefusal(errorMessage);
             setSaveRefusal(errorMessage);
+            // A refused price table: shown at its row, on its tab.
+            const refusedPrices = pricingRefusalOf(error, TOOL_PRICING_INVALID);
+            if (refusedPrices) {
+                setPricingRefusal(refusedPrices);
+                setActiveTab('pricing');
+            }
             toast.error(
                 server ? 'Failed to Update Server' : 'Failed to Create Server',
                 errorMessage
@@ -659,6 +750,8 @@ const ServerForm: React.FC<ServerFormProps> = ({
         switch (authType) {
             case 'oauth':
                 return <Shield className="w-4 h-4 text-green-500" />;
+            case SERVICE_TOKEN_AUTH_TYPE:
+                return <Shield className="w-4 h-4 text-primary-500" />;
             case 'bearer':
                 return <Key className="w-4 h-4 text-yellow-500" />;
             default:
@@ -670,6 +763,8 @@ const ServerForm: React.FC<ServerFormProps> = ({
         switch (authType) {
             case 'oauth':
                 return 'OAuth 2.0 authentication with automatic token management';
+            case SERVICE_TOKEN_AUTH_TYPE:
+                return 'The gateway obtains a service token with an OAuth App Client and sends it on every call: the server sees one identity, the service account';
             case 'bearer':
                 return 'Bearer token authentication (API key required)';
             default:
@@ -679,25 +774,6 @@ const ServerForm: React.FC<ServerFormProps> = ({
 
     // Compute display icon once for icon info display
     const displayIcon = formData.icon || server?.icon;
-
-    const NavItem: React.FC<{
-        id: 'general' | 'audit' | 'advanced' | 'limits' | 'policies';
-        label: string;
-        icon: React.ReactNode;
-    }> = ({ id, label, icon }) => (
-        <button
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className={`flex items-center space-x-2.5 w-full px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
-                activeTab === id
-                    ? 'bg-primary-50 text-primary-700 border-l-3 border-primary-500'
-                    : 'text-secondary hover:text-default hover:bg-surface-alt'
-            }`}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
-    );
 
     return (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
@@ -725,11 +801,12 @@ const ServerForm: React.FC<ServerFormProps> = ({
                     {/* Sidebar + content (matches the LLM model form layout) */}
                     <div className="flex-1 flex overflow-hidden min-h-0 min-w-0">
                         <nav className="w-48 flex-shrink-0 border-r border-default bg-surface-alt py-3 px-2 space-y-0.5 overflow-y-auto">
-                            <NavItem id="general" label="General" icon={<Settings className="w-4 h-4" />} />
-                            <NavItem id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} />
-                            <NavItem id="advanced" label="Advanced" icon={<Sliders className="w-4 h-4" />} />
-                            <NavItem id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} />
-                            <NavItem id="policies" label="Policies" icon={<Shield className="w-4 h-4" />} />
+                            <NavItem id="general" label="General" icon={<Settings className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <NavItem id="audit" label="Audit Info" icon={<FileClock className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <NavItem id="advanced" label="Advanced" icon={<Sliders className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <NavItem id="limits" label="Limits" icon={<Gauge className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <NavItem id="policies" label="Policies" icon={<Shield className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
+                            <NavItem id="pricing" label="Pricing" icon={<Coins className="w-4 h-4" />} activeTab={activeTab} onSelect={setActiveTab} />
                         </nav>
 
                         <div className="scroll-region px-6 py-4 space-y-6">
@@ -869,24 +946,6 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                     </code>
                                 </div>
                             )}
-
-                            {/* Health Check Configuration */}
-                            <div>
-                                <label className="flex items-center space-x-2 mb-2">
-                                    <input
-                                        type="checkbox"
-                                        checked={formData.enable_health_check !== false}
-                                        onChange={(e) => handleInputChange('enable_health_check', e.target.checked)}
-                                        className="rounded border-strong text-primary focus:ring-primary"
-                                    />
-                                    <span className="text-sm font-medium text-secondary">
-                                        Enable health check (/health endpoint)
-                                    </span>
-                                </label>
-                                <div className="text-xs text-muted ml-6">
-                                    Will test server connectivity using /health endpoint
-                                </div>
-                            </div>
 
                             {/* Negotiated MCP wire contract (read-only,
                                 written by the gateway at capability discovery) */}
@@ -1103,7 +1162,7 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                     Authentication Type
                                 </label>
                                 <div className="space-y-2">
-                                    {(['none', 'bearer', 'oauth'] as const).map((authType) => (
+                                    {(['none', 'bearer', 'oauth', SERVICE_TOKEN_AUTH_TYPE] as const).map((authType) => (
                                         <label
                                             key={authType}
                                             className={`flex items-center space-x-3 p-3 border rounded-lg cursor-pointer transition-colors ${
@@ -1124,7 +1183,13 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                                 {getAuthIcon(authType)}
                                                 <div className="flex-1 min-h-0 min-w-0">
                                                     <div className="font-medium capitalize flex items-center space-x-2">
-                                                        <span>{authType === 'none' ? 'No Authentication' : authType}</span>
+                                                        <span className={authType === SERVICE_TOKEN_AUTH_TYPE ? 'normal-case' : undefined}>
+                                                            {authType === 'none'
+                                                                ? 'No Authentication'
+                                                                : authType === SERVICE_TOKEN_AUTH_TYPE
+                                                                  ? 'OAuth client credentials (service account)'
+                                                                  : authType}
+                                                        </span>
                                                         {/* Show badge for OAuth when discovered */}
                                                         {authType === 'oauth' && testResult?.oauth_discovery && (
                                                             <span className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded ${
@@ -1168,6 +1233,58 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                     )}
                                 </div>
                             )}
+                            {isServiceTokenServer && (
+                                <div className="p-4 bg-surface-alt border border-default rounded-lg space-y-3">
+                                    <div>
+                                        <label htmlFor="service-oauth-client" className="block text-sm font-medium text-secondary mb-1">
+                                            Service account client *
+                                        </label>
+                                        <select
+                                            id="service-oauth-client"
+                                            required
+                                            value={formData.service_oauth_client_id ?? ''}
+                                            onChange={(e) => handleInputChange('service_oauth_client_id', e.target.value || null)}
+                                            className="w-full px-3 py-2 border border-strong rounded-md focus:outline-none focus:ring-2 focus:ring-primary"
+                                        >
+                                            <option value="">Choose an OAuth App Client</option>
+                                            {offeredServiceClients.map((c) => (
+                                                <option key={c.id} value={c.id}>{c.name}</option>
+                                            ))}
+                                        </select>
+                                        <p className="text-xs text-muted mt-1">
+                                            The OAuth App Client the gateway obtains this server&apos;s token with (client credentials grant):
+                                            an active, confidential client with a secret that allows the client_credentials grant
+                                            {serviceClientIdp ? ', of this server\'s identity provider' : ''}. The upstream server sees this one
+                                            identity; Brutor&apos;s audit records the calling agent and API key of every call.
+                                        </p>
+                                        {serviceClientsError && (
+                                            <p className="text-xs text-red-600 mt-1">{serviceClientsError}</p>
+                                        )}
+                                        {serviceClients !== null && offeredServiceClients.length === 0 && (
+                                            <p className="text-xs text-amber-700 mt-1" data-testid="service-client-none">
+                                                No OAuth App Client can be used: add an active, confidential client with a secret that
+                                                allows the client_credentials grant, of an identity provider that offers it.
+                                            </p>
+                                        )}
+                                        {!formData.service_oauth_client_id && (
+                                            <p className="text-xs text-red-600 mt-1" data-testid="service-client-required">
+                                                Choose the OAuth App Client the gateway obtains the service token with.
+                                            </p>
+                                        )}
+                                    </div>
+                                    {chosenServiceClient && (
+                                        <dl className="text-xs text-secondary grid grid-cols-[auto_1fr] gap-x-3 gap-y-1" data-testid="service-client-details">
+                                            <dt className="font-medium">Client ID</dt>
+                                            <dd className="break-all">{chosenServiceClient.clientId}</dd>
+                                            <dt className="font-medium">Scopes</dt>
+                                            <dd>{chosenServiceClient.scopes.length ? chosenServiceClient.scopes.join(' ') : 'none'}</dd>
+                                            <dt className="font-medium">Token audience</dt>
+                                            <dd className="break-all">{chosenServiceClient.tokenAudience ?? 'none'}</dd>
+                                        </dl>
+                                    )}
+                                </div>
+                            )}
+
                             {formData.auth_type !== 'bearer' && hasStoredToken && (
                                 <p className="text-xs text-amber-700" data-testid="server-token-removed-on-save">
                                     A token is stored for this server. Saving the server without bearer authentication removes it.
@@ -1653,8 +1770,46 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                     value={formData.tenant_governance || {}}
                                     onChange={(next) => setFormData({ ...formData, tenant_governance: next })}
                                 />
+                                {/* A server is a fact source only once it exists: trust is set on a saved server. */}
+                                {server?.id && (
+                                    <div className="mt-6 space-y-4" data-testid="server-fact-trust">
+                                        <FactSourceTrustToggle
+                                            kind="mcp"
+                                            trusted={server.trusted_fact_source ?? false}
+                                            onSave={(value) => gatewayClient.setMcpServerFactTrust(server.id, value)}
+                                        />
+                                        <ToolFactTrustTable
+                                            serverId={server.id}
+                                            tools={(server.capabilities?.tools ?? []).flatMap((t: unknown) => {
+                                                const name = typeof t === 'string' ? t : getString(t, 'name');
+                                                return name ? [name] : [];
+                                            })}
+                                            serverTrusted={server.trusted_fact_source ?? false}
+                                        />
+                                    </div>
+                                )}
                             </div>
                         )}
+
+                        {/* Kept mounted on every tab, so prices being edited survive a look at another tab. */}
+                        <div hidden={activeTab !== 'pricing'}>
+                            <ToolPricingEditor
+                                key={server?.id ?? 'new'}
+                                serverId={server?.id || undefined}
+                                stored={server?.tool_pricing ?? null}
+                                capabilities={formData.capabilities ?? server?.capabilities ?? null}
+                                unknown={{
+                                    tools: server?.tool_pricing_unknown_tools ?? [],
+                                    prompts: server?.tool_pricing_unknown_prompts ?? [],
+                                    patterns: server?.tool_pricing_unmatched_patterns ?? [],
+                                }}
+                                refusal={pricingRefusal}
+                                onChange={(change) => {
+                                    setPricing(change);
+                                    setPricingRefusal(null);
+                                }}
+                            />
+                        </div>
                         </div>
                     </div>
 
@@ -1714,6 +1869,8 @@ const ServerForm: React.FC<ServerFormProps> = ({
                                 disabled={!canSubmit}
                                 title={timeoutProblem !== null
                                     ? timeoutProblem
+                                    : !pricingValid
+                                    ? 'A price on the Pricing tab is not valid'
                                     : maxConcurrent === undefined
                                     ? MAX_CONCURRENT_REQUESTS_PROBLEM
                                     : !canSubmit && !server && !connectionTestPassed

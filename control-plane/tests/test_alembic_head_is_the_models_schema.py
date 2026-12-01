@@ -106,7 +106,6 @@ def _build(url: str, how: str) -> None:
     env = {
         **os.environ,
         "DATABASE_URL": url,
-        "JWT_SECRET": os.environ.get("JWT_SECRET", "x" * 48),
         "ENCRYPTION_KEY": os.environ.get("ENCRYPTION_KEY", "a" * 44 + "="),
     }
     proc = subprocess.run(

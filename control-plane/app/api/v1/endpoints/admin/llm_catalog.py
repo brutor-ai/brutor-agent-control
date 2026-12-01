@@ -25,6 +25,7 @@ from typing import Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
+from ulid import ULID
 
 from app.api.v1.models.admin.llm_catalog import (
     LlmCatalogCreateRequest,
@@ -48,6 +49,7 @@ from app.database import get_db
 from app.database.models.admin import TenantAdmin
 from app.services.llm.model.llm_access_service import DEFAULT_GROUP_SENTINEL, LLMAccessService
 from app.services.llm.model.llm_models_manager import LLModelsManager
+from app.services.keyring.context import Row
 from app.services.llm_catalog_service import LlmCatalogError, LlmCatalogService
 from app.services.oauth.encryption_service import EncryptionService
 
@@ -174,6 +176,8 @@ def create_llm_catalog_router(
         # Build the LLModel column overrides from the request body. Encrypt
         # api_key at rest the same way the create endpoint does.
         overrides: dict = {}
+        # The new row's id, chosen first: its api_key is sealed for it.
+        model_id = f"llm-{ULID()}"
         if body.name is not None:
             overrides["name"] = body.name
         if body.enabled is not None:
@@ -202,11 +206,13 @@ def create_llm_catalog_router(
                         "(ENCRYPTION_KEY), and a credential is never stored in clear. Nothing was saved."
                     ),
                 )
-            overrides["api_key"] = encryption_service.encrypt(body.api_key)
+            overrides["api_key"] = encryption_service.seal_row(
+                Row("llm_model", "api_key", model_id, resolved_tenant), body.api_key
+            )
 
         try:
             model = service.import_to_model(
-                db, resolved_tenant, catalog_id, overrides=overrides
+                db, resolved_tenant, catalog_id, overrides=overrides, model_id=model_id
             )
         except LlmCatalogError as e:
             raise _http_from_service_error(e)

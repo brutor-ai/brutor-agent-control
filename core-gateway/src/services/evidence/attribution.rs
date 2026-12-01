@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::services::risk_tier::is_high_risk_tier;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribution {
     pub ai_system_id: String,
@@ -148,28 +150,22 @@ pub struct ProfileInputs {
     pub governed: bool,
 }
 
-/// High-risk in any framework: a `risk_tier: "high"` in any framework block
-/// (EU AI Act first; Colorado / Korea carry the same key), or the legacy
-/// `resource_groups.eu_ai_act_risk_tier` column the profile supersedes.
+/// High-risk in any framework: the `resource_groups.eu_ai_act_risk_tier`
+/// column, a high-risk `risk_tier` (`high` or `unacceptable`, any case) in
+/// any framework block (EU AI Act, Colorado), or another framework's
+/// high-risk classification (Korea's `high_impact` in its `classification`).
 pub fn is_high_risk(frameworks: Option<&Value>, legacy_eu_risk_tier: Option<&str>) -> bool {
-    if legacy_eu_risk_tier
-        .map(|t| t.eq_ignore_ascii_case("high"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    frameworks
+    let blocks = frameworks
         .and_then(Value::as_object)
-        .map(|fw| {
-            fw.values().any(|block| {
-                block
-                    .get("risk_tier")
-                    .and_then(Value::as_str)
-                    .map(|t| t.eq_ignore_ascii_case("high"))
-                    .unwrap_or(false)
-            })
+        .into_iter()
+        .flat_map(|fw| fw.values())
+        .filter_map(|block| block.get("risk_tier").and_then(Value::as_str));
+    std::iter::once(legacy_eu_risk_tier)
+        .chain(blocks.map(Some))
+        .any(|tier| {
+            let tier = tier.map(str::to_ascii_lowercase);
+            is_high_risk_tier(tier.as_deref(), frameworks)
         })
-        .unwrap_or(false)
 }
 
 pub fn derive_options(i: &ProfileInputs) -> EvidenceOptions {
@@ -478,6 +474,55 @@ mod tests {
         let mut legacy = governed(json!({}), json!({}));
         legacy.legacy_eu_risk_tier = Some("HIGH".into());
         assert!(derive_options(&legacy).inference_records);
+    }
+
+    #[test]
+    fn an_unacceptable_classification_defaults_every_option_on() {
+        for frameworks in [
+            json!({"eu-ai-act": {"risk_tier": "unacceptable"}}),
+            json!({"colorado-sb-24-205": {"risk_tier": "UNACCEPTABLE"}}),
+        ] {
+            let o = derive_options(&governed(json!({}), frameworks.clone()));
+            assert!(
+                o.two_phase_actions && o.inference_records && o.salt_digests,
+                "{frameworks}"
+            );
+        }
+        let mut legacy = governed(json!({}), json!({}));
+        legacy.legacy_eu_risk_tier = Some("unacceptable".into());
+        let o = derive_options(&legacy);
+        assert!(o.two_phase_actions && o.inference_records && o.salt_digests);
+
+        let below = derive_options(&governed(
+            json!({}),
+            json!({"eu-ai-act": {"risk_tier": "limited"}}),
+        ));
+        assert!(!below.two_phase_actions && !below.inference_records && !below.salt_digests);
+    }
+
+    #[test]
+    fn a_korean_high_impact_classification_defaults_every_option_on() {
+        for frameworks in [
+            json!({"korea": {"classification": "high_impact"}}),
+            json!({"eu-ai-act": {"risk_tier": "limited"}, "korea": {"classification": "HIGH_IMPACT"}}),
+        ] {
+            let o = derive_options(&governed(json!({}), frameworks.clone()));
+            assert!(
+                o.two_phase_actions && o.inference_records && o.salt_digests,
+                "{frameworks}"
+            );
+        }
+        for frameworks in [
+            json!({"korea": {"classification": "not_high_impact"}}),
+            json!({"korea": {"risk_tier": "high_impact"}}),
+            json!({"colorado-sb-24-205": {"classification": "high_impact"}}),
+        ] {
+            let o = derive_options(&governed(json!({}), frameworks.clone()));
+            assert!(
+                !o.two_phase_actions && !o.inference_records && !o.salt_digests,
+                "{frameworks}"
+            );
+        }
     }
 
     #[test]

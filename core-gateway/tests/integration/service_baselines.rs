@@ -20,7 +20,7 @@
 //! * **Cause facts** — contract transitions, dependency-edge changes and new
 //!   callers are read from the ledger and win the ladder when they line up.
 
-use chrono::{DateTime, Duration, Utc};
+use brutor_time::{SignedDuration, UtcDateTime};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -60,7 +60,7 @@ async fn seed_run(
     tenant: &str,
     id: &str,
     system_id: &str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     action_count: i32,
 ) {
     sqlx::query(
@@ -68,9 +68,9 @@ async fn seed_run(
          (id, tenant_id, root_task_id, ai_system_id, started_at, ended_at, duration_ms, \
           terminal_state, finalized_by, action_count, tool_call_count, max_delegation_depth, \
           total_cost_usd, tool_error_count, input_bytes, first_prompt_tokens, \
-          tool_set_signature, client_label, chain_integrity, reopened_count, is_replay) \
+          tool_set_signature, client_label, chain_integrity, reopened_count) \
          VALUES ($1, $2, $1, $3, $4, $4, 1000, 'completed', 'idle', $5, $5, 1, \
-                 0.004, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0, false)",
+                 0.004, 0, 2048, 400, 'search|fetch', 'sdk', 'intact', 0)",
     )
     .bind(id)
     .bind(tenant)
@@ -92,7 +92,7 @@ async fn seed_call(
     id: &str,
     service: &str,
     caller: &str,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     actions: i32,
     contract_id: Option<&str>,
 ) {
@@ -121,7 +121,7 @@ async fn seed_chain_call(
     service: &str,
     root: &str,
     caller: Option<&str>,
-    at: DateTime<Utc>,
+    at: UtcDateTime,
     actions: i32,
     contract_id: Option<&str>,
 ) {
@@ -155,8 +155,8 @@ async fn seed_chain_call(
 /// Where a history's change begins: the last 40 calls land every 30 min
 /// over the final 20 hours, so the change sits inside the 24h observation
 /// window with calls dense enough for the cause window (±2h) to see it.
-fn change_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - Duration::minutes(40 * 30) - Duration::minutes(5)
+fn change_start(now: UtcDateTime) -> UtcDateTime {
+    now - SignedDuration::from_mins(40 * 30) - SignedDuration::from_mins(5)
 }
 
 /// `total` calls from `caller`: steady ones spread over 13 days, then 40
@@ -167,7 +167,7 @@ async fn serve_history(
     tenant: &str,
     service: &str,
     caller: &str,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     total: usize,
     step: Option<i32>,
     contracts: (Option<&str>, Option<&str>),
@@ -180,12 +180,14 @@ async fn serve_history(
             // Oldest ~13 days back, the newest steady call a day before the change.
             let span_min = (12 * 24 * 60) as f64;
             let at = start
-                - Duration::hours(24)
-                - Duration::minutes((span_min * (1.0 - i as f64 / steady.max(1) as f64)) as i64);
+                - SignedDuration::from_hours(24)
+                - SignedDuration::from_mins(
+                    (span_min * (1.0 - i as f64 / steady.max(1) as f64)) as i64,
+                );
             (at, 3 + (i % 3) as i32 - 1, contracts.0)
         } else {
             let k = (i - steady) as i64;
-            let at = start + Duration::minutes(30 * k);
+            let at = start + SignedDuration::from_mins(30 * k);
             let base = 3 + (i % 3) as i32 - 1;
             (at, base * step.unwrap_or(1), contracts.1)
         };
@@ -211,7 +213,9 @@ fn candidate(tenant: &str, id: &str) -> DriftCandidate {
         system_kind: Some("agent".into()),
         autonomy_level: None,
         risk_tier: None,
+        frameworks: None,
         eligible_runs: 0,
+        delegate_basis_health: false,
     }
 }
 
@@ -240,23 +244,19 @@ async fn segment_samples_carry_the_caller_and_exclude_untrustworthy_runs(pool: P
     seed_system(&pool, t, "svc", "agent").await;
     seed_system(&pool, t, "root", "agent").await;
 
-    for (i, id) in ["good", "replay", "broken", "churned"].iter().enumerate() {
+    for (i, id) in ["good", "broken", "churned"].iter().enumerate() {
         seed_call(
             &pool,
             t,
             id,
             "svc",
             "root",
-            now - Duration::hours(3 + i as i64),
+            now - SignedDuration::from_hours(3 + i as i64),
             4,
             Some("ctr-1"),
         )
         .await;
     }
-    sqlx::query("UPDATE ai_system_runs SET is_replay = true WHERE id = 'replay'")
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query("UPDATE ai_system_runs SET chain_integrity = 'fragmented' WHERE id = 'broken'")
         .execute(&pool)
         .await
@@ -271,7 +271,7 @@ async fn segment_samples_carry_the_caller_and_exclude_untrustworthy_runs(pool: P
     assert_eq!(
         seg.len(),
         1,
-        "a segment of a replay, an untrusted chain or an over-reopened run is \
+        "a segment of an untrusted chain or an over-reopened run is \
          a fragment of a fragment — it must not teach the service's baseline"
     );
     let s = &seg[0];
@@ -312,7 +312,7 @@ async fn a_held_delegation_is_not_a_sample_of_the_service(pool: PgPool) {
             id,
             "svc",
             "root",
-            now - Duration::hours(3 + i as i64),
+            now - SignedDuration::from_hours(3 + i as i64),
             4,
             None,
         )
@@ -347,7 +347,7 @@ async fn a_system_with_runs_and_segments_keeps_two_independent_baselines(pool: P
             t,
             &format!("own-{i}"),
             "svc",
-            now - Duration::hours(30 + i * 4),
+            now - SignedDuration::from_hours(30 + i * 4),
             6,
         )
         .await;
@@ -412,7 +412,7 @@ async fn a_root_that_serves_nobody_writes_no_segment_baselines(pool: PgPool) {
             t,
             &format!("r-{i}"),
             "root",
-            now - Duration::hours(i + 1),
+            now - SignedDuration::from_hours(i + 1),
             5,
         )
         .await;
@@ -531,7 +531,7 @@ async fn service_drift_is_recorded_on_the_segment_basis(pool: PgPool) {
         String,
         Option<String>,
         String,
-        Option<DateTime<Utc>>,
+        Option<UtcDateTime>,
         Option<String>,
     );
     let rows: Vec<EventRow> = sqlx::query_as(
@@ -658,7 +658,7 @@ async fn a_control_plane_dependency_finding_does_not_silence_the_cores_own_alert
     .bind(t)
     .bind(drift_class::DEPENDENCY)
     .bind(format!("{}svc", metric::CP_DEPENDENCY_PREFIX))
-    .bind(now - Duration::minutes(5))
+    .bind(now - SignedDuration::from_mins(5))
     .execute(&pool)
     .await
     .unwrap();
@@ -733,7 +733,7 @@ async fn an_unchanged_contract_is_not_blamed(pool: PgPool) {
         (Some("ctr-1"), Some("ctr-1")),
     )
     .await;
-    let cp = change_start(now) + Duration::minutes(60);
+    let cp = change_start(now) + SignedDuration::from_mins(60);
     assert!(
         cause::find_segment_contract_change(&pool, t, "svc", cp)
             .await
@@ -742,7 +742,7 @@ async fn an_unchanged_contract_is_not_blamed(pool: PgPool) {
     );
 }
 
-async fn declare_edge(pool: &PgPool, tenant: &str, caller: &str, service: &str, at: DateTime<Utc>) {
+async fn declare_edge(pool: &PgPool, tenant: &str, caller: &str, service: &str, at: UtcDateTime) {
     sqlx::query(
         "INSERT INTO ai_system_dependencies \
          (id, tenant_id, ai_system_id, role, depends_on_system_id, declared_at, updated_at) \
@@ -766,9 +766,9 @@ async fn a_dependency_edge_change_near_the_change_point_is_a_composition_change(
     for s in ["svc", "a", "b"] {
         seed_system(&pool, t, s, "agent").await;
     }
-    let cp = now - Duration::hours(6);
-    declare_edge(&pool, t, "a", "svc", cp - Duration::minutes(20)).await;
-    declare_edge(&pool, t, "b", "svc", cp - Duration::days(5)).await;
+    let cp = now - SignedDuration::from_hours(6);
+    declare_edge(&pool, t, "a", "svc", cp - SignedDuration::from_mins(20)).await;
+    declare_edge(&pool, t, "b", "svc", cp - brutor_time::days(5)).await;
 
     let agg = cause::find_segment_composition_change(&pool, t, "svc", None, cp)
         .await
@@ -817,20 +817,20 @@ async fn a_caller_first_seen_at_the_change_point_is_a_traffic_mix_change(pool: P
             &format!("old-{i}"),
             "svc",
             "old",
-            now - Duration::days(i + 1),
+            now - brutor_time::days(i + 1),
             3,
             None,
         )
         .await;
     }
-    let cp = now - Duration::hours(4);
+    let cp = now - SignedDuration::from_hours(4);
     seed_call(
         &pool,
         t,
         "new-0",
         "svc",
         "new",
-        cp + Duration::minutes(30),
+        cp + SignedDuration::from_mins(30),
         3,
         None,
     )
@@ -841,7 +841,7 @@ async fn a_caller_first_seen_at_the_change_point_is_a_traffic_mix_change(pool: P
         "new-1",
         "svc",
         "new",
-        cp + Duration::hours(1),
+        cp + SignedDuration::from_hours(1),
         3,
         None,
     )
@@ -856,7 +856,7 @@ async fn a_caller_first_seen_at_the_change_point_is_a_traffic_mix_change(pool: P
         Some("new")
     );
     assert_eq!(
-        cause::find_new_caller(&pool, t, "svc", from, now - Duration::days(3))
+        cause::find_new_caller(&pool, t, "svc", from, now - brutor_time::days(3))
             .await
             .unwrap(),
         None,
@@ -889,7 +889,7 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
             "sys-c",
             "sys-a",
             Some("sys-b"),
-            now - Duration::hours(1 + i),
+            now - SignedDuration::from_hours(1 + i),
             3,
             None,
         )
@@ -904,7 +904,7 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
             "sys-c",
             "sys-a",
             None,
-            now - Duration::hours(1 + i) - Duration::minutes(10),
+            now - SignedDuration::from_hours(1 + i) - SignedDuration::from_mins(10),
             3,
             None,
         )
@@ -944,13 +944,13 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
             &format!("o-{i}"),
             "sys-c",
             "sys-old",
-            now - Duration::days(i + 1),
+            now - brutor_time::days(i + 1),
             3,
             None,
         )
         .await;
     }
-    let cp = now - Duration::hours(4);
+    let cp = now - SignedDuration::from_hours(4);
     // sys-a has been the ROOT of old runs too — only B is new as a caller.
     for i in 0..3 {
         seed_chain_call(
@@ -960,7 +960,7 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
             "sys-c",
             "sys-a",
             Some("sys-old"),
-            now - Duration::days(i + 2),
+            now - brutor_time::days(i + 2),
             3,
             None,
         )
@@ -973,7 +973,7 @@ async fn the_caller_is_the_immediate_system_not_the_runs_root(pool: PgPool) {
         "sys-c",
         "sys-a",
         Some("sys-b"),
-        cp + Duration::minutes(30),
+        cp + SignedDuration::from_mins(30),
         3,
         None,
     )

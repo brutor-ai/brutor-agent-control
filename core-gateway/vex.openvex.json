@@ -1,0 +1,69 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://brutor.ai/vex/core-gateway",
+  "author": "Brutor AI Ltd",
+  "role": "vendor",
+  "timestamp": "2026-11-30T00:00:00Z",
+  "version": 4,
+  "tooling": "written by hand; scripts/vex_check.py holds it to deny.toml, Cargo.lock and the code",
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "RUSTSEC-2026-0543"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/brutor-agent-control-core-gateway?repository_url=ghcr.io%2Fbrutor-ai%2Fbrutor-agent-control-core-gateway"
+        }
+      ],
+      "subcomponents": [
+        {
+          "@id": "pkg:cargo/chrono@0.4.44"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "An unmaintained notice (informational = \"unmaintained\"), not a vulnerability: no flaw in chrono is published. The gateway's time is jiff (crates/brutor-time); chrono remains only as CEL's timestamp value type (services/cel_profile.rs, without its clock; tests/chrono_guard.rs). A chrono vulnerability is a different advisory and fails `cargo deny check advisories`. deny.toml ignores this notice and no other."
+    },
+    {
+      "vulnerability": {
+        "name": "RUSTSEC-2026-0459",
+        "aliases": [
+          "CVE-2026-119375",
+          "GHSA-72w2-rjgg-q729"
+        ]
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/brutor-agent-control-core-gateway?repository_url=ghcr.io%2Fbrutor-ai%2Fbrutor-agent-control-core-gateway"
+        }
+      ],
+      "subcomponents": [
+        {
+          "@id": "pkg:cargo/libsqlite3-sys@0.30.1"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "component_not_present",
+      "impact_statement": "libsqlite3-sys is an entry of Cargo.lock only: no crate of the build graph depends on it with any feature or target (`cargo tree --locked -i libsqlite3-sys --all-features -e all --target all` prints nothing), so it is never compiled or linked, and the image carries no SQLite. It appears in the source SBOM because the SBOM lists every lock entry."
+    },
+    {
+      "vulnerability": {
+        "name": "RUSTSEC-2026-0620"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/brutor-agent-control-core-gateway?repository_url=ghcr.io%2Fbrutor-ai%2Fbrutor-agent-control-core-gateway"
+        }
+      ],
+      "subcomponents": [
+        {
+          "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curve25519-dalek 4.1.3 has the AVX-512 (avx512ifma, avx512vl) backend only when the crate is compiled by a nightly rustc: its build script sets the `nightly` cfg from the compiler's channel, and the AVX-512 code and its runtime selection are behind that cfg. Every build of this workspace uses the pinned stable toolchain (core-gateway/rust-toolchain.toml, and the Dockerfile's rust:1.100.0 image pinned by digest), sets no curve25519_dalek_backend cfg and enables no avx512 target feature or target-cpu (no RUSTFLAGS or .cargo/config carries one), so the serial or the AVX2 backend runs, which the advisory names as unaffected. The fix (curve25519-dalek 5.1.0) cannot be taken: ed25519-dalek 2.x requires curve25519-dalek ^4.1.3. deny.toml ignores this advisory for that reason; a different curve25519-dalek advisory still fails `cargo deny check advisories`."
+    }
+  ]
+}

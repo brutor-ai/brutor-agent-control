@@ -4,9 +4,12 @@
 """
 # MCP catalog entry signing
 
-Reuses the A2A Ed25519 signing primitive (`canonical_json` +
-tenant signing key) to give catalog entries the same
-cryptographic attestation that agent cards already carry.
+Signs catalog entries with the tenant's Agent Card signing keys
+(`app/services/a2a/card_keys.py`), the same way agent cards are signed:
+an RFC 7515 signature per published key, over the RFC 8785 form of the
+entry's signing body. The signatures are stored as a JSON array of
+`{protected, signature}` objects in `signature`; every key rotation
+re-signs the tenant's signed entries (`resign_tenant_entries`).
 
 # Why share the A2A primitive
 
@@ -16,15 +19,13 @@ catalog-specific key would mean:
   - Audit logs split across two signing surfaces
   - Two encryption-at-rest stories
 
-Instead we re-use `get_or_create_tenant_key()` from
-`app/services/a2a/card_signing.py`. The signature scheme (Ed25519,
-RFC 8032) and signing surface (`canonical_json(payload)`) are
-identical — only the columns we mutate differ.
+Instead we use the tenant's card keys and the card signature format;
+only the columns we write differ.
 
 # Signing surface
 
-The body that gets signed is `canonical_json({...catalog entry
-contents...})`. We DELIBERATELY exclude the signature columns
+The body that gets signed is the RFC 8785 form of `{...catalog entry
+contents...}`. We DELIBERATELY exclude the signature columns
 themselves and the binary `icon_data` (large + already content-
 addressed via `icon_hash`). What stays in is the operator-visible
 metadata: name, slug, description, runtime, configs, env_vars,
@@ -41,8 +42,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict
 
-from nacl.exceptions import BadSignatureError
-from nacl.signing import VerifyKey
+import json
+
 from sqlalchemy.orm import Session
 
 from app.database.models.mcp_catalog_entry import (
@@ -52,24 +53,20 @@ from app.database.models.mcp_catalog_entry import (
     TRUST_TIER_TENANT_SIGNED,
     TRUST_TIER_UNSIGNED,
 )
-from app.database.models.tenant_a2a_key import (
-    KEY_ALGORITHM_ED25519,
-    TenantA2AKey,
-)
-from app.services.a2a.card_signing import (
-    _b64url,
-    _b64url_decode,
-    canonical_json,
-    get_or_create_tenant_key,
-)
-from app.services.oauth.encryption_service import EncryptionService
+from app.services.a2a import card_keys
+from app.services.a2a.card_signing import SignatureRefused, signing_payload, verify_any
 
 
 log = logging.getLogger("brutor-catalog-signing")
 
 
 class CatalogSigningError(RuntimeError):
-    """Surface to HTTP 4xx — bad input, revoked entry, missing key, etc."""
+    """The entry cannot be signed as it is (a revoked entry): HTTP 400."""
+
+
+class CatalogSigningUnavailable(CatalogSigningError):
+    """The tenant has no card key that signs now, or its key does not open:
+    the installation's state, not the request's (HTTP 503, as for a card)."""
 
 
 # ---------------------------------------------------------------------------
@@ -120,54 +117,70 @@ def _entry_signing_body(entry: MCPCatalogEntry) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _sign_body(db: Session, entry: MCPCatalogEntry) -> None:
+    signatures = card_keys.sign_payload(db, entry.tenant_id, signing_payload(_entry_signing_body(entry)))
+    entry.signature = json.dumps(signatures, separators=(",", ":"))
+    entry.signature_algorithm = card_keys.ALGORITHM
+
+
 def sign_catalog_entry(
     db: Session,
     entry: MCPCatalogEntry,
     signed_by: str,
-    encryption_service: EncryptionService,
 ) -> MCPCatalogEntry:
-    """Sign `entry` with the tenant's Ed25519 key.
+    """Sign `entry` with the tenant's card keys.
 
     Mutates the entry in place; caller owns `db.commit()`.
 
     Returns the same entry (for chaining). Raises CatalogSigningError
     on revoked entries — operators must clone + re-sign instead of
-    resurrecting a revoked one (revocation is terminal).
+    resurrecting a revoked one (revocation is terminal) — and
+    CatalogSigningUnavailable when no card key of the tenant signs now or
+    one does not open.
     """
     if entry.trust_tier == TRUST_TIER_REVOKED:
         raise CatalogSigningError(
             f"Catalog entry {entry.id} is revoked. Clone + re-sign "
             "instead of resurrecting a revoked entry."
         )
-
-    keypair = get_or_create_tenant_key(db, entry.tenant_id, encryption_service)
-    body = canonical_json(_entry_signing_body(entry))
-    signature = keypair.private_key.sign(body).signature
-
-    entry.signature = _b64url(signature)
-    entry.signature_algorithm = KEY_ALGORITHM_ED25519
+    try:
+        # A tenant whose provisioning could not make its key gets it here.
+        card_keys.ensure_key(db, entry.tenant_id, actor="first key use")
+        _sign_body(db, entry)
+    except card_keys.SigningUnavailable as e:
+        raise CatalogSigningUnavailable(str(e)) from e
     entry.signed_by = signed_by
     entry.signed_at = datetime.now(timezone.utc)
     entry.trust_tier = TRUST_TIER_TENANT_SIGNED
 
     log.info(
         "Signed MCP catalog entry",
-        extra={
-            "entry_id": entry.id,
-            "tenant_id": entry.tenant_id,
-            "signed_by": signed_by,
-            "signature_prefix": entry.signature[:16],
-        },
+        extra={"entry_id": entry.id, "tenant_id": entry.tenant_id, "signed_by": signed_by},
     )
     return entry
+
+
+def resign_tenant_entries(db: Session, tenant_id: str) -> list:
+    """Re-sign every tenant-signed entry of the tenant with the keys that
+    sign now (a card key changed). Returns the entry ids."""
+    entries = (
+        db.query(MCPCatalogEntry)
+        .filter(MCPCatalogEntry.tenant_id == tenant_id, MCPCatalogEntry.trust_tier == TRUST_TIER_TENANT_SIGNED)
+        .all()
+    )
+    for entry in entries:
+        _sign_body(db, entry)
+    if entries:
+        db.flush()
+    return [entry.id for entry in entries]
 
 
 def verify_catalog_entry_signature(
     db: Session,
     entry: MCPCatalogEntry,
 ) -> bool:
-    """True iff `entry.signature` verifies against the tenant's
-    public key.
+    """True iff one of `entry.signature`'s signatures verifies over the
+    entry's body with a key of the tenant's JWK Set now.
 
     Read-only. Revoked entries always return False regardless of
     signature validity. Unsigned entries return False with no DB
@@ -175,28 +188,17 @@ def verify_catalog_entry_signature(
     """
     if entry.trust_tier == TRUST_TIER_REVOKED:
         return False
-    if not entry.signature or not entry.signature_algorithm:
+    if not entry.signature or entry.signature_algorithm != card_keys.ALGORITHM:
         return False
-    if entry.signature_algorithm != KEY_ALGORITHM_ED25519:
-        # Partner-signed (RSA/EC) lands in a future sprint with the
-        # cross-tenant CA story; today we only verify Ed25519.
-        return False
-
-    row = (
-        db.query(TenantA2AKey)
-        .filter(TenantA2AKey.tenant_id == entry.tenant_id)
-        .first()
-    )
-    if row is None:
-        return False
-
     try:
-        public_raw = _b64url_decode(row.public_key)
-        public_key = VerifyKey(public_raw)
-        body = canonical_json(_entry_signing_body(entry))
-        public_key.verify(body, _b64url_decode(entry.signature))
+        signatures = json.loads(entry.signature)
+    except ValueError:
+        return False
+    document = {**_entry_signing_body(entry), "signatures": signatures}
+    try:
+        verify_any(document, card_keys.jwk_set(db, entry.tenant_id)["keys"], allow_jku=False)
         return True
-    except (BadSignatureError, ValueError):
+    except SignatureRefused:
         return False
 
 
@@ -238,6 +240,7 @@ def revoke_catalog_entry(
 __all__ = [
     "CatalogSigningError",
     "sign_catalog_entry",
+    "resign_tenant_entries",
     "verify_catalog_entry_signature",
     "revoke_catalog_entry",
     # Re-export tier constants for convenience.

@@ -32,11 +32,22 @@ import {
 } from 'lucide-react';
 
 import { HelpTip } from '../ui/HelpTip';
+import { Pagination } from '../ui/Pagination';
+
+/** Snapshots per page; the server pages them against `total`. */
+const SNAPSHOTS_PAGE_SIZE = 50;
 import AssuranceLifecycleDiagram from './AssuranceLifecycleDiagram';
 import { DependencyCapBanner, DependencyHealthList, SignalBasisNote } from './DependencyHealthList';
 import { CompositionReportSection } from './CompositionReportSection';
+import { DelegateOutcomeBasisSection } from './DelegateOutcomeBasisSection';
+import { IdentityAssuranceSection } from './IdentityAssuranceSection';
+import { identityAssuranceSectionOf } from '../../lib/identityPolicy';
 import { baselineValue, distributionSummary } from '../../lib/baselineFormat';
 import { readCompositionSection } from '../../lib/compositionReport';
+import { readConsumptions } from '../../lib/consumptions';
+import ConsumptionsReportSection from './ConsumptionsReportSection';
+import { readExtensionSections, readLevelCaps } from '../../lib/extensionSections';
+import { ExtensionReportSections } from './ExtensionReportSections';
 import { JudgementExclusionsSection } from './JudgementExclusionsSection';
 import {
     epochInForce,
@@ -60,13 +71,123 @@ import {
     ReportVerdict,
     SystemHealth,
     VERDICT_CLASSES,
-    VERDICT_LABELS, driftMetricLabel, envelopeTermStatusLabel
+    VERDICT_LABELS, driftMetricLabel, envelopeTermStatusLabel,
+    REASON_UNPRICED_UNDER_REQUIREMENT,
+    type EnvelopeTermResult,
+    type ToolSpendSection,
 } from '../../lib/aiSystemTypes';
 import { dependencyLink } from '../../lib/dependencyHealth';
 import { notApplicableText } from '../../lib/signalsOverview';
 import { downloadJson } from '../../lib/downloadJson';
 import { printAssuranceReport } from '../../lib/printableDocuments';
 import { errorKind } from '../../lib/narrow';
+import { countsByKindText, formatChargedUsd, priceKindLabel } from '../../lib/declaredPrices';
+import { ceilingClaimClass, ceilingClaimLabel, readToolSpendSection } from '../../lib/toolSpend';
+import { TABLE_CONTAINER, TABLE_TBODY, TABLE_TH, TABLE_THEAD } from '../ui/tableStyles';
+import { delegateBasisSignalText, readDelegateBasisSignal, readDelegateOutcomeBasis } from '../../lib/runOutcomes';
+
+/**
+ * A term's status chip. A cost term met by the measured spend only (calls in
+ * its runs had no declared price) carries the report's own words; a cost
+ * claim withheld because calls ran unpriced under a requirement says so.
+ */
+function envelopeTermChipText(t: EnvelopeTermResult): string {
+    if (t.status === 'met_partial' && t.status_label) return t.status_label;
+    if (t.status === 'insufficient_evidence' && t.reason === REASON_UNPRICED_UNDER_REQUIREMENT) return 'withheld';
+    return envelopeTermStatusLabel(t.status);
+}
+
+/** The two requirement flags, in the order the envelope lists them. */
+const REQUIREMENTS: ReadonlyArray<{ key: 'require_tool_prices' | 'require_resource_prices'; label: string }> = [
+    { key: 'require_tool_prices', label: 'Declared price required for tool calls, skills and A2A tasks' },
+    { key: 'require_resource_prices', label: 'Declared price required for resource reads and prompts' },
+];
+
+/**
+ * The report's tool spend: model spend and declared tool spend over the
+ * period, the calls priced and unpriced per kind, the items called most
+ * without a declared price, the requirements in force, and what the claim
+ * about the per-run cost ceiling rests on.
+ */
+function ToolSpendBlock({ section }: { section: ToolSpendSection }) {
+    const claim = section.ceiling_claim;
+    const priced = countsByKindText(section.priced_by_kind);
+    const unpriced = countsByKindText(section.unpriced_by_kind);
+    return (
+        <div className="bg-surface border border-default rounded-lg p-4 space-y-3" data-testid="report-tool-spend">
+            <p className="text-sm font-medium text-default">Tool spend</p>
+            <p className="text-[11px] text-muted">
+                Declared prices of the tool calls, resource reads, prompt gets, skill invocations and A2A tasks this system
+                made through the gateway, in US dollars. A declared price is the operator&apos;s statement, not an invoice;
+                calls an agent makes outside the gateway are not counted.
+            </p>
+            <dl className="grid grid-cols-[minmax(160px,1fr)_2fr] gap-x-4 gap-y-1 text-xs">
+                <dt className="text-muted">Model spend</dt>
+                <dd className="text-default tabular-nums">{formatChargedUsd(section.model_cost_usd)}</dd>
+                <dt className="text-muted">Declared tool spend</dt>
+                <dd className="text-default tabular-nums">{formatChargedUsd(section.tool_cost_usd)}</dd>
+                <dt className="text-muted">Priced calls</dt>
+                <dd className="text-default" data-testid="tool-spend-priced">{priced || 'none'}</dd>
+                <dt className="text-muted">Calls without a declared price</dt>
+                <dd className={unpriced ? 'text-amber-800' : 'text-default'} data-testid="tool-spend-unpriced">
+                    {unpriced || 'none'}
+                </dd>
+                {REQUIREMENTS.map((r) => (
+                    <div key={r.key} className="contents">
+                        <dt className="text-muted">{r.label}</dt>
+                        <dd className="text-default" data-testid={`tool-spend-requirement-${r.key}`}>
+                            {section[r.key] ? 'required' : 'not required'}
+                        </dd>
+                    </div>
+                ))}
+            </dl>
+            {section.unpriced_by_item.length > 0 && (
+                <div data-testid="tool-spend-unpriced-items">
+                    <p className="text-xs font-medium text-secondary mb-1">Called most without a declared price</p>
+                    <div className={`${TABLE_CONTAINER} max-w-3xl`}>
+                    <table className="text-xs w-full">
+                        <thead className={TABLE_THEAD}>
+                            <tr>
+                                <th className={TABLE_TH}>Kind</th>
+                                <th className={TABLE_TH}>Item</th>
+                                <th className={TABLE_TH}>Target</th>
+                                <th className={`${TABLE_TH} text-right`}>Calls</th>
+                            </tr>
+                        </thead>
+                        <tbody className={TABLE_TBODY}>
+                            {section.unpriced_by_item.map((i) => (
+                                <tr key={`${i.kind}-${i.target_id ?? ''}-${i.item}`}>
+                                    <td className="px-4 py-1.5 text-secondary">{priceKindLabel(i.kind)}</td>
+                                    <td className="px-4 py-1.5 font-mono text-default">{i.item}</td>
+                                    <td className="px-4 py-1.5 text-secondary">{i.target_name ?? i.target_id ?? '—'}</td>
+                                    <td className="px-4 py-1.5 text-right text-secondary">{i.calls}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                    </div>
+                </div>
+            )}
+            {claim && (
+                <div className="text-xs space-y-1" data-testid="tool-spend-claim">
+                    <p className="flex items-center gap-2">
+                        <span className="text-default font-medium">
+                            Cost ceiling of {formatChargedUsd(claim.max_cost_per_run_usd)} per run
+                        </span>
+                        <span className={`inline-flex px-2 py-0.5 rounded font-medium ${ceilingClaimClass(claim.status)}`}>
+                            {ceilingClaimLabel(claim.status)}
+                        </span>
+                    </p>
+                    <p className="text-default">{claim.statement}</p>
+                    <p className="text-muted">
+                        {claim.runs_within} of {claim.runs} runs within the ceiling, including declared tool prices
+                        {claim.rests_on_unpriced_calls > 0 ? `; ${claim.rests_on_unpriced_calls} unpriced calls in them` : ''}.
+                    </p>
+                </div>
+            )}
+        </div>
+    );
+}
 
 /** Report spec 1.1 — the learned-baselines section. */
 interface BaselineRow {
@@ -216,6 +337,7 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
     const [health, setHealth] = useState<SystemHealth | null>(null);
     const [report, setReport] = useState<Record<string, unknown> | null>(null);
     const [history, setHistory] = useState<AssuranceHistory | null>(null);
+    const [snapshotsOffset, setSnapshotsOffset] = useState(0);
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState('');
     const [error, setError] = useState('');
@@ -227,8 +349,9 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
             const [h, r, hist] = await Promise.all([
                 fetchSystemHealth(aiSystemId),
                 fetchAssuranceReport(aiSystemId),
-                fetchAssuranceHistory(aiSystemId),
+                fetchAssuranceHistory(aiSystemId, { limit: SNAPSHOTS_PAGE_SIZE, offset: 0 }),
             ]);
+            setSnapshotsOffset(0);
             setHealth(h);
             setReport(r);
             setHistory(hist);
@@ -241,6 +364,16 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
             setLoading(false);
         }
     }, [aiSystemId, fetchSystemHealth, fetchAssuranceReport, fetchAssuranceHistory]);
+
+    /** Another page of the snapshots; the health and the report stay as read. */
+    const loadSnapshots = async (at: number) => {
+        try {
+            setHistory(await fetchAssuranceHistory(aiSystemId, { limit: SNAPSHOTS_PAGE_SIZE, offset: at }));
+            setSnapshotsOffset(at);
+        } catch (err: unknown) {
+            setError(err instanceof Error ? err.message : 'Failed to load the snapshots');
+        }
+    };
 
     useEffect(() => {
         void load();
@@ -313,6 +446,17 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
     const failingDependencies = verdict ? verdict.failing_dependencies : [];
     // Null where the report carries no composition section.
     const composition = readCompositionSection(report);
+    // Null where the report carries no tool spend section (a report from before declared prices).
+    const toolSpend = readToolSpendSection(report);
+    // Null where the report carries no delegate outcome basis section.
+    const delegateBasis = readDelegateOutcomeBasis(report);
+    // Null where the report carries no consumptions section (no `consumes` policy).
+    const consumptions = readConsumptions(report);
+    // Spec 1.13: extension sections and the level caps they set; empty / null without.
+    const extensionSections = readExtensionSections(report);
+    const levelCaps = readLevelCaps(summary?.level);
+    // Null where the report carries no identity assurance section.
+    const identityAssurance = identityAssuranceSectionOf(report);
     // Null where the report carries no judgement-exclusions section.
     const exclusions = readJudgementExclusions(report);
     const excludedPeriod = readExcludedPeriod(report);
@@ -611,7 +755,13 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                 </div>
             )}
 
+            {sub === 'evidence' && delegateBasis && !error && <DelegateOutcomeBasisSection section={delegateBasis} />}
             {sub === 'evidence' && composition && !error && <CompositionReportSection section={composition} />}
+            {sub === 'evidence' && identityAssurance && !error && <IdentityAssuranceSection section={identityAssurance} />}
+            {sub === 'evidence' && consumptions && !error && <ConsumptionsReportSection entries={consumptions} />}
+            {sub === 'evidence' && extensionSections.length > 0 && !error && (
+                <ExtensionReportSections sections={extensionSections} />
+            )}
 
             {sub === 'conclusion' && compliance && !error && (
                 <div
@@ -652,12 +802,14 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                                         className={`shrink-0 inline-flex px-2 py-0.5 rounded font-medium ${
                                             t.status === 'met'
                                                 ? 'bg-green-100 text-green-800'
-                                                : t.status === 'breached'
-                                                  ? 'bg-red-100 text-red-800'
-                                                  : 'bg-slate-100 text-slate-600'
+                                                : t.status === 'met_partial'
+                                                  ? 'bg-amber-100 text-amber-800'
+                                                  : t.status === 'breached'
+                                                    ? 'bg-red-100 text-red-800'
+                                                    : 'bg-slate-100 text-slate-600'
                                         }`}
                                     >
-                                        {envelopeTermStatusLabel(t.status)}
+                                        {envelopeTermChipText(t)}
                                     </span>
                                 </li>
                             ))}
@@ -665,6 +817,8 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                     )}
                 </div>
             )}
+
+            {sub === 'conclusion' && toolSpend && !error && <ToolSpendBlock section={toolSpend} />}
 
             {/* The numeric ladder — detail, deliberately away from the
                 executive conclusion (the number measures evidence volume,
@@ -683,6 +837,27 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                             : `${summary.level.label}. `}
                         <span className="text-muted">{summary.level.means}</span>
                     </p>
+                    {levelCaps && (
+                        <div className="mt-2 text-xs text-muted space-y-1" data-testid="assurance-level-caps">
+                            {levelCaps.cappedBy && (
+                                <p data-testid="assurance-capped-by">
+                                    <span className="font-medium text-default">
+                                        Capped at level {summary.level.level} (the evidence earned {levelCaps.uncappedLevel}) by{' '}
+                                        {levelCaps.cappedBy.title}.
+                                    </span>{' '}
+                                    {levelCaps.cappedBy.reason}
+                                </p>
+                            )}
+                            <ul className="space-y-0.5">
+                                {levelCaps.caps.map((c) => (
+                                    <li key={`${c.section}-${c.rule}`} data-testid={`assurance-cap-${c.section}`}>
+                                        {c.title} limits the level to {c.maxLevel}
+                                        {c.applied ? ' (applied)' : ' (not binding)'}: {c.reason}
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
                     {summary.level.next && (
                         <p className="text-xs text-muted mt-1" data-testid="assurance-next-level">
                             Next: Level {summary.level.next.level} —{' '}
@@ -729,7 +904,7 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                     {/* The actionable half: what is blocking the next rung,
                         and the one thing to do about it. Without this the
                         ladder is a score an operator cannot move. */}
-                    {summary.level.next?.action && (
+                    {(summary.level.next?.action || summary.level.next?.status === 'capped') && (
                         <div
                             className="mt-3 rounded-md border border-default bg-surface-alt p-3"
                             data-testid="assurance-next-step"
@@ -745,10 +920,12 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                                     {summary.level.next.blocker}
                                 </p>
                             )}
-                            <p className="mt-1 text-xs text-muted">
-                                <span className="font-medium text-default">Do this:</span>{' '}
-                                {summary.level.next.action}
-                            </p>
+                            {summary.level.next.action && (
+                                <p className="mt-1 text-xs text-muted">
+                                    <span className="font-medium text-default">Do this:</span>{' '}
+                                    {summary.level.next.action}
+                                </p>
+                            )}
                         </div>
                     )}
                 </div>
@@ -1035,6 +1212,15 @@ export function AssurancePanel({ aiSystemId, initialSubTab, setActiveTab }: Assu
                             </li>
                         ))}
                     </ul>
+                    <Pagination
+                        className="mt-2"
+                        offset={snapshotsOffset}
+                        pageSize={SNAPSHOTS_PAGE_SIZE}
+                        total={history.total}
+                        onChange={(next) => void loadSnapshots(next)}
+                        testIdPrefix="assurance-snapshots"
+                        noun="snapshots"
+                    />
                 </div>
             )}
         </div>
@@ -1106,6 +1292,7 @@ function HealthBlock({
     open?: (tab: string) => void;
 }) {
     const state = health.health_state;
+    const basisSignal = readDelegateBasisSignal(health);
 
     return (
         <div className="bg-surface border border-default rounded-lg p-4 space-y-3" data-testid="health-block">
@@ -1195,6 +1382,20 @@ function HealthBlock({
                         </span>
                     );
                 })}
+                {/* The opt-in delegate_basis signal: shown only when the payload carries it. */}
+                {basisSignal && (
+                    <span
+                        className="text-xs text-muted"
+                        data-testid="component-delegate_basis_score"
+                        title={
+                            basisSignal.enabled
+                                ? `Outcomes this system returns as a delegate without a valid basis. Scored from ${basisSignal.minSegments} measured outcomes.`
+                                : 'Off: this system has not opted in to counting basis deviations in its health.'
+                        }
+                    >
+                        Delegate basis <span className="text-default">{delegateBasisSignalText(basisSignal)}</span>
+                    </span>
+                )}
             </div>
 
             {/* The disclosure. If choosing a kind could quietly stop a signal

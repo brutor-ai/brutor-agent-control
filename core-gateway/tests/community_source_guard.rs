@@ -165,9 +165,11 @@ fn community_code_names_no_enterprise_module() {
 
 #[test]
 fn community_code_names_no_enterprise_only_table() {
+    // The count of `editions.yaml`'s list after the join of both lines (the
+    // list itself is pinned to it by `tests/edition_guard_contract.rs`).
     assert_eq!(
         ENTERPRISE_ONLY_TABLES.len(),
-        37,
+        52,
         "the Enterprise-only tables"
     );
     let mut offenders = Vec::new();
@@ -292,6 +294,8 @@ fn the_lists_are_true() {
             ".extension(SystemAdministrators::new())",
             // What lets the distribution run as several instances.
             ".extension(Clustering::new())",
+            // The runtime hooks of an AI System's agent host.
+            ".extension(RuntimeHooks::new())",
         ],
         "the extensions this distribution composes"
     );

@@ -7,34 +7,20 @@
  * The provider's part of enrolment at sign-in.
  *
  * `requires_2fa_enrollment` is not a session: `login` must leave the caller
- * anonymous with nothing stored and report '2FA_ENROLLMENT_REQUIRED' with the
- * temp token, distinct from '2FA_REQUIRED' (a code is owed) so the form shows
- * the right step. The response that ends the enrolment has the shape of a
- * password sign-in (`access_token`), and `complete2FALogin` installs it.
+ * anonymous with nothing stored and report '2FA_ENROLLMENT_REQUIRED',
+ * distinct from '2FA_REQUIRED' (a code is owed) so the form shows the right
+ * step. The second step's token is a cookie the page never sees. The response
+ * that ends the enrolment has the shape of a browser sign-in (`csrf_token`;
+ * the session is the cookie it set), and `complete2FALogin` installs it.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, cleanup, waitFor, act } from '@testing-library/react';
 
-const mocks = vi.hoisted(() => ({
-    validateToken: vi.fn(),
-    setAuthToken: vi.fn(),
-    login: vi.fn(),
-    logout: vi.fn(),
-}));
-
-vi.mock('../../lib/gatewayApiClient', () => ({
-    TOKEN_EXPIRED_EVENT: 'gateway_token_expired',
-    TokenExpiredError: class extends Error {},
-    GatewayApiClient: class {
-        setAuthToken = mocks.setAuthToken;
-        validateToken = mocks.validateToken;
-        login = mocks.login;
-        logout = mocks.logout;
-    },
-}));
+vi.mock('../../lib/gatewayApiClient', async () => (await import('../../test/auth/authClient')).gatewayApiClientModule());
 
 import { AuthProvider, useAuth } from '../useAuth';
+import { mocks, NO_SESSION } from '../../test/auth/authClient';
 
 function Probe() {
     const { user, isAuthenticated, isLoading, login, complete2FALogin } = useAuth();
@@ -48,10 +34,10 @@ function Probe() {
             <button
                 data-testid="login"
                 onClick={() => {
-                    login('u', 'p', 'tenant', 'acme').catch((e: Error & { temp_token?: string }) => {
+                    login('u', 'p', 'tenant', 'acme').catch((e: Error) => {
                         const el = document.createElement('span');
                         el.setAttribute('data-testid', 'login-error');
-                        el.textContent = `${e.message}:${e.temp_token ?? '-'}`;
+                        el.textContent = `${e.message}:${Object.keys(e).join(',') || '-'}`;
                         document.body.appendChild(el);
                     });
                 }}
@@ -61,11 +47,11 @@ function Probe() {
                 onClick={() =>
                     complete2FALogin(
                         {
-                            access_token: 'enrolled-jwt',
+                            csrf_token: 'csrf-1',
                             admin: { username: 'new_mfa_admin', totp_enabled: true },
                             tenant_id: 'acme',
                             tenant_display_name: 'Acme Corp',
-                            backup_codes: ['A1B2C3D4'],
+                            recovery_codes: ['A1B2-C3D4-E5F6'],
                         },
                         'tenant',
                     )
@@ -79,6 +65,7 @@ describe('AuthProvider — enrolment at sign-in', () => {
     beforeEach(() => {
         localStorage.clear();
         vi.clearAllMocks();
+        mocks.restoreSession.mockResolvedValue(NO_SESSION);
         document.querySelectorAll('[data-testid="login-error"]').forEach((el) => el.remove());
         vi.spyOn(console, 'error').mockImplementation(() => {});
         vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -100,7 +87,6 @@ describe('AuthProvider — enrolment at sign-in', () => {
     it('does not authenticate when the server asks for enrolment', async () => {
         mocks.login.mockResolvedValue({
             requires_2fa_enrollment: true,
-            temp_token: 'enrol-9',
             tenant_id: 'acme',
             user: { username: 'u', email: 'u@acme.test' },
         });
@@ -112,20 +98,19 @@ describe('AuthProvider — enrolment at sign-in', () => {
         });
 
         await waitFor(() =>
-            expect(screen.getByTestId('login-error')).toHaveTextContent('2FA_ENROLLMENT_REQUIRED:enrol-9'),
+            expect(screen.getByTestId('login-error')).toHaveTextContent('2FA_ENROLLMENT_REQUIRED:tenant_id,tenant_display_name'),
         );
         expect(screen.getByTestId('state')).toHaveTextContent('anonymous');
         expect(screen.getByTestId('username')).toHaveTextContent('-');
-        expect(localStorage.getItem('gateway_user')).toBeNull();
-        expect(localStorage.getItem('gateway_admin_type')).toBeNull();
-        expect(localStorage.getItem('gateway_tenant_id')).toBeNull();
-        expect(mocks.setAuthToken).not.toHaveBeenCalled();
+        expect(localStorage.length).toBe(0);
     });
 
     it.each([
         ['an enrolment', { requires_2fa_enrollment: true }, '2FA_ENROLLMENT_REQUIRED'],
         ['a code', { requires_2fa: true }, '2FA_REQUIRED'],
-    ])('writes the temp token of a sign-in that owes %s nowhere in the browser console', async (_what, answer, reported) => {
+    ])('writes nothing of a sign-in that owes %s to the browser console, and hands on no token', async (_what, answer, reported) => {
+        // Even an answer that did carry a token (none does for a browser) is
+        // not handed on: the error carries the tenant alone.
         mocks.login.mockResolvedValue({ ...answer, temp_token: 'temp-token-7f3a', tenant_id: 'acme', user: { username: 'u' } });
         renderIt();
         await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anonymous'));
@@ -133,7 +118,7 @@ describe('AuthProvider — enrolment at sign-in', () => {
         act(() => {
             screen.getByTestId('login').click();
         });
-        await waitFor(() => expect(screen.getByTestId('login-error')).toHaveTextContent(`${reported}:temp-token-7f3a`));
+        await waitFor(() => expect(screen.getByTestId('login-error')).toHaveTextContent(`${reported}:tenant_id,tenant_display_name`));
 
         // Everything a console call was handed, own properties of errors included.
         const written = [console.error, console.warn, console.log]
@@ -156,12 +141,10 @@ describe('AuthProvider — enrolment at sign-in', () => {
         });
 
         await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('authenticated'));
-        expect(mocks.setAuthToken).toHaveBeenCalledWith('enrolled-jwt');
         expect(screen.getByTestId('username')).toHaveTextContent('new_mfa_admin');
         expect(screen.getByTestId('tenant')).toHaveTextContent('acme');
         expect(screen.getByTestId('tenant-name')).toHaveTextContent('Acme Corp');
-        // The backup codes are shown once by the form; they are not kept.
-        expect(localStorage.getItem('gateway_user')).not.toContain('A1B2C3D4');
-        expect(localStorage.getItem('gateway_user')).not.toContain('backup_codes');
+        // The recovery codes are shown once by the form; nothing is kept.
+        expect(localStorage.length).toBe(0);
     });
 });

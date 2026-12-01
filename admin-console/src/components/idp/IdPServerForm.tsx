@@ -8,10 +8,21 @@ import { AlertCircle, Check, Info, Settings, Shield, Globe, Loader } from 'lucid
 import { useGateway } from '../../hooks/useGateway';
 import { IdPConfig } from '../../lib/types';
 import { asyncHandler } from '../../lib/asyncSafe';
-import { refusalMessage } from '../../lib/serverRefusal';
+import { refusalMessage, serverRefusal } from '../../lib/serverRefusal';
+import { isTrustBundleRefusal, trustBundleRefusalSentence } from '../../lib/trustBundles';
+import {
+    generateAwsServerId,
+    identityRefusalSentence,
+    presetFieldProblems,
+    prefillFor,
+    WORKLOAD_PRESETS,
+    workloadKindOf,
+    type WorkloadKind,
+} from '../../lib/workloadPresets';
 import { unavailableProtocol } from './protocolAvailability';
 import { CheckboxField, TextField } from './IdPFormFields';
-import { errorKind } from '../../lib/narrow';
+import WorkloadPresetFields from './WorkloadPresetFields';
+import { errorKind, errorMessage, getString } from '../../lib/narrow';
 
 interface IdPServerFormProps {
     idp?: IdPConfig | null;
@@ -32,6 +43,12 @@ const OIDC_FORM_FIELDS = [
     'introspection_endpoint',
 ] as const;
 
+/** The audiences as the form holds them: one per line or comma-separated. */
+const audiencesOf = (text: string): string[] => text.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+
+/** The lifetime ceiling as the form holds it: '' for none. */
+const lifetimeOf = (text: string): number | null => (text.trim() === '' ? null : Number(text));
+
 const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                                          idp,
                                                          isEdit = false,
@@ -39,13 +56,25 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                                          onSuccess,
                                                          onCancel
                                                      }) => {
-    const { createIdPConfig, updateIdPConfig } = useGateway();
-
+    const { createIdPConfig, updateIdPConfig, gatewayClient } = useGateway();
+    // The administrator's tenant, which a generated AWS server id names. Null
+    // until it is read (or known unreadable, then `default`, the one tenant of
+    // the Community Edition): an id is not generated before then, it is filled
+    // in the moment the tenant settles. A console with no client has nothing
+    // to read it with, so its tenant is `default` at once rather than never.
+    const [readTenantId, setTenantId] = useState<string | null>(null);
+    const tenantId = gatewayClient ? readTenantId : 'default';
+    // The tenant as it settled, for a choice made in the same batch as the
+    // answer: such a choice would read null from the render before it.
+    const settledTenant = useRef<string | null>(null);
+    // Why the tenant could not be read, said beside a generated server id.
+    const [tenantUnread, setTenantUnread] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState('basic');
     const [submitting, setSubmitting] = useState(false);
 
     // Initial form state - memoized to prevent recreation. An identity
-    // provider is an OIDC one: the console has no other protocol.
+    // provider is an OIDC one, or an AWS IAM workload issuer (protocol
+    // `aws_iam`, set from its kind on save).
     const initialFormState = useRef({
         name: '',
         issuer: '',
@@ -74,9 +103,35 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
         // tokens, one per line or comma-separated; split on submit.
         // Empty: the core accepts no workload tokens from this IdP.
         workload_audiences: '',
+        // The workload issuer kind ('' for none) and the fields of some kinds.
+        workload_kind: '',
+        spiffe_trust_domain: '',
+        max_token_lifetime_s: '',
+        aws_server_id: '',
     });
 
     const [formData, setFormData] = useState(initialFormState.current);
+
+    function settleTenant(id: string) {
+        settledTenant.current = id;
+        setTenantId(id);
+        setFormData((prev) => (prev.workload_kind === 'aws_iam' && !prev.aws_server_id.trim()
+            ? { ...prev, aws_server_id: generateAwsServerId(id) }
+            : prev));
+    }
+    useEffect(() => {
+        if (!gatewayClient) return;
+        let current = true;
+        gatewayClient.getCurrentTenant().then(
+            (tenant) => { if (current) settleTenant(tenant.id || 'default'); },
+            (error: unknown) => {
+                if (!current) return;
+                setTenantUnread(errorMessage(error, 'The tenant could not be read.'));
+                settleTenant('default');
+            },
+        );
+        return () => { current = false; };
+    }, [gatewayClient]);
 
     // A stored provider of another protocol (SAML) cannot be edited: shown
     // as OIDC, a save would turn it into an OIDC provider.
@@ -128,6 +183,10 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                 workload_audiences: Array.isArray(idp.workload_audiences)
                     ? idp.workload_audiences.join('\n')
                     : '',
+                workload_kind: workloadKindOf(idp) ?? '',
+                spiffe_trust_domain: idp.spiffe_trust_domain ?? '',
+                max_token_lifetime_s: typeof idp.max_token_lifetime_s === 'number' ? String(idp.max_token_lifetime_s) : '',
+                aws_server_id: idp.aws_server_id ?? '',
             });
             loadedIdpIdRef.current = idpId;
         } else if (!idp && loadedIdpIdRef.current !== null) {
@@ -156,17 +215,64 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
         }
     }, [errors]); // Only recreate if errors change
 
+    const kind = workloadKindOf(formData);
+    const isAws = kind === 'aws_iam';
+    // A stored provider keeps its protocol: an OIDC one cannot become an AWS
+    // IAM issuer, nor an AWS IAM one anything else.
+    const storedAws = isEdit && idp?.protocol === 'aws_iam';
+
+    /** Choosing a kind fills in what that kind always has, where the field is still empty. */
+    const chooseKind = (next: WorkloadKind | null) => {
+        const tenant = gatewayClient ? settledTenant.current : 'default';
+        setFormData((prev) => {
+            const updated = { ...prev, workload_kind: next ?? '' };
+            if (next === null) return updated;
+            const fill = prefillFor(next, prev.issuer);
+            if (fill.issuer && !prev.issuer.trim()) updated.issuer = fill.issuer;
+            if (fill.jwks_uri && !prev.jwks_uri.trim()) updated.jwks_uri = fill.jwks_uri;
+            if (fill.workload_audiences && !prev.workload_audiences.trim()) updated.workload_audiences = fill.workload_audiences.join('\n');
+            if (fill.max_token_lifetime_s && !prev.max_token_lifetime_s.trim()) updated.max_token_lifetime_s = String(fill.max_token_lifetime_s);
+            if (next === 'aws_iam' && !prev.aws_server_id.trim() && tenant !== null) updated.aws_server_id = generateAwsServerId(tenant);
+            return updated;
+        });
+        setErrors({});
+    };
+
+    // Before the tenant settles there is nothing to name yet; the id is filled
+    // in when it does, and what the administrator typed is kept.
+    const generateServerId = () => {
+        if (tenantId === null) return;
+        setFormData((prev) => ({ ...prev, aws_server_id: generateAwsServerId(tenantId) }));
+    };
+
     const validateForm = () => {
         const newErrors: Record<string, string> = {};
 
         if (!formData.name.trim()) newErrors.name = 'Name is required';
+
+        // What the kind needs, and the fields it names.
+        Object.assign(newErrors, presetFieldProblems(kind, {
+            issuer: formData.issuer,
+            jwks_uri: formData.jwks_uri,
+            spiffe_trust_domain: formData.spiffe_trust_domain,
+            aws_server_id: formData.aws_server_id,
+            max_token_lifetime_s: lifetimeOf(formData.max_token_lifetime_s),
+            workload_audiences: audiencesOf(formData.workload_audiences),
+        }));
+        if (isAws) {
+            // An AWS IAM issuer has no issuer URL and no endpoints.
+            setErrors(newErrors);
+            return Object.keys(newErrors).length === 0;
+        }
+
         if (!formData.issuer.trim()) newErrors.issuer = 'Issuer is required';
         if (!formData.type) newErrors.type = 'Type is required';
 
-        if (!formData.authorization_endpoint.trim()) {
+        // A workload issuer signs tokens; it logs nobody in.
+        if (kind === null && !formData.authorization_endpoint.trim()) {
             newErrors.authorization_endpoint = 'Authorization endpoint is required';
         }
-        if (!formData.token_endpoint.trim()) {
+        if (kind === null && !formData.token_endpoint.trim()) {
             newErrors.token_endpoint = 'Token endpoint is required';
         }
 
@@ -174,7 +280,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
 
         urlFields.forEach(field => {
             const value = formData[field];
-            if (value && typeof value === 'string' && value.trim()) {
+            if (value && typeof value === 'string' && value.trim() && !newErrors[field]) {
                 try {
                     new URL(value.trim());
                 } catch {
@@ -198,8 +304,56 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
 
         setSubmitting(true);
         try {
+            // What the last save was refused for no longer stands.
+            setErrors(prev => {
+                if (!prev.submit) return prev;
+                const rest = { ...prev };
+                delete rest.submit;
+                return rest;
+            });
+
+            if (isAws) {
+                // Nothing of OIDC: the Control Plane gives the provider its
+                // issuer from the server id.
+                const aws = {
+                    name: formData.name,
+                    enabled: formData.enabled,
+                    description: formData.description,
+                    logo_url: formData.logo_url,
+                    workload_kind: 'aws_iam' as const,
+                    aws_server_id: formData.aws_server_id.trim(),
+                };
+                if (isEdit && idp?.id) {
+                    await updateIdPConfig(idp.id, aws);
+                } else {
+                    await createIdPConfig({ ...aws, protocol: 'aws_iam', type: 'manual' });
+                }
+                if (onSuccess) onSuccess();
+                if (onSave) onSave();
+                return;
+            }
+
+            const {
+                workload_kind: _kind,
+                spiffe_trust_domain: _trustDomain,
+                max_token_lifetime_s: _lifetime,
+                aws_server_id: _serverId,
+                ...oidcFields
+            } = formData;
+            // The kind and what it takes: sent with a kind, and on every
+            // update so that "not a workload issuer" clears them. A new
+            // provider without a kind is sent as before: not a workload issuer.
+            const preset = kind !== null || isEdit
+                ? {
+                    workload_kind: kind,
+                    spiffe_trust_domain: kind !== null && WORKLOAD_PRESETS[kind].needsTrustDomain ? formData.spiffe_trust_domain.trim() : null,
+                    max_token_lifetime_s: kind !== null ? lifetimeOf(formData.max_token_lifetime_s) : null,
+                    aws_server_id: null,
+                }
+                : {};
             const configData = {
-                ...formData,
+                ...oidcFields,
+                protocol: 'oidc' as const,
                 scopes_supported: formData.scopes_supported
                     .split(',')
                     .map(s => s.trim())
@@ -218,19 +372,9 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                     .filter(Boolean),
                 // Always sent, so clearing the field clears the
                 // audiences (no workload tokens accepted).
-                workload_audiences: formData.workload_audiences
-                    .split(/[\n,]/)
-                    .map(s => s.trim())
-                    .filter(Boolean),
+                workload_audiences: audiencesOf(formData.workload_audiences),
+                ...preset,
             };
-
-            // What the last save was refused for no longer stands.
-            setErrors(prev => {
-                if (!prev.submit) return prev;
-                const rest = { ...prev };
-                delete rest.submit;
-                return rest;
-            });
 
             if (isEdit && idp?.id) {
                 await updateIdPConfig(idp.id, configData);
@@ -242,9 +386,18 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
             if (onSave) onSave();
         } catch (error) {
             console.error('❌ Failed to save IdP config:', errorKind(error));
+            // A coded refusal of the preset rules says what to do, and a
+            // field it names gets the server's sentence beside it.
+            const coded = serverRefusal(error);
+            const field = getString(coded?.context, 'field');
             setErrors(prev => ({
                 ...prev,
-                submit: refusalMessage(error, 'Failed to save configuration')
+                ...(field && coded?.message ? { [field]: coded.message } : {}),
+                submit: coded
+                    ? isTrustBundleRefusal(coded)
+                        ? trustBundleRefusalSentence(coded)
+                        : identityRefusalSentence(coded)
+                    : refusalMessage(error, 'Failed to save configuration')
             }));
         } finally {
             setSubmitting(false);
@@ -330,6 +483,22 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 helpText="A friendly name for this identity provider"
                             />
 
+                            <WorkloadPresetFields
+                                kind={formData.workload_kind}
+                                spiffeTrustDomain={formData.spiffe_trust_domain}
+                                maxTokenLifetime={formData.max_token_lifetime_s}
+                                awsServerId={formData.aws_server_id}
+                                errors={errors}
+                                onKindChange={chooseKind}
+                                onChange={handleChange}
+                                onGenerateServerId={generateServerId}
+                                generateServerIdPending={tenantId === null ? 'Reading the tenant…' : null}
+                                serverIdNote={tenantUnread ? `${tenantUnread} A generated server id names the tenant "default"; edit it if you like.` : null}
+                                disabledKinds={isEdit && !storedAws ? ['aws_iam'] : []}
+                                locked={storedAws}
+                            />
+
+                            {!isAws && (<>
                             <TextField
                                 label="Issuer URL"
                                 name="issuer"
@@ -369,6 +538,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                         placeholder="https://accounts.google.com/.well-known/openid-configuration"
                                         helpText="OIDC discovery endpoint (optional if manually configuring)"
                                     />
+                            </>)}
 
                             <div className="mb-4">
                                 <label className="block text-sm font-medium text-secondary mb-1">
@@ -405,7 +575,12 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                     )}
 
                     {/* Endpoints Tab */}
-                    {activeTab === 'endpoints' && (
+                    {activeTab === 'endpoints' && isAws && (
+                        <p className="text-sm text-secondary" data-testid="idp-aws-no-endpoints">
+                            An AWS IAM issuer has no endpoints: agents send a signed AWS request to the token exchange, and the gateway asks AWS who signed it.
+                        </p>
+                    )}
+                    {activeTab === 'endpoints' && !isAws && (
                         <div>
                             <TextField
                                 label="Authorization Endpoint"
@@ -413,7 +588,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 value={formData.authorization_endpoint}
                                 onChange={handleChange}
                                 errors={errors}
-                                required
+                                required={kind === null}
                                 placeholder="https://accounts.google.com/o/oauth2/v2/auth"
                                 helpText="OAuth 2.0 authorization endpoint"
                             />
@@ -424,7 +599,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 value={formData.token_endpoint}
                                 onChange={handleChange}
                                 errors={errors}
-                                required
+                                required={kind === null}
                                 placeholder="https://oauth2.googleapis.com/token"
                                 helpText="OAuth 2.0 token endpoint"
                             />
@@ -435,6 +610,7 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                 value={formData.jwks_uri}
                                 onChange={handleChange}
                                 errors={errors}
+                                required={kind !== null}
                                 placeholder="https://www.googleapis.com/oauth2/v3/certs"
                                 helpText="JSON Web Key Set URI for validating tokens"
                             />
@@ -460,6 +636,12 @@ const IdPServerForm: React.FC<IdPServerFormProps> = ({
                                     <code>aud</code> matches one of these. Leave empty to not accept workload tokens
                                     from this IdP. One per line or comma-separated.
                                 </p>
+                                {errors.workload_audiences && (
+                                    <div className="flex items-center gap-1 mt-1 text-red-500 text-sm">
+                                        <AlertCircle size={14} />
+                                        <span>{errors.workload_audiences}</span>
+                                    </div>
+                                )}
                             </div>
 
                             <TextField

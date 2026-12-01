@@ -137,6 +137,8 @@ class TestResourceTypes:
         "semantic_cache",
         # Declared dependency edges (card → service map).
         "ai_system_dependency",
+        # Run policies, fact extractors, fact-source trust.
+        "run_policy",
     ]
 
     @pytest.mark.asyncio
@@ -417,7 +419,7 @@ class TestRustProxyCompatibility:
     RUST_MATCH_ARMS = [
         "model", "routing_group", "mcp_server", "server_config",
         "skill", "agent_skill", "resource_group", "guardrail",
-        "membership", "assign", "semantic_cache", "ai_system_dependency",
+        "membership", "assign", "semantic_cache", "ai_system_dependency", "run_policy",
     ]
 
     @pytest.mark.parametrize("resource_type", RUST_MATCH_ARMS)
@@ -628,3 +630,18 @@ def test_ai_system_dependency_type_is_pinned_in_both_repos():
     assert INVALIDATION_AI_SYSTEM_DEPENDENCY == "ai_system_dependency"
     registry = core_source("services", "cache", "invalidation.rs").read_text()
     assert re.search(r'resource_types: &\[[^\]]*"ai_system_dependency"[^\]]*\]', registry)
+
+
+def test_run_policy_type_is_pinned_in_both_repos():
+    """Wire contract: the CP publishes this literal on every run policy, fact
+    extractor and fact-source trust write, and the core registers a handler
+    that drops the AI System's compiled policy set: a rename on either side
+    leaves the core judging steps by the old rules until the cache TTL."""
+    import re
+
+    from app.services.cache_invalidation import INVALIDATION_RUN_POLICY
+    from tests.core_repo import core_source
+
+    assert INVALIDATION_RUN_POLICY == "run_policy"
+    registry = core_source("services", "cache", "invalidation.rs").read_text()
+    assert re.search(r'resource_types: &\[[^\]]*"run_policy"[^\]]*\]', registry)

@@ -256,6 +256,39 @@ describe('LLMCatalogAdminTab', () => {
         expect(_stableToast.success).toHaveBeenCalled();
     });
 
+    it("shows a catalog entry's batch prices and sends the edited ones", async () => {
+        mockList.mockResolvedValue({
+            catalog: [
+                buildEntry({
+                    id: 'batch-me',
+                    display_name: 'GPT-4o',
+                    batch_cost_per_input_token: 0.00125,
+                    batch_cost_per_output_token: 0.005,
+                }),
+            ],
+            total: 1,
+        });
+        mockUpdate.mockResolvedValue(buildEntry({ id: 'batch-me' }));
+        render(<LLMCatalogAdminTab />);
+        await waitFor(() => screen.getByText('GPT-4o'));
+        fireEvent.click(screen.getByRole('button', { name: /Edit GPT-4o/i }));
+        await waitFor(() => screen.getByText(/Edit catalog entry — GPT-4o/i));
+        fireEvent.click(screen.getByRole('button', { name: /^cost/i }));
+
+        const batchIn = screen.getByLabelText<HTMLInputElement>('Batch input cost (USD per 1M tokens)');
+        const batchOut = screen.getByLabelText<HTMLInputElement>('Batch output cost (USD per 1M tokens)');
+        expect(batchIn.value).toBe('0.00125');
+        expect(batchOut.value).toBe('0.005');
+        fireEvent.change(batchIn, { target: { value: '0.001' } });
+        fireEvent.change(batchOut, { target: { value: '' } });
+        fireEvent.click(screen.getByRole('button', { name: /Save Model/i }));
+
+        await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1));
+        const [, body] = mockUpdate.mock.calls[0];
+        expect(body.batch_cost_per_input_token).toBe(0.001);
+        expect(body.batch_cost_per_output_token).toBeNull();
+    });
+
     it('deletes an entry and refreshes', async () => {
         mockList.mockResolvedValue({
             catalog: [buildEntry({ id: 'del-me', display_name: 'Doomed' })],

@@ -4,7 +4,7 @@
 """
 Boot-time secret-consistency preflight.
 
-Every trial download mints a UNIQUE ``ENCRYPTION_KEY`` / ``JWT_SECRET`` /
+Every trial download mints a UNIQUE ``ENCRYPTION_KEY`` /
 ``BRUTOR_GATEWAY_SERVICE_API_KEY`` (the trial download service stamps fresh
 ``secrets.token_urlsafe`` values into the bundle's ``.env``). If an
 operator reuses a Postgres **volume** from a previous install while
@@ -44,7 +44,7 @@ _PLACEHOLDER_MARKERS = ("your-", "change-this", "changeme")
 _REMEDIATION = (
     "This usually means you reused a Postgres volume from a PREVIOUS "
     "install while running a NEW trial download — each download mints "
-    "unique ENCRYPTION_KEY / JWT_SECRET / BRUTOR_GATEWAY_SERVICE_API_KEY, so "
+    "unique ENCRYPTION_KEY / BRUTOR_GATEWAY_SERVICE_API_KEY, so "
     "data encrypted/hashed under the old secrets cannot validate under "
     "the new ones. Fix: either wipe the stale volume "
     "(`docker compose down -v` then `up`) to re-seed under the current "
@@ -83,7 +83,7 @@ def _check_encryption_key(db: Session, encryption_service, logger) -> None:
     from app.database.models.llm_model import LLModel
 
     row = (
-        db.query(LLModel.id, LLModel.api_key)
+        db.query(LLModel.id, LLModel.tenant_id, LLModel.api_key)
         .filter(LLModel.api_key.isnot(None), LLModel.api_key != "")
         .first()
     )
@@ -92,9 +92,11 @@ def _check_encryption_key(db: Session, encryption_service, logger) -> None:
         # nothing to verify; the first real decrypt will reveal a mismatch.
         return
 
-    model_id, ciphertext = row
+    model_id, tenant_id, ciphertext = row
     try:
-        encryption_service.decrypt(ciphertext)
+        from app.services.keyring.context import Row
+
+        encryption_service.open_row(Row("llm_model", "api_key", model_id, tenant_id), ciphertext)
         logger.info("Secret preflight: ENCRYPTION_KEY matches the database")
     except Exception:
         logger.error(

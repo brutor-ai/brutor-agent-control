@@ -4,8 +4,9 @@
 //! Prometheus metrics. Scraped via `GET /metrics`.
 
 use prometheus::{
-    Encoder, HistogramVec, IntCounterVec, Registry, TextEncoder, histogram_opts, opts,
+    Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, TextEncoder, histogram_opts, opts,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_gauge_vec_with_registry,
 };
 
 /// Lazily-built registry. We keep a single global so all metrics
@@ -16,6 +17,12 @@ pub struct Metrics {
     pub executions_total: IntCounterVec,
     pub execution_duration_ms: HistogramVec,
     pub script_executions_total: IntCounterVec,
+    /// 1 while a sandbox self-test check passes, 0 otherwise.
+    pub sandbox_ready: IntGaugeVec,
+    pub memory_limit_mechanism: IntGaugeVec,
+    /// `/scan` requests, labelled by scanner and outcome (a scan status, or
+    /// the refusal's code).
+    pub scans_total: IntCounterVec,
 }
 
 impl Default for Metrics {
@@ -63,11 +70,44 @@ impl Metrics {
         )
         .expect("metric registration");
 
+        let sandbox_ready = register_int_gauge_vec_with_registry!(
+            opts!(
+                "skill_runner_sandbox_ready",
+                "1 while the sandbox self-test check passes, 0 otherwise. Executions are refused unless every check is 1."
+            ),
+            &["check"],
+            registry
+        )
+        .expect("metric registration");
+
+        let memory_limit_mechanism = register_int_gauge_vec_with_registry!(
+            opts!(
+                "skill_runner_memory_limit_mechanism",
+                "1 for the way a script's memory limit is held, 0 for the others: cgroup (the kernel caps each sandbox's processes together), rlimit (the kernel caps each process; the runner sums them every 20 ms) or poll (gvisor: the runner sums them every 20 ms)."
+            ),
+            &["mechanism"],
+            registry
+        )
+        .expect("metric registration");
+
+        let scans_total = register_int_counter_vec_with_registry!(
+            opts!(
+                "skill_runner_scans_total",
+                "Total /scan requests, labelled by scanner and outcome (clean, findings, error, timeout, incomplete, or the refusal's code)."
+            ),
+            &["scanner", "outcome"],
+            registry
+        )
+        .expect("metric registration");
+
         Self {
             registry,
             executions_total,
             execution_duration_ms,
             script_executions_total,
+            sandbox_ready,
+            memory_limit_mechanism,
+            scans_total,
         }
     }
 

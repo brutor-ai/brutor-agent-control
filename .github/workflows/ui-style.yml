@@ -1,0 +1,103 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The shared UI style (ui-style/, an npm workspace of the repository root):
+# the generated stylesheet, type check, lint under its warning cap and the
+# tests; then the consoles that use it, built, because a change here can
+# break either. The Enterprise Admin Console and the User Portal are built
+# where this checkout has them. No repository secret.
+
+name: UI Style
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ui-style/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ui-style.yml"
+  pull_request:
+    paths:
+      - "ui-style/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ui-style.yml"
+  workflow_dispatch:
+
+# One run per ref at a time. A newer push cancels the superseded run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: ui-style
+
+jobs:
+  test:
+    timeout-minutes: 15
+    name: Generated stylesheet, type check, lint, tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install every workspace from the root lock
+        working-directory: .
+        run: npm ci
+
+      - name: Generated stylesheet is what the transforms produce
+        run: npm run generate:check
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Lint (0 errors; warnings capped in package.json)
+        run: npm run lint
+
+      - name: Run tests
+        run: npm run test:run
+
+  consumers:
+    # Three production builds, one after the other.
+    timeout-minutes: 45
+    name: The consoles that use it build
+    runs-on: ubuntu-24.04
+    env:
+      # The Enterprise console's build needs more than Node's default heap.
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install every workspace from the root lock
+        working-directory: .
+        run: npm ci
+
+      - name: Admin Console (Community)
+        working-directory: admin-console
+        run: npm run build && npm run licenses:check && npm run scan:bundle
+
+      - name: Admin Console (Enterprise)
+        if: hashFiles('admin-console/enterprise/package.json') != ''
+        working-directory: admin-console
+        run: npm run enterprise:build && npm run enterprise:licenses:check
+
+      - name: User Portal
+        if: hashFiles('user-portal/package.json') != ''
+        working-directory: user-portal
+        run: npm run build && npm run licenses:check

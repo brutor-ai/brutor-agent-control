@@ -113,23 +113,42 @@ pub async fn load_status(
     db: &sqlx::PgPool,
     tenant_id: &str,
 ) -> Result<Option<TenantStatus>, sqlx::Error> {
-    let row: Option<(bool, Option<String>, Option<Value>, Option<Value>)> = sqlx::query_as(
-        "SELECT suspended, suspension_reason, features, identity_policy_default \
-         FROM tenants WHERE id = $1",
+    type Row = (
+        bool,
+        Option<String>,
+        Option<Value>,
+        Option<Value>,
+        i64,
+        bool,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT suspended, suspension_reason, features, identity_policy_default, \
+         max_price_per_call_micros, skills_mcp_extension FROM tenants WHERE id = $1",
     )
     .bind(tenant_id)
     .fetch_optional(db)
     .await?;
     Ok(row.map(
-        |(suspended, suspension_reason, features, identity_default)| TenantStatus {
+        |(
             suspended,
             suspension_reason,
-            features: TenantFeatures::from_column(features.as_ref()),
-            identity_policy_default: identity_default.filter(|v| !v.is_null()).map(|value| {
-                crate::services::identity_policy::IdentityPolicyDefault::from_stored(
-                    &value, tenant_id,
-                )
-            }),
+            features,
+            identity_default,
+            max_price_per_call_micros,
+            skills_mcp_extension,
+        )| {
+            TenantStatus {
+                suspended,
+                suspension_reason,
+                features: TenantFeatures::from_column(features.as_ref()),
+                identity_policy_default: identity_default.filter(|v| !v.is_null()).map(|value| {
+                    crate::services::identity_policy::IdentityPolicyDefault::from_stored(
+                        &value, tenant_id,
+                    )
+                }),
+                max_price_per_call_micros,
+                skills_mcp_extension,
+            }
         },
     ))
 }

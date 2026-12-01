@@ -23,7 +23,16 @@ const getComplianceOverview = vi.fn();
 const toast = { success: vi.fn(), error: vi.fn() };
 
 const gateway = {
-    gatewayClient: { listComplianceSystems, getAISystemComplianceProfile, putAISystemComplianceProfile, listSystemDocumentationExports, exportSystemDocumentation, getComplianceOverview },
+    gatewayClient: {
+        listComplianceSystems,
+        getAISystemComplianceProfile,
+        putAISystemComplianceProfile,
+        // A change of the risk tier is previewed first; no floor rises in these cases.
+        previewAISystemComplianceProfile: () => Promise.resolve([]),
+        listSystemDocumentationExports,
+        exportSystemDocumentation,
+        getComplianceOverview,
+    },
 };
 
 vi.mock('../../../hooks/useGateway', () => ({

@@ -36,8 +36,8 @@ Operator workflow:
 
 Secret handling:
   * `secret_access_key` and `webhook_bearer` are encrypted via
-    `EncryptionService` before persistence (same Fernet primitive
-    used for OAuth tokens at rest). They never appear in to_dict()
+    `EncryptionService` before persistence (keyring envelopes, as
+    every stored secret). They never appear in to_dict()
     output or in API responses except for the brief moment between
     POST/PATCH and persistence.
 
@@ -52,6 +52,7 @@ Field allowlist:
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -65,6 +66,7 @@ from sqlalchemy import (
 from sqlalchemy.sql import func
 
 from app.database import Base
+from app.services.keyring.context import Row, json_pointer
 
 
 # Destination-type constants. String values are the wire format
@@ -102,6 +104,14 @@ SECRET_KEYS = {
 
 # Stored beside a webhook's encrypted headers: their names, which are shown.
 HEADER_NAMES_KEY = "header_names"
+
+
+def secret_row(destination_id: str, tenant_id: str, stored_key: str) -> Row:
+    """What the secret stored under `stored_key` of a destination's `config`
+    is sealed for: the destination's row and the secret's place in the
+    document (`/<stored_key>`), so two secrets of one destination cannot be
+    swapped."""
+    return Row("audit_export_destinations", "config", destination_id, tenant_id).at(json_pointer([stored_key]))
 
 
 def stored_mark(secret_name: str) -> str:
@@ -187,7 +197,7 @@ class AuditExportDestination(Base):
     #     "prefix": "brutor/proxy-logs",       # optional, no leading slash
     #     "region": "us-east-1",
     #     "access_key_id": "AKIA…",
-    #     "secret_access_key_encrypted": "<Fernet token>",
+    #     "secret_access_key_encrypted": "<keyring envelope>",
     #     "endpoint_url": null | "https://s3.example.com",
     #     "sse": null | "AES256" | "aws:kms",  # server-side encryption
     #     "sse_kms_key_id": null | "arn:aws:kms:…"
@@ -197,7 +207,7 @@ class AuditExportDestination(Base):
     #   {
     #     "url": "https://splunk.example.com/services/collector",
     #     "headers": {"X-Custom-Header": "…"},  # optional extra headers
-    #     "bearer_token_encrypted": null | "<Fernet token>"
+    #     "bearer_token_encrypted": null | "<keyring envelope>"
     #   }
     config = Column(
         JSON,
@@ -214,6 +224,20 @@ class AuditExportDestination(Base):
             "include all PROXY_LOG_CSV_HEADERS fields. Used to redact "
             "PII columns before logs leave the org."
         ),
+    )
+
+    # The abuse-detection preset: a fixed column set (no client address)
+    # with the address replaced by a keyed hash. A preset destination has no
+    # allow-list of its own; only a preset destination has a hash key.
+    preset = Column(
+        String(32),
+        nullable=True,
+        comment="Export preset: NULL = none (the allow-list applies); abuse_detection",
+    )
+    address_hmac_key_encrypted = Column(
+        Text,
+        nullable=True,
+        comment="Key of the preset's address hash: 32 random bytes, encrypted with ENCRYPTION_KEY",
     )
 
     interval_seconds = Column(
@@ -306,6 +330,19 @@ class AuditExportDestination(Base):
             "tenant_id",
             "enabled",
         ),
+        CheckConstraint(
+            "preset IS NULL OR preset IN ('abuse_detection')",
+            name="ck_audit_export_preset",
+        ),
+        # A JSON null is no allow-list either (the column stores None as JSON null).
+        CheckConstraint(
+            "preset IS NULL OR field_allowlist IS NULL OR json_typeof(field_allowlist) = 'null'",
+            name="ck_audit_export_preset_or_allowlist",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "address_hmac_key_encrypted IS NULL OR COALESCE(preset = 'abuse_detection', false)",
+            name="ck_audit_export_hmac_needs_preset",
+        ),
         {
             "comment": (
                 "Per-tenant scheduled exports of proxy_logs to S3 / "
@@ -336,6 +373,8 @@ class AuditExportDestination(Base):
             "enabled": self.enabled,
             "config": config_view,
             "field_allowlist": self.field_allowlist,
+            "preset": self.preset,
+            "has_address_hmac_key": self.address_hmac_key_encrypted is not None,
             "interval_seconds": self.interval_seconds,
             "last_exported_at": (
                 self.last_exported_at.isoformat()

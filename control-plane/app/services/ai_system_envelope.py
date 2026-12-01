@@ -57,7 +57,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from app.constants.drift_resolution import ENVELOPE_METRIC_PREFIX
@@ -120,14 +120,31 @@ TERM_MAX_DURATION_PER_RUN = "max_duration_seconds_per_run"
 # The governed steps of a run that are not model calls: tool calls, skill
 # executions and agent-to-agent hops.
 TERM_MAX_ACTIONS_PER_RUN = "max_actions_per_run"
-# How many runs one credential may start in a window, and the window's
+# How many runs one principal may start in a window, and the window's
 # length. Not a ceiling of one run: it bounds how many runs there are.
 TERM_MAX_NEW_RUNS_PER_WINDOW = "max_new_runs_per_window"
 TERM_NEW_RUNS_WINDOW_SECONDS = "new_runs_window_seconds"
+# Flags: a declared price is required for every call of the kinds a flag
+# covers. They follow the run: once a system that declares one takes a step
+# in a run, every later step of the run, on any hop, is held to it. A call
+# of a covered kind with no declared price is refused (403
+# TOOL_PRICE_REQUIRED), so a system that claims a cost ceiling can show that
+# nothing outside it ran.
+TERM_REQUIRE_TOOL_PRICES = "require_tool_prices"
+TERM_REQUIRE_RESOURCE_PRICES = "require_resource_prices"
+# Maps: a ceiling per action, or per surface, on the governed steps of one
+# run (a run-policy `at_most` the gateway keeps on its always-on counters).
+TERM_MAX_CALLS_PER_ACTION_PER_RUN = "max_calls_per_action_per_run"
+TERM_MAX_CALLS_PER_SURFACE_PER_RUN = "max_calls_per_surface_per_run"
 #: The window the gateway uses when none is declared, and the longest one
 #: it keeps a set of runs for.
 DEFAULT_NEW_RUNS_WINDOW_SECONDS = 3_600
 MAX_NEW_RUNS_WINDOW_SECONDS = 31 * 86_400
+# How many runs one principal may hold open at once. Not a ceiling of one
+# run either: it bounds how many runs are open together, so a caller cannot
+# keep a long tail of runs alive to stay under the new-runs window.
+TERM_MAX_OPEN_RUNS_PER_PRINCIPAL = "max_open_runs_per_principal"
+MAX_OPEN_RUNS_PER_PRINCIPAL = 100_000
 
 #: Terms the core enforces at the gate. Everything else is graded only.
 ENFORCED_TERMS = frozenset({
@@ -140,6 +157,11 @@ ENFORCED_TERMS = frozenset({
     TERM_MAX_DURATION_PER_RUN,
     TERM_MAX_NEW_RUNS_PER_WINDOW,
     TERM_NEW_RUNS_WINDOW_SECONDS,
+    TERM_REQUIRE_TOOL_PRICES,
+    TERM_REQUIRE_RESOURCE_PRICES,
+    TERM_MAX_OPEN_RUNS_PER_PRINCIPAL,
+    TERM_MAX_CALLS_PER_ACTION_PER_RUN,
+    TERM_MAX_CALLS_PER_SURFACE_PER_RUN,
 })
 
 #: Enforced terms the run ledger holds no fact for: the gateway refuses
@@ -147,14 +169,53 @@ ENFORCED_TERMS = frozenset({
 #: without grading them (`STATUS_NOT_GRADED`). A conversation's spend, the
 #: steps the gateway admitted to a run (a step a later gate refuses gives
 #: its unit back, which the ledger's own counts do not), and the runs a
-#: credential started are counted by the gateway and recorded nowhere a
-#: report could read a worst case from.
+#: credential started, and the runs a principal holds open, are counted by
+#: the gateway and recorded nowhere a report could read a worst case from.
 ENFORCED_ONLY_TERMS = frozenset({
     TERM_MAX_COST_PER_SESSION,
     TERM_MAX_ACTIONS_PER_RUN,
     TERM_MAX_NEW_RUNS_PER_WINDOW,
     TERM_NEW_RUNS_WINDOW_SECONDS,
+    TERM_REQUIRE_TOOL_PRICES,
+    TERM_REQUIRE_RESOURCE_PRICES,
+    TERM_MAX_OPEN_RUNS_PER_PRINCIPAL,
+    TERM_MAX_CALLS_PER_ACTION_PER_RUN,
+    TERM_MAX_CALLS_PER_SURFACE_PER_RUN,
 })
+
+#: A term whose value is a flag: declared as JSON `true`, or not declared.
+UNIT_FLAG = "flag"
+
+#: A term whose value is an object of whole-number ceilings by key (an
+#: action, or a surface): at most `ENVELOPE_MAP_MAX` entries, each from
+#: `ENVELOPE_VALUE_RANGE`.
+UNIT_MAP = "map"
+ENVELOPE_MAP_MAX = 50
+ENVELOPE_VALUE_RANGE = (1, 100_000)
+#: A key of the per-action map, in bytes.
+ENVELOPE_ACTION_MAX_BYTES = 200
+#: The keys of the per-surface map: the surfaces with a governed action.
+ENVELOPE_SURFACES = ("mcp", "system", "skill", "a2a")
+#: What kind of key each map term has.
+MAP_KEY_KINDS = {
+    TERM_MAX_CALLS_PER_ACTION_PER_RUN: "action",
+    TERM_MAX_CALLS_PER_SURFACE_PER_RUN: "surface",
+}
+
+#: The price kinds each requirement flag covers.
+REQUIREMENT_KINDS: Dict[str, Tuple[str, ...]] = {
+    TERM_REQUIRE_TOOL_PRICES: ("a2a_task", "skill", "tool"),
+    TERM_REQUIRE_RESOURCE_PRICES: ("prompt", "resource"),
+}
+
+
+def required_price_kinds(envelope: Optional[Dict[str, Any]]) -> frozenset:
+    """The price kinds a declared envelope requires a price for."""
+    kinds: set = set()
+    for term, covered in REQUIREMENT_KINDS.items():
+        if (envelope or {}).get(term) is True:
+            kinds.update(covered)
+    return frozenset(kinds)
 
 #: direction: which way is stricter. `max` terms tighten downward, `min`
 #: terms tighten upward. The contract diff and the evaluator both read
@@ -258,20 +319,22 @@ ENVELOPE_TERMS: Dict[str, Dict[str, Any]] = {
     TERM_MAX_NEW_RUNS_PER_WINDOW: {
         "direction": "max",
         "unit": "count",
-        "label": "New runs per credential in a window",
+        "label": "New runs per principal in a window",
         "signal": "cost",
         "enforced": True,
         "graded": False,
         "help": (
-            "The most runs one credential (an agent identity, otherwise an "
-            "API key) may start in a window while it acts in this system. A "
-            "new run is the first governed call that carries a run id the "
-            "gateway has not seen from that credential in the window; further "
-            "calls of the same run do not count again. It bounds how many "
-            "runs there are, so a caller cannot stay under every per-run "
-            "ceiling by putting each step in a run of its own. The window is "
-            "new_runs_window_seconds, an hour (3600) when that is not "
-            "declared. A whole number of at least 1. Enforced and not graded."
+            "The most runs one principal (an agent identity, an API key, or a "
+            "person's session) may start in a window while it acts in this "
+            "system. A new run is a governed call that neither continues a run "
+            "(with its run handle or a verified delegation chain) nor names a "
+            "run id the gateway has already seen from that principal in the "
+            "window; further calls of the same run do not count again. It bounds how many runs there are, so "
+            "a caller cannot stay under every per-run ceiling by putting each "
+            "step in a run of its own. The window is new_runs_window_seconds, an "
+            "hour (3600) when that is not declared. When this is not declared the "
+            "gateway applies 200, whatever the AI System's run continuity. A "
+            "whole number of at least 1. Enforced and not graded."
         ),
     },
     TERM_NEW_RUNS_WINDOW_SECONDS: {
@@ -289,6 +352,25 @@ ENVELOPE_TERMS: Dict[str, Dict[str, Any]] = {
             "counts in: a whole number from 1 to 2678400 (31 days); an hour "
             "(3600) when not declared. Declared only together with "
             "max_new_runs_per_window."
+        ),
+    },
+    TERM_MAX_OPEN_RUNS_PER_PRINCIPAL: {
+        "direction": "max",
+        "unit": "count",
+        "label": "Open runs per principal",
+        "signal": "cost",
+        "enforced": True,
+        "graded": False,
+        "maximum": MAX_OPEN_RUNS_PER_PRINCIPAL,
+        "help": (
+            "Runs one principal may hold open at once while acting in this AI "
+            "System. A run is open from its first step (or POST /v1/runs) until "
+            "it is ended, finalised as idle, or 24 hours pass without a step "
+            "(10 minutes for a run opened with POST /v1/runs that has taken no "
+            "step). A principal is an agent identity, an API key, or a person's "
+            "session. When this is not declared the gateway applies 50, whatever "
+            "the AI System's run continuity. A whole number from 1 to 100000. "
+            "Enforced and not graded."
         ),
     },
     TERM_MAX_DEPTH_PER_RUN: {
@@ -319,6 +401,73 @@ ENVELOPE_TERMS: Dict[str, Dict[str, Any]] = {
             "blocks the approved retry. Catches the stall that burns little "
             "per call but holds a slot open forever. Start generous — set it "
             "from the observed p95 run duration on the Signals tab."
+        ),
+    },
+    TERM_MAX_CALLS_PER_ACTION_PER_RUN: {
+        "direction": "max",
+        "unit": UNIT_MAP,
+        "label": "Calls per action per run",
+        "signal": "cost",
+        "enforced": True,
+        "graded": False,
+        "map_keys": "action",
+        "help": (
+            "A ceiling per action on how many times one run may take it: an object of "
+            "canonical action to a whole number from 1 to 100000, at most 50 entries "
+            "(for example `mcp:crm/export_report`, never a glob, a model call or an `llm:` "
+            "action). Counts every admitted step of the run, a delegate's steps in the same run "
+            "included; a step another check refuses does not count. The step that would pass the "
+            "ceiling is refused (429 run_cap_reached). A tool, skill or agent card keeps its count "
+            "and its limit when it is renamed. Enforced and not graded."
+        ),
+    },
+    TERM_MAX_CALLS_PER_SURFACE_PER_RUN: {
+        "direction": "max",
+        "unit": UNIT_MAP,
+        "label": "Calls per surface per run",
+        "signal": "cost",
+        "enforced": True,
+        "graded": False,
+        "map_keys": "surface",
+        "help": (
+            "The same ceiling per surface: an object of `mcp`, `system`, `skill` or `a2a` to a "
+            "whole number from 1 to 100000. Counts every admitted step of the run on that surface. "
+            "Enforced and not graded."
+        ),
+    },
+    TERM_REQUIRE_TOOL_PRICES: {
+        "direction": "max",
+        "unit": UNIT_FLAG,
+        "label": "Require a declared price for every tool call",
+        "signal": "cost",
+        "enforced": True,
+        "graded": False,
+        "covers": list(("a2a_task", "skill", "tool")),
+        "help": (
+            "Refuse every tool call, skill invocation and A2A task that has no "
+            "declared price (403 TOOL_PRICE_REQUIRED), so the run cost ceiling "
+            "counts everything the system's runs spend. A declared free call "
+            "(price 0) passes. Follows the run: once this system takes a step "
+            "in a run, every later step of the run is held to it, on every "
+            "hop. Declared as true; omit it to remove it. Removing it is a "
+            "widening that needs approval."
+        ),
+    },
+    TERM_REQUIRE_RESOURCE_PRICES: {
+        "direction": "max",
+        "unit": UNIT_FLAG,
+        "label": "Require a declared price for every resource read and prompt",
+        "signal": "cost",
+        "enforced": True,
+        "graded": False,
+        "covers": list(("prompt", "resource")),
+        "help": (
+            "Refuse every MCP resource read and prompt get that has no declared "
+            "price (403 TOOL_PRICE_REQUIRED). Separate from "
+            "require_tool_prices, so a system can require prices for the calls "
+            "that bill per action without requiring one for every read. "
+            "Follows the run like require_tool_prices. Declared as true; omit "
+            "it to remove it."
         ),
     },
     TERM_MAX_MONTHLY_COST: {
@@ -408,6 +557,12 @@ _WORST_RUN_FACT = {
 SYSTEM_ACTOR_ENVELOPE = "system:envelope-evaluator"
 
 STATUS_MET = "met"
+#: A cost term met by the measured spend, in runs some of whose calls had no
+#: declared price: the measured spend is a floor, so the claim is partial.
+STATUS_MET_PARTIAL = "met_partial"
+#: The reason of a cost term withheld because calls ran unpriced while a
+#: requirement covering their kind was in force (`insufficient_evidence`).
+REASON_UNPRICED_UNDER_REQUIREMENT = "unpriced_under_requirement"
 STATUS_BREACHED = "breached"
 STATUS_INSUFFICIENT = "insufficient_evidence"
 #: An enforced term the ledger has no fact for (`ENFORCED_ONLY_TERMS`):
@@ -433,6 +588,23 @@ def known_terms() -> Dict[str, Dict[str, Any]]:
     terms: Dict[str, Dict[str, Any]] = {}
     for term, spec in ENVELOPE_TERMS.items():
         unit = spec["unit"]
+        if unit == UNIT_MAP:
+            # An object of whole numbers by key: the bounds are each value's.
+            terms[term] = {
+                "graded": True, "parameterized": False, "whole_number": True,
+                "minimum": float(ENVELOPE_VALUE_RANGE[0]), "exclusive_minimum": None,
+                "maximum": float(ENVELOPE_VALUE_RANGE[1]), "default": None, "requires": None,
+                "max_entries": ENVELOPE_MAP_MAX, **spec,
+            }
+            continue
+        if unit == UNIT_FLAG:
+            # A flag has no bounds: its one value is `true`.
+            terms[term] = {
+                "graded": True, "parameterized": False, "whole_number": False,
+                "minimum": None, "exclusive_minimum": None, "maximum": None,
+                "default": None, "requires": None, **spec,
+            }
+            continue
         terms[term] = {
             "graded": True,
             "parameterized": False,
@@ -445,6 +617,68 @@ def known_terms() -> Dict[str, Dict[str, Any]]:
             **spec,
         }
     return terms
+
+
+def contract_envelope_schema() -> Dict[str, Any]:
+    """The `operating_envelope` object of the published contract schema
+    (`app/standards/ai_system_contract.schema.json`), generated from the term
+    vocabulary so the two cannot disagree: every declarable term with the
+    domain `validate_envelope` holds it to, a parameterised term as a
+    pattern of its key, and nothing else."""
+    from app.constants.outcomes import OUTCOME_PART_PATTERN
+
+    def value_schema(spec: Dict[str, Any]) -> Dict[str, Any]:
+        unit = spec["unit"]
+        if unit == UNIT_FLAG:
+            return {"type": "boolean", "const": True}
+        if unit == UNIT_MAP:
+            keys = (
+                {"enum": list(ENVELOPE_SURFACES)} if spec["map_keys"] == "surface"
+                else {"type": "string", "maxLength": ENVELOPE_ACTION_MAX_BYTES}
+            )
+            return {
+                "type": "object",
+                "maxProperties": ENVELOPE_MAP_MAX,
+                "propertyNames": keys,
+                "additionalProperties": {
+                    "type": "integer", "minimum": ENVELOPE_VALUE_RANGE[0], "maximum": ENVELOPE_VALUE_RANGE[1],
+                },
+            }
+        if unit == "usd":
+            return {"type": "number", "exclusiveMinimum": 0}
+        if unit == "rate":
+            return {"type": "number", "minimum": 0, "maximum": 1}
+        out: Dict[str, Any] = {"type": "number", "minimum": 1, "multipleOf": 1}
+        if spec.get("maximum") is not None:
+            out["maximum"] = spec["maximum"]
+        return out
+
+    properties: Dict[str, Any] = {}
+    patterns: Dict[str, Any] = {}
+    for term in sorted(ENVELOPE_TERMS):
+        spec = ENVELOPE_TERMS[term]
+        if spec.get("parameterized"):
+            key = (
+                f"^{term}{TERM_PARAM_SEPARATOR}{OUTCOME_PART_PATTERN}"
+                rf"(\.{OUTCOME_PART_PATTERN})?$"
+            )
+            patterns[key] = value_schema(spec)
+        else:
+            properties[term] = value_schema(spec)
+    out: Dict[str, Any] = {
+        "type": "object",
+        "description": (
+            "Declared bounds on cost and outcome mix, and the price requirements. "
+            "Every graded term is computable from gateway-observed ledger facts; "
+            "there is deliberately no correctness term, because a proxy has no "
+            "ground truth."
+        ),
+        "additionalProperties": False,
+        "properties": properties,
+    }
+    if patterns:
+        out["patternProperties"] = patterns
+    return out
 
 
 class EnvelopeValidationError(ValueError):
@@ -471,11 +705,39 @@ def term_label(key: str) -> str:
     return f"{label}: {param}" if param else label
 
 
-def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+def validate_map_term(term: str, value: Any) -> List[str]:
+    """The paths of the problems of a per-run call-count map; `[]` when it is
+    valid. `""` is the map itself (not an object, or too many entries), `/<key>`
+    an entry with a key or a value outside the term's domain."""
+    from app.services.run_policy_grammar import has_wildcard, is_canonical_action
+
+    if not isinstance(value, dict):
+        return [""]
+    problems = []
+    if len(value) > ENVELOPE_MAP_MAX:
+        problems.append("")
+    for key, count in value.items():
+        if MAP_KEY_KINDS[term] == "action":
+            key_ok = (
+                isinstance(key, str) and is_canonical_action(key) and not has_wildcard(key)
+                and len(key.encode()) <= ENVELOPE_ACTION_MAX_BYTES and not key.startswith(("llm:", "model:"))
+            )
+        else:
+            key_ok = key in ENVELOPE_SURFACES
+        count_ok = (
+            isinstance(count, int) and not isinstance(count, bool)
+            and ENVELOPE_VALUE_RANGE[0] <= count <= ENVELOPE_VALUE_RANGE[1]
+        )
+        if not key_ok or not count_ok:
+            problems.append(f"/{key}")
+    return sorted(set(problems))
+
+
+def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Normalize and validate a declared envelope.
 
-    Returns a plain {term: float} dict (stable for hashing), or None for
-    an empty declaration. Unknown terms are refused rather than stored:
+    Returns a plain {term: float} dict (stable for hashing), a flag term
+    `True`, or None for an empty declaration. Unknown terms are refused rather than stored:
     a term nobody evaluates is a promise nobody keeps, and it would still
     render in the contract an approver signs.
     """
@@ -484,7 +746,7 @@ def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float
     if not isinstance(raw, dict):
         raise EnvelopeValidationError("operating_envelope must be an object")
 
-    normalized: Dict[str, float] = {}
+    normalized: Dict[str, Any] = {}
     for key, value in raw.items():
         spec = term_spec(str(key))
         if spec is None:
@@ -501,6 +763,28 @@ def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float
                 )
         elif param is not None:
             raise EnvelopeValidationError(f"{base} takes no outcome parameter, got {key!r}")
+        if spec["unit"] == UNIT_MAP:
+            problems = validate_map_term(base, value)
+            if problems:
+                raise EnvelopeValidationError(
+                    f"{key} must be an object of {MAP_KEY_KINDS[base]} to a whole number from "
+                    f"{ENVELOPE_VALUE_RANGE[0]} to {ENVELOPE_VALUE_RANGE[1]}, at most {ENVELOPE_MAP_MAX} "
+                    f"entries; refused: {', '.join(p or 'the map' for p in problems)}"
+                )
+            if value:
+                normalized[key] = {k: value[k] for k in sorted(value, key=lambda k: k.encode())}
+            continue
+        if spec["unit"] == UNIT_FLAG:
+            # One stored form: `true`. "Not required" is the term's absence,
+            # so a contract has one way to say it and one hash for it.
+            if value is True:
+                normalized[key] = True
+                continue
+            if value is False:
+                raise EnvelopeValidationError(
+                    f"{key} is either true or absent: omit the term to remove it"
+                )
+            raise EnvelopeValidationError(f"{key} is a flag: declare it as true, or omit it")
         if isinstance(value, bool):
             raise EnvelopeValidationError(f"{key} must be a number, got {value!r}")
         try:
@@ -525,9 +809,12 @@ def validate_envelope(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float
 
     for key, number in normalized.items():
         spec = term_spec(key)
+        if spec["unit"] in (UNIT_FLAG, UNIT_MAP):
+            continue
         maximum = spec.get("maximum")
         if maximum is not None and number > maximum:
-            raise EnvelopeValidationError(f"{key} must be at most {maximum} (31 days)")
+            bound = f"{int(maximum)} (31 days)" if spec["unit"] == "seconds" else f"{int(maximum)}"
+            raise EnvelopeValidationError(f"{key} must be at most {bound}")
         requires = spec.get("requires")
         if requires is not None and requires not in normalized:
             raise EnvelopeValidationError(
@@ -552,7 +839,6 @@ def _observed_facts(
     graded = (
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
         judged_run(AISystemRun, purpose=PURPOSE_RATE),
         *((AISystemRun.started_at >= since,) if since is not None else ()),
     )
@@ -599,7 +885,6 @@ def _observed_facts(
     monthly = db.query(func.sum(AISystemRun.total_cost_usd)).filter(
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
         AISystemRun.started_at >= month_ago,
     ).scalar()
 
@@ -626,7 +911,6 @@ def _observed_facts(
     excluded_q = db.query(func.count(AISystemRun.id)).filter(
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
         AISystemRun.terminal_state.isnot(None),
         ~judged_run(AISystemRun, purpose=PURPOSE_RATE),
     )
@@ -681,7 +965,6 @@ def _outcome_facts(
     graded = (
         AISystemRun.tenant_id == tenant_id,
         AISystemRun.ai_system_id == ai_system_id,
-        AISystemRun.is_replay.is_(False),
         judged_run(AISystemRun, purpose=PURPOSE_RATE),
         classes_cond((RUN_SUCCESS, RUN_NO_WORK)),
         *((AISystemRun.started_at >= since,) if since is not None else ()),
@@ -702,8 +985,12 @@ def _outcome_facts(
     }
 
 
-def _fmt(value: float, unit: str, *, precise: bool = False) -> str:
+def _fmt(value: Any, unit: str, *, precise: bool = False) -> str:
     """Render a bound or an observation in its own unit."""
+    if unit == UNIT_FLAG:
+        return "required" if value is True else "not required"
+    if unit == UNIT_MAP:
+        return f"{len(value)} entries"
     if unit == "usd":
         return f"${value:,.4f}" if precise else f"${value:,.2f}"
     if unit == "rate":
@@ -713,7 +1000,9 @@ def _fmt(value: float, unit: str, *, precise: bool = False) -> str:
     return f"{value:,.0f}"
 
 
-def _severity(declared: float, observed: float, direction: str) -> str:
+def _severity(declared: Any, observed: Any, direction: str) -> str:
+    if isinstance(declared, bool) or isinstance(observed, bool):
+        return "medium"  # a flag has no magnitude
     if declared <= 0:
         return "high"
     ratio = (observed / declared) if direction == "max" else (
@@ -758,6 +1047,15 @@ def evaluate_envelope(
         db, system.tenant_id, system.id, [envelope_metric_key(k) for k in declared]
     )
     facts_at: Dict[Optional[datetime], Dict[str, Any]] = {since: base}
+    from app.services import ai_system_tool_spend as tool_spend
+
+    lookups: List[Any] = []
+
+    def requirement() -> Any:
+        # Read once, and only when a graded run had an unpriced call.
+        if not lookups:
+            lookups.append(tool_spend.RequirementLookup(db, system.tenant_id, system.id))
+        return lookups[0]
 
     terms: List[Dict[str, Any]] = []
     for key, bound in declared.items():
@@ -830,34 +1128,116 @@ def evaluate_envelope(
                 else "below the declared minimum"
             detail = f"observed {shown}, {comparator} of {bound_shown}"
 
-        terms.append(
-            {
-                "term": key,
-                "label": term_label(key),
-                "unit": spec["unit"],
-                "direction": spec["direction"],
-                "declared": bound,
-                "observed": observed,
-                "status": status,
-                "severity": severity,
-                "detail": detail,
-                # The report and the form both need to say which terms
-                # stop traffic and which only grade it.
-                "enforced": bool(spec.get("enforced")),
-                # Graded from this epoch on (None: the period).
-                "epoch_starts_at": floor.isoformat() if floor is not None else None,
-            }
-        )
+        entry = {
+            "term": key,
+            "label": term_label(key),
+            "unit": spec["unit"],
+            "direction": spec["direction"],
+            "declared": bound,
+            "observed": observed,
+            "status": status,
+            "severity": severity,
+            "detail": detail,
+            # The report and the form both need to say which terms
+            # stop traffic and which only grade it.
+            "enforced": bool(spec.get("enforced")),
+            # Graded from this epoch on (None: the period).
+            "epoch_starts_at": floor.isoformat() if floor is not None else None,
+        }
+        if tool_spend.is_cost_term(key) and status in (STATUS_MET, STATUS_BREACHED):
+            _grade_cost_claim(db, system, entry, key, effective, param, requirement)
+        terms.append(entry)
 
     return {
         "terms": terms,
         "breached": sum(1 for t in terms if t["status"] == STATUS_BREACHED),
-        "insufficient": sum(1 for t in terms if t["status"] == STATUS_INSUFFICIENT),
+        # A withheld cost claim is insufficient evidence for a reason of its
+        # own and is counted apart: the measured spend was graded.
+        "insufficient": sum(
+            1 for t in terms
+            if t["status"] == STATUS_INSUFFICIENT and t.get("reason") != REASON_UNPRICED_UNDER_REQUIREMENT
+        ),
+        "partial": sum(1 for t in terms if t["status"] == STATUS_MET_PARTIAL),
+        "withheld": sum(1 for t in terms if t.get("reason") == REASON_UNPRICED_UNDER_REQUIREMENT),
         "evaluated_runs": base["finished"],
         # Finished runs in the period an incident window excluded.
         "excluded_runs": base["excluded_runs"],
         "period_hours": period_hours,
     }
+
+
+def _cost_term_runs(system: ResourceGroup, key: str, effective: Optional[datetime], param: Optional[str]):
+    """The runs a cost term is graded over: the same selection as its fact."""
+    graded = [
+        AISystemRun.tenant_id == system.tenant_id,
+        AISystemRun.ai_system_id == system.id,
+        judged_run(AISystemRun, purpose=PURPOSE_RATE),
+        *((AISystemRun.started_at >= effective,) if effective is not None else ()),
+    ]
+    base, _ = split_term(key)
+    if key == TERM_MAX_MONTHLY_COST:
+        return [
+            AISystemRun.tenant_id == system.tenant_id,
+            AISystemRun.ai_system_id == system.id,
+            AISystemRun.started_at >= datetime.now(timezone.utc) - timedelta(days=30),
+        ]
+    if key == TERM_MAX_AVG_COST_PER_TASK:
+        return graded + [class_cond(RUN_SUCCESS)]
+    if base == TERM_AVG_COST_PER_OUTCOME:
+        return graded + [classes_cond((RUN_SUCCESS, RUN_NO_WORK)), _outcome_match(param or "")]
+    return graded + [AISystemRun.terminal_state.isnot(None)]
+
+
+def _grade_cost_claim(
+    db: Session, system: ResourceGroup, entry: Dict[str, Any], key: str,
+    effective: Optional[datetime], param: Optional[str], requirement,
+) -> None:
+    """Grade a measured cost term's claim on the unpriced calls of the runs
+    it is graded over (`ai_system_tool_spend`), in place on `entry`."""
+    from app.services import ai_system_tool_spend as tool_spend
+
+    conds = _cost_term_runs(system, key, effective, param)
+    unpriced = tool_spend.unpriced_over_runs(db, conds, requirement)
+    claim, status, reason = tool_spend.grade_claim(
+        entry["status"], unpriced["unpriced_calls"], unpriced["unpriced_under_requirement"]
+    )
+    entry.update(
+        claim_status=claim,
+        status=status,
+        unpriced_calls=unpriced["unpriced_calls"],
+        unpriced_by_kind=unpriced["unpriced_by_kind"],
+        unpriced_under_requirement=unpriced["unpriced_under_requirement"],
+    )
+    if key == TERM_MAX_COST_PER_RUN:
+        runs, within = db.query(
+            func.count(AISystemRun.id),
+            func.coalesce(func.sum(case(
+                (func.coalesce(AISystemRun.total_cost_usd, 0) <= entry["declared"], 1), else_=0,
+            )), 0),
+        ).filter(*conds).one()
+        entry.update(runs=int(runs or 0), runs_within=int(within or 0))
+    bound = _fmt(entry["declared"], "usd")
+    if status == STATUS_MET_PARTIAL:
+        n = unpriced["unpriced_calls"]
+        entry["status_label"] = f"Within envelope (partial: {n} unpriced)"
+        entry["detail"] = (
+            f"{n} of the calls in these runs had no declared price: the {bound} "
+            f"{'ceiling' if key == TERM_MAX_COST_PER_RUN else 'bound'} is met by the measured spend only"
+        )
+    elif reason is not None:
+        kinds = unpriced["under_requirement_by_kind"]
+        terms = tool_spend.requirement_terms(kinds)
+        entry.update(
+            reason=reason,
+            requirements=terms,
+            unpriced_row_ids=tool_spend.unpriced_row_ids(
+                db, system.tenant_id, unpriced["under_requirement_roots"], kinds
+            ),
+            detail=(
+                f"Withheld: {unpriced['unpriced_under_requirement']} calls ran without a "
+                f"declared price while {' and '.join(terms)} was in force"
+            ),
+        )
 
 
 def envelope_metric_key(term: str) -> str:
@@ -990,6 +1370,7 @@ def emit_envelope_violations(
 __all__ = [
     "CAUSE_CONTRACT_BREACH",
     "ENVELOPE_TERMS",
+    "TERM_MAX_OPEN_RUNS_PER_PRINCIPAL",
     "known_terms",
     "TERM_AVG_COST_PER_OUTCOME",
     "TERM_MAX_OUTCOME_SHARE",
@@ -1001,6 +1382,20 @@ __all__ = [
     "STATUS_BREACHED",
     "STATUS_INSUFFICIENT",
     "STATUS_MET",
+    "STATUS_MET_PARTIAL",
+    "REASON_UNPRICED_UNDER_REQUIREMENT",
+    "TERM_REQUIRE_TOOL_PRICES",
+    "TERM_REQUIRE_RESOURCE_PRICES",
+    "UNIT_FLAG",
+    "UNIT_MAP",
+    "MAP_KEY_KINDS",
+    "validate_map_term",
+    "ENVELOPE_MAP_MAX",
+    "ENVELOPE_VALUE_RANGE",
+    "ENVELOPE_ACTION_MAX_BYTES",
+    "ENVELOPE_SURFACES",
+    "contract_envelope_schema",
+    "required_price_kinds",
     "emit_envelope_violations",
     "envelope_metric_key",
     "evaluate_envelope",

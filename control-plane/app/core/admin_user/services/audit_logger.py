@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from app.composition.principals import PRINCIPALS
 from app.core.admin_user import tenant_principal
 from app.core.logging_system import BrutorLogger
+from app.services import admin_audit
 
 
 # `Session.info` keys.
@@ -234,7 +235,9 @@ class UnifiedAdminAuditLogger:
                 resource_type=resource_type,
                 resource_id=resource_id,
                 success=success,
-                details=details or {},
+                # Every record names its request and its outcome, however
+                # the caller built its details (`app/services/admin_audit`).
+                details=admin_audit.stamp(details, success=success is True),
                 ip_address=ip_address,
                 user_agent=user_agent,
                 request_method=request_method,

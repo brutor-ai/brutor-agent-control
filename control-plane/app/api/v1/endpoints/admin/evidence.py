@@ -39,14 +39,17 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
+from app.core.model_base import BrutorModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.composition.edition import COMMUNITY, composed_edition
+from app.core.refusal import Refusal
 from app.constants.admin import AdminType
 from app.core.admin_user.dependencies import (
     get_audit_logger,
@@ -98,7 +101,7 @@ from app.middleware.trusted_proxies import client_ip
 # ---------------------------------------------------------------------------
 
 
-class RecordSummary(BaseModel):
+class RecordSummary(BrutorModel):
     record_id: str
     log_id: str
     seq: int
@@ -122,14 +125,14 @@ class RecordSummary(BaseModel):
     chain: Optional[Dict[str, Any]] = None
 
 
-class RecordListResponse(BaseModel):
+class RecordListResponse(BrutorModel):
     items: List[RecordSummary]
     total: int
     limit: int
     offset: int
 
 
-class RecordLogRef(BaseModel):
+class RecordLogRef(BrutorModel):
     log_id: str
     seq: int
     tree_size_now: int
@@ -143,7 +146,7 @@ class RecordDetail(RecordSummary):
     log: RecordLogRef
 
 
-class InclusionProof(BaseModel):
+class InclusionProof(BrutorModel):
     record_id: str
     log_id: str
     leaf_index: int
@@ -153,14 +156,14 @@ class InclusionProof(BaseModel):
     leaf_hash: str
 
 
-class TreeHeadRef(BaseModel):
+class TreeHeadRef(BrutorModel):
     id: str
     tree_size: int
     issued_at: Optional[str] = None
     grade: str
 
 
-class LogStatus(BaseModel):
+class LogStatus(BrutorModel):
     log_id: str
     tree_size: int
     root: Optional[str] = None
@@ -168,7 +171,7 @@ class LogStatus(BaseModel):
     unwitnessed_heads: int = 0
 
 
-class EvidenceSummary(BaseModel):
+class EvidenceSummary(BrutorModel):
     records_total: int
     by_verdict: Dict[str, int]
     by_kind: Dict[str, int]
@@ -178,7 +181,7 @@ class EvidenceSummary(BaseModel):
     log: Optional[LogStatus] = None
 
 
-class LogListItem(BaseModel):
+class LogListItem(BrutorModel):
     log_id: str
     tenant_id: str
     tree_size: int
@@ -190,12 +193,12 @@ class LogListItem(BaseModel):
     latest_grade: Optional[str] = None
 
 
-class LogListResponse(BaseModel):
+class LogListResponse(BrutorModel):
     items: List[LogListItem]
     total: int
 
 
-class ReceiptOut(BaseModel):
+class ReceiptOut(BrutorModel):
     id: str
     witness_id: Optional[str] = None
     kind: str
@@ -207,7 +210,7 @@ class ReceiptOut(BaseModel):
     error: Optional[str] = None
 
 
-class TreeHeadOut(BaseModel):
+class TreeHeadOut(BrutorModel):
     id: str
     log_id: str
     tenant_id: str
@@ -224,7 +227,7 @@ class TreeHeadOut(BaseModel):
     receipts: List[ReceiptOut] = Field(default_factory=list)
 
 
-class TreeHeadListResponse(BaseModel):
+class TreeHeadListResponse(BrutorModel):
     items: List[TreeHeadOut]
     total: int
     limit: int
@@ -237,7 +240,7 @@ class TreeHeadListResponse(BaseModel):
 PINNED_KEY_MAX_LEN = 16384
 
 
-class WitnessOut(BaseModel):
+class WitnessOut(BrutorModel):
     id: str
     scope: str
     tenant_id: Optional[str] = None
@@ -253,12 +256,14 @@ class WitnessOut(BaseModel):
     updated_at: Optional[str] = None
 
 
-class WitnessListResponse(BaseModel):
+class WitnessListResponse(BrutorModel):
     items: List[WitnessOut]
     total: int
 
 
-class WitnessCreateRequest(BaseModel):
+class WitnessCreateRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     scope: str = Field(SCOPE_TENANT, description="platform | tenant")
     kind: str = Field(..., description="scitt | rfc3161")
     url: str = Field(..., min_length=1, max_length=4000)
@@ -268,7 +273,7 @@ class WitnessCreateRequest(BaseModel):
     same_operator: bool = False
 
 
-class WitnessUpdateRequest(BaseModel):
+class WitnessUpdateRequest(BrutorModel):
 
     model_config = ConfigDict(extra="forbid")
     url: Optional[str] = Field(None, min_length=1, max_length=4000)
@@ -278,7 +283,7 @@ class WitnessUpdateRequest(BaseModel):
     same_operator: Optional[bool] = None
 
 
-class DisclosureOut(BaseModel):
+class DisclosureOut(BrutorModel):
     id: str
     tenant_id: str
     log_id: str
@@ -295,14 +300,16 @@ class DisclosureOut(BaseModel):
     created_by: Optional[str] = None
 
 
-class DisclosureListResponse(BaseModel):
+class DisclosureListResponse(BrutorModel):
     items: List[DisclosureOut]
     total: int
     limit: int
     offset: int
 
 
-class VerifyRequest(BaseModel):
+class VerifyRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     record_id: Optional[str] = Field(
         None, description="Verify a stored record by id (tenant-scoped)"
     )
@@ -319,7 +326,7 @@ class VerifyRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class EvidenceSettingsOut(BaseModel):
+class EvidenceSettingsOut(BrutorModel):
     tenant_id: str
     per_tenant_key: bool
     salt_digests_default: bool
@@ -327,7 +334,7 @@ class EvidenceSettingsOut(BaseModel):
     updated_by: Optional[str] = None
 
 
-class EvidenceSettingsUpdate(BaseModel):
+class EvidenceSettingsUpdate(BrutorModel):
     """Omitted fields are left unchanged."""
 
     model_config = ConfigDict(extra="forbid")
@@ -336,7 +343,33 @@ class EvidenceSettingsUpdate(BaseModel):
     salt_digests_default: Optional[bool] = None
 
 
-class KeyRotationOut(BaseModel):
+def _operates_platform(admin_type: str) -> bool:
+    """A system administrator, or the Community Edition's tenant administrator
+    (one tenant, whose administrator runs the installation)."""
+    return admin_type == AdminType.SYSTEM_ADMIN_TYPE.value or composed_edition() == COMMUNITY
+
+
+class KeyRotationIn(BrutorModel):
+    """Optional: which key the tenant's new key is. Empty, the core makes a key
+    of its configured custody (`BRUTOR_EVIDENCE_TENANT_KEY_CUSTODY`: a sealed
+    seed, or a key it creates on the keyring's key backend)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key_ref: Optional[str] = Field(
+        None,
+        max_length=1024,
+        description="An existing key on the keyring's key backend, in the backend's spelling (a KMS key "
+        "ARN, a Cloud KMS key version, a Key Vault key URL with its version, a Vault Transit "
+        "<mount>/keys/<name>/<version>, a PKCS#11 URI). Platform operators only: a system administrator, "
+        "or in the Community Edition the tenant's administrator. Never disabled by the core when rotated away from.",
+    )
+    algorithm: Optional[Literal["EdDSA", "ES256"]] = Field(
+        None, description="ES256 by default for a backend key, EdDSA for a sealed one"
+    )
+
+
+class KeyRotationOut(BrutorModel):
     """The core's rotation answer. Its members are the core's to extend, so
     unknown ones pass through instead of being stripped."""
 
@@ -347,18 +380,26 @@ class KeyRotationOut(BaseModel):
     tenant_id: Optional[str] = None
     rotation_record_id: Optional[str] = None
     created_at: Optional[str] = None
+    custody: Optional[str] = Field(None, description="sealed | created | referenced")
+    algorithm: Optional[str] = Field(None, description="EdDSA | ES256")
+    previous_key_disabled: Optional[bool] = Field(
+        None, description="Whether the previous key, created by the core on the backend, is disabled there"
+    )
 
 
-class SigningKeyOut(BaseModel):
+class SigningKeyOut(BrutorModel):
     kid: str
     scope: str = Field(..., description="deployment | tenant")
     status: str = Field(..., description="active | retired")
     created_at: Optional[str] = None
     retired_at: Optional[str] = None
     rotation_record_id: Optional[str] = None
+    custody: Optional[str] = Field(None, description="sealed | created | referenced")
+    backend: Optional[str] = Field(None, description="The key backend holding a backend key")
+    disabled_at: Optional[str] = None
 
 
-class SigningKeyListResponse(BaseModel):
+class SigningKeyListResponse(BrutorModel):
     """Public key metadata only — the seed never leaves the core. The
     deployment key configured in the core's environment has no row; the
     tenant log's `kid` names the key its records are signed under now."""
@@ -369,7 +410,7 @@ class SigningKeyListResponse(BaseModel):
     per_tenant_key: bool = False
 
 
-class BundleSelector(BaseModel):
+class BundleSelector(BrutorModel):
     """Exactly one of: `record_ids`, `root_task_id`, or `ai_system_id`
     with a `from`/`to` window."""
 
@@ -382,7 +423,9 @@ class BundleSelector(BaseModel):
     to: Optional[datetime] = None
 
 
-class BundleBuildRequest(BaseModel):
+class BundleBuildRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     selector: BundleSelector
     audience: Optional[str] = Field(
         None, max_length=255, description="Non-null seals a disclosure record naming the audience (as a digest)"
@@ -391,7 +434,9 @@ class BundleBuildRequest(BaseModel):
     framework_id: Optional[str] = Field(None, max_length=64)
 
 
-class BundleVerifyRequest(BaseModel):
+class BundleVerifyRequest(BrutorModel):
+    model_config = ConfigDict(extra="forbid")
+
     bundle: Dict[str, Any]
     bundle_digest: Optional[str] = Field(None, description="Expected digest; compared when given")
 
@@ -406,13 +451,7 @@ def _raise_bundle_error(result: Dict[str, Any]) -> None:
     if result.get("error") == core_client.ERROR_CORE:
         for prefix, status in _BUNDLE_CORE_STATUS.items():
             if detail.startswith(prefix):
-                raise HTTPException(
-                    status_code=status,
-                    detail={
-                        "error": "no_records" if status == 404 else "bundle_too_large",
-                        "detail": detail,
-                    },
-                )
+                raise Refusal(status, "no_records" if status == 404 else "bundle_too_large", detail)
     _raise_core_error(result)
 
 
@@ -422,15 +461,36 @@ _CORE_ERROR_STATUS = {
     core_client.ERROR_TENANT_KEY_UNAVAILABLE: 503,
     core_client.ERROR_INVALID_RECORD: 422,
     core_client.ERROR_PAYLOADS_UNAVAILABLE: 409,
+    core_client.ERROR_KEY_IN_USE: 409,
+    core_client.ERROR_INVALID_REQUEST: 422,
+    core_client.ERROR_KEY_BACKEND: 502,
     core_client.ERROR_CORE: 502,
     core_client.ERROR_CORE_UNREACHABLE: 502,
 }
 
 
+#: The sentence for a core error whose answer carries none.
+_CORE_ERROR_MESSAGE = {
+    core_client.ERROR_EVIDENCE_DISABLED: "Evidence recording is not enabled for this tenant.",
+    core_client.ERROR_TENANT_KEY_UNAVAILABLE: "The tenant's own evidence signing key cannot be used.",
+    core_client.ERROR_INVALID_RECORD: "The evidence record is not valid.",
+    core_client.ERROR_PAYLOADS_UNAVAILABLE: "The payloads of these records are not available.",
+    core_client.ERROR_KEY_IN_USE: "The new key is a key this deployment uses already.",
+    core_client.ERROR_INVALID_REQUEST: "The Core Gateway cannot rotate the key as asked.",
+    core_client.ERROR_KEY_BACKEND: "The key backend could not create, connect or probe the key.",
+    core_client.ERROR_CORE: "The Core Gateway refused the evidence request.",
+    core_client.ERROR_CORE_UNREACHABLE: "The Core Gateway could not be reached.",
+}
+
+
 def _raise_core_error(result: Dict[str, Any]) -> None:
-    raise HTTPException(
-        status_code=_CORE_ERROR_STATUS.get(result.get("error"), 502),
-        detail={"error": result.get("error"), "detail": result.get("detail")},
+    """The core client's `{"error", "detail"}` as a coded refusal: its error
+    is the code, its detail the sentence."""
+    code = result.get("error") or core_client.ERROR_CORE
+    raise Refusal(
+        _CORE_ERROR_STATUS.get(code, 502),
+        code,
+        str(result.get("detail") or _CORE_ERROR_MESSAGE.get(code, _CORE_ERROR_MESSAGE[core_client.ERROR_CORE])),
     )
 
 
@@ -1224,6 +1284,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
     )
     def rotate_key(
         request: Request,
+        body: Optional[KeyRotationIn] = Body(None),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -1236,14 +1297,19 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         if settings is None or not settings.per_tenant_key:
             # A tenant key the settings say is not in use would silently
             # change which key signs this tenant's records.
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "per_tenant_key_disabled",
-                    "detail": "Enable per_tenant_key in evidence settings before rotating",
-                },
+            raise Refusal(
+                409, "per_tenant_key_disabled", "Enable per_tenant_key in evidence settings before rotating"
             )
-        result = core_client.rotate_key(resolved)
+        wanted = body or KeyRotationIn()
+        if wanted.key_ref is not None and not _operates_platform(admin_type):
+            # A tenant naming a key in the operator's key backend would be a
+            # confused deputy: the key is the operator's to give.
+            raise Refusal(
+                403,
+                "key_ref_platform_only",
+                "Only a platform operator may name a key backend key for a tenant",
+            )
+        result = core_client.rotate_key(resolved, key_ref=wanted.key_ref, algorithm=wanted.algorithm)
         audit.log(
             action="evidence_key_rotate",
             admin=admin,
@@ -1259,6 +1325,9 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
                     "kid": result.get("kid"),
                     "previous_kid": result.get("previous_kid"),
                     "rotation_record_id": result.get("rotation_record_id"),
+                    "custody": result.get("custody"),
+                    "algorithm": result.get("algorithm"),
+                    "previous_key_disabled": result.get("previous_key_disabled"),
                 }
             ),
             db=db,

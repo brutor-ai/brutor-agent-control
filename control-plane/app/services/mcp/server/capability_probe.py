@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.core.logging_system import BrutorLogger
-from app.database.models.mcp_server import MCPServer
+from app.database.models.mcp_server import MCPServer, SERVICE_TOKEN_AUTH_TYPE
 from app.services.outbound_http import error_text
 
 PROBE_ERROR = (
@@ -81,7 +81,8 @@ async def probe_capabilities(
     """
     log = logger or BrutorLogger("mcp-probe")
 
-    can_probe = enabled and auth_type != "oauth" and not skip_probe
+    # `oauth_client_credentials`: the gateway alone holds the service token.
+    can_probe = enabled and auth_type not in ("oauth", SERVICE_TOKEN_AUTH_TYPE) and not skip_probe
     if not can_probe:
         return ProbeResult(capabilities_discovered=False)
 

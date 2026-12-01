@@ -11,6 +11,10 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
+import { Pagination } from '../ui/Pagination';
+
+/** Digests per page (twelve weeks); the server pages them against `total`. */
+const DIGESTS_PAGE_SIZE = 12;
 import { CalendarDays, ChevronDown, ChevronRight, Eye } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
@@ -77,8 +81,10 @@ function DigestBody({ content }: { content: DigestContent }) {
 
       {content.top_check_breaches.length > 0 && (
         <div>
-          <p className="text-xs font-medium text-secondary mb-1">
+          <p className="text-xs font-medium text-secondary mb-1" data-testid="digest-breaches-heading">
             Top check breaches
+            {content.check_breaches_total > content.top_check_breaches.length &&
+              ` (top ${content.top_check_breaches.length} of ${content.check_breaches_total})`}
           </p>
           <ul className="space-y-0.5">
             {content.top_check_breaches.map((breach) => (
@@ -98,6 +104,8 @@ export default function AssuranceDigestPanel() {
   const { gatewayClient } = useGateway();
   const [collapsed, setCollapsed] = useState(true);
   const [digests, setDigests] = useState<AssuranceDigest[]>([]);
+  const [digestsTotal, setDigestsTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
   const [readFailure, reads] = useReadFailures<'digests'>();
   const [preview, setPreview] = useState<DigestContent | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -105,15 +113,16 @@ export default function AssuranceDigestPanel() {
 
   const load = useCallback(async () => {
     try {
-      const listed = await gatewayClient.listAssuranceDigests(12);
+      const listed = await gatewayClient.listAssuranceDigests({ limit: DIGESTS_PAGE_SIZE, offset });
       setDigests(listed.digests);
+      setDigestsTotal(listed.total);
       setSelected(listed.digests[0] ?? null);
       reads.loaded('digests');
     } catch (err) {
       setDigests([]);
       reads.lost('digests', 'Failed to load the digests', err);
     }
-  }, [gatewayClient, reads]);
+  }, [gatewayClient, reads, offset]);
 
   useEffect(() => {
     if (!collapsed) void load();
@@ -197,6 +206,16 @@ export default function AssuranceDigestPanel() {
             </p>
           ) : (
             <div className="space-y-2">
+              {digestsTotal > DIGESTS_PAGE_SIZE && (
+                <Pagination
+                  offset={offset}
+                  pageSize={DIGESTS_PAGE_SIZE}
+                  total={digestsTotal}
+                  onChange={setOffset}
+                  testIdPrefix="assurance-digests"
+                  noun="weeks"
+                />
+              )}
               {digests.length > 1 && (
                 <div className="flex flex-wrap gap-1">
                   {digests.map((digest) => (

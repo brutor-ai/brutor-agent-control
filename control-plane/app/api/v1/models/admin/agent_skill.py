@@ -20,18 +20,21 @@ Access control:
 - There is no separate binding concept.
 """
 
-import re
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from typing import Optional, List, Dict, Any, Literal
+from pydantic import Field, field_validator, ConfigDict
+from app.core.model_base import BrutorModel
 
-from app.services import release_scope
+from app.services import agent_skill_egress, agent_skill_paths, agent_skill_risk, release_scope
+from app.services.agent_skill_format import gateway as skill_gateway
+from app.services.agent_skill_format import names as skill_names
+from app.services.agent_skill_format import sidecar as skill_sidecar
+from app.services.agent_skill_format import skill_md as skill_md_format
+from app.services.pricing import object_or_none, skill_pricing
 
 
 # =============================================================================
 # Shared Validators
 # =============================================================================
-
-SKILL_NAME_PATTERN = re.compile(r'^[a-z][a-z0-9-]{0,62}[a-z0-9]$')
 
 ALLOWED_SKILL_STATUSES = ['draft', 'validated', 'published', 'deprecated', 'archived']
 
@@ -44,27 +47,122 @@ ALLOWED_APPROVAL_STATUSES = [
 ]
 
 
+SKILL_PRICING_DESCRIPTION = (
+    "Declared price of one invocation of this skill, in `currency` (an ISO 4217 code: USD, or any "
+    "other currency the tenant has an exchange rate for): "
+    "{\"currency\": \"USD\", \"per_invocation\": 0.15, \"charge_on\": \"success\", \"source\": \"...\"}. "
+    "At least 0 with at most four more decimals than the currency's minor unit (USD six) and at "
+    "most 1000 US dollars once converted at the tenant's rate; 0 is declared free; stored in US "
+    "dollars with the declared currency, amount and rate beside it. `charge_on` \"success\" charges only "
+    "an invocation that succeeds (the default, \"dispatch\", charges every invocation that runs). "
+    "Without per_invocation the skill is unpriced and the table is stored as null; null on PATCH "
+    "removes it. The price belongs to the skill, not to a published version: it can be changed on a "
+    "published skill. Refused with 422 skill_pricing_invalid and the offending field and problem."
+)
+
+
+def _normalised_skill_pricing(value: Any) -> Optional[Dict[str, Any]]:
+    """Null or an object; the route validates and converts the rest."""
+    return object_or_none(value, skill_pricing.REFUSAL_CODE, "pricing")
+
+
 def _validate_skill_name(v: str) -> str:
-    """
-    Validate skill name follows agentskills.io spec:
-    - 1-64 chars
-    - lowercase a-z, digits, hyphens
-    - Must start with letter, end with letter or digit
-    """
-    if not SKILL_NAME_PATTERN.match(v):
-        raise ValueError(
-            "Skill name must be 2-64 chars, lowercase letters/digits/hyphens, "
-            "start with a letter, end with a letter or digit. "
-            "Example: 'query-sales-data', 'generate-report'"
-        )
+    """The Agent Skills name rule (`agent_skill_format/names.py`): 1-64
+    characters of a-z, 0-9 and '-', no '-' first or last, no '--'."""
+    return skill_names.validate_name(v)
+
+
+def _validate_semver(v: str) -> str:
+    return skill_sidecar.validate_version(v)
+
+
+def _spec_field(field: str, value: Any) -> Any:
+    """One of the specification's optional fields, by the format's rule
+    (`agent_skill_format/skill_md.py`); None is absent."""
+    if value is None:
+        return None
+    probe = {"name": "x", "description": "x", field.replace("-", "_"): value}
+    found = [d for d in skill_md_format.field_diagnostics(skill_md_format.SkillFields(**probe))
+             if d.field == field]
+    if found:
+        raise ValueError(" ".join(d.message for d in found))
+    return value
+
+
+def _spec_metadata(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    if not value:
+        return None
+    return _spec_field("metadata", value)
+
+
+def _gateway(value: Any) -> Dict[str, Any]:
+    try:
+        return skill_gateway.canonical(value)
+    except skill_gateway.GatewayConfigRefused as e:
+        raise ValueError(str(e)) from None
+
+
+def _body(v: str) -> str:
+    found = skill_md_format.body_diagnostics(v)
+    if found:
+        raise ValueError(" ".join(d.message for d in found))
     return v
+
+
+def _description(v: str) -> str:
+    found = [d for d in skill_md_format.field_diagnostics(skill_md_format.SkillFields(name="x", description=v))
+             if d.field == "description"]
+    if found:
+        raise ValueError(" ".join(d.message for d in found))
+    return v
+
+
+_COMPATIBILITY_DESCRIPTION = (
+    "The environment the skill needs (Agent Skills `compatibility`): a string of 1-500 characters, "
+    "for example 'Requires git, docker and internet access'."
+)
+_ALLOWED_TOOLS_DESCRIPTION = (
+    "The tools pre-approved for the skill (Agent Skills `allowed-tools`, experimental): one string, the "
+    "tools separated by spaces, stored as written, for example 'Bash(git:*) Read'. Not a grant: the "
+    "gateway's own policies decide what runs."
+)
+_METADATA_DESCRIPTION = (
+    "The Agent Skills `metadata`: a map of string keys to string values, the author's own (at most 128 "
+    "entries; keys in brutor.ai/ and io.modelcontextprotocol/ are reserved). It carries no product "
+    "setting: those are gateway_config."
+)
+_GATEWAY_DESCRIPTION = (
+    "The version's gateway settings (part of its content): approval_required, required_mcp_servers, "
+    "required_llm_models, oauth_scopes_required, rate_limit_tier, tags, category, icon_name, input_schema, "
+    "parameters. An unknown key is refused. Exported in brutor.skill.yaml (`gateway:`)."
+)
+
+
+_RISK_DESCRIPTION = (
+    "The version's declared tool-risk classes: any of destructive, idempotent, open_world, "
+    "read_only, stored sorted without duplicates. [] is declared: none. null (the default) is "
+    "not declared: the Core Gateway treats the risk as unknown, so a group whose grants deny a "
+    "risk class refuses the skill. Part of the version's content, fixed once it is not a draft."
+)
+
+_EGRESS_DESCRIPTION = (
+    "Where the version's scripts may connect: rules of {\"host\": \"api.example.com\" | "
+    "\"*.example.com\", \"ports\": [443]} or {\"cidr\": \"8.8.4.0/24\", \"ports\": [443]}; "
+    "ports default to [443]. A private destination (a network that covers an address that is not "
+    "public: private, shared, link-local, unique-local, ...; or a private name: *.internal, *.local, ...) "
+    "is saved only inside the private networks and names the operator declares for the installation "
+    "(BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS, read by the Control Plane and the skill runner); "
+    "a cloud metadata address only when declared exactly; loopback never. "
+    "Empty (the default) allows no network at all. Stored canonical; "
+    "part of the version's content, fixed once it is not a draft."
+)
 
 
 # =============================================================================
 # Nested Response Models
 # =============================================================================
 
-class AgentSkillGroupInfo(BaseModel):
+class AgentSkillGroupInfo(BrutorModel):
     """Nested group information in skill responses"""
     id: str
     name: str
@@ -77,45 +175,12 @@ class AgentSkillGroupInfo(BaseModel):
         from_attributes = True
 
 
-class SkillMetadataInfo(BaseModel):
-    """
-    Gateway extensions stored in the spec's metadata JSON field.
-    All fields optional — progressive enhancement.
-    """
-    required_mcp_servers: Optional[List[str]] = Field(
-        None, description="ServerConfig IDs the skill needs"
-    )
-    required_llm_models: Optional[List[str]] = Field(
-        None, description="LLModel or RoutingGroup IDs the skill needs"
-    )
-    oauth_scopes_required: Optional[List[str]] = Field(
-        None, description="OAuth scopes needed for execution"
-    )
-    rate_limit_tier: Optional[str] = Field(
-        None, description="Rate limit tier: 'standard', 'premium', 'enterprise'"
-    )
-    approval_required: Optional[bool] = Field(
-        None, description="Default approval requirement"
-    )
-    cost_estimate_usd: Optional[float] = Field(
-        None, ge=0, description="Estimated cost per execution in USD"
-    )
-    tags: Optional[List[str]] = Field(
-        None, description="Categorization tags for catalog filtering"
-    )
-    icon_name: Optional[str] = Field(
-        None, max_length=50, description="Lucide icon name for UI display"
-    )
-    category: Optional[str] = Field(
-        None, max_length=100, description="Skill category for catalog grouping"
-    )
-
-
-class ExecutionSummary(BaseModel):
+class ExecutionSummary(BrutorModel):
     """Nested execution summary in responses"""
     id: str
     skill_name: Optional[str] = None
     skill_version: Optional[str] = None
+    skill_content_hash: Optional[str] = None
     execution_status: str
     approval_status: str
     duration_ms: Optional[int] = None
@@ -134,44 +199,44 @@ class ExecutionSummary(BaseModel):
 # Skill Create / Update
 # =============================================================================
 
-class AgentSkillCreate(BaseModel):
+class AgentSkillCreate(BrutorModel):
     """
     Request model for creating an Agent Skill
 
     Follows agentskills.io spec for field naming:
-    - name: directory name convention (lowercase, hyphens)
-    - description: human-readable, 1-1024 chars
-    - skill_md_content: full SKILL.md body (below frontmatter)
-    - metadata: gateway extensions (see SkillMetadataInfo)
+    - name: the directory name (Agent Skills name rule)
+    - description: 1-1024 chars
+    - skill_md_content: the SKILL.md body (below the frontmatter), stored as sent
+    - metadata: the specification's string-to-string map
+    - gateway_config: the version's gateway settings
     """
+    model_config = ConfigDict(extra="forbid")
+
     # Spec fields
     name: str = Field(
-        ..., min_length=2, max_length=64,
-        description="Skill name: lowercase a-z, digits, hyphens. "
-                    "Must start with letter. Example: 'query-sales-data'"
+        ..., min_length=1, max_length=64,
+        description="Skill name (Agent Skills): 1-64 characters of a-z, 0-9 and '-', no '-' first or "
+                    "last, no '--'; a digit first is allowed. Example: 'query-sales-data'"
     )
     description: str = Field(
         ..., min_length=1, max_length=1024,
         description="Human-readable description of what this skill does"
     )
     skill_md_content: str = Field(
-        ..., min_length=1,
-        description="Full SKILL.md body below the YAML frontmatter (spec recommends <5000 tokens)"
+        ...,
+        description="The SKILL.md body below the YAML frontmatter, stored as sent (spec recommends <5000 "
+                    "tokens; at most 500,000 characters; may be empty, as in the specification's minimal "
+                    "example)"
     )
 
     # Spec optional fields
     license: Optional[str] = Field(
-        None, max_length=100,
-        description="License identifier: 'Apache-2.0', 'MIT', 'proprietary'"
+        None, max_length=1024,
+        description="License name or the name of a bundled licence file: 'Apache-2.0', 'Proprietary. "
+                    "LICENSE.txt has complete terms'"
     )
-    compatibility: Optional[List[str]] = Field(
-        None,
-        description="Compatible agent identifiers"
-    )
-    allowed_tools: Optional[List[str]] = Field(
-        None,
-        description="Pre-approved tool names the skill may invoke"
-    )
+    compatibility: Optional[str] = Field(None, max_length=500, description=_COMPATIBILITY_DESCRIPTION)
+    allowed_tools: Optional[str] = Field(None, description=_ALLOWED_TOOLS_DESCRIPTION)
     tenant_limits: Optional[Dict[str, Any]] = Field(
         None, description="Tenant-wide default skill limits (min-wins with RG)."
     )
@@ -190,17 +255,15 @@ class AgentSkillCreate(BaseModel):
         description="Semantic version (major.minor.patch)"
     )
 
-    # Gateway extensions (stored as metadata JSON)
-    metadata: Optional[Dict[str, Any]] = Field(
-        None,
-        description="Gateway metadata extensions (see SkillMetadataInfo for schema)"
-    )
+    # The specification's metadata, and the version's gateway settings
+    metadata: Optional[Dict[str, Any]] = Field(None, description=_METADATA_DESCRIPTION)
+    gateway_config: Optional[Dict[str, Any]] = Field(None, description=_GATEWAY_DESCRIPTION)
 
     # Group assignments (via resource_group_agent_skills association table)
     group_ids: Optional[List[str]] = Field(
         None,
         description="Resource Group IDs to assign this skill to. "
-                    "Empty/null = assign to Default group automatically."
+                    "Empty/null = no group: the skill reaches no caller until it is assigned."
     )
 
     # How this skill is consumed over MCP
@@ -210,14 +273,42 @@ class AgentSkillCreate(BaseModel):
                     "execute (legacy one-shot, deprecated), or both (transition)."
     )
 
-    # Allow a group member to download this skill for local install
-    allow_local_export: bool = Field(
-        default=False,
-        description="When true, group members may export this skill's bundle for "
-                    "install into a local agent (default off)."
+    # Whether run policies may rely on the skill's outputs as facts
+    trusted_fact_source: Optional[bool] = Field(
+        default=None,
+        description="Whether run policies may rely on this skill's outputs as facts; one flag for every "
+                    "version of the skill. Setting it needs agent_skill:update and run_policy:manage. "
+                    "Omitted: a new version keeps the skill's current trust (off for a new skill)."
     )
 
+    # Whether the skill is available for execution once published
+    enabled: bool = Field(
+        default=True,
+        description="Whether the skill is available for execution once it is published. A disabled "
+                    "skill is in no catalog and is not served; an update turns it on or off.",
+    )
+
+    # Declared price per invocation (a property of the skill, not a version)
+    pricing: Optional[Dict[str, Any]] = Field(default=None, description=SKILL_PRICING_DESCRIPTION)
+
+    @field_validator('pricing', mode='before')
+    @classmethod
+    def _pricing_normalised(cls, value: Any) -> Optional[Dict[str, Any]]:
+        return _normalised_skill_pricing(value)
+    egress_allowlist: List[Dict[str, Any]] = Field(default_factory=list, description=_EGRESS_DESCRIPTION)
+    risk_classes: Optional[List[str]] = Field(None, description=_RISK_DESCRIPTION)
+
     # Validators
+    @field_validator('egress_allowlist')
+    @classmethod
+    def _canonical_egress(cls, value: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return agent_skill_egress.canonical(value)
+
+    @field_validator('risk_classes')
+    @classmethod
+    def _canonical_risk(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        return agent_skill_risk.canonical(value)
+
     @field_validator('tenant_governance')
     @classmethod
     def _no_skill_policy(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -241,31 +332,43 @@ class AgentSkillCreate(BaseModel):
     @field_validator('version')
     @classmethod
     def validate_version(cls, v: str) -> str:
-        parts = v.split('.')
-        if len(parts) != 3 or not all(p.isdigit() for p in parts):
-            raise ValueError("Version must be semantic: 'major.minor.patch' (e.g. '1.0.0')")
-        return v
+        return _validate_semver(v)
 
     @field_validator('skill_md_content')
     @classmethod
     def validate_skill_md(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("SKILL.md content cannot be empty")
-        if len(v) > 500_000:
-            raise ValueError(
-                f"SKILL.md content too large ({len(v):,} chars). "
-                f"Spec recommends <5000 tokens. Maximum: 500,000 chars."
-            )
-        return v
+        return _body(v)
+
+    @field_validator('description')
+    @classmethod
+    def _description(cls, v: str) -> str:
+        return _description(v)
+
+    @field_validator('license', 'compatibility', 'allowed_tools')
+    @classmethod
+    def _spec_text(cls, v: Optional[str], info) -> Optional[str]:
+        return _spec_field('allowed-tools' if info.field_name == 'allowed_tools' else info.field_name, v)
+
+    @field_validator('metadata')
+    @classmethod
+    def _metadata(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+        return _spec_metadata(v)
+
+    @field_validator('gateway_config')
+    @classmethod
+    def _gateway_config(cls, v: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return _gateway(v)
 
 
-class AgentSkillUpdate(BaseModel):
+class AgentSkillUpdate(BrutorModel):
     """
     Request model for updating an Agent Skill (partial update)
 
-    Only fields included in the request body are applied.
-    Published skills cannot be updated (create a new version instead).
+    Only fields included in the request body are applied. Only a draft's
+    content can change; on any other version only `enabled`,
+    `tenant_limits` and `group_ids` are accepted (a change is a new version:
+    `POST /{id}/versions`). Standard distribution has its own route
+    (`PUT /{id}/distribution`).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -276,8 +379,8 @@ class AgentSkillUpdate(BaseModel):
     # admin form sent them, so an edit reported success and changed
     # nothing — a silent no-op is worse than a refusal.
     name: Optional[str] = Field(
-        None, min_length=2, max_length=64,
-        description="Skill name: lowercase a-z, digits, hyphens."
+        None, min_length=1, max_length=64,
+        description="Skill name (Agent Skills name rule)."
     )
     version: Optional[str] = Field(
         None, max_length=50,
@@ -288,15 +391,19 @@ class AgentSkillUpdate(BaseModel):
         description="Updated description"
     )
     skill_md_content: Optional[str] = Field(
-        None, min_length=1,
-        description="Updated SKILL.md body"
+        None,
+        description="Updated SKILL.md body, stored as sent"
     )
-    license: Optional[str] = Field(None, max_length=100)
-    compatibility: Optional[List[str]] = None
-    allowed_tools: Optional[List[str]] = None
-    metadata: Optional[Dict[str, Any]] = None
+    license: Optional[str] = Field(None, max_length=1024)
+    compatibility: Optional[str] = Field(None, max_length=500, description=_COMPATIBILITY_DESCRIPTION)
+    allowed_tools: Optional[str] = Field(None, description=_ALLOWED_TOOLS_DESCRIPTION)
+    metadata: Optional[Dict[str, Any]] = Field(None, description=_METADATA_DESCRIPTION)
+    gateway_config: Optional[Dict[str, Any]] = Field(None, description=_GATEWAY_DESCRIPTION)
     enabled: Optional[bool] = None
-    allow_local_export: Optional[bool] = None
+    trusted_fact_source: Optional[bool] = Field(
+        None, description="Whether run policies may rely on the skill's outputs as facts (every version); "
+                          "needs agent_skill:update and run_policy:manage"
+    )
     tenant_limits: Optional[Dict[str, Any]] = None
     tenant_governance: Optional[Dict[str, Any]] = Field(
         None, description="A policy on the skill itself. Not available in this release: only an empty value is accepted."
@@ -305,6 +412,14 @@ class AgentSkillUpdate(BaseModel):
         None,
         description="Consumption mode over MCP: progressive | execute | both."
     )
+
+    # Declared price per invocation (a property of the skill, not a version)
+    pricing: Optional[Dict[str, Any]] = Field(default=None, description=SKILL_PRICING_DESCRIPTION)
+
+    @field_validator('pricing', mode='before')
+    @classmethod
+    def _pricing_normalised(cls, value: Any) -> Optional[Dict[str, Any]]:
+        return _normalised_skill_pricing(value)
 
     @field_validator('tenant_governance')
     @classmethod
@@ -321,12 +436,21 @@ class AgentSkillUpdate(BaseModel):
     @field_validator('version')
     @classmethod
     def validate_version(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return v
-        parts = v.split('.')
-        if len(parts) != 3 or not all(p.isdigit() for p in parts):
-            raise ValueError("Version must be semantic: 'major.minor.patch' (e.g. '1.0.0')")
-        return v
+        return v if v is None else _validate_semver(v)
+
+    egress_allowlist: Optional[List[Dict[str, Any]]] = Field(None, description=_EGRESS_DESCRIPTION)
+    # Sent as null: not declared. Left out: unchanged.
+    risk_classes: Optional[List[str]] = Field(None, description=_RISK_DESCRIPTION)
+
+    @field_validator('egress_allowlist')
+    @classmethod
+    def _canonical_egress(cls, value: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+        return None if value is None else agent_skill_egress.canonical(value)
+
+    @field_validator('risk_classes')
+    @classmethod
+    def _canonical_risk(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        return agent_skill_risk.canonical(value)
 
     @field_validator('disclosure_mode')
     @classmethod
@@ -338,34 +462,68 @@ class AgentSkillUpdate(BaseModel):
     # Group assignments (replaces existing)
     group_ids: Optional[List[str]] = Field(
         None,
-        description="Updated group assignments (replaces existing). "
+        description="The skill's groups: the assignments that are new are added, those that are "
+                    "gone are removed, and the others keep their per-skill settings. "
                     "Null/omitted = no change."
     )
 
     @field_validator('skill_md_content')
     @classmethod
     def validate_skill_md(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return v
-        v = v.strip()
-        if not v:
-            raise ValueError("SKILL.md content cannot be empty")
-        if len(v) > 500_000:
-            raise ValueError("SKILL.md content too large")
-        return v
+        return v if v is None else _body(v)
+
+    @field_validator('description')
+    @classmethod
+    def _description(cls, v: Optional[str]) -> Optional[str]:
+        return v if v is None else _description(v)
+
+    @field_validator('license', 'compatibility', 'allowed_tools')
+    @classmethod
+    def _spec_text(cls, v: Optional[str], info) -> Optional[str]:
+        return _spec_field('allowed-tools' if info.field_name == 'allowed_tools' else info.field_name, v)
+
+    @field_validator('metadata')
+    @classmethod
+    def _metadata(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+        return _spec_metadata(v)
+
+    @field_validator('gateway_config')
+    @classmethod
+    def _gateway_config(cls, v: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return _gateway(v)
 
 
 # =============================================================================
 # Lifecycle Requests
 # =============================================================================
 
-class SkillPublishRequest(BaseModel):
+class SkillNewVersionRequest(BrutorModel):
+    """Create a new draft version of a skill, copied from the version addressed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Optional[str] = Field(
+        None, max_length=50,
+        description="The new version (major.minor.patch), higher than the version it is copied "
+                    "from. Omitted: the next patch after the highest version of the skill's name.",
+    )
+
+    @field_validator('version')
+    @classmethod
+    def validate_version(cls, v: Optional[str]) -> Optional[str]:
+        return v if v is None else _validate_semver(v)
+
+
+class SkillPublishRequest(BrutorModel):
     """Publish a skill (DRAFT/VALIDATED -> PUBLISHED)"""
     skill_id: str = Field(..., description="Skill ID to publish")
 
 
-class SkillDeprecateRequest(BaseModel):
+class SkillDeprecateRequest(BrutorModel):
     """Deprecate a published skill"""
+
+    model_config = ConfigDict(extra="forbid")
+
     skill_id: str = Field(..., description="Skill ID to deprecate")
     reason: str = Field(
         ..., min_length=1, max_length=1024,
@@ -373,31 +531,34 @@ class SkillDeprecateRequest(BaseModel):
     )
 
 
-class SkillValidateRequest(BaseModel):
+class SkillValidateRequest(BrutorModel):
     """Trigger validation on a skill"""
     skill_id: str = Field(..., description="Skill ID to validate")
 
 
-class SkillBulkDeleteRequest(BaseModel):
+class SkillBulkDeleteRequest(BrutorModel):
     """Delete several skills in one call.
 
     Published skills are skipped (not an error) — they must be
     deprecated then archived before deletion, matching the single
     DELETE guard. The response reports which ids were deleted and
     which were skipped with a reason."""
+
+    model_config = ConfigDict(extra="forbid")
+
     skill_ids: List[str] = Field(
         ..., min_length=1, max_length=500,
         description="IDs of the skills to delete (1-500 per call)"
     )
 
 
-class SkillBulkDeleteSkipped(BaseModel):
+class SkillBulkDeleteSkipped(BrutorModel):
     """One skill that the bulk delete could not remove."""
     skill_id: str = Field(..., description="Skill ID that was skipped")
     reason: str = Field(..., description="Why it was skipped")
 
 
-class SkillBulkDeleteResponse(BaseModel):
+class SkillBulkDeleteResponse(BrutorModel):
     """Outcome of a bulk delete."""
     deleted: List[str] = Field(default_factory=list, description="IDs successfully deleted")
     skipped: List[SkillBulkDeleteSkipped] = Field(
@@ -411,7 +572,7 @@ class SkillBulkDeleteResponse(BaseModel):
 # Skill Response Models
 # =============================================================================
 
-class AgentSkillResponse(BaseModel):
+class AgentSkillResponse(BrutorModel):
     """
     Full skill response for admin API.
     Matches AgentSkill.to_dict() output.
@@ -424,26 +585,89 @@ class AgentSkillResponse(BaseModel):
     version: str
     status: str  # SkillStatus value
     enabled: bool
-    allow_local_export: bool = False  # local-install gate
+    distribution_enabled: bool = False  # standard distribution (PUT /{id}/distribution)
+    trusted_fact_source: bool = False  # run policies may rely on its outputs as facts
     disclosure_mode: str = "progressive"  # consumption mode over MCP
 
     # Spec fields
     license: Optional[str] = None
-    compatibility: Optional[List[str]] = None
-    allowed_tools: Optional[List[str]] = None
-    metadata: Optional[Dict[str, Any]] = None
+    compatibility: Optional[str] = Field(None, description=_COMPATIBILITY_DESCRIPTION)
+    allowed_tools: Optional[str] = Field(None, description=_ALLOWED_TOOLS_DESCRIPTION)
+    metadata: Optional[Dict[str, str]] = Field(None, description=_METADATA_DESCRIPTION)
+    gateway_config: Dict[str, Any] = Field(default_factory=dict, description=_GATEWAY_DESCRIPTION)
     tenant_limits: Optional[Dict[str, Any]] = None
     tenant_governance: Optional[Dict[str, Any]] = None
+    pricing: Optional[Dict[str, Any]] = None  # declared price per invocation, as declared
+    # The same price as stored and charged (US dollars, with `declared`).
+    pricing_normalised: Optional[Dict[str, Any]] = None
 
     # Content (optionally included)
     skill_md_content: Optional[str] = None
+    skill_md: Optional[str] = Field(
+        None, description="The canonical SKILL.md (the six Agent Skills fields, then the body): what "
+                          "every export serves, byte for byte. Null for a version that does not conform.")
     skill_md_hash: str
+
+    # Content addressing: fixed once the version is not a draft
+    egress_allowlist: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Where the version's scripts may connect, canonical: {host, ports} or "
+                    "{cidr, ports} rules ([] = nowhere)",
+    )
+    risk_classes: Optional[List[str]] = Field(None, description=_RISK_DESCRIPTION)
+    content_hash: Optional[str] = Field(
+        None, description="SHA-256 of content_manifest: the version's identity. Null while a draft."
+    )
+    content_manifest: Optional[str] = Field(
+        None, description="The version's content manifest (brutor-skill-manifest 2: every field, the "
+                          "canonical SKILL.md and brutor.skill.yaml, every file's raw-byte SHA-256 and "
+                          "length, the bundle digest). Null while a draft."
+    )
+    bundle_digest: Optional[str] = Field(
+        None, description="sha256:<hex>: the portable bundle digest (SKILL.md and every file) that every "
+                          "export and distribution of the version carries. Null while a draft."
+    )
+    skill_sidecar: Optional[str] = Field(
+        None, description="The stored brutor.skill.yaml (the version's settings), without the bundle_digest "
+                          "line an export appends. Null for a version that does not conform."
+    )
+
+    # Provenance
+    parent_version_id: Optional[str] = Field(
+        None, description="The version this one was made from; null for an original or a deleted parent."
+    )
+    source_digest: Optional[str] = Field(
+        None, description="What the lineage was imported from: sha256:<hex> of the zip archive, or "
+                          "git:<commit>:<path>. Integrity evidence, never publisher authentication."
+    )
+    source_locator: Optional[str] = Field(
+        None, description="Where it was imported from, redacted: zip:<file name> or the repository URL."
+    )
+    verification_status: str = Field(
+        "unsigned", description="unsigned (written here) or unknown (imported, publisher not verified); "
+                                "verified and invalid are reserved for a signature verifier."
+    )
+    content_authors: List[str] = Field(
+        default_factory=list,
+        description="Every principal who wrote the version's content (its row or one of its files): under "
+                    "separation of duties none of them may publish it.",
+    )
+    origin_type: str = Field(
+        "manual", description="How the version was made: manual (written in the console or the API), zip "
+                              "(imported), git (a skill source) or new_version (a copy of parent_version_id). "
+                              "Admission rules are per origin; a new version is judged by its lineage's origin "
+                              "(zip, git or manual, from source_digest)."
+    )
 
     # Publishing audit
     published_at: Optional[str] = None
     published_by: Optional[str] = None
     deprecated_at: Optional[str] = None
     deprecation_reason: Optional[str] = None
+    # Revocation (status `revoked`): why, by whom and when
+    revoked_at: Optional[str] = None
+    revoked_by: Optional[str] = None
+    revocation_reason: Optional[str] = None
 
     # Validation
     validation_errors: Optional[List[str]] = None
@@ -457,6 +681,15 @@ class AgentSkillResponse(BaseModel):
     group_ids: List[str] = []
     groups: Optional[List[AgentSkillGroupInfo]] = None
 
+    # The version's files, by path
+    resource_filenames: List[str] = Field(default_factory=list, description="Paths of its reference files")
+    script_filenames: List[str] = Field(default_factory=list, description="Paths of its scripts")
+    asset_filenames: List[str] = Field(default_factory=list, description="Paths of its binary assets")
+
+    # Workflow
+    has_workflow: bool = False
+    workflow_status: Optional[str] = Field(None, description="draft, validated or published; null without a workflow")
+
     # Audit
     created_by: Optional[str] = None
     updated_by: Optional[str] = None
@@ -467,7 +700,7 @@ class AgentSkillResponse(BaseModel):
         from_attributes = True
 
 
-class AgentSkillCatalogEntry(BaseModel):
+class AgentSkillCatalogEntry(BrutorModel):
     """
     Lightweight catalog entry for skill discovery (Progressive Disclosure Level 1).
     ~50-100 tokens per skill. Matches AgentSkill.to_catalog_dict().
@@ -481,9 +714,8 @@ class AgentSkillCatalogEntry(BaseModel):
     tags: Optional[List[str]] = None
     category: Optional[str] = None
     icon_name: Optional[str] = None
-    cost_estimate_usd: Optional[float] = None
     approval_required: bool = False
-    compatibility: Optional[List[str]] = None
+    compatibility: Optional[str] = None
     execution_count: int = 0
 
     class Config:
@@ -494,7 +726,7 @@ class AgentSkillCatalogEntry(BaseModel):
 # Execution Response Models
 # =============================================================================
 
-class AgentSkillExecutionResponse(BaseModel):
+class AgentSkillExecutionResponse(BrutorModel):
     """Full execution detail response"""
     id: str
     tenant_id: str
@@ -505,6 +737,9 @@ class AgentSkillExecutionResponse(BaseModel):
     # Denormalized identifiers
     skill_name: Optional[str] = None
     skill_version: Optional[str] = None
+    skill_content_hash: Optional[str] = Field(
+        None, description="Content hash of the version that ran (null for a draft or a deleted skill)"
+    )
     group_name: Optional[str] = None
     username: Optional[str] = None
 
@@ -551,16 +786,74 @@ class AgentSkillExecutionResponse(BaseModel):
 # List / Detail Response Wrappers
 # =============================================================================
 
-class AgentSkillLimits(BaseModel):
+class AgentSkillLimits(BrutorModel):
     """The skill size limits, one constant each (`app/constants/agent_skill.py`)."""
     skill_max_bytes: int = Field(
         ..., description="Most bytes one skill may unpack to: the sum of its files, uncompressed (30 MB)"
     )
     archive_max_bytes: int = Field(..., description="Most bytes one imported zip may unpack to (300 MB)")
     archive_max_skills: int = Field(..., description="Most skills one imported zip may hold (50)")
+    skill_max_files: int = Field(..., description="Most files one skill may hold, its SKILL.md among them (512)")
+    file_max_bytes: int = Field(..., description="Most bytes one file of a skill may unpack to (10 MB)")
+    archive_max_entries: int = Field(..., description="Most entries one imported zip may hold")
 
 
-class AgentSkillListResponse(BaseModel):
+# =============================================================================
+# Conformance report (dry run)
+# =============================================================================
+
+class SkillConformanceDiagnostic(BrutorModel):
+    """One rule broken."""
+    rule: str = Field(..., description="The rule, for example name.consecutive_hyphens or archive.entry_type")
+    source: str = Field(..., description="agentskills: the Agent Skills specification at the pinned revision; "
+                                         "brutor: a limit or safety rule of this product")
+    field: Optional[str] = Field(None, description="The frontmatter or settings field it is about")
+    path: Optional[str] = Field(None, description="The file it is about")
+    message: str
+
+
+class SkillConformanceUpstream(BrutorModel):
+    repository: str
+    revision: str = Field(..., description="The commit of the specification the rules are read from")
+
+
+class SkillConformanceSkill(BrutorModel):
+    folder: str = Field(..., description="The skill's top-level folder in the zip ('' for a root SKILL.md)")
+    directory: str = Field(..., description="The directory name the skill's name must equal")
+    name: str
+    conforms: bool
+    has_settings: bool = Field(..., description="Whether the skill has a brutor.skill.yaml")
+    version: Optional[str] = None
+    files_count: int
+    diagnostics: List[SkillConformanceDiagnostic]
+
+
+class SkillConformanceArchive(BrutorModel):
+    zip_filename: str
+    conforms: bool
+    diagnostics: List[SkillConformanceDiagnostic] = Field(..., description="Problems of the archive as a whole")
+    skills: List[SkillConformanceSkill]
+    unassigned_files: List[str]
+    ignored_files: List[str]
+
+
+class SkillConformanceUploadReport(BrutorModel):
+    upstream: SkillConformanceUpstream
+    conforms: bool
+    archives: List[SkillConformanceArchive]
+
+
+class SkillConformanceRowReport(BrutorModel):
+    upstream: SkillConformanceUpstream
+    skill_id: str
+    name: str
+    version: str
+    status: str
+    conforms: bool
+    diagnostics: List[SkillConformanceDiagnostic]
+
+
+class AgentSkillListResponse(BrutorModel):
     """Response for listing skills"""
     skills: Dict[str, AgentSkillResponse] = Field(
         ..., description="Dictionary of skills by ID"
@@ -569,7 +862,7 @@ class AgentSkillListResponse(BaseModel):
     limits: AgentSkillLimits = Field(..., description="The skill size limits an import is held to")
 
 
-class AgentSkillDetailResponse(BaseModel):
+class AgentSkillDetailResponse(BrutorModel):
     """Response for single skill detail"""
     skill: AgentSkillResponse = Field(..., description="Skill details")
     auto_bound_server_group_ids: Optional[List[str]] = Field(
@@ -586,7 +879,7 @@ class AgentSkillDetailResponse(BaseModel):
     )
 
 
-class AgentSkillExecutionListResponse(BaseModel):
+class AgentSkillExecutionListResponse(BrutorModel):
     """Response for listing executions"""
     executions: List[ExecutionSummary] = Field(
         ..., description="List of execution summaries"
@@ -594,14 +887,14 @@ class AgentSkillExecutionListResponse(BaseModel):
     total: int = Field(..., description="Total number of executions")
 
 
-class AgentSkillExecutionDetailResponse(BaseModel):
+class AgentSkillExecutionDetailResponse(BrutorModel):
     """Response for single execution detail"""
     execution: AgentSkillExecutionResponse = Field(
         ..., description="Execution details"
     )
 
 
-class AgentSkillCatalogResponse(BaseModel):
+class AgentSkillCatalogResponse(BrutorModel):
     """Response for skill catalog listing (lightweight)"""
     skills: List[AgentSkillCatalogEntry] = Field(
         ..., description="Catalog entries"
@@ -613,14 +906,17 @@ class AgentSkillCatalogResponse(BaseModel):
 # Group Assignment Models
 # =============================================================================
 
-class SkillGroupAssignment(BaseModel):
+class SkillGroupAssignment(BrutorModel):
     """Request for assigning skill to groups"""
+
+    model_config = ConfigDict(extra="forbid")
+
     group_ids: List[str] = Field(
         ..., description="Group IDs to assign", min_length=1
     )
 
 
-class SkillGroupUnassignment(BaseModel):
+class SkillGroupUnassignment(BrutorModel):
     """Request for removing skill from groups"""
     group_ids: List[str] = Field(
         ..., description="Group IDs to remove", min_length=1
@@ -631,7 +927,7 @@ class SkillGroupUnassignment(BaseModel):
 # Validation Response
 # =============================================================================
 
-class SkillValidationResponse(BaseModel):
+class SkillValidationResponse(BrutorModel):
     """Response from skill validation"""
     skill_id: str
     skill_name: str
@@ -644,8 +940,10 @@ class SkillValidationResponse(BaseModel):
 # Search Models
 # =============================================================================
 
-class AgentSkillSearchRequest(BaseModel):
+class AgentSkillSearchRequest(BrutorModel):
     """Search/filter request for skills"""
+
+    model_config = ConfigDict(extra="forbid")
 
     # Text search (partial, case-insensitive)
     name: Optional[str] = Field(None, max_length=64)
@@ -697,7 +995,7 @@ class AgentSkillSearchRequest(BaseModel):
         return v.lower()
 
 
-class AgentSkillSearchResponse(BaseModel):
+class AgentSkillSearchResponse(BrutorModel):
     """Paginated search response"""
     skills: List[AgentSkillResponse] = Field(..., description="Matching skills")
     total: int = Field(..., description="Total matching results")
@@ -709,7 +1007,7 @@ class AgentSkillSearchResponse(BaseModel):
 # Execution Request (for proxy endpoint)
 # =============================================================================
 
-class SkillExecutionRequest(BaseModel):
+class SkillExecutionRequest(BrutorModel):
     """
     Request to execute a skill through the proxy.
 
@@ -750,7 +1048,7 @@ class SkillExecutionRequest(BaseModel):
         return v
 
 
-class SkillExecutionStatusResponse(BaseModel):
+class SkillExecutionStatusResponse(BrutorModel):
     """Response after initiating a skill execution"""
     execution_id: str
     skill_id: str
@@ -769,26 +1067,20 @@ class SkillExecutionStatusResponse(BaseModel):
 # Resource Models (references/ directory)
 # ============================================================================
 
-def is_safe_skill_filename(name: str) -> bool:
-    """A skill file's name is its path inside the skill's directory (the importer
-    stores `scripts/run.py`), and the runner lays files out by it. It must stay
-    inside that directory."""
-    if not name or name.startswith("/") or "\\" in name or "\x00" in name:
-        return False
-    return ".." not in name.split("/")
-
-
-class _SkillFileName(BaseModel):
+class _SkillFileName(BrutorModel):
     @field_validator("filename", check_fields=False)
     @classmethod
-    def _filename_stays_in_the_skill(cls, v: str) -> str:
-        if not is_safe_skill_filename(v):
-            raise ValueError("filename must be a relative path inside the skill, with no '..' or backslash")
-        return v
+    def _filename_in_normal_form(cls, v: str) -> str:
+        # The path inside the skill's folder, in its one normal form
+        # (app/services/agent_skill_paths.py).
+        return agent_skill_paths.normalise(v)
 
 
 class AgentSkillResourceCreate(_SkillFileName):
     """Create a new resource file for a skill"""
+
+    model_config = ConfigDict(extra="forbid")
+
     filename: str = Field(
         ..., min_length=1, max_length=255,
         description="Filename within references/ directory (e.g. 'REFERENCE.md')"
@@ -806,7 +1098,7 @@ class AgentSkillResourceCreate(_SkillFileName):
         description="MIME type (e.g. 'text/markdown', 'application/json')"
     )
 
-class AgentSkillResourceUpdate(BaseModel):
+class AgentSkillResourceUpdate(BrutorModel):
     """Update an existing resource file"""
 
     model_config = ConfigDict(extra="forbid")
@@ -823,7 +1115,7 @@ class AgentSkillResourceUpdate(BaseModel):
         description="Updated MIME type"
     )
 
-class AgentSkillResourceResponse(BaseModel):
+class AgentSkillResourceResponse(BrutorModel):
     """Single resource in API responses"""
     id: str
     skill_id: str
@@ -836,7 +1128,7 @@ class AgentSkillResourceResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
-class AgentSkillResourceListResponse(BaseModel):
+class AgentSkillResourceListResponse(BrutorModel):
     """List of resources for a skill"""
     resources: list
     total: int
@@ -848,6 +1140,9 @@ class AgentSkillResourceListResponse(BaseModel):
 
 class AgentSkillScriptCreate(_SkillFileName):
     """Create a new script file for a skill"""
+
+    model_config = ConfigDict(extra="forbid")
+
     filename: str = Field(
         ..., min_length=1, max_length=255,
         description="Filename within scripts/ directory (e.g. 'validate_input.py')"
@@ -873,7 +1168,7 @@ class AgentSkillScriptCreate(_SkillFileName):
         description="JSON Schema for skills__run_script args (L2 manifest)."
     )
 
-class AgentSkillScriptUpdate(BaseModel):
+class AgentSkillScriptUpdate(BrutorModel):
     """Update an existing script file"""
 
     model_config = ConfigDict(extra="forbid")
@@ -886,7 +1181,7 @@ class AgentSkillScriptUpdate(BaseModel):
         description="JSON Schema for skills__run_script args (L2 manifest)."
     )
 
-class AgentSkillScriptResponse(BaseModel):
+class AgentSkillScriptResponse(BrutorModel):
     """Single script in API responses"""
     id: str
     skill_id: str
@@ -902,7 +1197,7 @@ class AgentSkillScriptResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
-class AgentSkillScriptListResponse(BaseModel):
+class AgentSkillScriptListResponse(BrutorModel):
     """List of scripts for a skill"""
     scripts: list
     total: int
@@ -914,6 +1209,9 @@ class AgentSkillScriptListResponse(BaseModel):
 
 class AgentSkillAssetCreate(_SkillFileName):
     """Create a new asset file for a skill"""
+
+    model_config = ConfigDict(extra="forbid")
+
     filename: str = Field(
         ..., min_length=1, max_length=255,
         description="Filename within assets/ directory (e.g. 'invoice_template.docx')"
@@ -934,16 +1232,17 @@ class AgentSkillAssetCreate(_SkillFileName):
         default=None,
         description="MIME type (e.g. 'text/csv', 'image/png', 'application/json')"
     )
-    encoding: str = Field(
+    encoding: Literal["utf-8", "base64"] = Field(
         default="utf-8",
-        description="Content encoding: 'utf-8' for text, 'base64' for binary"
+        description="Content encoding: 'utf-8' for text, 'base64' (canonical: RFC 4648, padded, no line "
+                    "breaks) for binary. The content identity hashes the decoded bytes."
     )
     vars_schema: Optional[Dict[str, Any]] = Field(
         default=None,
         description="JSON Schema for skills__render_template vars (L2 manifest)."
     )
 
-class AgentSkillAssetUpdate(BaseModel):
+class AgentSkillAssetUpdate(BrutorModel):
     """Update an existing asset file"""
 
     model_config = ConfigDict(extra="forbid")
@@ -960,16 +1259,16 @@ class AgentSkillAssetUpdate(BaseModel):
         default=None,
         description="Updated MIME type"
     )
-    encoding: Optional[str] = Field(
+    encoding: Optional[Literal["utf-8", "base64"]] = Field(
         default=None,
-        description="Updated encoding"
+        description="Updated encoding: 'utf-8' or canonical 'base64'"
     )
     vars_schema: Optional[Dict[str, Any]] = Field(
         default=None,
         description="JSON Schema for skills__render_template vars (L2 manifest)."
     )
 
-class AgentSkillAssetResponse(BaseModel):
+class AgentSkillAssetResponse(BrutorModel):
     """Single asset in API responses"""
     id: str
     skill_id: str
@@ -985,7 +1284,7 @@ class AgentSkillAssetResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
-class AgentSkillAssetListResponse(BaseModel):
+class AgentSkillAssetListResponse(BrutorModel):
     """List of assets for a skill"""
     assets: list
     total: int

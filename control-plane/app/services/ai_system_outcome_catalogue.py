@@ -16,6 +16,7 @@ This module is the one place the document is understood:
     core judges at finalize; the control plane uses the same rule to read
     a run's evidence back and in tests);
   * `merged_expect` / `expect_violations` — the evidence;
+  * `basis_for` — the basis a delegate must report with an outcome;
   * `diff_catalogues` — widening / narrowing for the contract diff;
   * `changed_buckets` — the outcome buckets whose MEANING a contract change
     altered (an `expect` or the baseline flag), for baseline epochs;
@@ -32,6 +33,11 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.constants.outcomes import (
+    BASIS_FIELDS,
+    BASIS_SPEC_KEYS,
+    BASIS_SPEC_MAX_VALIDITY,
+    BASIS_SPEC_REQUIRE,
+    BASIS_SPEC_REQUIRE_SIGNATURE,
     CONFORMANCE_DECLARED,
     CONFORMANCE_UNDECLARED,
     CONFORMANCE_UNREPORTED,
@@ -47,6 +53,7 @@ from app.constants.outcomes import (
     EXPECT_REQUIRES_CAPABILITIES,
     LABEL_MAX,
     MAX_OUTCOMES,
+    MAX_VALIDITY_SECONDS,
     MAX_VARIANTS,
     OUTCOME_ID_RE,
     OUTCOME_PART_RE,
@@ -54,8 +61,20 @@ from app.constants.outcomes import (
 
 Loc = Tuple[Any, ...]
 
-_OUTCOME_KEYS = ("id", "label", "description", "counts_toward_baseline", "expect", "variants")
+_OUTCOME_KEYS = ("id", "label", "description", "counts_toward_baseline", "expect", "variants", "basis")
 _VARIANT_KEYS = ("id", "label", "description", "expect")
+
+#: The 422 texts of a `basis` (the core reads the same rules and declares
+#: nothing for an outcome whose basis it cannot read).
+BASIS_NOT_AN_OBJECT = "basis must be an object"
+BASIS_REQUIRE_MSG = (
+    f"require must list 1–{len(BASIS_FIELDS)} distinct basis fields: " + ", ".join(BASIS_FIELDS)
+)
+BASIS_MAX_VALIDITY_MSG = (
+    f"max_validity_seconds must be a whole number from 1 to {MAX_VALIDITY_SECONDS}"
+)
+BASIS_ON_A_VARIANT_MSG = "basis applies to the outcome and all its variants"
+BASIS_REQUIRE_SIGNATURE_MSG = "require_signature must be true or false"
 
 #: The continuous metrics the core learns per outcome bucket —
 #: each gets a `catalogue_change` epoch when its bucket's meaning changes.
@@ -168,11 +187,60 @@ def _expect(raw: Any, loc: Loc, errs: _Collector) -> Optional[Dict[str, Any]]:
     return out or None
 
 
+def _basis(raw: Any, loc: Loc, errs: _Collector) -> Optional[Dict[str, Any]]:
+    """What the delegate must report its outcome rests on, and for how long
+    at most a caller may rely on it, and whether the delegate must sign it.
+    Normal form: `require` in the canonical field order,
+    `max_validity_seconds` an int, `require_signature: true` only when set
+    (false is the member absent, so a catalogue that does not opt in hashes
+    as before). Absent or null: no basis."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        errs.add(loc, BASIS_NOT_AN_OBJECT)
+        return None
+    _unknown_keys(raw, BASIS_SPEC_KEYS, loc, errs)
+    require = raw.get(BASIS_SPEC_REQUIRE)
+    fields: Optional[List[str]] = None
+    if (
+        isinstance(require, list)
+        and 1 <= len(require) <= len(BASIS_FIELDS)
+        and all(isinstance(f, str) and f in BASIS_FIELDS for f in require)
+        and len(set(require)) == len(require)
+    ):
+        fields = [f for f in BASIS_FIELDS if f in require]
+    else:
+        errs.add(loc + (BASIS_SPEC_REQUIRE,), BASIS_REQUIRE_MSG)
+    validity = raw.get(BASIS_SPEC_MAX_VALIDITY)
+    seconds: Optional[int] = None
+    if (
+        isinstance(validity, int)
+        and not isinstance(validity, bool)
+        and 1 <= validity <= MAX_VALIDITY_SECONDS
+    ):
+        seconds = int(validity)
+    else:
+        errs.add(loc + (BASIS_SPEC_MAX_VALIDITY,), BASIS_MAX_VALIDITY_MSG)
+    signed = raw.get(BASIS_SPEC_REQUIRE_SIGNATURE, False)
+    if not isinstance(signed, bool):
+        errs.add(loc + (BASIS_SPEC_REQUIRE_SIGNATURE,), BASIS_REQUIRE_SIGNATURE_MSG)
+        return None
+    if fields is None or seconds is None:
+        return None
+    out: Dict[str, Any] = {BASIS_SPEC_REQUIRE: fields, BASIS_SPEC_MAX_VALIDITY: seconds}
+    if signed:
+        out[BASIS_SPEC_REQUIRE_SIGNATURE] = True
+    return out
+
+
 def _variant(raw: Any, loc: Loc, errs: _Collector) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         errs.add(loc, "a variant must be an object")
         return None
-    _unknown_keys(raw, _VARIANT_KEYS, loc, errs)
+    if "basis" in raw:
+        # A basis is the outcome's: every variant of it rests on the same.
+        errs.add(loc + ("basis",), BASIS_ON_A_VARIANT_MSG)
+    _unknown_keys({k: v for k, v in raw.items() if k != "basis"}, _VARIANT_KEYS, loc, errs)
     vid = _id(raw.get("id"), loc + ("id",), errs)
     label = _label(raw.get("label"), loc + ("label",), errs)
     description = _description(raw.get("description"), loc + ("description",), errs)
@@ -199,6 +267,7 @@ def _outcome(raw: Any, loc: Loc, errs: _Collector) -> Optional[Dict[str, Any]]:
     if not isinstance(counts, bool):
         errs.add(loc + ("counts_toward_baseline",), "counts_toward_baseline must be true or false")
     expect = _expect(raw.get("expect"), loc + ("expect",), errs)
+    basis = _basis(raw.get("basis"), loc + ("basis",), errs)
     variants_raw = raw.get("variants")
     variants: List[Dict[str, Any]] = []
     if variants_raw is not None:
@@ -224,6 +293,8 @@ def _outcome(raw: Any, loc: Loc, errs: _Collector) -> Optional[Dict[str, Any]]:
         out["description"] = description
     if expect:
         out["expect"] = expect
+    if basis:
+        out["basis"] = basis
     if variants:
         out["variants"] = sorted(variants, key=lambda v: v["id"])
     return out
@@ -311,6 +382,14 @@ def judge(catalogue: Optional[Iterable[Dict[str, Any]]], outcome_id: Optional[st
     if outcome is None:
         return CONFORMANCE_UNDECLARED, None
     return CONFORMANCE_DECLARED, bool(outcome.get("counts_toward_baseline"))
+
+
+def basis_for(catalogue: Optional[Iterable[Dict[str, Any]]], outcome_id: Optional[str]
+              ) -> Optional[Dict[str, Any]]:
+    """The `basis` a delegate reporting `outcome_id` must give: its
+    outcome's, for every variant. None when undeclared or none required."""
+    outcome, _variant = find(catalogue, outcome_id)
+    return (outcome or {}).get("basis") or None
 
 
 def all_ids(catalogue: Optional[Iterable[Dict[str, Any]]]) -> List[str]:
@@ -416,13 +495,59 @@ def _diff_expect(before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any
             ))
 
 
+def _diff_basis(before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]], oid: str,
+                widened: list, narrowed: list) -> None:
+    """A basis added, a field added to `require` or a shorter validity
+    narrows what the delegate may answer; the opposites widen it."""
+
+    def entry(kind: str, field: str, detail: str) -> Dict[str, Any]:
+        return {"kind": kind, "section": "outcomes", "id": oid, "field": field,
+                "detail": f"outcome {oid}: {detail}"}
+
+    def spec(b: Dict[str, Any]) -> str:
+        signed = ", signed" if b.get(BASIS_SPEC_REQUIRE_SIGNATURE) else ""
+        return f"{', '.join(b[BASIS_SPEC_REQUIRE])}, valid ≤ {b[BASIS_SPEC_MAX_VALIDITY]} s{signed}"
+
+    if before == after:
+        return
+    if before is None:
+        narrowed.append(entry("outcome_basis_tightened", "basis", f"basis now required ({spec(after)})"))
+        return
+    if after is None:
+        widened.append(entry("outcome_basis_loosened", "basis", f"basis no longer required (was {spec(before)})"))
+        return
+    b_req, a_req = set(before[BASIS_SPEC_REQUIRE]), set(after[BASIS_SPEC_REQUIRE])
+    for field in BASIS_FIELDS:
+        if field in a_req and field not in b_req:
+            narrowed.append(entry("outcome_basis_tightened", BASIS_SPEC_REQUIRE,
+                                  f"{field} now required in the basis"))
+        elif field in b_req and field not in a_req:
+            widened.append(entry("outcome_basis_loosened", BASIS_SPEC_REQUIRE,
+                                 f"{field} no longer required in the basis"))
+    bv, av = before[BASIS_SPEC_MAX_VALIDITY], after[BASIS_SPEC_MAX_VALIDITY]
+    if av < bv:
+        narrowed.append(entry("outcome_basis_tightened", BASIS_SPEC_MAX_VALIDITY,
+                              f"basis validity lowered {bv} → {av} s"))
+    elif av > bv:
+        widened.append(entry("outcome_basis_loosened", BASIS_SPEC_MAX_VALIDITY,
+                             f"basis validity raised {bv} → {av} s"))
+    bs, as_ = bool(before.get(BASIS_SPEC_REQUIRE_SIGNATURE)), bool(after.get(BASIS_SPEC_REQUIRE_SIGNATURE))
+    if as_ and not bs:
+        narrowed.append(entry("outcome_basis_tightened", BASIS_SPEC_REQUIRE_SIGNATURE,
+                              "basis signature now required"))
+    elif bs and not as_:
+        widened.append(entry("outcome_basis_loosened", BASIS_SPEC_REQUIRE_SIGNATURE,
+                             "basis signature no longer required"))
+
+
 def diff_catalogues(before: Optional[List[Dict[str, Any]]], after: Optional[List[Dict[str, Any]]],
                     widened: list, narrowed: list, changed: list) -> None:
     """Adding an outcome or variant widens, removing narrows;
     `counts_toward_baseline` true → false widens (it takes runs out of
     judgement — called out), false → true narrows; loosening an `expect`
-    bound widens, tightening narrows; label / description edits are
-    neither (reported as `changed`)."""
+    bound widens, tightening narrows; requiring a basis (or more of one, or
+    a shorter validity) narrows, the opposite widens; label / description
+    edits are neither (reported as `changed`)."""
     b, a = _index(before), _index(after)
     for oid in sorted(a.keys() - b.keys()):
         o = a[oid]
@@ -459,6 +584,7 @@ def diff_catalogues(before: Optional[List[Dict[str, Any]]], after: Optional[List
             })
         _diff_expect(bo.get("expect"), ao.get("expect"), f"outcome {oid} expect", oid,
                      widened, narrowed)
+        _diff_basis(bo.get("basis"), ao.get("basis"), oid, widened, narrowed)
         for field in ("label", "description"):
             if (bo.get(field) or None) != (ao.get(field) or None):
                 changed.append({
@@ -542,6 +668,7 @@ __all__ = [
     "CatalogueValidationError",
     "OUTCOME_MIX_METRIC",
     "all_ids",
+    "basis_for",
     "changed_buckets",
     "diff_catalogues",
     "diff_expected_outcomes",

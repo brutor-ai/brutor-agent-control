@@ -31,6 +31,9 @@ import ReadFailureNotice from '../../common/ReadFailureNotice';
 
 // ─── Strategy label map ──────────────────────────────────────────────────────
 
+/** The history keeps a tenant's latest 50 results: one page of 50 is all of a group's. */
+const TEST_HISTORY_MAX = 50;
+
 const STRATEGY_LABELS: Record<string, string> = {
     'simple-shuffle': 'Weighted Shuffle',
     'least-busy': 'Queue-Aware',
@@ -133,7 +136,7 @@ const RouterStatusSubTab: React.FC<RouterStatusSubTabProps> = ({ status }) => {
             // list in place; the operator can re-expand or the
             // next Refresh retries.
             gatewayClient
-                .getRouterTestHistory({ routing_group_id: groupId, limit: 10 })
+                .getRouterTestHistory({ routing_group_id: groupId, limit: TEST_HISTORY_MAX })
                 .then((resp) => {
                     setTestHistoryByGroup((prev) => ({
                         ...prev,
@@ -177,7 +180,7 @@ const RouterStatusSubTab: React.FC<RouterStatusSubTabProps> = ({ status }) => {
     /** Ask for the test history of one group: on first expand, and again from the Retry of its notice. */
     const loadTestHistory = (id: string) => {
         gatewayClient
-            .getRouterTestHistory({ routing_group_id: id, limit: 10 })
+            .getRouterTestHistory({ routing_group_id: id, limit: TEST_HISTORY_MAX })
             .then((resp) => {
                 setTestHistoryByGroup((p) => ({ ...p, [id]: resp.items }));
                 reads.loaded(id);

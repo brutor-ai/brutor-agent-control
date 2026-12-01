@@ -6,7 +6,7 @@
 /**
  * The domain hooks of `useGateway`.
  *
- * The hook is a core hook plus 21 domain hooks, composed by the facade.
+ * The hook is a core hook plus 23 domain hooks, composed by the facade.
  * These tests hold the composition: every domain hook is called once, in the
  * registry's order, with the core; each returns operations of its own (no
  * name twice); the Enterprise hooks are the recorded ones; and a domain hook
@@ -20,7 +20,6 @@ import { fileURLToPath } from 'node:url';
 import { renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { EnterpriseFeature } from '../../../app/editions';
 import { GATEWAY_HOOK_MODULES } from '../modules';
 import { editionUnderTest } from '../../../test/underTest';
 import { NOT_SOURCE_DIRS, importedPaths, scanRoots, sourceName } from '../../../test/sourceRoots';
@@ -30,18 +29,20 @@ const MODULE_DIR = resolve(HERE, '..');
 const FACADE = resolve(HERE, '../../useGateway.ts');
 
 /** The Enterprise hooks and their features. */
-const RECORDED_ENTERPRISE: Record<string, EnterpriseFeature> = {
+const RECORDED_ENTERPRISE: Record<string, string> = {
     portal: 'portal',
     multiTenant: 'multi_tenant',
     mcpRegistry: 'mcp_registry',
     knowledgeBase: 'knowledge_base',
+    runtimeHooks: 'runtime_hooks',
+    acsAttachments: 'runtime_hooks',
 };
 
 /**
  * The domain hooks of the console as shipped: the ones `useGateway` calls
  * (`GATEWAY_HOOK_MODULES`, Community), then the ones `useEnterpriseGateway`
- * calls. All 21 are held to the same rules here. That the Enterprise facade calls
- * its four is checked beside it
+ * calls. All 23 are held to the same rules here. That the Enterprise facade calls
+ * its six is checked beside it
  * (`enterprise/src/hooks/__tests__/useEnterpriseGateway.recorded.test.ts`).
  */
 const EXTENSION_HOOK_MODULES = (await editionUnderTest().registries()).hookModules;
@@ -65,7 +66,7 @@ describe('the domain hooks of useGateway', () => {
     it('have unique names and are tagged as recorded', () => {
         const names = ALL_HOOK_MODULES.map((m) => m.name);
         expect(new Set(names).size).toBe(names.length);
-        expect(names.length).toBe(HAS_ENTERPRISE ? 21 : 17);
+        expect(names.length).toBe(HAS_ENTERPRISE ? 23 : 17);
         // The Community facade's are the first 17, none of an Enterprise feature.
         expect(ALL_HOOK_MODULES.slice(0, GATEWAY_HOOK_MODULES.length)).toEqual(GATEWAY_HOOK_MODULES);
         expect(GATEWAY_HOOK_MODULES.length).toBe(17);

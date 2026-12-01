@@ -106,7 +106,7 @@ mod tests {
         obj.insert("search_mode".into(), json!("academic"));
 
         let before = serde_json::Value::Object(obj.clone());
-        adapter.transform_request(&mut obj, &dummy_model());
+        adapter.transform_request(&mut obj, &dummy_model()).unwrap();
         let after = serde_json::Value::Object(obj);
 
         assert_eq!(
@@ -162,7 +162,7 @@ mod tests {
             ]
         });
         let before = body.clone();
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         assert_eq!(
             body, before,
             "PerplexityAdapter.normalize_response must NOT strip \
@@ -196,7 +196,7 @@ mod tests {
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
         });
         let before = body.clone();
-        adapter.normalize_response(&mut body);
+        adapter.normalize_response(&mut body).unwrap();
         assert_eq!(body, before);
         for field in SONAR_RESPONSE_FIELDS {
             assert!(

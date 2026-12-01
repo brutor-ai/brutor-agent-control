@@ -53,7 +53,6 @@ from typing import Any, Dict, Optional
 from sqlalchemy import (
     Boolean,
     Column,
-    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -65,7 +64,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func, text
+from sqlalchemy.sql import func
 
 from app.database.models.resource_mixins import ResourceAuthorshipMixin, ResourceVersionMixin
 from app.database import Base
@@ -300,45 +299,6 @@ class LlmProvider(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     )
 
     # ---------------------------------------------------------------------
-    # Traffic Data Import — per-tenant import settings. The
-    # configured provider row IS the import connector. Credentials are the
-    # admin/analytics key (distinct from the inference api_key), Fernet-
-    # encrypted at rest and never serialized.
-    # ---------------------------------------------------------------------
-    import_enabled = Column(
-        Boolean, nullable=False, server_default="false", default=False,
-        comment="Whether scheduled usage import runs for this provider",
-    )
-    import_credentials_encrypted = Column(
-        Text, nullable=True,
-        comment="Fernet-encrypted admin/analytics API key (write-only)",
-    )
-    import_endpoint_override = Column(
-        String(512), nullable=True,
-        comment="Override the adapter's default base URL (e.g. analytics path)",
-    )
-    import_scope = Column(
-        JSON, nullable=True,
-        comment="org/project/workspace/region scope passed to the adapter",
-    )
-    import_mapping_policy = Column(
-        JSON, nullable=True,
-        comment="Identity reconciliation policy (auto_create|quarantine, maps)",
-    )
-    import_schedule_cron = Column(
-        String(128), nullable=True,
-        comment="Cron expression for scheduled import (NULL = manual only)",
-    )
-    import_next_run_at = Column(
-        DateTime(timezone=True), nullable=True,
-        comment="Next due time; the scheduler claims rows where this <= now()",
-    )
-    import_backfill_through = Column(
-        Date, nullable=True,
-        comment="Oldest date to pull on first/backfill run",
-    )
-
-    # ---------------------------------------------------------------------
     # Timestamps
     # ---------------------------------------------------------------------
     created_at = Column(
@@ -370,13 +330,6 @@ class LlmProvider(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
         Index("ix_llm_providers_tenant", "tenant_id"),
         Index("ix_llm_providers_tenant_enabled", "tenant_id", "enabled"),
         Index("ix_llm_providers_icon_hash", "icon_hash"),
-        # Import scheduler due-poll — partial: only import-enabled
-        # providers. The same index the migration creates.
-        Index(
-            "ix_llm_providers_import_due",
-            "import_next_run_at",
-            postgresql_where=text("import_enabled"),
-        ),
     )
 
     def has_icon(self) -> bool:
@@ -427,25 +380,6 @@ class LlmProvider(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
             "is_system": self.is_system,
             "region": self.region,
             "catalog_id": self.catalog_id,
-            # Traffic Data Import. The encrypted key is never
-            # serialized; expose only whether one is set so the UI can render
-            # "(leave blank to keep)".
-            "import_enabled": self.import_enabled,
-            "import_credentials_set": bool(self.import_credentials_encrypted),
-            "import_endpoint_override": self.import_endpoint_override,
-            "import_scope": self.import_scope,
-            "import_mapping_policy": self.import_mapping_policy,
-            "import_schedule_cron": self.import_schedule_cron,
-            "import_next_run_at": (
-                self.import_next_run_at.isoformat()
-                if self.import_next_run_at
-                else None
-            ),
-            "import_backfill_through": (
-                self.import_backfill_through.isoformat()
-                if self.import_backfill_through
-                else None
-            ),
             # AI Resource version + authorship block. Pydantic
             # strips undeclared fields, so a value missing here vanishes
             # from every GET regardless of the response model.

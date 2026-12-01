@@ -9,6 +9,10 @@
 //!
 //! 1. **No per-pod fallback.** A limiter that answers from an in-memory
 //!    counter when Redis errors multiplies every limit by the replica count.
+//!    The one way from a store error to the replica's own store is the
+//!    installation's opt-in degraded mode, and only through
+//!    `store_failed` (true only under `divide_by_replicas`, and only for an
+//!    unreachable store), whose admissions divide every limit.
 //! 2. **No read-then-decide.** A limit judged by reading a counter and
 //!    comparing passes every request that arrives before the first commits.
 //! 3. **No swallowed limit or governance configuration.** A limit or a
@@ -105,14 +109,80 @@ fn the_fallback_rule_catches_the_shape_that_shipped() {
     assert_eq!(per_pod_fallbacks(before).len(), 1);
 }
 
+/// Lines of a store-error arm that reach this replica's own store (`self.mem`,
+/// `admit_degraded`) other than through `store_failed`: on the arm's line or
+/// in the three that follow it.
+fn ungated_store_error_fallbacks(src: &str) -> Vec<usize> {
+    let lines: Vec<&str> = production(src).lines().collect();
+    let mut hits = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with("//") || !t.starts_with("Err(") || !t.contains("=>") {
+            continue;
+        }
+        if t.contains("self.store_failed(") {
+            continue;
+        }
+        // A one-line arm is its line; a block arm, the lines that open it.
+        let end = if t.ends_with(',') {
+            i + 1
+        } else {
+            (i + 4).min(lines.len())
+        };
+        let arm = lines[i..end].join("\n");
+        if arm.contains("self.mem") || arm.contains("admit_degraded(") {
+            hits.push(i + 1);
+        }
+    }
+    hits
+}
+
+#[test]
+fn only_the_opt_in_degraded_mode_reaches_the_replicas_own_store_on_a_store_error() {
+    let mut files = vec![PathBuf::from("src/services/cache/usage_state.rs")];
+    rust_files(Path::new("src/services/cache/usage_state"), &mut files);
+    for f in files {
+        let src = fs::read_to_string(&f).unwrap();
+        let hits = ungated_store_error_fallbacks(&src);
+        assert!(
+            hits.is_empty(),
+            "{} answers a store error from this replica's own store at lines {hits:?} without \
+             `store_failed`: refuse instead, or go through the opt-in degraded mode",
+            f.display()
+        );
+    }
+    // The degraded admission is reached from one place, and it divides.
+    let degraded = fs::read_to_string("src/services/cache/usage_state/degraded.rs").unwrap();
+    assert!(degraded.contains("share(") && degraded.contains("self.store.replicas()"));
+    let admission = fs::read_to_string("src/services/cache/usage_state/admission.rs").unwrap();
+    assert_eq!(production(&admission).matches("admit_degraded(").count(), 1);
+}
+
+#[test]
+fn the_degraded_rule_catches_an_ungated_fallback() {
+    let plant = r#"
+            match answer {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut tx = self.mem.lock(now);
+                    mem_admit(&mut tx, adm)
+                }
+            }
+            Err(_) => self.admit_degraded(adm, now)?,
+            Err(e) if self.store_failed(&e) => self.admit_degraded(adm, now)?,
+    "#;
+    assert_eq!(ungated_store_error_fallbacks(plant), vec![4, 9]);
+}
+
 // ---------------------------------------------------------------------------
 // 2. No read-then-decide
 // ---------------------------------------------------------------------------
 
 /// Calls that read a limit counter. Outside the files allowed below, a read
 /// next to a comparison is a check-then-act limit.
-const COUNTER_READS: [&str; 6] = [
+const COUNTER_READS: [&str; 7] = [
     ".read_usage(",
+    ".peek_counters(",
     ".try_read_usage(",
     ".check_rpm(",
     ".check_tpm(",
@@ -121,7 +191,14 @@ const COUNTER_READS: [&str; 6] = [
 ];
 
 /// Where a counter read is legitimate, and why.
-const READ_ALLOWED: [(&str, &str); 4] = [
+const READ_ALLOWED: [(&str, &str); 5] = [
+    // `limits::would_admit`: what an admission would answer, charging
+    // nothing, for an evaluation of a call that enforces nothing (its one
+    // caller is pinned below).
+    (
+        "src/services/limits.rs",
+        "would_admit: an evaluation, never a check before an admission",
+    ),
     // The quota SNAPSHOT: a read-only verdict and the usage-warning headers;
     // the admission that follows it is what enforces.
     (
@@ -170,6 +247,47 @@ fn no_limit_is_read_then_decided_outside_the_allowed_readers() {
     );
 }
 
+/// `(file, calls)`: where `limits::would_admit` is called. Its one caller is
+/// the grant decision of an evaluation (`Counters::Peek`); anywhere else it
+/// would be a check before an admission.
+const WOULD_ADMIT_CALLERS: [(&str, usize); 1] = [("src/services/agent_authz.rs", 1)];
+
+fn would_admit_calls(src: &str) -> usize {
+    production(src)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter(|l| l.contains("would_admit(") && !l.contains("fn would_admit("))
+        .count()
+}
+
+#[test]
+fn only_an_evaluation_asks_what_an_admission_would_answer() {
+    let mut found = Vec::new();
+    for f in src_files() {
+        let path = f.to_string_lossy().replace('\\', "/");
+        let n = would_admit_calls(&fs::read_to_string(&f).unwrap());
+        let expected = WOULD_ADMIT_CALLERS
+            .iter()
+            .find(|(p, _)| path.ends_with(p))
+            .map_or(0, |(_, n)| *n);
+        if n != expected {
+            found.push(format!(
+                "{path}: {n} call(s) of would_admit, {expected} allowed"
+            ));
+        }
+    }
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn the_would_admit_rule_counts_a_call_not_its_definition() {
+    let src = r#"
+pub async fn would_admit(us: &UsageState) {}
+        let x = limits::would_admit(us, &dims).await;
+    "#;
+    assert_eq!(would_admit_calls(src), 1);
+}
+
 #[test]
 fn the_read_rule_catches_the_shape_that_shipped() {
     // The (since retired) control-attachment limit check, before admission dims.
@@ -178,6 +296,56 @@ fn the_read_rule_catches_the_shape_that_shipped() {
             if current >= limit_units {
     "#;
     assert_eq!(counter_reads(before).len(), 1);
+}
+
+/// Calls of the quota snapshot's verdict (`usage::enforce_llm_quota`, a
+/// read of the counters compared in Rust) outside `usage.rs`, which keeps it
+/// for the admin previews, its test seam and the warning headers
+/// (`usage::llm_quota_warnings`, which never refuses).
+fn snapshot_verdict_calls(src: &str) -> Vec<usize> {
+    production(src)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim_start().starts_with("//"))
+        .filter(|(_, l)| l.contains("enforce_llm_quota(") && !l.contains("fn enforce_llm_quota("))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+#[test]
+fn no_request_path_refuses_on_the_quota_snapshot() {
+    let mut offenders = Vec::new();
+    for f in src_files() {
+        let path = f.to_string_lossy().replace('\\', "/");
+        if path.ends_with("src/services/usage.rs") {
+            continue;
+        }
+        for line in snapshot_verdict_calls(&fs::read_to_string(&f).unwrap()) {
+            offenders.push(format!("{path}:{line}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a request path decides a quota on the snapshot (a read compared before the \
+         reservation): {offenders:?}. The call's admission decides; take the warning headers \
+         from `usage::llm_quota_warnings`."
+    );
+}
+
+#[test]
+fn the_snapshot_rule_catches_the_shape_that_shipped() {
+    // The model call's step 4a before the daily budget was admitted only.
+    let before = r#"
+        enforcement = usage::enforce_llm_quota(
+            &state.db,
+            tenant_id,
+        )
+        .await;
+        if enforcement.blocked {
+    "#;
+    assert_eq!(snapshot_verdict_calls(before), vec![2]);
+    let after = "        enforcement = usage::llm_quota_warnings(&state.db, tenant_id, group);";
+    assert!(snapshot_verdict_calls(after).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +923,14 @@ fn slot_hold_violations(src: &str) -> Vec<String> {
                 l.trim()
             ));
         }
+        // The server's allowance on this instance alone: a per-pod counter
+        // (the shape that shipped: a `tokio::sync::Semaphore` per server,
+        // taken after the action gate had recorded the call).
+        if l.contains("Semaphore") || l.contains("try_acquire_owned") {
+            out.push(format!(
+                "line {n}: a per-instance permit; the server's allowance is an admitted slot"
+            ));
+        }
         // A second admission for the slots: two round trips, not atomic
         // with the frequency limits.
         if l.contains("limits::admit(") {
@@ -765,14 +941,34 @@ fn slot_hold_violations(src: &str) -> Vec<String> {
     }
     let count = |needle: &str| code.iter().filter(|(_, l)| l.contains(needle)).count();
     let sites = count("\"mcp-rate\")");
-    for (what, n) in [
-        ("slot_dims(", count("slot_dims(")),
-        ("slot_hold = held;", count("slot_hold = held;")),
-        ("McpInFlight::new(.., slot_hold)", count("slot_hold);")),
+    // The server's own allowance, admitted alone where no rate admission
+    // carries it (`"mcp-slot"`): its hold is a slot hold too.
+    let slot_sites = count("\"mcp-slot\")");
+    for (what, n, want) in [
+        ("slot_dims(", count("slot_dims("), sites),
+        (
+            "slot_hold = held;",
+            count("slot_hold = held;"),
+            sites + slot_sites,
+        ),
+        (
+            "McpInFlight::new(.., slot_hold)",
+            count("slot_hold);"),
+            sites,
+        ),
     ] {
-        if n != sites {
-            out.push(format!("{sites} mcp-rate admissions but {n} `{what}`"));
+        if n != want {
+            out.push(format!("{want} slot admissions but {n} `{what}`"));
         }
+    }
+    // The server's allowance rides the proxy's rate admission, or is
+    // admitted alone; it is never left out.
+    if count("server_slot_dim(") > 0
+        && (count("slots.extend(server_slot.take());") != 1
+            || count("usage::admit_mcp_slots(") != slot_sites
+            || slot_sites != 1)
+    {
+        out.push("the server's slot is not admitted with the call's other slots".to_string());
     }
     // Every rate admission is given the slots.
     let flat: String = code
@@ -813,7 +1009,7 @@ fn the_slot_rule_catches_the_shapes_it_forbids() {
              {end}"
         )
     };
-    let good = site("slot_hold = held;\nlet in_flight = McpInFlight::new(permit, slot_hold);");
+    let good = site("slot_hold = held;\nlet in_flight = McpInFlight::new(gauge, &key, slot_hold);");
     assert!(
         slot_hold_violations(&good).is_empty(),
         "{:?}",
@@ -821,18 +1017,39 @@ fn the_slot_rule_catches_the_shapes_it_forbids() {
     );
     // The shape before: the rate hold committed at dispatch.
     let before = site(
-        "mcp_holds.extend(rate_hold.held().map(|h| state.usage_state.adopt_hold(h)));\nlet in_flight = McpInFlight::new(permit, None);",
+        "mcp_holds.extend(rate_hold.held().map(|h| state.usage_state.adopt_hold(h)));\nlet in_flight = McpInFlight::new(gauge, &key, None);",
     );
     assert!(!slot_hold_violations(&before).is_empty());
     // The slot hold committed at dispatch.
     let committed = site(
-        "slot_hold = held;\nif let Some(h) = slot_hold.take() { h.commit().await; }\nlet in_flight = McpInFlight::new(permit, slot_hold);",
+        "slot_hold = held;\nif let Some(h) = slot_hold.take() { h.commit().await; }\nlet in_flight = McpInFlight::new(gauge, &key, slot_hold);",
     );
     assert!(!slot_hold_violations(&committed).is_empty());
     // The slots admitted on their own.
     let second = good.replace("    slots,\n", "    Vec::new(),\n")
         + "\nlet s = limits::admit(&state.usage_state, Some(&id), slots, Shape::count()).await;";
     assert!(slot_hold_violations(&second).len() >= 2);
+    // The shape that shipped: the server's allowance a per-instance
+    // semaphore taken after the gate.
+    let per_pod = good.clone()
+        + "\nlet semaphore = mcp_limits::server_permits(&state.mcp_concurrency, &key, max);\n\
+           match semaphore.try_acquire_owned() { Ok(p) => Some(p), Err(_) => return refuse() }";
+    assert!(
+        slot_hold_violations(&per_pod)
+            .iter()
+            .any(|v| v.contains("per-instance permit")),
+        "{:?}",
+        slot_hold_violations(&per_pod)
+    );
+    // The server's slot built and left out of every admission.
+    let dropped = good.clone() + "\nlet server_slot = mcp_limits::server_slot_dim(&t, s, max);";
+    assert!(
+        slot_hold_violations(&dropped)
+            .iter()
+            .any(|v| v.contains("server's slot is not admitted")),
+        "{:?}",
+        slot_hold_violations(&dropped)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -904,4 +1121,188 @@ fn the_merge_rule_catches_the_shape_that_shipped() {
         "Some(ref mut base) => crate::services::usage::restrictive_merge(base, tl, LimitFamily::A2a),"
     )
     .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The run history is written only by its scripts
+// ---------------------------------------------------------------------------
+
+/// What writes a run's hot history: its key prefix and the script functions
+/// the admission runs. Only the history module and the admission script may
+/// name them; every other write goes through `HistoryStore` (whose `append`
+/// checks the history the judgement read) or the admission's `History`
+/// dimension, so "judge, then append" stays one decision.
+const HISTORY_WRITES: [&str; 2] = ["brutor:runhist:", "HISTORY_LUA_FUNCTIONS"];
+const HISTORY_WRITERS: [&str; 2] = [
+    "src/services/run_history.rs",
+    "src/services/cache/usage_state/admission.rs",
+];
+
+fn history_writes(path: &str, src: &str) -> Vec<usize> {
+    if HISTORY_WRITERS.iter().any(|w| path.ends_with(w)) {
+        return Vec::new();
+    }
+    production(src)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim_start().starts_with("//"))
+        .filter(|(_, l)| HISTORY_WRITES.iter().any(|n| l.contains(n)))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+#[test]
+fn the_run_history_is_written_only_by_its_scripts() {
+    let mut offenders = Vec::new();
+    for f in src_files() {
+        let src = fs::read_to_string(&f).unwrap();
+        let path = f.to_string_lossy().replace('\\', "/");
+        for line in history_writes(&path, &src) {
+            offenders.push(format!("{path}:{line}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a run-history write outside its scripts: {offenders:?}"
+    );
+}
+
+#[test]
+fn the_history_write_rule_catches_a_route_writing_a_key() {
+    let planted =
+        "async fn f(r: &mut C) { redis::cmd(\"RPUSH\").arg(\"brutor:runhist:{t:r}:a:x\"); }";
+    assert_eq!(history_writes("src/routes/mcp.rs", planted), vec![1]);
+    assert!(history_writes("src/services/run_history.rs", planted).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// An LLM model's own concurrency allowance is an admitted slot
+// ---------------------------------------------------------------------------
+
+/// What breaks the rule that `llm_model.max_concurrent_requests` is a slot
+/// on the shared counters, admitted with the call's other concurrency slots
+/// at both layers (the route, the dispatch gate), never a per-instance
+/// permit. `files` are (name, source) of the dispatch gate, the route-level
+/// acquisition, the shared state and the admission.
+fn llm_model_slot_violations(files: &[(&str, &str)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, src) in files {
+        for (i, l) in production(src).lines().enumerate() {
+            if l.trim_start().starts_with("//") {
+                continue;
+            }
+            // The shape that shipped: a `tokio::sync::Semaphore` per model in
+            // the shared state, sized from the model's column.
+            if l.contains("Semaphore") || l.contains("acquire_owned") {
+                out.push(format!(
+                    "{name}:{}: a per-instance permit; the model's allowance is an admitted slot",
+                    i + 1
+                ));
+            }
+        }
+    }
+    let src_of = |want: &str| {
+        files
+            .iter()
+            .find(|(n, _)| n.ends_with(want))
+            .map(|(_, s)| production(s).to_string())
+            .unwrap_or_default()
+    };
+    for layer in ["llm_resilience.rs", "llm_refusal.rs"] {
+        let flat = src_of(layer)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let calls: Vec<&str> = flat.split("acquire_llm_concurrency(").skip(1).collect();
+        if calls.is_empty() {
+            out.push(format!(
+                "{layer}: the call's concurrency slots are not admitted"
+            ));
+        }
+        for c in calls {
+            let args = c.split(".await").next().unwrap_or_default();
+            if !args.contains("LlmSlotTarget::of(model)") {
+                out.push(format!(
+                    "{layer}: an acquisition without the model's own allowance: {args}"
+                ));
+            }
+        }
+    }
+    let usage = src_of("usage.rs");
+    if !usage.contains("dims.extend(model_slot_dim(") {
+        out.push("usage.rs: the model's slot is not one of the admission's dimensions".into());
+    }
+    out
+}
+
+fn llm_slot_files() -> Vec<(String, String)> {
+    [
+        "src/services/llm_resilience.rs",
+        "src/services/llm_refusal.rs",
+        "src/services/mod.rs",
+        "src/services/usage.rs",
+    ]
+    .iter()
+    .map(|p| (p.to_string(), fs::read_to_string(p).unwrap()))
+    .collect()
+}
+
+#[test]
+fn an_llm_models_concurrency_allowance_is_an_admitted_slot() {
+    let files = llm_slot_files();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let bad = llm_model_slot_violations(&refs);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn the_llm_slot_rule_catches_the_shape_that_shipped() {
+    let files = llm_slot_files();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    // The per-pod semaphore, as it shipped in the dispatch gate.
+    let shipped = "let sem = state\n    .llm_concurrency\n    .entry(model.id.clone())\n    \
+                   .or_insert_with(|| Arc::new(Semaphore::new(cap as usize)))\n    .value()\n    .clone();\n";
+    let mut planted: Vec<(&str, String)> = refs.iter().map(|(n, s)| (*n, s.to_string())).collect();
+    planted[0].1 = format!("{shipped}{}", planted[0].1);
+    let p: Vec<(&str, &str)> = planted.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    assert!(
+        llm_model_slot_violations(&p)
+            .iter()
+            .any(|v| v.contains("per-instance permit")),
+        "{:?}",
+        llm_model_slot_violations(&p)
+    );
+    // The dispatch gate acquiring the group's slots without the model's.
+    let mut planted: Vec<(&str, String)> = refs.iter().map(|(n, s)| (*n, s.to_string())).collect();
+    planted[0].1 = planted[0].1.replace(
+        "LlmSlotTarget::of(model)",
+        "LlmSlotTarget { max_concurrent_requests: None, ..t }",
+    );
+    let p: Vec<(&str, &str)> = planted.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    assert!(
+        llm_model_slot_violations(&p)
+            .iter()
+            .any(|v| v.contains("without the model's own allowance")),
+        "{:?}",
+        llm_model_slot_violations(&p)
+    );
+    // The admission built without the model's slot.
+    let mut planted: Vec<(&str, String)> = refs.iter().map(|(n, s)| (*n, s.to_string())).collect();
+    planted[3].1 = planted[3]
+        .1
+        .replace("dims.extend(model_slot_dim(", "drop(model_slot_dim(");
+    let p: Vec<(&str, &str)> = planted.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    assert!(
+        llm_model_slot_violations(&p)
+            .iter()
+            .any(|v| v.contains("not one of the admission's dimensions")),
+        "{:?}",
+        llm_model_slot_violations(&p)
+    );
 }
