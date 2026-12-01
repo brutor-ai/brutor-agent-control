@@ -16,7 +16,7 @@
 # The builder: the Core Gateway's compiler (core-gateway/rust-toolchain.toml),
 # pinned by version and digest; -bookworm, because the runtime stage is
 # debian:bookworm-slim (a newer builder release links a newer glibc).
-FROM rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS chef
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
 RUN apt-get update && \
     apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && \
     rm -rf /var/lib/apt/lists/*
@@ -64,7 +64,7 @@ RUN scripts/third-party-licenses.sh --check --out /build/THIRD_PARTY_LICENSES.ge
 # script runs. Raise the version in tsx/package.json and regenerate the lock
 # (`npm install --package-lock-only` in tsx/).
 # ------------------------------------------------------------------------------
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS node
+FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
 COPY tsx/package.json tsx/package-lock.json /opt/tsx/
 RUN npm ci --prefix /opt/tsx --omit=dev --ignore-scripts --no-audit --no-fund \
     && /opt/tsx/node_modules/.bin/tsx --version
@@ -104,7 +104,7 @@ RUN npm ci --prefix /opt/tsx --omit=dev --ignore-scripts --no-audit --no-fund \
 # OpenSSL headers: libyara is built without its hash and Authenticode modules,
 # which SkillSpector's rules do not import, so the wheel needs no libcrypto.
 # Only the wheel leaves this stage.
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b AS scanner-wheels
+FROM python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d AS scanner-wheels
 RUN apt-get update && \
     apt-get install -y --no-install-recommends gcc libc6-dev && \
     rm -rf /var/lib/apt/lists/*
@@ -117,7 +117,7 @@ RUN set -eux; \
         --no-deps --require-hashes --no-binary=:all: --no-build-isolation -r /build/sdist.hashes.txt -w /wheels; \
     ls /wheels/yara_python-4.5.4-cp314-cp314-linux_*.whl
 
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b AS scanners
+FROM python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d AS scanners
 COPY scanners/ /build/scanners/
 COPY --from=scanner-wheels /wheels/ /build/wheels/
 RUN set -eux; \
@@ -178,7 +178,7 @@ RUN set -eux; \
 # leaking apt indexes that an attacker could grep for vulnerability data.
 # Each interpreter's licence ships under /usr/share/licenses/.
 # ------------------------------------------------------------------------------
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
+FROM python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
 
 # Metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md).
 # The image is `ghcr.io/brutor-ai/brutor-agent-control-skill-runner`, one
