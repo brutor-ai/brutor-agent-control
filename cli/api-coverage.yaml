@@ -1,0 +1,257 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The API coverage ledger of the Brutor CLI.
+#
+# Every operation of each recorded document below is classified here, and
+# `cargo xtask codegen [--check]` fails until it is: a new server operation
+# is a decision (bind it or exclude it with the reason), never silent drift.
+#
+#   op: "METHOD /path"   one operation, as the document writes its path
+#   prefix: "/a/*/b/**"  every operation under a path pattern: `*` is one
+#                        segment, a final `**` any number of them
+#   command: …           bound: the `brutor` command that calls it (exact
+#                        operations only); the generator writes its typed
+#                        function into crates/brutor-api/src/generated/
+#   excluded: …          not bound, and why
+#   refused: …           bound, but the generator refuses it until the API
+#                        types it: `untyped-answer` (a success without a
+#                        typed schema) or `unpaginated-list` (a list without
+#                        `x-brutor-pagination`, offset or cursor style). The
+#                        check fails when a refusal is missing here or no
+#                        longer applies.
+#   not_a_list: …        bound: the answer the generator takes for a list is
+#                        none, and why
+#
+# An operation is classified by its own `op` entry, else by the most
+# specific matching `prefix`. An entry that classifies nothing fails, as do
+# two equally specific patterns for one operation. A Community surface never
+# binds an operation under an `enterprise_route_prefixes` entry of
+# editions.yaml. The Enterprise workspace keeps its own ledger
+# (cli/enterprise/api-coverage.yaml), whose surfaces name the Community
+# document they extend (`community_document`) and classify only the
+# operations the Enterprise document adds.
+#
+# Operations are bound by method and path, never by the server's operation
+# ids. After the documents change: cli/scripts/regen-api.sh.
+
+surfaces:
+  control_plane:
+    document: control-plane/tests/fixtures/openapi_snapshot_community.json
+    editions: control_plane
+    name_prefix: /v1/admin
+    entries:
+      # Bound: one entry per operation, with the command that calls it.
+      - {op: "GET /", command: doctor}
+      - {op: "GET /auth/info", command: login, not_a_list: "how this control plane signs administrators in: one document"}
+      - {op: "GET /health", command: doctor}
+      - {op: "GET /version", command: version, not_a_list: "what the control plane is: its version, edition, API and capabilities"}
+      - {op: "POST /v1/admin/auth/device", command: login}
+      - {op: "POST /v1/admin/auth/device/token", command: login}
+      - {prefix: "/v1/admin/auth/device/*/**", excluded: "the Admin Console's device sign-in page: a person looks the code up and approves or denies it there, signed in to the Console; a CLI session is refused (console_session_required)"}
+      - {op: "GET /v1/admin/auth/device/{user_code}", excluded: "the Admin Console's device sign-in page: a person looks the code up there, signed in to the Console; a CLI session is refused (console_session_required)"}
+      - {op: "POST /v1/admin/users/tenant/login", command: login}
+      - {op: "POST /v1/admin/users/login/2fa", command: login}
+      - {op: "POST /v1/admin/users/logout", command: logout}
+      - {op: "GET /v1/admin/users/me", command: whoami}
+      - {op: "GET /v1/admin/session", command: whoami}
+      - {op: "GET /v1/admin/ai-systems", command: systems list}
+      - {op: "GET /v1/admin/resource-groups/{group_id}", command: systems show}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/health", command: systems health, not_a_list: "one AI System's health score with its components and reasons"}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/lifecycle", command: systems lifecycle, not_a_list: "one AI System's lifecycle: its transitions and what each requires"}
+      - {op: "POST /v1/admin/ai-systems/{ai_system_id}/lifecycle", command: systems lifecycle}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/gate-exceptions", command: systems gate-exceptions list}
+      - {op: "POST /v1/admin/ai-systems/{ai_system_id}/gate-exceptions", command: systems gate-exceptions grant}
+      - {op: "DELETE /v1/admin/ai-systems/{ai_system_id}/gate-exceptions/{exception_id}", command: systems gate-exceptions revoke}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/documentation", command: systems documentation}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/contracts", command: contracts list}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/contracts/current", command: contracts show}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/contracts/{version}", command: contracts show}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/contracts/{version}/diff", command: contracts diff}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/contracts/{version}/export", command: contracts export}
+      - {op: "POST /v1/admin/ai-systems/{ai_system_id}/contracts", command: contracts mint}
+      - {op: "POST /v1/admin/contracts/{contract_id}/approve", command: contracts approve}
+      - {op: "POST /v1/admin/contracts/{contract_id}/reject", command: contracts reject}
+      - {op: "POST /v1/admin/contracts/{contract_id}/promote", command: contracts promote}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/runs", command: runs list}
+      - {op: "GET /v1/admin/runs/{run_id}", command: runs show}
+      - {op: "GET /v1/admin/runs/{run_id}/events", command: runs events}
+      - {op: "GET /v1/admin/runs/{run_id}/trajectory", command: runs trajectory, not_a_list: "one run's step, turn and action rollup, one document"}
+      - {op: "GET /v1/admin/runs/{run_id}/policy-decisions", command: runs policy-decisions}
+      - {op: "GET /v1/admin/runs/{run_id}/consequences", command: runs consequences}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/assurance", command: assurance report, not_a_list: "one AI System's assurance report, one document"}
+      - {op: "POST /v1/admin/ai-systems/{ai_system_id}/assurance", command: assurance snapshot}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/assurance/history", command: assurance history}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/assurance/history/{report_id}/export", command: assurance certificate}
+      - {op: "POST /v1/admin/ai-systems/{ai_system_id}/assurance/gate", command: assurance gate}
+      - {op: "GET /v1/admin/evidence/records", command: evidence records}
+      - {op: "GET /v1/admin/evidence/records/{record_id}", command: evidence show}
+      - {op: "GET /v1/admin/evidence/records/{record_id}/proof", command: evidence proof}
+      - {op: "POST /v1/admin/evidence/bundles", command: evidence bundle}
+      - {op: "POST /v1/admin/evidence/bundles/verify", command: evidence verify}
+      - {op: "GET /v1/admin/evidence/keys", command: evidence keys}
+      - {op: "GET /v1/admin/compliance/reports", command: reports list}
+      - {op: "POST /v1/admin/compliance/reports", command: reports generate}
+      - {op: "GET /v1/admin/compliance/reports/{report_id}", command: reports show}
+      - {op: "GET /v1/admin/compliance/reports/{report_id}/bundle", command: reports bundle, not_a_list: "one report's evidence bundle, one document"}
+      - {op: "GET /v1/admin/drift", command: drift list}
+      - {op: "GET /v1/admin/ai-systems/{ai_system_id}/drift", command: drift list}
+      - {op: "GET /v1/admin/drift/{event_id}", command: drift show}
+      - {op: "POST /v1/admin/drift/{event_id}/ack", command: drift ack}
+      - {op: "POST /v1/admin/drift/{event_id}/resolve", command: drift resolve}
+      - {op: "POST /v1/admin/drift/{event_id}/false-positive", command: drift false-positive}
+      - {op: "GET /v1/admin/approvals", command: approvals list}
+      - {op: "GET /v1/admin/approvals/{approval_id}", command: approvals show}
+      - {op: "POST /v1/admin/approvals/{approval_id}/approve", command: approvals approve}
+      - {op: "POST /v1/admin/approvals/{approval_id}/reject", command: approvals reject}
+      - {op: "GET /v1/admin/agent-skills", command: skills versions}
+      - {op: "POST /v1/admin/agent-skills/conformance", command: skills validate}
+      - {op: "POST /v1/admin/agent-skills/import", command: skills import}
+      - {op: "POST /v1/admin/agent-skills/{skill_id}/export", command: skills export}
+      - {op: "POST /v1/admin/agent-skills/{skill_id}/publish", command: skills publish}
+      - {op: "GET /v1/admin/skill-versions/{name}", command: skills versions}
+      - {op: "PUT /v1/admin/skill-versions/{name}/active", command: skills activate}
+      - {op: "DELETE /v1/admin/skill-versions/{name}/active", command: skills activate}
+      - {op: "PUT /v1/admin/skill-versions/{name}/pins/{group_id}", command: skills pin}
+      - {op: "DELETE /v1/admin/skill-versions/{name}/pins/{group_id}", command: skills pin}
+      - {op: "POST /v1/admin/agent-skills/{skill_id}/scans", command: skills scan}
+      - {op: "POST /v1/admin/agent-skills/{skill_id}/validate", command: skills scan}
+      - {op: "GET /v1/admin/agent-skills/{skill_id}/scans", command: skills scans}
+      - {op: "GET /v1/admin/agent-skills/{skill_id}/admission", command: skills scan}
+      - {op: "GET /v1/admin/agent-skills/{skill_id}/distribution", command: skills distribution}
+      - {op: "PUT /v1/admin/agent-skills/{skill_id}/distribution", command: skills distribution}
+      - {op: "GET /v1/admin/llms", command: models list}
+      - {op: "GET /v1/admin/llms/{model_id}", command: models show}
+      - {op: "POST /v1/admin/llms/{model_id}/health-check", command: models probe}
+      - {op: "GET /v1/admin/mcp-servers", command: mcp list}
+      - {op: "GET /v1/admin/mcp-servers/{server_id}", command: mcp show}
+      - {op: "POST /v1/admin/mcp-servers/{server_id}/discover-capabilities", command: mcp refresh}
+      - {op: "GET /v1/admin/resource-groups", command: keys list}
+      - {op: "GET /v1/admin/resource-groups/{group_id}/api-keys", command: keys list}
+      - {op: "POST /v1/admin/resource-groups/{group_id}/api-keys", command: keys create}
+      - {op: "POST /v1/admin/resource-groups/api-keys/{key_id}/rotate", command: keys rotate}
+      - {op: "POST /v1/admin/resource-groups/api-keys/{key_id}/disable", command: keys disable}
+      - {op: "POST /v1/admin/resource-groups/api-keys/{key_id}/enable", command: keys enable}
+      - {op: "POST /v1/admin/resource-groups/api-keys/{key_id}/revoke", command: keys revoke}
+      - {op: "GET /v1/admin/service-accounts", command: service-accounts list}
+      - {op: "POST /v1/admin/service-accounts", command: service-accounts create}
+      - {op: "GET /v1/admin/service-accounts/{account_id}", command: service-accounts show}
+      - {op: "GET /v1/admin/service-accounts/{account_id}/tokens", command: service-accounts show}
+      - {op: "PATCH /v1/admin/service-accounts/{account_id}", command: service-accounts update}
+      - {op: "DELETE /v1/admin/service-accounts/{account_id}", command: service-accounts delete}
+      - {op: "POST /v1/admin/service-accounts/{account_id}/tokens", command: service-accounts token issue}
+      - {op: "DELETE /v1/admin/service-accounts/{account_id}/tokens/{token_id}", command: service-accounts token revoke}
+      - {op: "GET /v1/admin/users/audit-logs", command: audit list}
+      - {op: "GET /v1/admin/users/audit-logs/export", command: audit export}
+      - {op: "POST /v1/admin/users/audit-logs/facets", command: audit facets}
+      # Excluded, with the reason.
+      - {op: "GET /v1/admin/resource-groups/roots", excluded: "a narrower view of the resource-group list, which `brutor keys list` pages and which filters the same way (`parent_group_id=null`)"}
+      - {op: "GET /v1/admin/resource-groups/by-type/{group_type}", excluded: "a narrower view of the resource-group list, which `brutor keys list` pages and which filters the same way (`group_type`)"}
+      - {op: "GET /v1/admin/resource-groups/search", excluded: "a narrower view of the resource-group list, which `brutor keys list` pages and which filters the same way (`q`)"}
+      - {op: "GET /v1/admin/approvals/pending-count", excluded: "the Console's badge count; `brutor approvals list --status pending` answers it"}
+      - {prefix: "/v1/admin/a2a/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/a2a-tasks/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/actions/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/agent-cards/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/agent-identities/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/agent-registry/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      # The Declarative Configuration API: configuration as code.
+      - {op: "GET /v1/admin/config/kinds", command: diff, not_a_list: "the configuration kinds this server applies, with their order and permissions: a closed set, one document (cached per server API for `brutor validate`)"}
+      - {op: "GET /v1/admin/config/schema", command: diff, not_a_list: "the JSON Schema of each kind and of the plan documents, one document by kind (cached per server API for `brutor validate`)"}
+      - {op: "POST /v1/admin/config/plan", command: diff}
+      - {op: "POST /v1/admin/config/apply", command: apply}
+      - {op: "GET /v1/admin/config/export", command: export, not_a_list: "the configuration as documents, one consistent export that a plan reads back; narrowed by kind, stack and generated, never paged"}
+      - {op: "GET /v1/admin/config/stacks", command: stacks list, not_a_list: "the tenant's stacks, each with its counts: answered whole, as the stacks a tenant's repositories declare"}
+      - {op: "GET /v1/admin/config/stacks/{name}", command: stacks show}
+      - {op: "DELETE /v1/admin/config/stacks/{name}", command: stacks release}
+      - {op: "GET /v1/admin/config/ownership", command: delete, not_a_list: "which stack owns each resource of a kind, answered whole: what `brutor delete` reads to find a resource's stack and the Admin Console marks as managed as code"}
+      - {prefix: "/v1/admin/agent-skills/**", excluded: "a skill's content, assets, scripts, workflow and executions: configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations; the lifecycle operations `brutor skills` calls are bound one by one"}
+      - {prefix: "/v1/admin/ai-systems/**", excluded: "an AI System's envelope, outcomes, data scope, run continuity, run policies, fact extractors and dependencies are configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations; composition, replay, change previews, baselines, identity and the closed loop are Admin Console screens; the operations `brutor systems`, `contracts`, `runs` and `assurance` call are bound one by one"}
+      - {prefix: "/v1/admin/argument-policies/**", excluded: "configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations"}
+      - {prefix: "/v1/admin/assets/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/assurance-checks/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/assurance-digest/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/assurance-inbox/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/audit/**", excluded: "audit hash chains: an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/audit-export-destinations/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/compliance/**", excluded: "compliance profiles, frameworks, incidents, notices and framework views: an Admin Console screen, not in the CLI's command tree; revisit on request; the Evidence Reports `brutor reports` calls are bound one by one"}
+      - {prefix: "/v1/admin/currency-rates/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/data-erasure/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/end-user-groups/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/end-users/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/evidence/**", excluded: "evidence settings, disclosures, logs, tree heads, witnesses and key rotation: an Admin Console screen, not in the CLI's command tree; revisit on request; the operations `brutor evidence` calls are bound one by one"}
+      - {prefix: "/v1/admin/gateway-config/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/guardrails/**", excluded: "configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations"}
+      - {prefix: "/v1/admin/identity/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/idps/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/incident-windows/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/integration-credentials/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/integration-sources/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/iso42001/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/keyring/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/llm-catalog/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/llm-router/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/llms/**", excluded: "models are configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations; search, bulk checks and group assignment are the Admin Console's; the operations `brutor models` calls are bound one by one"}
+      - {prefix: "/v1/admin/mcp-catalog/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/mcp-servers/**", excluded: "MCP servers are configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations; icons, bulk checks and tool overrides are the Admin Console's; the operations `brutor mcp` calls are bound one by one"}
+      - {prefix: "/v1/admin/metrics/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/mfa-resets/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/mission-control/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/notifications/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/oauth-app-clients/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/oauth-tokens/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/provider-catalog/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/providers/**", excluded: "configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations"}
+      - {prefix: "/v1/admin/proxy-logs/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/resource-groups/**", excluded: "resource groups (bindings, filters, limits, budgets) are configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations; the key operations `brutor keys` calls are bound one by one"}
+      - {prefix: "/v1/admin/response-policies/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/runs/**", excluded: "run handles and unattributed runs: an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/saved-log-views/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/semantic-policies/**", excluded: "configuration, managed as documents through the configuration API (`brutor apply`, `brutor export`) rather than by its per-resource operations"}
+      - {prefix: "/v1/admin/server-configs/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/sessions/**", excluded: "a conversation's budget reset: an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/skill-admission/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/skill-sources/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/standards/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/system/**", excluded: "runtime operations of the installation (caches, counters, connections, schedulers, log levels, maintenance): the Admin Console's; revisit on request"}
+      - {prefix: "/v1/admin/system-alerts/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/system-servers/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/tenants/**", excluded: "the default tenant's settings and theme: an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/users/**", excluded: "administrators, roles, sessions, photos and 2FA enrolment (which shows a QR code): an Admin Console screen, not in the CLI's command tree; revisit on request; sign-in, sign-out, `whoami` and the audit log are bound one by one"}
+      - {prefix: "/v1/admin/video-generation-jobs/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/admin/virtual-servers/**", excluded: "an Admin Console screen, not in the CLI's command tree; revisit on request"}
+      - {prefix: "/v1/assets/**", excluded: "a public endpoint for browsers and relying parties, not part of the administration"}
+      - {prefix: "/v1/auth/dcr/**", excluded: "OAuth dynamic client registration: a public endpoint for browsers and relying parties, not part of the administration"}
+      - {prefix: "/v1/csp-reports", excluded: "a public endpoint for browsers and relying parties, not part of the administration"}
+      - {prefix: "/v1/integrations/**", excluded: "a service-to-service operation (partners, the core, schedulers), never called by an administrator"}
+      - {prefix: "/v1/internal/**", excluded: "a service-to-service operation (partners, the core, schedulers), never called by an administrator"}
+      - {prefix: "/v1/issuers/**", excluded: "token issuers and their keys: a public endpoint for browsers and relying parties, not part of the administration"}
+  runtime:
+    document: core-gateway/tests/fixtures/openapi_snapshot.json
+    editions: core_gateway
+    name_prefix: /v1
+    entries:
+      # Bound: one entry per operation, with the command that calls it.
+      - {op: "GET /health", command: doctor}
+      - {op: "GET /ready", command: doctor}
+      - {op: "GET /v1/auth/info", command: login}
+      - {op: "GET /v1/version", command: version, not_a_list: "what the gateway is: its version, edition, API and capabilities"}
+      - {op: "POST /v1/runs", command: runs open}
+      - {op: "POST /v1/runs/{root_task_id}/end", command: runs end}
+      - {op: "GET /v1/proxy/llm/models", command: models available}
+      - {op: "GET /v1/proxy/mcp", command: mcp available}
+      # Excluded, with the reason.
+      - {prefix: "/.well-known/**", excluded: "a public endpoint for browsers and relying parties, not part of the administration"}
+      - {prefix: "/v1/auth/token", excluded: "the workload token exchange: called by workloads and the SDKs, not by an administrator"}
+      - {prefix: "/v1/ingest/**", excluded: "OpenTelemetry ingestion: called by an agent's exporter, not by the CLI"}
+      - {prefix: "/v1/media/**", excluded: "signed download links, opened by whoever holds the link"}
+      - {prefix: "/v1/messages/**", excluded: "model traffic (Anthropic-compatible): spoken by the agents and tools `brutor setup` configures, never by the CLI"}
+      - {prefix: "/v1/proxy/a2a/**", excluded: "A2A traffic between agents, not an administrator's"}
+      - {prefix: "/v1/proxy/llm/**", excluded: "model traffic (OpenAI-compatible): spoken by the agents and tools `brutor setup` configures, never by the CLI; the model list `brutor models available` reads is bound by itself"}
+      - {prefix: "/v1/proxy/llm/admin/**", excluded: "a service-to-service operation (partners, the core, schedulers), never called by an administrator: the control plane's cache and probe calls to the core"}
+      - {prefix: "/v1/proxy/mcp/**", excluded: "MCP traffic (JSON-RPC, answered as each server answers): spoken by MCP clients; `brutor mcp connect` and `brutor setup` write the URL into a tool's configuration, and `brutor skills available|install|update` speak the MCP Skills extension on the Agent Skills server's route as an MCP client does (src/mcp_client.rs); the server list `brutor mcp available` reads is bound by itself"}
+      - {prefix: "/v1/proxy/oauth/**", excluded: "the OAuth endpoints an MCP client uses against a governed server"}
+      - {prefix: "/v1/proxy/skills/**", excluded: "governed skill execution and its catalogue (progressive disclosure), called by agents; what a developer installs locally is what standard distribution serves, which `brutor skills available` reads through the MCP Skills extension's `skills/list`"}
+      - {prefix: "/v1/proxy/vmcp/**", excluded: "virtual MCP server traffic (JSON-RPC): spoken by MCP clients"}
+      - {prefix: "/v1/runs/**", excluded: "run inspection is the Admin API's (`brutor runs show|events`); opening and ending a run are bound one by one"}
+      - {prefix: "/v1beta/**", excluded: "model traffic (Gemini-compatible): spoken by the agents and tools `brutor setup` configures, never by the CLI"}

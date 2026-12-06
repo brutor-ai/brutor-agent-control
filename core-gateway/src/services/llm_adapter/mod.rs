@@ -602,7 +602,6 @@ pub(crate) fn make_test_model(provider: &str, model_name: &str) -> LlmModel {
         user_identifier: None,
         api_version: None,
         extra_headers: None,
-        model_metadata: None,
         drop_params: None,
         additional_drop_params: None,
         thinking_enabled: None,

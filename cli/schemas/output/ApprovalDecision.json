@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalDecision",
+  "description": "A decision, as the server answered it, without the approval token\n(the requester redeems it; the approver never needs it).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ApprovalDecision"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind"
+  ],
+  "additionalProperties": true
+}

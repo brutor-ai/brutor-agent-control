@@ -12,6 +12,8 @@ import {
     CheckCircle2, Key, Users, Edit, HelpCircle, Download, Power,
 } from 'lucide-react';
 import { useGateway } from '../../../hooks/useGateway';
+import { useConfigOwnership } from '../../../hooks/useConfigOwnership';
+import { useManagedEditGuard } from '../../../hooks/useManagedEditGuard';
 import { useAIModelHealthCheck } from '../../../hooks/useAIModelHealthCheck';
 import { useLocalStorageString } from '../../../hooks/useLocalStorage';
 import { LLModelConfig, LLModelCreateRequest, HealthCheckResponse, LLMCatalogEntry, LLMCatalogImportRequest } from '../../../lib/llmTypes';
@@ -46,6 +48,8 @@ interface LLModelTabProps {
 
 const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) => {
     const { gatewayClient, llmProxyUrl } = useGateway();
+    const ownership = useConfigOwnership('Model', gatewayClient);
+    const managed = useManagedEditGuard();
 
     // Component state
     const [models, setModels] = useState<Record<string, LLModelConfig>>({});
@@ -794,11 +798,12 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                                 <LLModelCard
                                     key={model.id}
                                     model={model}
-                                    onEdit={() => setEditingModel(model)}
-                                    onDelete={() => handleDeleteModel(model.id)}
+                                    onEdit={() => managed.guard(ownership.ownerOf(model.id), 'edit', () => setEditingModel(model))}
+                                    managedBy={ownership.ownerOf(model.id)}
+                                    onDelete={() => managed.guard(ownership.ownerOf(model.id), 'delete', () => handleDeleteModel(model.id))}
                                     onCopy={asyncHandler(() => handleCopyModel(model), 'copy')}
                                     onTestConnection={asyncHandler(() => handleTestConnection(model.id), 'test connection')}
-                                    onToggleEnabled={asyncHandler((enabled) => handleToggleEnabled(model.id, enabled), 'toggle enabled')}
+                                    onToggleEnabled={(enabled: boolean) => managed.guard(ownership.ownerOf(model.id), 'edit', asyncHandler(() => handleToggleEnabled(model.id, enabled), 'toggle enabled'))}
                                     isTesting={testingConnections.has(model.id)}
                                     isFocused={selectedModelId === model.id}
                                 />
@@ -826,11 +831,12 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                                 <LLModelListItem
                                     key={model.id}
                                     model={model}
-                                    onEdit={() => setEditingModel(model)}
-                                    onDelete={() => handleDeleteModel(model.id)}
+                                    onEdit={() => managed.guard(ownership.ownerOf(model.id), 'edit', () => setEditingModel(model))}
+                                    managedBy={ownership.ownerOf(model.id)}
+                                    onDelete={() => managed.guard(ownership.ownerOf(model.id), 'delete', () => handleDeleteModel(model.id))}
                                     onCopy={asyncHandler(() => handleCopyModel(model), 'copy')}
                                     onTestConnection={asyncHandler(() => handleTestConnection(model.id), 'test connection')}
-                                    onToggleEnabled={asyncHandler((enabled) => handleToggleEnabled(model.id, enabled), 'toggle enabled')}
+                                    onToggleEnabled={(enabled: boolean) => managed.guard(ownership.ownerOf(model.id), 'edit', asyncHandler(() => handleToggleEnabled(model.id, enabled), 'toggle enabled'))}
                                     isTesting={testingConnections.has(model.id)}
                                     isFocused={selectedModelId === model.id}
                                 />
@@ -861,11 +867,12 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                                     <LLModelListItem
                                         key={model.id}
                                         model={model}
-                                        onEdit={() => setEditingModel(model)}
-                                        onDelete={() => handleDeleteModel(model.id)}
+                                        onEdit={() => managed.guard(ownership.ownerOf(model.id), 'edit', () => setEditingModel(model))}
+                                    managedBy={ownership.ownerOf(model.id)}
+                                        onDelete={() => managed.guard(ownership.ownerOf(model.id), 'delete', () => handleDeleteModel(model.id))}
                                         onCopy={asyncHandler(() => handleCopyModel(model), 'copy')}
                                         onTestConnection={asyncHandler(() => handleTestConnection(model.id), 'test connection')}
-                                        onToggleEnabled={asyncHandler((enabled) => handleToggleEnabled(model.id, enabled), 'toggle enabled')}
+                                        onToggleEnabled={(enabled: boolean) => managed.guard(ownership.ownerOf(model.id), 'edit', asyncHandler(() => handleToggleEnabled(model.id, enabled), 'toggle enabled'))}
                                         isTesting={testingConnections.has(model.id)}
                                         isFocused={selectedModelId === model.id}
                                     />
@@ -895,11 +902,12 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                                     <LLModelListItem
                                         key={model.id}
                                         model={model}
-                                        onEdit={() => setEditingModel(model)}
-                                        onDelete={() => handleDeleteModel(model.id)}
+                                        onEdit={() => managed.guard(ownership.ownerOf(model.id), 'edit', () => setEditingModel(model))}
+                                    managedBy={ownership.ownerOf(model.id)}
+                                        onDelete={() => managed.guard(ownership.ownerOf(model.id), 'delete', () => handleDeleteModel(model.id))}
                                         onCopy={asyncHandler(() => handleCopyModel(model), 'copy')}
                                         onTestConnection={asyncHandler(() => handleTestConnection(model.id), 'test connection')}
-                                        onToggleEnabled={asyncHandler((enabled) => handleToggleEnabled(model.id, enabled), 'toggle enabled')}
+                                        onToggleEnabled={(enabled: boolean) => managed.guard(ownership.ownerOf(model.id), 'edit', asyncHandler(() => handleToggleEnabled(model.id, enabled), 'toggle enabled'))}
                                         isTesting={testingConnections.has(model.id)}
                                         isFocused={selectedModelId === model.id}
                                     />
@@ -1030,6 +1038,8 @@ const LLModelTab: React.FC<LLModelTabProps> = ({ initialFocusModelId = null }) =
                     onSave={handleCreateModel}
                 />
             )}
+
+            {managed.dialog}
 
             {/* Edit Model Modal */}
             {editingModel && (

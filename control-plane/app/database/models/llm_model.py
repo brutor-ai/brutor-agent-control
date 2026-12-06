@@ -658,7 +658,9 @@ class LLModel(ResourceAuthorshipMixin, ResourceVersionMixin, Base):
     __table_args__ = (
         # Multi-tenant queries
         Index('ix_llm_model_tenant_enabled', 'tenant_id', 'enabled'),
-        Index('ix_llm_model_tenant_name', 'tenant_id', 'name'),
+        # A model's name is its natural key (configuration as code names
+        # models by it): one per tenant.
+        Index('uq_llm_model_tenant_name', 'tenant_id', 'name', unique=True),
 
         # Provider and model lookups
         Index('ix_llm_model_provider_id', 'tenant_id', 'provider_id', 'enabled'),

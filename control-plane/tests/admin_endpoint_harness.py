@@ -49,6 +49,7 @@ from app.core.admin_user.permissions import Permission
 from tests.app_factory import every_permission
 from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
 from app.core.logging_system import BrutorLogger
+from app.middleware.audit_attribution import AuditAttributionMiddleware
 from app.database import Base, get_db
 from app.database.stored_json import ENGINE_OPTIONS
 import app.database.models  # noqa: F401 — registers every model on Base.metadata
@@ -139,6 +140,33 @@ class AdminHarness:
                 json={"username": username, "password": PASSWORD, "tenant_id": tenant_id},
             )
             assert r.status_code == 200, f"limited login failed: {r.text}"
+            self._tokens[username] = r.json()["access_token"]
+        return {"Authorization": f"Bearer {self._tokens[username]}"}
+
+    def second_person_headers(self, tenant_id: str = "t1") -> Dict[str, str]:
+        """Bearer headers for another full-permission administrator of the
+        tenant (cached): who approves and promotes a contract the first one
+        minted (separation of duty)."""
+        username = f"second_{tenant_id}"
+        if username not in self._tokens:
+            from app.database.models.admin import TenantRole
+
+            s = self.Factory()
+            try:
+                role = s.query(TenantRole).filter(
+                    TenantRole.id == f"role-{tenant_id}-admin").one()
+                UnifiedAuthService().create_tenant_admin(
+                    username=username, email=f"{username}@{tenant_id}.example", password=PASSWORD,
+                    tenant_id=tenant_id, db=s, role_id=role.id,
+                )
+                s.commit()
+            finally:
+                s.close()
+            r = self.client.post(
+                "/v1/admin/users/tenant/login",
+                json={"username": username, "password": PASSWORD, "tenant_id": tenant_id},
+            )
+            assert r.status_code == 200, f"second person's login failed: {r.text}"
             self._tokens[username] = r.json()["access_token"]
         return {"Authorization": f"Bearer {self._tokens[username]}"}
 
@@ -325,6 +353,9 @@ def build_admin_harness(
             s.close()
 
     app = FastAPI()
+    # As `app.py` composes it: every audit row the harness writes is
+    # attributed (channel, client, user agent) as in production.
+    app.add_middleware(AuditAttributionMiddleware)
     logger = BrutorLogger(logger_name)
     # What the edition under test adds: for the full
     # composition, the system administrator's login router and account. This

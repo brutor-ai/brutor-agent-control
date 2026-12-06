@@ -94,6 +94,7 @@ documented    POST /v1/proxy/llm/responses
 undocumented  POST /v1/proxy/llm/video/generations
 undocumented  DELETE /v1/proxy/llm/video/jobs/{job_id}
 undocumented  GET /v1/proxy/llm/video/jobs/{job_id}
+documented    GET /v1/proxy/mcp
 undocumented  GET /v1/proxy/mcp/health
 documented    ANY /v1/proxy/mcp/{server_id}
 undocumented  ANY /v1/proxy/mcp/{server_id}/

@@ -30,7 +30,7 @@ import {
     GENERATED_DOCUMENTS,
     generatedDocument,
 } from '../../scripts/gen-env-docs.mjs';
-import { parseBoolean, readRegistry, toolEnv, toolFlag } from '../../scripts/tool-env.mjs';
+import { parseBoolean, readRegistry, toolEnv, toolEnvironmentWith, toolFlag } from '../../scripts/tool-env.mjs';
 import { packageOf, textFiles } from '../test/privateReferences';
 import { REPO_ROOT, enterpriseUnderTest } from '../test/sourceRoots';
 
@@ -155,6 +155,21 @@ describe('the build tools\' reader', () => {
         expect(() => toolFlag('PRIVATE_REFERENCES_REPORT', { PRIVATE_REFERENCES_REPORT: 'maybe' })).toThrow(
             'PRIVATE_REFERENCES_REPORT is not valid: it must be one of true, false, 1, 0, yes, no, on, off',
         );
+    });
+});
+
+describe('the environment a build tool starts another in', () => {
+    it('is its own, with the named build-tool switches on', () => {
+        const environment = { PATH: '/bin', PRIVATE_REFERENCES_REPORT: 'false' };
+        expect(toolEnvironmentWith(['PRIVATE_REFERENCES_REPORT'], environment)).toEqual({ PATH: '/bin', PRIVATE_REFERENCES_REPORT: 'true' });
+        expect(environment.PRIVATE_REFERENCES_REPORT).toBe('false');
+        expect(toolEnvironmentWith([], environment)).toEqual(environment);
+    });
+
+    it('turns on nothing but a build-tool switch of the registry', () => {
+        expect(() => toolEnvironmentWith(['HOME'], {})).toThrow('HOME is not a build-tool variable of the registry');
+        expect(() => toolEnvironmentWith(['BRUTOR_DEBUG_ENABLED'], {})).toThrow('is not a build-tool variable of the registry');
+        expect(() => toolEnvironmentWith(['BRUTOR_TEST_SIBLINGS'], {})).toThrow('BRUTOR_TEST_SIBLINGS is not a build-tool switch of the registry');
     });
 });
 

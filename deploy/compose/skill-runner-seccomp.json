@@ -817,6 +817,14 @@
     },
     {
       "names": [
+        "mount",
+        "pivot_root",
+        "umount2"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": [
         "ioctl"
       ],
       "action": "SCMP_ACT_ALLOW",

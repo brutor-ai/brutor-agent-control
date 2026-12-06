@@ -19,8 +19,6 @@ import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-li
 const gateway = {
     listArgumentPolicies: vi.fn(),
     deleteArgumentPolicy: vi.fn(),
-    exportArgumentPoliciesYaml: vi.fn(),
-    importArgumentPoliciesYaml: vi.fn(),
 };
 const toast = { success: vi.fn(), error: vi.fn(), warning: vi.fn() };
 
@@ -160,82 +158,10 @@ describe('ArgumentPoliciesTab', () => {
         expect(screen.getAllByText('Failed to delete policy').length).toBeGreaterThan(0);
     });
 
-    it('exports a dated YAML file', async () => {
-        const createUrl = vi.fn(() => 'blob:x');
-        const revokeUrl = vi.fn();
-        vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
-        const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-        gateway.exportArgumentPoliciesYaml.mockResolvedValue('policies: []');
+    it('points to the Brutor CLI for policies as code', async () => {
         await open();
-        fireEvent.click(screen.getByRole('button', { name: 'Export YAML' }));
-        await waitFor(() =>
-            expect(toast.success).toHaveBeenCalledWith('Export Complete', 'Argument policies downloaded as YAML.'),
-        );
-        expect(click).toHaveBeenCalledTimes(1);
-        const blob = (createUrl.mock.calls as unknown as [Blob][])[0][0];
-        expect(blob.type).toBe('application/x-yaml');
-        expect(await blob.text()).toBe('policies: []');
-        expect(revokeUrl).toHaveBeenCalledWith('blob:x');
-        vi.unstubAllGlobals();
-    });
-
-    it('a failed export is reported', async () => {
-        gateway.exportArgumentPoliciesYaml.mockRejectedValue({});
-        await open();
-        fireEvent.click(screen.getByRole('button', { name: 'Export YAML' }));
-        await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Export Failed', 'Unable to export policies'));
-    });
-
-    describe('YAML import', () => {
-        const fileInput = () => document.querySelector('input[type="file"]') as HTMLInputElement;
-        const pickYaml = () =>
-            fireEvent.change(fileInput(), {
-                target: { files: [new File(['policies: [x]'], 'p.yaml', { type: 'application/x-yaml' })] },
-            });
-
-        it('sends the file text, summarises, and reloads', async () => {
-            gateway.importArgumentPoliciesYaml.mockResolvedValue({
-                created: ['a'],
-                updated: ['b', 'c'],
-                unchanged: [],
-                errors: [],
-                unresolved_groups: [],
-            });
-            await open();
-            pickYaml();
-            await waitFor(() => expect(gateway.importArgumentPoliciesYaml).toHaveBeenCalledWith('policies: [x]'));
-            await waitFor(() =>
-                expect(toast.success).toHaveBeenCalledWith('Import Complete', '1 created, 2 updated, 0 unchanged'),
-            );
-            expect(gateway.listArgumentPolicies).toHaveBeenCalledTimes(2);
-        });
-
-        it('warns rather than claiming success when groups did not resolve', async () => {
-            gateway.importArgumentPoliciesYaml.mockResolvedValue({
-                created: [],
-                updated: [],
-                unchanged: ['a'],
-                errors: [{ name: 'x' }],
-                unresolved_groups: ['g1', 'g2'],
-            });
-            await open();
-            pickYaml();
-            await waitFor(() =>
-                expect(toast.warning).toHaveBeenCalledWith(
-                    'Import Complete (with warnings)',
-                    '0 created, 0 updated, 1 unchanged — 1 error(s), 2 unresolved group(s)',
-                ),
-            );
-            expect(toast.success).not.toHaveBeenCalled();
-        });
-
-        it('reports a rejected bundle', async () => {
-            gateway.importArgumentPoliciesYaml.mockRejectedValue(new Error('bad yaml'));
-            await open();
-            pickYaml();
-            await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Import Failed', 'bad yaml'));
-            expect(gateway.listArgumentPolicies).toHaveBeenCalledTimes(1);
-        });
+        expect(screen.getByRole('link', { name: 'Configuration as code' })).toHaveAttribute('href', 'https://docs.brutor.ai/cli/configuration-as-code/');
+        expect(screen.queryByRole('button', { name: /YAML/ })).toBeNull();
     });
 
     it('opens the form empty or seeded, and reloads only after a save', async () => {

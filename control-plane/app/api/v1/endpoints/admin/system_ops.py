@@ -961,7 +961,7 @@ def create_system_ops_router(logger: BrutorLogger) -> APIRouter:
             # Unsupported kind — Pydantic should have caught it, but
             # belt-and-braces in case the literal type drifts.
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             )
         except Exception as exc:

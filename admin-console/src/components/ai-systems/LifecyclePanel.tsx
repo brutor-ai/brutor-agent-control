@@ -396,7 +396,7 @@ export function LifecyclePanel({ aiSystemId, onOpen, setActiveTab }: LifecyclePa
                                 {lifecycle.history!.map((e) => (
                                     <li key={e.id} className="text-xs text-secondary" data-testid={`lifecycle-event-${e.id}`}>
                                         <span className="font-medium text-default">
-                                            {e.from_stage ?? 'unset'} → {e.to_stage}
+                                            {e.from_stage} → {e.to_stage}
                                         </span>
                                         {' · approved by '}
                                         <span className="text-default">{e.approved_by ?? e.recorded_by}</span>
@@ -502,7 +502,7 @@ function TransitionList({
             <div className="flex items-center gap-2">
                 <span className="text-sm font-medium text-default">Transitions</span>
                 <span className="text-sm text-muted" data-testid="current-stage">
-                    {lifecycle.current_stage ?? 'unset'}
+                    {lifecycle.current_stage}
                 </span>
                 {lifecycle.history?.[0] && (
                     <span className="text-xs text-muted" data-testid="last-transition">
@@ -747,7 +747,7 @@ function TransitionRow({
                             {candidates.map((c) => (
                                 <option key={c.id} value={c.id}>
                                     {c.name}
-                                    {c.lifecycle_stage ? ` (${c.lifecycle_stage})` : ''}
+                                    {` (${c.lifecycle_stage})`}
                                 </option>
                             ))}
                         </select>

@@ -90,6 +90,50 @@ def test_a_browser_gets_an_httponly_strict_host_cookie_and_no_token(harness):
     assert browser_session.SESSION_COOKIE.startswith("__Host-")
 
 
+#: The largest cookie a browser keeps: name and value together, in bytes
+#: (RFC 6265bis section 5.6, step 4; Chrome, Firefox and Safari drop a larger
+#: one without a word, and the sign-in then "succeeds" with no session).
+COOKIE_NAME_AND_VALUE_LIMIT = 4096
+#: The largest attribute value a browser keeps (RFC 6265bis section 5.6).
+COOKIE_ATTRIBUTE_LIMIT = 1024
+
+
+def test_the_session_cookie_fits_a_browser_for_an_admin_holding_every_permission(harness):
+    """The harness's administrator holds every registered permission: the
+    largest session any role can make. 0.11.33 put the permission list in
+    the token, made a 4.6 kB cookie, and every browser dropped it."""
+    r = sign_in(browser(harness))
+    cookie = cookie_named(r, browser_session.SESSION_COOKIE)
+    name_and_value = cookie.split(";", 1)[0]
+    assert len(name_and_value.encode()) - 1 <= COOKIE_NAME_AND_VALUE_LIMIT, len(name_and_value)
+    for name, value in attributes(cookie).items():
+        assert value is True or len(str(value).encode()) <= COOKIE_ATTRIBUTE_LIMIT, name
+
+
+def test_the_session_token_carries_no_permission_list(harness):
+    """What an administrator may do is read from the database on every
+    request; a list in the token would only grow the cookie with every
+    permission the product adds."""
+    token = harness.client.post(LOGIN, json=CREDENTIALS).json()["access_token"]
+    claims = browser_session._unverified_claims(token)
+    assert "permissions" not in claims
+    assert {"typ", "user_id", "admin_type", "tenant_id", "jti"} <= set(claims)
+
+
+def test_a_session_cookie_a_browser_would_drop_is_never_sent(monkeypatch):
+    """Should a token ever outgrow a cookie, the sign-in fails loudly (500
+    `session_cookie_too_large`) instead of "succeeding" into a cookie the
+    browser throws away."""
+    from starlette.responses import Response
+
+    from app.core.refusal import Refusal
+
+    with pytest.raises(Refusal) as refused:
+        browser_session._set(Response(), browser_session.SESSION_COOKIE, "x" * 4100, 60)
+    assert refused.value.status_code == 500
+    assert "session_cookie_too_large" in str(refused.value.detail)
+
+
 def test_a_browser_sign_in_from_an_unlisted_origin_is_refused_without_a_cookie(harness):
     client = TestClient(harness.app, base_url="https://testserver", headers={"Origin": STRANGER})
     r = client.post(LOGIN, json=CREDENTIALS)
@@ -274,4 +318,108 @@ def test_a_browser_enrolment_at_sign_in_reads_its_cookie_and_ends_in_a_session(h
     assert body["recovery_codes"] and body["csrf_token"]
     assert "access_token" not in body and not JWT.search(r.text)
     cookie_named(r, browser_session.SESSION_COOKIE)
+    assert client.get("/v1/admin/users/me").status_code == 200
+
+
+# --- a console on plain-HTTP loopback (the package's http://localhost:3002) -------------
+
+LOCAL_CONSOLE = "http://localhost:3002"
+
+
+@pytest.fixture
+def local(monkeypatch):
+    monkeypatch.setenv("BRUTOR_CORS_ORIGINS", f"{CONSOLE},{LOCAL_CONSOLE}")
+    h = build_admin_harness([create_mfa_router(), create_2fa_login_router(), create_admin_session_router()])
+    yield h
+    h.close()
+
+
+def local_browser(h, origin=LOCAL_CONSOLE) -> TestClient:
+    """A browser on plain HTTP: it keeps no Secure cookie (Safari before 27 on http://localhost)."""
+    return TestClient(h.app, base_url="http://testserver", headers={"Origin": origin})
+
+
+@pytest.mark.parametrize(
+    "origin, loopback",
+    [
+        ("http://localhost:3002", True),
+        ("http://LOCALHOST:3002", True),
+        ("http://admin.localhost:3002", True),
+        ("http://127.0.0.1:3002", True),
+        ("http://127.8.9.10", True),
+        ("http://[::1]:3002", True),
+        ("https://localhost:3002", False),
+        ("http://localhost.example.com:3002", False),
+        ("http://192.168.1.20:3002", False),
+        ("http://admin.example.com", False),
+        ("", False),
+        ("null", False),
+    ],
+)
+def test_which_origins_are_plain_http_loopback(origin, loopback):
+    assert browser_session.is_loopback_http(origin) is loopback
+
+
+def test_a_loopback_console_gets_a_session_cookie_without_secure_that_a_plain_http_browser_keeps(local):
+    client = local_browser(local)
+    r = sign_in(client)
+    cookie = cookie_named(r, browser_session.LOOPBACK_SESSION_COOKIE)
+    attrs = attributes(cookie)
+    assert "secure" not in attrs
+    assert attrs.get("httponly") is True and attrs.get("samesite", "").lower() == "strict"
+    assert attrs.get("path") == "/" and "domain" not in attrs
+    assert not any(c.startswith("__Host-brutor_admin_session=") for c in set_cookies(r))
+    assert len(cookie.split(";", 1)[0]) - 1 <= COOKIE_NAME_AND_VALUE_LIMIT
+    # The browser sends it back: the session holds, and a write needs the CSRF token.
+    session = client.get("/v1/admin/session")
+    assert session.status_code == 200 and session.json()["csrf_token"] == r.json()["csrf_token"]
+    assert client.post("/v1/admin/users/logout").status_code == 403
+    out = client.post("/v1/admin/users/logout", headers={"X-CSRF-Token": r.json()["csrf_token"]})
+    assert out.status_code == 200
+    assert attributes(cookie_named(out, browser_session.LOOPBACK_SESSION_COOKIE)).get("max-age") == "0"
+    assert client.get("/v1/admin/session").status_code == 401
+
+
+def test_an_https_console_still_gets_the_secure_host_cookie(local):
+    r = sign_in(browser(local))
+    assert attributes(cookie_named(r, browser_session.SESSION_COOKIE)).get("secure") is True
+    assert not any(c.startswith(browser_session.LOOPBACK_SESSION_COOKIE + "=") for c in set_cookies(r))
+
+
+def test_the_loopback_cookie_counts_only_from_a_listed_loopback_origin(local):
+    """A cookie without `Secure` is accepted only where it is issued: from
+    the https console, from an unlisted loopback origin, or with no Origin at
+    all, the loopback name is no credential."""
+    client = local_browser(local)
+    sign_in(client)
+    kept = client.cookies.get(browser_session.LOOPBACK_SESSION_COOKIE)
+    assert kept
+    jar = {"Cookie": f"{browser_session.LOOPBACK_SESSION_COOKIE}={kept}"}
+    for origin in (CONSOLE, "http://localhost:4000"):
+        r = TestClient(local.app, base_url="http://testserver").get(
+            "/v1/admin/session", headers={**jar, "Origin": origin}
+        )
+        assert r.status_code == 401, origin
+    r = TestClient(local.app, base_url="http://testserver").get("/v1/admin/session", headers=jar)
+    assert r.status_code == 401
+
+
+def test_a_dead_loopback_cookie_is_answered_401_and_that_cookie_expired(local):
+    r = local_browser(local).get(
+        "/v1/admin/users/me", headers={"Cookie": f"{browser_session.LOOPBACK_SESSION_COOKIE}=not.a.token"}
+    )
+    assert r.status_code == 401 and r.json()["detail"]["code"] == "session_ended"
+    attrs = attributes(cookie_named(r, browser_session.LOOPBACK_SESSION_COOKIE))
+    assert attrs.get("max-age") == "0" and "secure" not in attrs
+
+
+def test_a_loopback_second_factor_travels_in_the_loopback_challenge_cookie(local):
+    secret = _enrol(local)
+    client = local_browser(local)
+    r = client.post(LOGIN, json=CREDENTIALS)
+    assert r.status_code == 200 and r.json()["requires_2fa"] is True
+    assert "secure" not in attributes(cookie_named(r, browser_session.LOOPBACK_CHALLENGE_COOKIE))
+    r = client.post("/v1/admin/users/login/2fa", json={"code": next_code(secret)})
+    assert r.status_code == 200, r.text
+    cookie_named(r, browser_session.LOOPBACK_SESSION_COOKIE)
     assert client.get("/v1/admin/users/me").status_code == 200

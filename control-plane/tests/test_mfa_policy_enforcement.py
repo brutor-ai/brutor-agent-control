@@ -71,6 +71,7 @@ REQUIRING = ("required_admins", "required_all")
 SESSION_KEYS = {
     "access_token", "token_type", "expires_in", "admin_type", "tenant_id", "tenant_display_name",
     "is_trial", "trial_ends_at", "suspended", "suspension_reason", "password_change_required", "admin",
+    "session_kind",
 }
 CHALLENGE_KEYS = {
     "requires_2fa_enrollment", "temp_token", "admin_type", "tenant_id", "tenant_display_name", "admin",
@@ -442,7 +443,7 @@ class TestEnrolmentAtSignIn:
         a = read_session(h.Factory, normal["access_token"])
         b = read_session(h.Factory, enrolled["access_token"])
         assert set(a) == set(b)
-        assert a["permissions"] and sorted(a["permissions"]) == sorted(b["permissions"])
+        assert a["role_name"] and a["role_name"] == b["role_name"] and "permissions" not in b
         assert b["exp"] - b["iat"] == a["exp"] - a["iat"] == enrolled["expires_in"]
 
     def test_verify_before_setup_is_refused(self, h, challenge):

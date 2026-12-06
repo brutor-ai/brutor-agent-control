@@ -32,6 +32,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app.database.models.ai_asset import LIFECYCLE_PROPOSED
 from app.database.models.ai_system_compliance_profile import AISystemComplianceProfile
 from app.database.models.resource_group import ResourceGroup
 from app.services.compliance.catalogs import CATALOGS
@@ -158,6 +159,7 @@ def system(db, *, risk: Optional[str] = None, role: Optional[str] = None, parent
     sid = uid("sys")
     ins(db, "resource_groups", id=sid, tenant_id=TENANT, name=sid, description=sid, hierarchy_level=0,
         inherit_from_parent=True, is_active=True, is_system=False, group_type=group_type,
+        lifecycle_stage=LIFECYCLE_PROPOSED if group_type == "AI_SYSTEM" else None,
         eu_ai_act_risk_tier=risk, eu_ai_act_role=role, parent_group_id=parent, phi_resource=phi)
     db.flush()
     return sid
@@ -210,12 +212,13 @@ def profile(db, sid: str, *, core=None, frameworks=None, sealed: bool = True) ->
 
 
 def contract(db, sid: str, *, version: int, promoted_at: Optional[datetime], status: str = "active",
-             approved_by: Optional[str] = "admin-1", widened: bool = False, chash: Optional[str] = None) -> str:
+             approved_by: Optional[str] = "admin-1", widened: bool = False, chash: Optional[str] = None,
+             self_approved: bool = False) -> str:
     cid = uid("ctr")
     ins(db, "ai_system_contracts", id=cid, tenant_id=TENANT, ai_system_id=sid, version=version,
         contract_hash=chash or f"sha256:{hex64()}", resolved_closure={}, status=status,
         diff_summary={"has_widened_permissions": widened, "widened": []}, approved_by=approved_by,
-        promoted_at=promoted_at)
+        promoted_at=promoted_at, self_approved=self_approved)
     return cid
 
 
@@ -681,6 +684,15 @@ class TestOversight:
         profile(db, sid)
         r = ev(db, sid, "authz.least_privilege_declared", basis="declared")
         assert r.status == DECLARED and len(r.citations) == 1
+        assert r.facts["contract_self_approved"] is False
+
+    def test_least_privilege_declared_says_a_self_approval(self, db):
+        sid = system(db)
+        contract(db, sid, version=1, promoted_at=D(1), self_approved=True)
+        profile(db, sid)
+        r = ev(db, sid, "authz.least_privilege_declared", basis="declared")
+        assert r.status == DECLARED
+        assert r.facts["contract_human_approval"] is True and r.facts["contract_self_approved"] is True
 
     def test_sensitive_reads_recorded(self, db):
         sid = system(db)
@@ -743,6 +755,15 @@ class TestMonitoringAndChange:
         contract(db, sid, version=2, promoted_at=D(3), status="superseded", widened=True, approved_by=None)
         r = ev(db, sid, "change.no_unapproved_widening")
         assert (r.status, r.n, r.m) == (NOT_MET, 1, 2)
+
+    def test_a_self_approved_widening_is_approved_and_named(self, db):
+        sid = system(db)
+        cid = contract(db, sid, version=1, promoted_at=D(2), widened=True, self_approved=True)
+        r = ev(db, sid, "change.no_unapproved_widening")
+        assert (r.status, r.n, r.m) == (MET, 1, 1)
+        assert r.facts["self_approved_widenings"] == 1
+        assert r.refs == [{"type": "contract", "id": cid, "version": 1}]
+        assert "the person who minted them as their only approver" in r.detail
 
 
 # ---------------------------------------------------------------------------

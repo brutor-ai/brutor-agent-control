@@ -119,14 +119,12 @@ async fn world(pool: &PgPool) -> World {
     let (provider, peer) = (llm_provider().await, a2a_peer().await);
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, SYS, T).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-         run_continuity = 'required' WHERE id = $1",
-    )
-    .bind(SYS)
-    .execute(pool)
-    .await
-    .expect("the AI System");
+    common::make_ai_system(pool, SYS, Some("agent")).await;
+    sqlx::query("UPDATE resource_groups SET run_continuity = 'required' WHERE id = $1")
+        .bind(SYS)
+        .execute(pool)
+        .await
+        .expect("the AI System");
     for (server, mock) in [(UP, &up), (TARGET, &target)] {
         common::seed_mcp_server_with_base_url(pool, server, T, server, &mock.uri()).await;
         common::seed_server_config(pool, &format!("sc-{server}"), T, server).await;

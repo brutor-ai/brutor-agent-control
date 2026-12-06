@@ -82,8 +82,8 @@ beforeEach(() => {
     gatewayClient.listToolApprovals.mockResolvedValue({
         items: [summary('apr-1')],
         total: 1,
-        page: 1,
-        page_size: 100,
+        offset: 0,
+        limit: 100,
         status_filter: 'pending',
     });
     gatewayClient.getToolApprovalsPendingCount.mockResolvedValue(1);
@@ -109,7 +109,7 @@ describe('the queue', () => {
     it('opens on what is waiting, with who asked, for what, and how long is left', async () => {
         render(<ApprovalsPage />);
         const row = await screen.findByTestId('approval-row-apr-1');
-        expect(gatewayClient.listToolApprovals).toHaveBeenCalledWith({ status_filter: 'pending', page_size: 100 });
+        expect(gatewayClient.listToolApprovals).toHaveBeenCalledWith({ status_filter: 'pending', limit: 100 });
         expect(row).toHaveTextContent('send_payment');
         expect(row).toHaveTextContent('tool on payments');
         expect(row).toHaveTextContent('screening-agent');
@@ -120,7 +120,7 @@ describe('the queue', () => {
     });
 
     it('says so when nothing is waiting', async () => {
-        gatewayClient.listToolApprovals.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100 });
+        gatewayClient.listToolApprovals.mockResolvedValue({ items: [], total: 0, offset: 0, limit: 100 });
         gatewayClient.getToolApprovalsPendingCount.mockResolvedValue(0);
         render(<ApprovalsPage />);
         expect(await screen.findByTestId('approvals-empty')).toHaveTextContent('No agent is waiting');
@@ -134,7 +134,7 @@ describe('the queue', () => {
         await waitFor(() =>
             expect(gatewayClient.listToolApprovals).toHaveBeenLastCalledWith({
                 status_filter: 'expired',
-                page_size: 100,
+                limit: 100,
             }),
         );
     });
@@ -151,8 +151,8 @@ describe('the queue', () => {
         gatewayClient.listToolApprovals.mockResolvedValue({
             items: [summary('apr-late', { status: 'pending', decision: 'expired', expires_at: iso(-5) })],
             total: 1,
-            page: 1,
-            page_size: 100,
+            offset: 0,
+            limit: 100,
         });
         gatewayClient.getToolApproval.mockResolvedValue(
             detail('apr-late', { status: 'pending', decision: 'expired', expires_at: iso(-5) }),
@@ -181,8 +181,8 @@ describe('what is held, when no server configuration is recorded (server_config_
         gatewayClient.listToolApprovals.mockResolvedValue({
             items: [summary('apr-1', { server_name: over.server_name, capability_type: over.capability_type, capability_name: over.capability_name })],
             total: 1,
-            page: 1,
-            page_size: 100,
+            offset: 0,
+            limit: 100,
             status_filter: 'pending',
         });
         gatewayClient.getToolApproval.mockResolvedValue(detail('apr-1', { server_config_id: null, ...over }));
@@ -454,8 +454,8 @@ describe('holds raised by one call', () => {
                 summary('apr-3', { capability_name: 'refund', originating_trace_root_id: 'root-a', originating_trace_root_kind: 'llm' }),
             ],
             total: 3,
-            page: 1,
-            page_size: 100,
+            offset: 0,
+            limit: 100,
             status_filter: 'pending',
         });
         render(<ApprovalsPage />);
@@ -474,13 +474,13 @@ describe('holds raised by one call', () => {
                     ? [summary('apr-1', { originating_trace_root_id: 'root-a' }), summary('apr-9', { capability_name: 'refund', decision: 'approved', originating_trace_root_id: 'root-a' })]
                     : [summary('apr-1', { originating_trace_root_id: 'root-a' })],
                 total: 1,
-                page: 1,
-                page_size: 100,
+                offset: 0,
+                limit: 100,
                 status_filter: 'pending',
             }),
         );
         await openFirst();
-        expect(gatewayClient.listToolApprovals).toHaveBeenCalledWith({ status_filter: 'all', trace_root_id: 'root-a', page_size: 100 });
+        expect(gatewayClient.listToolApprovals).toHaveBeenCalledWith({ status_filter: 'all', trace_root_id: 'root-a', limit: 100 });
         const siblings = await screen.findByTestId('approval-same-call');
         expect(siblings).toHaveTextContent('refund');
         expect(siblings).not.toHaveTextContent('send_payment');

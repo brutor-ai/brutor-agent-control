@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillUpdate",
+  "description": "`brutor skills update`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillUpdate"
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UpdateItem"
+      },
+      "description": "Each installed skill."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "skills"
+  ],
+  "$defs": {
+    "UpdateItem": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "dir": {
+          "type": "string",
+          "description": "Its directory."
+        },
+        "from": {
+          "type": "string",
+          "description": "The version before."
+        },
+        "to": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The version now."
+        },
+        "action": {
+          "type": "string",
+          "description": "`updated`, `unchanged`, or `not_served` (the gateway no longer serves\nit to this key: left as it is)."
+        }
+      },
+      "required": [
+        "name",
+        "dir",
+        "from",
+        "action"
+      ],
+      "description": "One installed skill after `update`."
+    }
+  }
+}

@@ -419,6 +419,7 @@ def decide_approval(
     approver_id: str,
     approver_username: str,
     note: Optional[str] = None,
+    assurance: Optional[Dict[str, Any]] = None,
     timeout: float = SEAL_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """Ask the core to decide one tool approval request on an administrator's
@@ -441,7 +442,9 @@ def decide_approval(
             approval_request_id=approval_request_id,
             decision=decision,
             note=note,
-            approver={"id": approver_id, "username": approver_username},
+            # What the approver's credential proved (the channel, the
+            # session kind, the step-up): written on the decision row.
+            approver=_compact(id=approver_id, username=approver_username, assurance=assurance),
         ),
         timeout,
     )
@@ -552,7 +555,18 @@ def rotate_key(
     )
 
 
+def published_keys(timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Dict[str, Any]:
+    """The core's published key document (`/.well-known/brutor-evidence-keys.json`):
+    every key this deployment signs or signed with, public material only,
+    each with its status, scope and, once retired, `valid_until` (the
+    instant from which it signs nothing). The only source of the deployment
+    keys the core's environment configures (`BRUTOR_EVIDENCE_SIGNING_KEY`,
+    `BRUTOR_EVIDENCE_RETIRED_KEYS`), which have no row."""
+    return _call("GET", "/.well-known/brutor-evidence-keys.json", timeout=timeout)
+
+
 __all__ = [
+    "published_keys",
     "verify_record",
     "verify_statement",
     "verify_tree_head",

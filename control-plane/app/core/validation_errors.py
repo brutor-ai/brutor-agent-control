@@ -981,6 +981,24 @@ def yaml_refused(error: NonFiniteYAMLNumber) -> RequestValidationError:
     return RequestValidationError([yaml_refusal(error)])
 
 
+def json_refused(error: json.JSONDecodeError) -> RequestValidationError:
+    """The 422 of a JSON body a route reads itself (`loads`) that is not
+    JSON, a number JSON has not included: raised by the route, it is
+    answered by `request_validation_error_handler` as the framework answers
+    a body it reads (`json_invalid` at the offset, no value sent)."""
+    return RequestValidationError([{
+        "type": "json_invalid", "loc": ["body", error.pos], "msg": "JSON decode error",
+        "input": REDACTED, "ctx": {"error": error.msg},
+    }])
+
+
+def body_refused(found: List[dict]) -> RequestValidationError:
+    """The 422 of a body a route validates itself: `found` is what
+    `problems` answered for it, located under `body` as the framework
+    locates a body's errors."""
+    return RequestValidationError([{**err, "loc": ("body", *err["loc"])} for err in found])
+
+
 def install(app: FastAPI) -> None:
     """Make `app` answer validation failures through this module. (The
     guard is a middleware: `create_app` places it in its stack, next to the

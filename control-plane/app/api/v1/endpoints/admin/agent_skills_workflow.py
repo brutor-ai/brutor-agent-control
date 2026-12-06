@@ -186,7 +186,7 @@ def create_agent_skill_workflows_router(
     @router.patch(
         "/{skill_id}/workflow",
         response_model=WorkflowResponse,
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         summary="Save a workflow (not available in this release)",
         description=(
             "The skill workflow builder is not available in this release: a saved "
@@ -204,7 +204,7 @@ def create_agent_skill_workflows_router(
     ):
         """Not available in this release: refused with `release_scope.WORKFLOW_BUILDER`."""
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=release_scope.WORKFLOW_BUILDER,
         )
 
@@ -409,7 +409,7 @@ def create_agent_skill_workflows_router(
     @router.post(
         "/{skill_id}/workflow/publish",
         response_model=WorkflowResponse,
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         summary="Publish a workflow (not available in this release)",
         description=(
             "The skill workflow builder is not available in this release: a saved "
@@ -427,7 +427,7 @@ def create_agent_skill_workflows_router(
     ):
         """Not available in this release: refused with `release_scope.WORKFLOW_BUILDER`."""
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=release_scope.WORKFLOW_BUILDER,
         )
 
@@ -435,7 +435,7 @@ def create_agent_skill_workflows_router(
 
     @router.post(
         "/{skill_id}/workflow/execute",
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         summary="Execute a workflow (not available in this release)",
         description=(
             "The skill workflow builder is not available in this release: nothing "
@@ -453,7 +453,7 @@ def create_agent_skill_workflows_router(
     ):
         """Not available in this release: refused with `release_scope.WORKFLOW_BUILDER`."""
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=release_scope.WORKFLOW_BUILDER,
         )
 

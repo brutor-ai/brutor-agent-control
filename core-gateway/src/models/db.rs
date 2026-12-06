@@ -204,6 +204,17 @@ pub struct McpServer {
     pub service_oauth_client_id: Option<String>,
 }
 
+/// Whether a client should open an MCP server's optional SSE listener
+/// channel (a GET with `Accept: text/event-stream`). A system server
+/// (`http://system/...`, answered inside the gateway) never has one: it
+/// answers every method but POST with 405. Any other server: what it
+/// declared in its `initialize` capabilities, and `true` where the row
+/// states nothing (back-compat on a rolling deploy, as `mcp_apps_allowed`).
+/// The gateway's GET gate and the Portal's server list read this one rule.
+pub fn listener_wanted(base_url: &str, stored: Option<bool>) -> bool {
+    !crate::constants::system_server::is_system_server(base_url) && stored.unwrap_or(true)
+}
+
 impl McpServer {
     /// The server's price table, compiled once per table
     /// (`tool_pricing::for_server`): the listing and the call of one row see
@@ -230,11 +241,9 @@ impl McpServer {
 
     /// True when this server has declared (via its `initialize`
     /// response capabilities) that it wants the optional SSE
-    /// listener channel opened. Treats `None` as true for the
-    /// same reason `mcp_apps_allowed` does — back-compat on a
-    /// rolling deploy.
+    /// listener channel opened: [`listener_wanted`].
     pub fn wants_listener_stream(&self) -> bool {
-        self.wants_listener.unwrap_or(true)
+        listener_wanted(&self.base_url, self.wants_listener)
     }
 
     /// The static bearer token this server is called with, opened: the ONE
@@ -383,8 +392,8 @@ pub struct LlmModel {
     // Provider-specific
     pub api_version: Option<String>,
     pub extra_headers: Option<serde_json::Value>,
-    // Advanced
-    pub model_metadata: Option<serde_json::Value>,
+    // `model_metadata` is the operator's own and never read: the row has
+    // no field for it.
     // Note: `context_window_fallback` is no longer a column of `llm_model`
     // (that concern moved to the routing group). Model-level `fallback_models`
     // was re-introduced: an ordered list of model ids/names to try, in
@@ -572,7 +581,8 @@ pub struct LlmRoutingGroup {
     pub alerting_config: Option<serde_json::Value>,
     // Advanced
     pub router_settings: Option<serde_json::Value>,
-    pub custom_metadata: Option<serde_json::Value>,
+    // `custom_metadata` is the operator's own and never read: the row has
+    // no field for it.
     // Status
     pub enabled: bool,
 }
@@ -2098,5 +2108,48 @@ mod tests {
         assert_eq!(json["approval_required"], true);
         assert_eq!(json["compatibility"], "Requires git");
         assert_eq!(json["execution_count"], 42);
+    }
+    /// The catalog entry the route serves (`to_catalog_json`, stamped with a
+    /// price) is exactly what `SkillCatalogEntry` declares: it holds every
+    /// member (the declaration refuses an unknown one), with and without a
+    /// price in another currency.
+    #[test]
+    fn the_catalog_entry_is_the_declared_one() {
+        use crate::routes::skills::SkillCatalogEntry;
+        use crate::services::tool_pricing::{ChargeOn, ListPrice, Price, ToolPrice, stamp_skill};
+
+        let mut skill = make_agent_skill();
+        skill.gateway_config = serde_json::json!({"tags": ["a"], "category": "data"});
+        let plain = skill.to_catalog_json();
+        let entry: SkillCatalogEntry = serde_json::from_value(plain.clone()).expect("plain");
+        assert_eq!(serde_json::to_value(&entry).unwrap(), plain);
+
+        let mut priced = skill.to_catalog_json();
+        let price = Price {
+            micros: 1_250_000,
+            charge_on: ChargeOn::Success,
+            list: ListPrice::usd(1_250_000),
+        };
+        stamp_skill(&mut priced, ToolPrice::Priced(price));
+        let entry: SkillCatalogEntry = serde_json::from_value(priced.clone()).expect("priced");
+        assert_eq!(serde_json::to_value(&entry).unwrap(), priced);
+        assert!(entry.price.is_some());
+
+        let mut foreign = skill.to_catalog_json();
+        let list = ListPrice::new(
+            "EUR",
+            crate::services::tool_pricing::Dec::from_micros(400_000),
+            crate::services::tool_pricing::Dec::from_micros(1_250_000),
+        )
+        .expect("a currency");
+        let price = Price {
+            micros: 500_000,
+            charge_on: ChargeOn::Dispatch,
+            list,
+        };
+        stamp_skill(&mut foreign, ToolPrice::Priced(price));
+        let entry: SkillCatalogEntry = serde_json::from_value(foreign.clone()).expect("foreign");
+        assert_eq!(serde_json::to_value(&entry).unwrap(), foreign);
+        assert!(entry.price.and_then(|p| p.list).is_some());
     }
 }

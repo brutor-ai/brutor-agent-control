@@ -556,6 +556,7 @@ pub async fn build(pool: &PgPool, req: &BundleRequest) -> Result<BuiltBundle, Bu
         &bundle,
         &VerifyOptions {
             trusted_kids: Some(key::trusted_kids(pool).await.map_err(SealError::from)?),
+            key_valid_until: key::key_valid_until(pool).await.map_err(SealError::from)?,
             expected_digest: Some(digest.clone()),
         },
     );

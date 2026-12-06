@@ -40,15 +40,12 @@ async fn authenticate(state: &SharedState, raw_key: &str) -> AuthContext {
 }
 
 async fn make_ai_system(pool: &PgPool, id: &str, stage: &str) {
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', lifecycle_stage = $2, \
-         display_name = 'Loan Pre-screening' WHERE id = $1",
-    )
-    .bind(id)
-    .bind(stage)
-    .execute(pool)
-    .await
-    .expect("make_ai_system");
+    common::make_ai_system_in_stage(pool, id, None, stage).await;
+    sqlx::query("UPDATE resource_groups SET display_name = 'Loan Pre-screening' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("display name");
 }
 
 async fn set_group_policy(pool: &PgPool, id: &str, policy: Option<serde_json::Value>) {

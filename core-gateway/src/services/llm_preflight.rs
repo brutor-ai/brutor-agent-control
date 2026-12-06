@@ -3259,7 +3259,8 @@ pub async fn callable_models(
         // at is the one the agent's context presents, never shallower than its delegated floor.
         let depth =
             crate::services::run_identity::listing_depth(state, auth_ctx, headers, tenant_id).await;
-        let names: Vec<&str> = reached.iter().map(|m| m.model_name.as_str()).collect();
+        // Each model by its own name, as a call of it is decided.
+        let names: Vec<&str> = reached.iter().map(|m| m.name.as_str()).collect();
         let outcomes = decide_for_agent_targets(
             &state.db,
             tenant_id,
@@ -3928,6 +3929,10 @@ struct LlmAsk {
     action: String,
     model_id: String,
     model_name: String,
+    /// What the agent's `llm_call` grants are matched against: the model's
+    /// own name (a grant may also name the provider model it calls,
+    /// `agent_authz::with_model_names`).
+    grant_target: String,
     grant: crate::services::agent_authz::GrantRequirement,
     autonomy_groups: Vec<String>,
     approvals: crate::services::agent_approval::RequestApprovals,
@@ -3970,6 +3975,7 @@ impl LlmAsk {
             action: format!("llm:{}", model.model_name),
             model_id: model.id.clone(),
             model_name: model.model_name.clone(),
+            grant_target: model.name.clone(),
             grant,
             autonomy_groups,
             approvals: crate::services::agent_approval::RequestApprovals::from_headers(headers),
@@ -4017,7 +4023,7 @@ impl LlmAsk {
             call_kind: crate::services::autonomy::classify("llm_call", &[]),
             grant: Some(GrantAsk {
                 action_type: "llm_call",
-                target: &self.model_name,
+                target: &self.grant_target,
                 server_id: None,
                 // A model is not a tool: deny_tool_risk is mcp_tool only.
                 tool_risk: &crate::services::agent_authz::ToolRisk::NotATool,

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GateException",
+  "description": "A gate exception, as the server recorded it.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "GateException"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind"
+  ],
+  "additionalProperties": true
+}

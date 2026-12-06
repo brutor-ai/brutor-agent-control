@@ -73,12 +73,14 @@ fn make_anthropic_model(provider: &str) -> LlmModel {
         provider: provider.into(),
         api_key: Some("AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
         enabled: true,
-        model_metadata: Some(json!({
-            "aws_region": "us-west-2",
-            "region": "us-central1",
-            "project": "bench-project",
-            "vertex_model": "claude-sonnet-4-6@20250514"
-        })),
+        provider_config: Some(
+            json!({
+                "aws_region": "us-west-2",
+                "gcp_location": "us-central1",
+                "gcp_project_id": "bench-project"
+            })
+            .to_string(),
+        ),
         ..Default::default()
     }
 }

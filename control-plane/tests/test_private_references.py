@@ -73,7 +73,9 @@ DECLARED = Declared(
         "A10": "NVIDIA A10, a GPU model",
         "a100": "NVIDIA A100, a GPU model, as a node label",
     },
-    dates={"2026-07-28": "Model Context Protocol specification revision"},
+    names={
+        "brutor-cli": "the CLI's crate (cli/crates/brutor-cli) in this repository's cli/: public",
+    },
     dated={
         "app/database/provider_data/": "model catalogues: release and retirement dates of models",
         "scripts/gen_framework_docs.py": "writes the framework catalogues' dates into the docs pages",
@@ -81,6 +83,7 @@ DECLARED = Declared(
             "framework catalogues: the day each legal text was checked, the day obligations apply"
         ),
         "tests/fixtures/seed_recording_community.json": "recorded seed rows: the model catalogue",
+        "tests/fixtures/assurance_report_corpus.json": "recorded Assurance Reports: the instants of the runs they report",
         "enterprise/tests/fixtures/seed_recording_enterprise.json": "recorded seed rows: the model catalogue",
         "THIRD_PARTY_LICENSES": "generated: third-party licence texts, quoted as their authors wrote them",
         "enterprise/THIRD_PARTY_LICENSES": "generated: third-party licence texts, quoted as their authors wrote them",

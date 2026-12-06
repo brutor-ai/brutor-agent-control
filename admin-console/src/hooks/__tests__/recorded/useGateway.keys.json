@@ -89,7 +89,6 @@
   "enabledRegistries",
   "errors",
   "evaluateAcsAttachment",
-  "exportArgumentPoliciesYaml",
   "exportAssuranceCertificate",
   "exportAuditLogs",
   "exportContractDocument",
@@ -222,7 +221,6 @@
   "hasCriticalErrors",
   "hasEnabledRegistries",
   "hasErrors",
-  "importArgumentPoliciesYaml",
   "initialLoading",
   "isAuthenticated",
   "learnAISystemLiveness",
@@ -472,9 +470,7 @@
    "keys": [
     "createArgumentPolicy",
     "deleteArgumentPolicy",
-    "exportArgumentPoliciesYaml",
     "getArgumentPolicy",
-    "importArgumentPoliciesYaml",
     "listArgumentPolicies",
     "setArgumentPolicyGroups",
     "updateArgumentPolicy"

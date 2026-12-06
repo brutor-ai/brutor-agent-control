@@ -63,7 +63,7 @@ def get_db(request: Request = None) -> Generator[Session, None, None]:  # type: 
         db.close()      # Always close the session
 
 
-def _init_sentinel_path() -> str:
+def _init_sentinel_path(database_url: str) -> str:
     """
     Per-master-PID marker file used to skip duplicate init in sibling
     Gunicorn workers. Keying on the master's PID (= each worker's
@@ -76,14 +76,21 @@ def _init_sentinel_path() -> str:
         the next first-worker still runs full init (apply pending
         migrations + run idempotent seeds).
 
+      * The database is part of the key (a digest of its URL, which never
+        lands on disk itself): two control planes one parent process starts
+        on two databases (a test harness, two `python main.py` under one
+        supervisor) each initialise their own.
+
     Lives under `/tmp` so it shares the worker filesystem and disappears
     on container restart. Falls back to `tempfile.gettempdir()` for
     portability (CI, local dev on macOS).
     """
+    import hashlib
     import os
     import tempfile
 
-    return os.path.join(tempfile.gettempdir(), f"brutor-init-{os.getppid()}.done")
+    database = hashlib.sha256(database_url.encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"brutor-init-{os.getppid()}-{database}.done")
 
 
 def init_database(enterprise_features=None):
@@ -144,7 +151,7 @@ def init_database(enterprise_features=None):
         # seed) runs on a pool that's already known-good.
         _prewarm_connection()
 
-        sentinel = _init_sentinel_path()
+        sentinel = _init_sentinel_path(engine.url.render_as_string(hide_password=False))
 
         with engine.connect() as conn:
             # Every pooled connection carries `-c statement_timeout`

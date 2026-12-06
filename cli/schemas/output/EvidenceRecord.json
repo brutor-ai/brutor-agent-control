@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvidenceRecord",
+  "description": "A sealed action record with its body and Signed Statement, as the server\nkeeps them: the body is what the record's id is the digest of. Nested\nunder `sealed_record`, never flattened: the record's own `kind` (`decide`\nor `fyi`) would meet this document's.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "EvidenceRecord"
+    },
+    "sealed_record": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The server's answer, member for member."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "sealed_record"
+  ]
+}

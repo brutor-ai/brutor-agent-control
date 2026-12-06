@@ -34,6 +34,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.api.v1.endpoints.admin.argument_policies import create_argument_policies_router
+from app.api.v1.endpoints.admin.config import create_config_router
 from app.api.v1.models.admin import argument_policy as model
 from app.api.v1.models.admin.argument_policy import (
     ArgumentPolicyCreateRequest,
@@ -42,6 +43,7 @@ from app.api.v1.models.admin.argument_policy import (
 )
 from app.core.logging_system import BrutorLogger
 from app.database.models.argument_policy import ALLOWED_SEVERITIES, ArgumentPolicy
+from app.database.models.mcp_server import MCPServer
 from tests.admin_endpoint_harness import build_admin_harness, patch_at_current_revision
 from tests.core_repo import core_revision, core_source
 
@@ -141,8 +143,13 @@ def test_the_openapi_schema_offers_what_is_accepted():
 @pytest.fixture()
 def h():
     harness = build_admin_harness(
-        [create_argument_policies_router(BrutorLogger("test-arg-policy-gateway"))], logger_name="arg-policy-gateway"
+        [create_argument_policies_router(BrutorLogger("test-arg-policy-gateway")),
+         create_config_router(BrutorLogger("test-arg-policy-gateway"))],
+        logger_name="arg-policy-gateway",
     )
+    # The MCP server a document's mcp_input target names, by its name.
+    harness.seed(lambda s: s.add(MCPServer(id="mcp-payments-t1", tenant_id="t1", name="payments",
+                                           base_url="https://payments.example.com")))
     yield harness
     harness.close()
 
@@ -272,17 +279,20 @@ def test_no_write_path_stores_a_limit_the_gateway_does_not_apply(h):
     h.seed(stale)
     r = patch_at_current_revision(h.client, f"{BASE}/{policy_id}", {"rules": [PRESENT]}, t1)
     assert r.status_code == 400 and "analyzer_config.max_array_elements must be an integer from 1 to 1024" in r.text
-    # import
-    document = (
-        "policies:\n  - name: imported\n    surface: mcp_input\n    target: payments/t\n    argument_key: '*'\n"
-        "    analyzer: json\n    analyzer_config:\n      max_leaves: {limit}\n    rules:\n"
-        "      - allow_only_if: field_present\n        values: [flag]\n"
-    )
-    r = h.client.post(f"{BASE}/import.yaml", content=document.format(limit=5000), headers=t1)
-    assert "analyzer_config.max_leaves must be an integer from 1 to 4096" in r.text, r.text
+    # configuration as code
+    def doc(limit):
+        return {"apiVersion": "ai.brutor/config/v1", "kind": "ArgumentPolicy", "metadata": {"name": "imported"},
+                "spec": {"surface": "mcp_input", "target": "payments/t", "argumentKey": "*", "analyzer": "json",
+                         "analyzerConfig": {"maxLeaves": limit},
+                         "rules": [{"allowOnlyIf": "field_present", "values": ["flag"]}]}}
+
+    r = h.client.post("/v1/admin/config/apply", json={"documents": [doc(5000)], "stack": "limits"}, headers=t1)
+    assert r.status_code == 422, r.text
+    (problem,) = r.json()["detail"]["problems"]
+    assert problem["path"] == "spec.analyzerConfig.maxLeaves" and "4096" in problem["message"], problem
     with h.Factory() as s:
         assert s.query(ArgumentPolicy).filter(ArgumentPolicy.name == "imported").count() == 0
-    r = h.client.post(f"{BASE}/import.yaml", content=document.format(limit=4096), headers=t1)
+    r = h.client.post("/v1/admin/config/apply", json={"documents": [doc(4096)], "stack": "limits"}, headers=t1)
     assert r.status_code == 200, r.text
     with h.Factory() as s:
         (row,) = s.query(ArgumentPolicy).filter(ArgumentPolicy.name == "imported").all()

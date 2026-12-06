@@ -51,17 +51,7 @@ fn runs_app(state: &SharedState) -> axum::Router {
 
 async fn seed(pool: &PgPool, tenant: &str) -> String {
     common::seed_tenant(pool, tenant).await;
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(SYS)
-    .bind(tenant)
-    .execute(pool)
-    .await
-    .expect("seed system");
+    common::seed_ai_system(pool, SYS, tenant, Some("agent")).await;
     common::seed_api_key(pool, tenant, SYS, None, &format!("k-{tenant}")).await
 }
 

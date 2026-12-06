@@ -1,0 +1,14 @@
+[
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "ServiceTemplate",
+    "metadata": {"name": "payments", "stack": "platform"},
+    "spec": {"owner": "team-payments", "tier": "critical", "description": "Answers questions about payments and refunds"}
+  },
+  {
+    "apiVersion": "ai.brutor/config/v1",
+    "kind": "ServiceTemplate",
+    "metadata": {"name": "travel-desk", "stack": "platform"},
+    "spec": {"owner": "team-travel", "systemKind": "assistant"}
+  }
+]

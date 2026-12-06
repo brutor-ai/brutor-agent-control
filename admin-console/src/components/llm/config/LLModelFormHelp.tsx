@@ -1466,7 +1466,9 @@ const RoutingHelp: React.FC = () => (
 
         <InfoBox icon={<FileCode className="w-5 h-5" />} title="Custom Metadata" variant="info">
             <p className="text-sm mb-3">
-                Attach custom metadata to all requests for logging and monitoring.
+                Metadata you keep on the model, for your own bookkeeping. The gateway never reads it (a region,
+                project or bucket goes in the provider settings), and it is exported in plain text, so it holds
+                no secrets. At most 64 members per object, 4 levels deep and 16 KiB.
             </p>
             <div className="bg-surface-alt border border-default rounded p-3">
                 <pre className="text-xs font-mono overflow-x-auto">

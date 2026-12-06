@@ -936,4 +936,58 @@ describe('declared outcomes on the contract', () => {
         await waitFor(() => expect(mockVersion).toHaveBeenCalled());
         expect(screen.queryByTestId('closure-outcomes')).toBeNull();
     });
+
+    // -- separation of duty and the installation's self-approval ----------
+
+    describe('self-approval', () => {
+        const mine = () => contract({ created_by: 'admin', created_by_principal: 'tenant' });
+
+        it('keeps approve and promote from the minter by default', async () => {
+            mockContracts.mockResolvedValue(contractList([mine()]));
+            render(<ContractsPanel aiSystemId="sys-1" />);
+            const approve = await screen.findByTestId('approve-button');
+            expect(approve).toBeDisabled();
+            expect(screen.getByTestId('promote-button')).toBeDisabled();
+            expect(approve.getAttribute('title')).toContain('another person');
+            expect(screen.queryByTestId('self-approval-notice')).toBeNull();
+        });
+
+        it('lets the minter approve where the installation allows it, and says it is recorded as self-approved', async () => {
+            mockContracts.mockResolvedValue(contractList([mine()], { self_approval_allowed: true }));
+            render(<ContractsPanel aiSystemId="sys-1" />);
+            const approve = await screen.findByTestId('approve-button');
+            expect(approve).toBeEnabled();
+            expect(screen.getByTestId('promote-button')).toBeEnabled();
+            expect(screen.getByTestId('self-approval-notice')).toHaveTextContent('recorded as self-approved');
+            fireEvent.click(approve);
+            await waitFor(() => expect(mockApprove).toHaveBeenCalledWith('ctr-1'));
+        });
+
+        it('shows a self-approved contract as such', async () => {
+            mockContracts.mockResolvedValue(
+                contractList([
+                    contract({
+                        status: 'active', is_active: true, is_approved: true,
+                        approved_by: 'admin', self_approved: true,
+                    }),
+                ])
+            );
+            render(<ContractsPanel aiSystemId="sys-1" />);
+            expect(await screen.findByTestId('self-approved-v2')).toHaveTextContent('self-approved');
+        });
+
+        it('shows nothing of the kind on a contract a second person approved', async () => {
+            mockContracts.mockResolvedValue(
+                contractList([
+                    contract({
+                        status: 'active', is_active: true, is_approved: true,
+                        approved_by: 'bob', self_approved: false,
+                    }),
+                ])
+            );
+            render(<ContractsPanel aiSystemId="sys-1" />);
+            await screen.findByTestId('contract-v2');
+            expect(screen.queryByTestId('self-approved-v2')).toBeNull();
+        });
+    });
 });

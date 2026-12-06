@@ -124,7 +124,7 @@ class TestIdpPresets:
 class TestRequiredClaims:
     @pytest.mark.parametrize(
         "claims",
-        [None, {"repository": "acme/app"}, {"n": 1, "f": 1.5, "b": False, "s": "x" * 1024}, {f"c{i}": i for i in range(20)}],
+        [None, {"repository": "acme/app"}, {"n": 1, "b": False, "s": "x" * 1024}, {f"c{i}": i for i in range(20)}],
     )
     def test_valid(self, claims):
         wp.check_required_claims(claims)
@@ -143,6 +143,9 @@ class TestRequiredClaims:
             {"a": [1]},
             {"a": {"b": 1}},
             {"a": "x" * 1025},
+            {"a": 1.5},
+            {"a": 1.0},
+            {"a": 2 ** 64},
         ],
     )
     def test_invalid(self, claims):
@@ -228,7 +231,10 @@ def published(monkeypatch):
         events.append((resource_type, tenant_id, resource_id, action))
         return True
 
-    monkeypatch.setattr(agent_routes, "invalidate_proxy_cache", record)
+    from app.services import agent_identities as service
+
+    # The identity writes publish from the service both paths share.
+    monkeypatch.setattr(service, "invalidate_proxy_cache", record)
     monkeypatch.setattr(idp_routes, "invalidate_proxy_cache", record)
     return events
 

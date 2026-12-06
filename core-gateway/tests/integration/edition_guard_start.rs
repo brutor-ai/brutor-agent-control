@@ -205,6 +205,10 @@ pub(crate) const CONSTRAINED: &[(&str, &str, &str)] = &[
     ("kb_documents", "source", "'upload'"),
     // A template's category is one of four (ck_policy_templates_category).
     ("policy_templates", "category", "'compliance'"),
+    // A bundle version is an apply or a rollback, from one of four sources
+    // (ck_policy_bundle_versions_action, ck_policy_bundle_versions_source).
+    ("policy_bundle_versions", "action", "'apply'"),
+    ("policy_bundle_versions", "source", "'api'"),
     // A mailed sign-up link: an address, a hex digest of its own,
     // an expiry after its creation.
     ("portal_signup_tokens", "purpose", "'verify_email'"),
@@ -253,6 +257,9 @@ pub(crate) const CONSTRAINED: &[(&str, &str, &str)] = &[
         "'brutor_kb_' || left('ZQX' || n::text, 255) || '_g' || n::text",
     ),
     ("kb_reembed_items", "status", "'pending'"),
+    // A system administrator's action came through one of five channels
+    // (ck_system_admin_audit_logs_channel).
+    ("system_admin_audit_logs", "channel", "'console'"),
     ("kb_change_events", "kind", "'content'"),
     ("kb_acl_resync_requests", "reason", "'event'"),
     // An administrator's authorization of a connector.
@@ -643,7 +650,7 @@ async fn a_guardrail_configuration_without_its_host_surfaces_starts(pool: PgPool
 #[sqlx::test(migrations = "./tests/migrations")]
 async fn counts_are_reported_and_an_enterprise_table_is_counted_to_the_cap(pool: PgPool) {
     seed_community_data(&pool).await;
-    insert_rows(&pool, "policy_bundle_events", 3, &[]).await;
+    insert_rows(&pool, "policy_bundle_versions", 3, &[]).await;
     insert_rows(&pool, "discovery_events", 999, &[]).await;
     insert_rows(&pool, "observed_agent_events", 1200, &[]).await;
     common::seed_tenant(&pool, "ZQX-tenant-b").await;
@@ -660,7 +667,7 @@ async fn counts_are_reported_and_an_enterprise_table_is_counted_to_the_cap(pool:
         refusal.to_string(),
         refusal_text(
             &[
-                "Enterprise table policy_bundle_events (policy_as_code): 3 rows".to_string(),
+                "Enterprise table policy_bundle_versions (policy_as_code): 3 rows".to_string(),
                 "Enterprise table discovery_events (discovery): 999 rows".to_string(),
                 "Enterprise table observed_agent_events (discovery): 1000 or more rows".to_string(),
                 "tenants: 3 (the Community Edition runs a single tenant)".to_string(),

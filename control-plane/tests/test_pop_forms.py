@@ -407,7 +407,7 @@ def _ready_for_promotion(h, sid):
     r = h.client.post(f"/v1/admin/ai-systems/{sid}/contracts", headers=h.headers())
     assert r.status_code in (200, 201), r.text
     cid = r.json()["contract"]["id"]
-    assert h.client.post(f"/v1/admin/contracts/{cid}/approve", headers=h.headers(), json={}).status_code == 200
+    assert h.client.post(f"/v1/admin/contracts/{cid}/approve", headers=h.second_person_headers(), json={}).status_code == 200
     h.seed(lambda s: s.add(AISystemLivenessExpectation(id=f"live-{sid}", tenant_id="t1", ai_system_id=sid,
                                                        enabled=False)))
 

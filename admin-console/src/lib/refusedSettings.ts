@@ -22,8 +22,9 @@
  *                     `data.max_items_per_response`; and every other key the
  *                     contract's `McpLimitsDocument` does not define, at the top
  *                     and in `execution` and `data` (the document takes no other)
- *   media_limits      the whole `embedding` mode; in every mode each `monthly_*`
- *                     key, `daily_warning_percent`, and `hard_stop: false`
+ *   media_limits      the whole `embedding` mode, and `hard_stop: false` in every
+ *                     mode (the monthly limits and the warning percentages are
+ *                     enforced)
  *   media_governance  `embedding.max_input_tokens_per_item`,
  *                     `audio_transcription.require_prompt_guardrail: false`
  *   llm_limits        `budget.hard_stop: false`
@@ -45,12 +46,16 @@ type Doc = Record<string, unknown>;
 const isObject = (value: unknown): value is Doc => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 type McpLimitsDocument = components['schemas']['McpLimitsDocument'];
-type Section<K extends keyof McpLimitsDocument> = keyof NonNullable<McpLimitsDocument[K]>;
+/** The keys of `T` that take a value: the contract declares a refused setting as null-only. */
+type Settable<T> = { [K in keyof T]-?: [NonNullable<T[K]>] extends [never] ? never : K }[keyof T];
+type Section<K extends keyof McpLimitsDocument> = Settable<NonNullable<McpLimitsDocument[K]>>;
 
 /**
- * The keys an MCP limits document defines (the contract's `McpLimitsDocument`,
- * `McpExecutionLimitsDocument` and `McpDataLimitsDocument`), each list held to
- * the generated type both ways. `frequency` and `per_tool` are open records.
+ * The keys an MCP limits document defines a value for (the contract's
+ * `McpLimitsDocument`, `McpExecutionLimitsDocument` and `McpDataLimitsDocument`;
+ * the refused settings are declared there null-only and are not among them),
+ * each list held to the generated type both ways. `frequency` and `per_tool`
+ * are sent as the form builds them.
  */
 const MCP_DOCUMENT_KEYS = ['execution', 'data', 'frequency', 'per_tool'] as const satisfies readonly (keyof McpLimitsDocument)[];
 const MCP_SECTION_KEYS = {
@@ -87,11 +92,7 @@ const STRIP: Record<RefusedDocument, (doc: Doc) => void> = {
     media_limits: (doc) => {
         delete doc.embedding;
         for (const mode of Object.keys(doc)) {
-            prune(
-                doc,
-                mode,
-                (key, value) => key.startsWith('monthly_') || key === 'daily_warning_percent' || (key === 'hard_stop' && value === false),
-            );
+            prune(doc, mode, (key, value) => key === 'hard_stop' && value === false);
         }
     },
     media_governance: (doc) => {

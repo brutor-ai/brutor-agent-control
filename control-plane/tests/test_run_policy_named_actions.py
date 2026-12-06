@@ -73,7 +73,8 @@ def factory():
             for sid in ("sys-a", "sys-b", "sys-c", "sys-d"):
                 c.execute(text(
                     "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, inherit_from_parent, "
-                    "is_active, is_system, group_type) VALUES (:id,'t1',:id,0,true,true,false,'AI_SYSTEM')"
+                    "is_active, is_system, group_type, lifecycle_stage) "
+                    "VALUES (:id,'t1',:id,0,true,true,false,'AI_SYSTEM','proposed')"
                 ), {"id": sid})
         yield sessionmaker(bind=engine, future=True)
         engine.dispose()

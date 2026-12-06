@@ -56,7 +56,11 @@ AZURE_KEYS = (
     "azure_scope",
 )
 GCP_BATCH_KEYS = ("gcp_batch_input_gcs_uri", "gcp_batch_output_gcs_uri")
-GCP_KEYS = ("gcp_project_id", "gcp_location", "gcp_credentials_json", *GCP_BATCH_KEYS)
+# Google Cloud Speech-to-Text (`routes::audio_transcribe`): the bucket long
+# audio is staged in. A Vertex AI row has none.
+GCP_STAGING_BUCKET = "gcs_staging_bucket"
+GCP_KEYS = ("gcp_project_id", "gcp_location", "gcp_credentials_json", *GCP_BATCH_KEYS, GCP_STAGING_BUCKET)
+VERTEX_KEYS = tuple(k for k in GCP_KEYS if k != GCP_STAGING_BUCKET)
 KNOWN_KEYS = (*AWS_KEYS, *AZURE_KEYS, *GCP_KEYS)
 
 # Microsoft Entra ID (`services::azure_entra` of the gateway).
@@ -85,15 +89,12 @@ VERTEX_PROVIDERS = frozenset({"vertex_ai", "vertex"})
 CLOUD_PROVIDERS = BEDROCK_PROVIDERS | VERTEX_PROVIDERS
 # Google Cloud Speech-to-Text (`providers::google_stt_service_account` of the
 # gateway): a transcription row of these providers may authenticate with its
-# own service account instead of an API key. It is the only Google key the
-# gateway reads of such a row.
+# own service account instead of an API key, and stages long audio in its
+# Cloud Storage bucket: the two Google keys the gateway reads of such a row.
 GOOGLE_STT_PROVIDERS = frozenset({"google", "google_cloud", "google-cloud"})
-GOOGLE_STT_KEYS = (GCP_CREDENTIALS,)
+GOOGLE_STT_KEYS = (GCP_CREDENTIALS, GCP_STAGING_BUCKET)
 GOOGLE_STT_MODE = "audio_transcription"
 GCP_SERVICE_ACCOUNT = "gcp_service_account"
-# Where the gateway stages long audio for Google Speech-to-Text
-# (`model_metadata.gcs_staging_bucket`, `audio_transcribe.rs`).
-GCS_STAGING_BUCKET = "gcs_staging_bucket"
 
 
 def is_host_label(name: str) -> bool:
@@ -378,7 +379,16 @@ def problem(provider: Optional[str], config: Optional[Mapping[str, Any]]) -> Opt
         wrong = _key_problems(config, GOOGLE_STT_KEYS, "a Google Cloud Speech-to-Text")
         if wrong:
             return wrong
+        if GCP_STAGING_BUCKET in config:
+            bucket = gcs_bucket_problem(config[GCP_STAGING_BUCKET])
+            if bucket:
+                return bucket
         return service_account_problem(config[GCP_CREDENTIALS]) if GCP_CREDENTIALS in config else None
+    if GCP_STAGING_BUCKET in config:
+        return (
+            f"provider_config: {GCP_STAGING_BUCKET} is read only for a Google Cloud Speech-to-Text model "
+            "(the bucket its long audio is staged in)."
+        )
     if provider not in BEDROCK_PROVIDERS:
         return None
     wrong = _key_problems(config, AWS_KEYS, "an Amazon Bedrock")
@@ -428,7 +438,7 @@ def _is_role_arn(arn: str) -> bool:
 
 
 def _vertex_problem(config: Mapping[str, Any]) -> Optional[str]:
-    wrong = _key_problems(config, GCP_KEYS, "a Vertex AI")
+    wrong = _key_problems(config, VERTEX_KEYS, "a Vertex AI")
     if wrong:
         return wrong
     for key in GCP_BATCH_KEYS:
@@ -460,7 +470,7 @@ def gcs_bucket_problem(bucket: Any) -> Optional[str]:
     part 1 to 63; not an IP address; not starting with `goog`; not containing
     `google` or `g00gle`. The name becomes part of the upload URL, so nothing
     else is let through. Never quotes the value."""
-    what = f"model_metadata.{GCS_STAGING_BUCKET}"
+    what = f"provider_config: {GCP_STAGING_BUCKET}"
     if not isinstance(bucket, str):
         return f"{what} must be a string: the name of a Cloud Storage bucket. Remove the key to have none."
     if not is_gcs_bucket_name(bucket):
@@ -489,16 +499,6 @@ def is_gcs_bucket_name(name: str) -> bool:
     if len(parts) == 4 and all(part.isdigit() for part in parts):
         return False
     return not (name.startswith("goog") or "google" in name or "g00gle" in name)
-
-
-def metadata_problem(model_metadata: Any) -> Optional[str]:
-    """Why `model_metadata` holds what the gateway could not use: a staging
-    bucket that is no bucket name. Checked on every row: only a Google
-    Speech-to-Text row reads it, and a value that is no name is refused
-    wherever it is."""
-    if isinstance(model_metadata, dict) and GCS_STAGING_BUCKET in model_metadata:
-        return gcs_bucket_problem(model_metadata[GCS_STAGING_BUCKET])
-    return None
 
 
 def is_google_stt_service_account(provider: Optional[str], auth_type: Optional[str], mode: Optional[str]) -> bool:
@@ -547,7 +547,6 @@ def enabled_row_problem(
     model_name: Optional[str],
     api_url: Optional[str],
     config: Optional[Mapping[str, Any]],
-    model_metadata: Any = None,
     *,
     auth_type: Optional[str] = None,
     mode: Optional[str] = None,
@@ -562,7 +561,6 @@ def enabled_row_problem(
     dispatched and may be saved without (the catalog and the seed hold such
     rows until somebody gives them a credential)."""
     config = config or {}
-    metadata = model_metadata if isinstance(model_metadata, dict) else {}
     if is_google_stt_service_account(provider, auth_type, mode):
         if not config.get(GCP_CREDENTIALS):
             return (
@@ -580,13 +578,11 @@ def enabled_row_problem(
                 "credential and no other, and would refuse every request for it "
                 "(provider_credential_missing). Give the credential, or save the model disabled."
             )
-        # `BedrockBackend::region`: the config, then the metadata, then the
-        # host of a Bedrock Runtime `api_url`. There is no default,
+        # `BedrockBackend::region`: the config, then the host of a Bedrock
+        # Runtime `api_url` (the model's metadata is never read). There is no default,
         # and the region is asked with an `api_url` too: it is part of the
         # signature.
         region = config.get(AWS_REGION_KEY)
-        if region is None and isinstance(metadata.get("aws_region"), str):
-            region = metadata["aws_region"]
         if region is None and "bedrock-runtime." in (api_url or ""):
             after = api_url.split("bedrock-runtime.", 1)[1]
             if "." in after:
@@ -599,7 +595,7 @@ def enabled_row_problem(
             )
         if not is_host_label(region):
             return (
-                "The model's AWS region (model_metadata.aws_region, or the host of api_url) is not a region "
+                "The model's AWS region (the host of api_url) is not a region "
                 "name. The gateway would refuse every request for the model (provider_endpoint_invalid). "
                 "Set provider_config.aws_region."
             )
@@ -617,10 +613,7 @@ def enabled_row_problem(
     # there and builds no host.
     if "claude" in (model_name or "").lower() and (api_url or ""):
         return None
-    project = config.get(GCP_PROJECT)
-    if project is None and isinstance(metadata.get("project"), str):
-        project = metadata["project"]
-    project = (project or "").strip()
+    project = (config.get(GCP_PROJECT) or "").strip()
     if not project:
         return (
             "provider_config: an enabled Vertex AI model needs a Google Cloud project (gcp_project_id). "
@@ -629,14 +622,11 @@ def enabled_row_problem(
         )
     if not is_gcp_project(project):
         return (
-            "The model's Google Cloud project (model_metadata.project) is not a project id. The gateway "
+            "provider_config: gcp_project_id is not a Google Cloud project id. The gateway "
             "would refuse every request for the model (provider_endpoint_invalid). Set "
             "provider_config.gcp_project_id."
         )
-    location = config.get(GCP_LOCATION)
-    if location is None and isinstance(metadata.get("region"), str):
-        location = metadata["region"]
-    location = (location or "").strip()
+    location = (config.get(GCP_LOCATION) or "").strip()
     if not location:
         return (
             "provider_config: an enabled Vertex AI model needs a location (gcp_location: a region such as "
@@ -645,7 +635,7 @@ def enabled_row_problem(
         )
     if not is_host_label(location):
         return (
-            "The model's Google Cloud location (model_metadata.region) is not a location name. The gateway "
+            "provider_config: gcp_location is not a Google Cloud location name. The gateway "
             "would refuse every request for the model (provider_endpoint_invalid). Set "
             "provider_config.gcp_location."
         )
@@ -661,7 +651,7 @@ def public_view(config: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         return config[key] if isinstance(config.get(key), str) else None
 
     public = (
-        AWS_REGION_KEY, GCP_PROJECT, GCP_LOCATION, *AWS_BATCH_KEYS, *GCP_BATCH_KEYS,
+        AWS_REGION_KEY, GCP_PROJECT, GCP_LOCATION, *AWS_BATCH_KEYS, *GCP_BATCH_KEYS, GCP_STAGING_BUCKET,
         "azure_auth_method", "azure_tenant_id", "azure_client_id", "azure_authority_host", "azure_scope",
     )
     return {

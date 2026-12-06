@@ -7,7 +7,6 @@ Multi-Tenant with RBAC and Audit Logging
 Includes Routing Groups CRUD for load balancing
 """
 
-import uuid
 from typing import Union, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
@@ -16,7 +15,6 @@ from sqlalchemy.orm import Session
 from app.core.sync_bridge import block_on
 from app.constants.tenant import TenantResourceTypes
 from app.database import get_db
-from app.services.tenant.tenant_service import TenantService
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.llm_routing_group import LLMRoutingGroup, LLMRoutingGroupTier
@@ -58,20 +56,8 @@ from app.api.v1.models.admin.llm_routing_group import (
 )
 
 from app.services.llm.router.llm_router_service import LLMRouterService
-from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import routing_groups
 from app.core.logging_system import BrutorLogger
-from app.middleware.trusted_proxies import client_ip
-
-
-def _require_forwardable_fallbacks(db: Session, tenant_id: str, group_data: dict) -> None:
-    """Refuse (422) a routing group whose fallback lists name a row the
-    gateway's chat forwarder would drop on every request
-    (`app/services/llm/forward_candidates.py`)."""
-    from app.services.llm import forward_candidates
-
-    problem = forward_candidates.group_fallbacks_problem(db, tenant_id, group_data)
-    if problem:
-        raise HTTPException(status_code=422, detail=problem)
 
 
 def create_llm_router_admin_router(
@@ -380,89 +366,15 @@ def create_llm_router_admin_router(
     ):
         """Create new routing group with audit logging"""
         admin, tenant_id, admin_type = admin_and_tenant
-
-        # Feature gate.
-        TenantService.check_feature_access(db, tenant_id, 'model_routing')
-
-        # Eager load admin attributes
-        admin_id = admin.id
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
-
-        _require_forwardable_fallbacks(db, tenant_id, routing_group.model_dump())
-
         try:
-            # Convert to dict
-            group_data = routing_group.model_dump()
-
-            logger.debug("Creating routing group", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "tenant_id": tenant_id,
-                "group_id": group_data.get("id"),
-                "routing_strategy": group_data.get("routing_strategy")
-            })
-
-            result = block_on(router_service.create_routing_group(
-                db=db,
-                tenant_id=tenant_id,
-                group_data=group_data
-            ))
-
-            # Audit log
-            audit.log(
-                admin_id=admin_id,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                action="CREATE_ROUTING_GROUP",
-                resource_type="llm_routing_group",
-                resource_id=result["id"],
-                details={
-                    "name": result["name"],
-                    "routing_strategy": result["routing_strategy"],
-                    "enabled": result["enabled"]
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            logger.info("Routing group created", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": result["id"]
-            })
-
-            block_on(invalidate_proxy_cache(request, "routing_group", tenant_id, result["id"], "create"))
-
-            return result
-
-        except ValueError as e:
-            # Already exists
-            logger.warning("Routing group creation failed - already exists", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_data.get("id")
-            })
-
-            raise HTTPException(
-                status_code=409,
-                detail=str(e)
-            )
-
+            return routing_groups.create(request, db, admin, admin_type, tenant_id, routing_group.model_dump(),
+                                         audit, logger)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error("Failed to create routing group", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "error": str(e)
-            }, exc_info=True)
-
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to create routing group: {str(e)}"
-            )
+                "admin_id": admin.id, "tenant_id": tenant_id, "error": str(e)}, exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Failed to create routing group: {str(e)}")
 
     @router.patch(
         "/routing-groups/{group_id}",
@@ -500,88 +412,17 @@ def create_llm_router_admin_router(
     ):
         """Update routing group with audit logging"""
         admin, tenant_id, admin_type = admin_and_tenant
-
-        # Eager load admin attributes
-        admin_id = admin.id
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
-
-        _require_forwardable_fallbacks(db, tenant_id, updates.model_dump(exclude_unset=True))
-
+        # Only what the client sent: an explicit null clears a clearable
+        # field (ROUTING_GROUP_CLEARABLE_FIELDS), an omitted key is untouched.
         try:
-            # Only what the client sent: an explicit null clears a clearable
-            # field (ROUTING_GROUP_CLEARABLE_FIELDS), an omitted key is untouched.
-            update_dict = updates.model_dump(exclude_unset=True)
-
-            logger.debug("Updating routing group", context={
-                "admin_id": admin_id,
-                "admin_type": admin_type_value,
-                "tenant_id": tenant_id,
-                "group_id": group_id,
-                "updates": list(update_dict.keys())
-            })
-
-            result = block_on(router_service.update_routing_group(
-                db=db,
-                tenant_id=tenant_id,
-                group_id=group_id,
-                update_data=update_dict
-            ))
-
-            # Audit log
-            audit.log(
-                admin_id=admin_id,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                action="UPDATE_ROUTING_GROUP",
-                resource_type="llm_routing_group",
-                resource_id=group_id,
-                details={
-                    "updates": list(update_dict.keys()),
-                    "name": result["name"]
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            logger.info("Routing group updated", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_id
-            })
-
-            block_on(invalidate_proxy_cache(request, "routing_group", tenant_id, group_id, "update"))
-
-            return result
-
-        except ValueError as e:
-            # Not found
-            logger.warning("Routing group update failed - not found", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_id
-            })
-
-            raise HTTPException(
-                status_code=404,
-                detail=f"Routing group {group_id} not found"
-            )
-
+            return routing_groups.update(request, db, admin, admin_type, tenant_id, group_id,
+                                         updates.model_dump(exclude_unset=True), audit, logger)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error("Failed to update routing group", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_id,
-                "error": str(e)
-            }, exc_info=True)
-
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to update routing group: {str(e)}"
-            )
+                "admin_id": admin.id, "tenant_id": tenant_id, "group_id": group_id, "error": str(e)}, exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Failed to update routing group: {str(e)}")
 
     @router.delete(
         "/routing-groups/{group_id}",
@@ -608,66 +449,15 @@ def create_llm_router_admin_router(
     ):
         """Delete routing group with validation and audit logging"""
         admin, tenant_id, admin_type = admin_and_tenant
-
-        # Eager load admin attributes
-        admin_id = admin.id
-        admin_type_value = admin_type.value if hasattr(admin_type, 'value') else str(admin_type)
-
         try:
-            result = block_on(router_service.delete_routing_group(
-                db=db,
-                tenant_id=tenant_id,
-                group_id=group_id
-            ))
-
-            # Audit log
-            audit.log(
-                admin_id=admin_id,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                action="DELETE_ROUTING_GROUP",
-                resource_type="llm_routing_group",
-                resource_id=group_id,
-                details={
-                    "models_disconnected": result.get("models_disconnected", 0)
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            block_on(invalidate_proxy_cache(request, "routing_group", tenant_id, group_id, "delete"))
-
-            return result
-
-        except ValueError as e:
-            # Not found
-            logger.warning("Routing group delete failed - not found", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_id
-            })
-
-            raise HTTPException(
-                status_code=404,
-                detail=f"Routing group {group_id} not found"
-            )
-
+            return routing_groups.delete(request, db, admin, admin_type, tenant_id, group_id, audit, logger,
+                                         detach_members=True)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error("Failed to delete routing group", context={
-                "admin_id": admin_id,
-                "tenant_id": tenant_id,
-                "group_id": group_id,
-                "error": str(e)
-            }, exc_info=True)
-
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to delete routing group: {str(e)}"
-            )
+                "admin_id": admin.id, "tenant_id": tenant_id, "group_id": group_id, "error": str(e)}, exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Failed to delete routing group: {str(e)}")
 
     # =========================================================================
     # Testing Endpoints
@@ -1076,80 +866,11 @@ def create_llm_router_admin_router(
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
         admin, tenant_id, admin_type = admin_and_tenant
-        group = (
-            db.query(LLMRoutingGroup)
-            .filter(LLMRoutingGroup.id == group_id, LLMRoutingGroup.tenant_id == tenant_id)
-            .first()
-        )
-        if not group:
-            raise HTTPException(status_code=404, detail="Routing group not found")
-
         try:
-            member_ids = {
-                m.id for m in (group.models or []) if not getattr(m, "is_routing", False)
-            }
-            for entry in body.tiers:
-                if entry.llm_model_id not in member_ids:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"Model {entry.llm_model_id} is not a member of this routing "
-                            "group. Add it to the group before mapping it to a tier."
-                        ),
-                    )
-
-            db.query(LLMRoutingGroupTier).filter(
-                LLMRoutingGroupTier.routing_group_id == group_id,
-                LLMRoutingGroupTier.tenant_id == tenant_id,
-            ).delete(synchronize_session=False)
-
-            for entry in body.tiers:
-                db.add(
-                    LLMRoutingGroupTier(
-                        id=str(uuid.uuid4()),
-                        tenant_id=tenant_id,
-                        routing_group_id=group_id,
-                        tier=entry.tier.value,
-                        llm_model_id=entry.llm_model_id,
-                        position=entry.position,
-                    )
-                )
+            rows = routing_groups.replace_tiers(request, db, admin, admin_type, tenant_id, group_id,
+                                                [t.model_dump() for t in body.tiers], audit, logger)
             db.commit()
-
-            rows = (
-                db.query(LLMRoutingGroupTier)
-                .filter(
-                    LLMRoutingGroupTier.routing_group_id == group_id,
-                    LLMRoutingGroupTier.tenant_id == tenant_id,
-                )
-                .order_by(LLMRoutingGroupTier.tier, LLMRoutingGroupTier.position)
-                .all()
-            )
-
-            audit.log(
-                admin_id=admin.id,
-                admin_type=admin_type,
-                action="update",
-                resource_type="llm_routing_group_tiers",
-                resource_id=group_id,
-                tenant_id=tenant_id,
-                details={"tier_count": len(rows)},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get("user-agent"),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db,
-            )
-
-            block_on(invalidate_proxy_cache(
-                request, "routing_group", tenant_id, group_id, action="update"
-            ))
-
-            return {
-                "routing_group_id": group_id,
-                "tiers": [r.to_dict() for r in rows],
-                "total": len(rows),
-            }
+            return {"routing_group_id": group_id, "tiers": [r.to_dict() for r in rows], "total": len(rows)}
         except HTTPException:
             db.rollback()
             raise

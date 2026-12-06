@@ -154,7 +154,12 @@ def seal_epoch_boundary(db: Session, contract: Any) -> SealOutcome:
             # The contract id is an opaque config handle, not an identity.
             "authority": contract.id,
         },
-        context={"contract_version": str(contract.version)},
+        # A self-approval (the minter approved it, on an installation that
+        # allows that) is part of the sealed record, so it cannot be lost.
+        context={
+            "contract_version": str(contract.version),
+            "self_approved": "true" if getattr(contract, "self_approved", False) else "false",
+        },
     )
     return _seal(db, contract.tenant_id, record, contract.id)
 

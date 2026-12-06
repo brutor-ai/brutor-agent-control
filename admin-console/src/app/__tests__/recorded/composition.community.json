@@ -531,6 +531,16 @@
       "edition": null
     },
     {
+      "name": "device-sign-in",
+      "ids": [
+        "device-sign-in"
+      ],
+      "prefixes": [
+        "device-sign-in:"
+      ],
+      "edition": null
+    },
+    {
       "name": "exchange-rates",
       "ids": [
         "exchange-rates"
@@ -751,6 +761,8 @@
     "compliance-transparency": "compliance",
     "config": "config",
     "config:target": "config",
+    "device-sign-in": "device-sign-in",
+    "device-sign-in:target": "device-sign-in",
     "exchange-rates": "exchange-rates",
     "governance": null,
     "groups": "groups",

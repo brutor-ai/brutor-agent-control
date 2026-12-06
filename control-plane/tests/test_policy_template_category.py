@@ -25,7 +25,15 @@ from app.database.models.policy_bundle import PolicyTemplate
 
 ROOT = Path(__file__).resolve().parents[1]
 CATEGORIES = ("compliance", "security", "cost", "development")
-KEYRING_REVISION = next((ROOT / "alembic" / "versions").glob("*_keyring.py"))
+# The revision that adds the check: the one revision that creates it. Found by
+# what it does, not by its file name: two revision files end in `_keyring.py`,
+# and which of them a glob yields first is the file system's order (it
+# differed between macOS and the CI runner's ext4).
+_ADDS_THE_CHECK = re.compile(r'create_check_constraint\(\s*"ck_policy_templates_category"')
+_KEYRING = [p for p in sorted((ROOT / "alembic" / "versions").glob("*.py"))
+            if _ADDS_THE_CHECK.search(p.read_text(encoding="utf-8"))]
+assert len(_KEYRING) == 1, _KEYRING
+KEYRING_REVISION = _KEYRING[0]
 
 
 def _quoted(sql: str) -> tuple:
@@ -87,8 +95,9 @@ def installed():
 def _insert(engine, ident: str, category: str) -> None:
     with engine.begin() as c:
         c.execute(text(
-            "INSERT INTO policy_templates (id, name, category, yaml_content, is_system, created_at, updated_at) "
-            "VALUES (:i, :i, :c, 'x', false, now(), now())"), {"i": ident, "c": category})
+            # A system template (no tenant) of the schema at head: its documents, not YAML.
+            "INSERT INTO policy_templates (id, name, category, documents, is_system, created_at, updated_at) "
+            "VALUES (:i, :i, :c, '[]', true, now(), now())"), {"i": ident, "c": category})
 
 
 def test_the_installed_schema_refuses_another_category(installed):

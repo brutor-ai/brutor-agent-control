@@ -1,0 +1,5 @@
+format: brutor.skill/1
+version: "0.1.0"
+disclosure_mode: execute
+risk_classes:
+  - "read_only"

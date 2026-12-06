@@ -27,6 +27,10 @@ DISCOVERY = "discovery"
 # Named before its modules exist: its tables and the values only it writes
 # are in the one schema, and the edition guard refuses them by this name.
 RUNTIME_HOOKS = "runtime_hooks"
+# Scaling and clustering: the control plane has no part of it yet (no router,
+# step or entry is tagged with it), so it is not in `ENTERPRISE_FEATURES`;
+# `/version` reports it as every other feature of the boundary file.
+CLUSTERING = "clustering"
 
 ENTERPRISE_FEATURES = frozenset(
     {
@@ -44,3 +48,10 @@ ENTERPRISE_FEATURES = frozenset(
         RUNTIME_HOOKS,
     }
 )
+
+# Every Enterprise feature of the boundary file (`enterprise_features` of
+# `editions.yaml`): the ones the control plane has a part of, and the ones it
+# has none of. These are the ids `/version` reports a capability for, whether
+# or not this process is composed of them; `check_editions.py` holds the
+# constants of this module equal to the boundary file.
+BOUNDARY_FEATURES = ENTERPRISE_FEATURES | frozenset({CLUSTERING})

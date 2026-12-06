@@ -1,0 +1,22 @@
+[package]
+name = "brutor-api"
+description = "Brutor CLI: the typed client of the Brutor APIs, generated from the recorded OpenAPI documents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The generated client (src/generated/, written by `cargo xtask codegen` and
+# never edited by hand) and the hand-written support it calls: operation
+# descriptors, request encoding, answer decoding, the error, and the
+# Transport trait the CLI implements over HTTP. No I/O here.
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

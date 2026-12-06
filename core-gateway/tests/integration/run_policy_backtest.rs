@@ -109,19 +109,16 @@ async fn tenant(pool: &PgPool, name: &str) -> (String, String) {
         .iter()
         .enumerate()
     {
-        sqlx::query(
-            "INSERT INTO run_fact_extractors (id, tenant_id, group_id, action, phase, facts) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+        common::seed_run_fact_extractor(
+            pool,
+            &t,
+            &sys(&t),
+            &format!("extractor-{i}"),
+            e["action"].as_str().unwrap(),
+            e["phase"].as_str().unwrap(),
+            &e["facts"],
         )
-        .bind(format!("ex-{i}-{}", ulid::Ulid::new()))
-        .bind(&t)
-        .bind(sys(&t))
-        .bind(e["action"].as_str().unwrap())
-        .bind(e["phase"].as_str().unwrap())
-        .bind(&e["facts"])
-        .execute(pool)
-        .await
-        .expect("seed run_fact_extractors");
+        .await;
     }
     (t, key)
 }

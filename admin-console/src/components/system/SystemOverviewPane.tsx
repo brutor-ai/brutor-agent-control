@@ -16,6 +16,7 @@ import {
     Plug,
     RefreshCw,
     Wrench,
+    Sparkles,
 } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
@@ -418,6 +419,8 @@ function kindIcon(kind: DependencyKind): React.ReactNode {
             return <Brain className="w-4 h-4 text-secondary" />;
         case 'mcp_server':
             return <Plug className="w-4 h-4 text-secondary" />;
+        case 'skill_runner':
+            return <Sparkles className="w-4 h-4 text-secondary" />;
         default:
             return <Server className="w-4 h-4 text-secondary" />;
     }
@@ -454,9 +457,9 @@ function groupCards(cards: HealthCard[]): GroupedCards {
         } else if (c.kind === 'mcp_server') {
             mcp.push(c);
         } else {
-            // Future kinds (skill_runner, kb_connector_sync, registry,
-            // gateway_core) fall back to infra section until they get
-            // their own bucket. Better than dropping silently.
+            // The skill runner (always present; it deep-links to Agent
+            // Skills) and kinds without a bucket of their own
+            // (kb_connector_sync, registry, gateway_core) are infrastructure.
             infra.push(c);
         }
     }

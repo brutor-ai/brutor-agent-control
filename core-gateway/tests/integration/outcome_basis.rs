@@ -80,16 +80,7 @@ fn catalogue(max_validity: i64) -> Value {
 }
 
 async fn seed_system(pool: &PgPool, id: &str) {
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent') ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(T)
-    .execute(pool)
-    .await
-    .unwrap();
+    common::seed_ai_system(pool, id, T, Some("agent")).await;
 }
 
 async fn seed_contract(pool: &PgPool, id: &str, version: i32, status: &str, outcomes: Value) {

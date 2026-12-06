@@ -45,7 +45,9 @@ def h(monkeypatch):
 CASES = [
     # (required_claims, valid)
     ({"environment": ""}, True),
-    ({"repository": "acme/x", "n": 1, "b": False, "f": 1.5}, True),
+    ({"repository": "acme/x", "n": 1, "b": False}, True),
+    ({"repository": "acme/x", "f": 1.5}, False),
+    ({"n": 1.0}, False),  # a decimal never equals a token's integer: write 1
     (None, True),
     ({}, False),
     ({"exp": 1}, False),

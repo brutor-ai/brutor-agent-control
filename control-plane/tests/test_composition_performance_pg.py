@@ -89,9 +89,10 @@ SEED_SQL = [
     # --- AI Systems, their child groups, agents, cards ----------------------
     f"""
     INSERT INTO resource_groups (id, tenant_id, name, display_name, description, hierarchy_level,
-        inherit_from_parent, is_active, is_system, group_type, system_kind, eu_ai_act_risk_tier)
+        inherit_from_parent, is_active, is_system, group_type, lifecycle_stage, system_kind,
+        eu_ai_act_risk_tier)
     SELECT 'ps-sys-' || lpad(i::text, 3, '0'), '{TENANT}', 'ps-sys-' || i, 'Perf System ' || i, 'perf',
-           0, true, true, false, 'AI_SYSTEM',
+           0, true, true, false, 'AI_SYSTEM', 'active',
            CASE WHEN i % 4 = 0 THEN 'service' ELSE 'agent' END,
            CASE WHEN i % 10 = 0 THEN 'high' ELSE 'limited' END
     FROM generate_series(0, {N_SYSTEMS - 1}) i

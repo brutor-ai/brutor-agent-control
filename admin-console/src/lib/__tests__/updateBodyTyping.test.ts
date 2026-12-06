@@ -202,7 +202,6 @@ function untypedOf(sites: UpdateSite[]): string[] {
 const NON_JSON_UPLOADS: Record<string, { count: number; body: 'form' | 'yaml' }> = {
     'src/lib/gatewayApi/agentSkills.ts: POST /v1/admin/agent-skills/import': { count: 1, body: 'form' },
     'src/lib/gatewayApi/agentSkills.ts: POST /v1/admin/agent-skills/conformance': { count: 1, body: 'form' },
-    'src/lib/gatewayApi/argumentPolicies.ts: POST /v1/admin/argument-policies/import.yaml': { count: 1, body: 'yaml' },
     'src/lib/gatewayApi/endUsers.ts: POST /v1/admin/end-users/{user_id}/photo': { count: 1, body: 'form' },
     'src/lib/gatewayApi/endUsers.ts: POST /v1/admin/users/tenant/{admin_id}/photo': { count: 1, body: 'form' },
     'src/lib/gatewayApi/llmProviders.ts: POST /v1/admin/providers/{provider_id}/icon': { count: 1, body: 'form' },

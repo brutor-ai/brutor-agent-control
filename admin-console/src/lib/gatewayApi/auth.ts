@@ -6,7 +6,9 @@
 /**
  * Sign-in, sign-out and the restoring of a console session. The session is
  * an HttpOnly cookie the Control Plane sets and the page never reads
- * (./base.ts); a second step's token is a cookie too.
+ * (./base.ts); a second step's token is a cookie too. And the CLI's device
+ * sign-in as the person sees it here: what a user code asks for, and the
+ * decision, made with the console's session (a CLI session never approves).
  *
  * A module of the Admin Console's API client. Its methods are
  * installed on `GatewayApiClient` by the module registry (./modules.ts);
@@ -25,6 +27,36 @@ import {
 } from './base';
 import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
 import { withProofOfWork } from '../proofOfWork';
+
+/** What a device sign-in asks for, before the person decides. */
+export interface DeviceAuthorizationView {
+    user_code: string;
+    client_kind: string;
+    /** Self-reported: the client's label (`X-Brutor-Client`). */
+    client: string | null;
+    /** Self-reported: the machine's name the client gave. */
+    host_label: string | null;
+    /** The address the client started from. */
+    ip_address: string | null;
+    /** Self-reported: the client's User-Agent. */
+    user_agent: string | null;
+    /** What the client asked for; null: every permission the person holds. */
+    requested_scope: string[] | null;
+    read_only: boolean;
+    /** What approving grants: the request, within the person's permissions; null: all of theirs. */
+    granted_scope: string[] | null;
+    /** Asked for, but not the person's to grant: left out. */
+    not_held: string[];
+    created_at: string;
+    expires_at: string;
+}
+
+/** The answer of a decision. */
+export interface DeviceDecision {
+    user_code: string;
+    status: 'approved' | 'denied';
+    granted_scope: string[] | null;
+}
 
 /**
  * What starts an enrolment in 2FA: the secret for the authenticator app, as
@@ -301,5 +333,33 @@ export class AuthApi extends GatewayApiBase {
             this.errorReporter(error, { operation: 'restore_session', resource: 'auth' });
             throw error;
         }
+    }
+
+    // =============================================================================
+    // The CLI's device sign-in
+    // =============================================================================
+    /**
+     * What the sign-in with this user code asks for.
+     * GET /v1/admin/auth/device/{user_code}
+     */
+    async lookUpDeviceSignIn(userCode: string): Promise<DeviceAuthorizationView> {
+        return this.request<DeviceAuthorizationView>(`/v1/admin/auth/device/${encodeURIComponent(userCode)}`);
+    }
+
+    /**
+     * Approve it: the CLI that started it receives a CLI session of the
+     * person's, with the granted scope.
+     * POST /v1/admin/auth/device/{user_code}/approve
+     */
+    async approveDeviceSignIn(userCode: string): Promise<DeviceDecision> {
+        return this.request<DeviceDecision>(`/v1/admin/auth/device/${encodeURIComponent(userCode)}/approve`, { method: 'POST' });
+    }
+
+    /**
+     * Deny it.
+     * POST /v1/admin/auth/device/{user_code}/deny
+     */
+    async denyDeviceSignIn(userCode: string): Promise<DeviceDecision> {
+        return this.request<DeviceDecision>(`/v1/admin/auth/device/${encodeURIComponent(userCode)}/deny`, { method: 'POST' });
     }
 }

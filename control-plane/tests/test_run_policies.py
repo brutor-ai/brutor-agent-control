@@ -166,8 +166,8 @@ class TestHistoryKeeping:
         from app.services.run_policies import run_history_keeping
 
         assert run_history_keeping(db, "t1", "sys-1") is False
-        db.add(RunFactExtractor(id="rfx_1", tenant_id="t1", group_id="sys-2", action="skill:s", phase="response",
-                                facts=[{"name": "a", "path": "/output/a", "type": "string"}]))
+        db.add(RunFactExtractor(id="rfx_1", tenant_id="t1", group_id="sys-2", name="skill-s-response", action="skill:s",
+                                phase="response", facts=[{"name": "a", "path": "/output/a", "type": "string"}]))
         db.add(RunPolicy(tenant_id="t1", group_id="sys-3", id="p-one", kind="requires", definition={},
                          effect="deny", mode="audit", enabled=False))
         db.flush()

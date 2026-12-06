@@ -1,0 +1,107 @@
+{
+  "description": "X-Brutor-Client as both servers keep it: `kept` is the label the control plane writes on an admin audit row (app/core/audit_attribution.py normalise_client), `core_client_label` the product name the core records as a run's client label (src/services/agent_impl.rs client_label, with no User-Agent). Read by the core's agent_impl tests and the control plane's test_audit_attribution.py.",
+  "cases": [
+    {
+      "header": "brutor/0.12.0 (darwin-arm64; agent=claude-code)",
+      "kept": "brutor/0.12.0 (darwin-arm64; agent=claude-code)",
+      "core_client_label": "brutor",
+      "why": "the CLI run by a coding agent"
+    },
+    {
+      "header": "brutor/0.12.0 (linux-x86_64)",
+      "kept": "brutor/0.12.0 (linux-x86_64)",
+      "core_client_label": "brutor",
+      "why": "the CLI"
+    },
+    {
+      "header": "Portal",
+      "kept": "Portal",
+      "core_client_label": "portal",
+      "why": "a bare product name"
+    },
+    {
+      "header": "python-httpx/0.28.1",
+      "kept": "python-httpx/0.28.1",
+      "core_client_label": "python-httpx",
+      "why": "a library's product token"
+    },
+    {
+      "header": "  brutor/0.12.0   (darwin-arm64)  ",
+      "kept": "brutor/0.12.0 (darwin-arm64)",
+      "core_client_label": "brutor",
+      "why": "runs of spaces collapse, the ends are trimmed"
+    },
+    {
+      "header": "",
+      "kept": null,
+      "core_client_label": null,
+      "why": "blank: absent"
+    },
+    {
+      "header": "   ",
+      "kept": null,
+      "core_client_label": null,
+      "why": "blank: absent"
+    },
+    {
+      "header": "<script>alert(1)</script>",
+      "kept": null,
+      "core_client_label": null,
+      "why": "an angle bracket"
+    },
+    {
+      "header": "brutor/0.12.0 \"quoted\"",
+      "kept": null,
+      "core_client_label": null,
+      "why": "a quote"
+    },
+    {
+      "header": "naïve/1.0",
+      "kept": null,
+      "core_client_label": null,
+      "why": "outside ASCII"
+    },
+    {
+      "header": "brutor/0.12.0\t(x)",
+      "kept": null,
+      "core_client_label": null,
+      "why": "a control character (tab)"
+    },
+    {
+      "header": "brutor/0.12.0",
+      "kept": null,
+      "core_client_label": null,
+      "why": "a C1 control"
+    },
+    {
+      "header": "a/111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "kept": "a/111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "core_client_label": "a",
+      "why": "128 characters: kept"
+    },
+    {
+      "header": "a/1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "kept": null,
+      "core_client_label": null,
+      "why": "129 characters: dropped, never cut"
+    },
+    {
+      "header": "(darwin-arm64)",
+      "kept": "(darwin-arm64)",
+      "core_client_label": null,
+      "why": "legal, but its product is no name"
+    },
+    {
+      "header": "Brutor_CLI/1 (x)",
+      "kept": "Brutor_CLI/1 (x)",
+      "core_client_label": "brutor_cli",
+      "why": "upper case: the core lower-cases the product"
+    },
+    {
+      "header": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/1",
+      "kept": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/1",
+      "core_client_label": null,
+      "why": "a product over 64 characters"
+    }
+  ]
+}

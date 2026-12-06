@@ -353,24 +353,24 @@ async fn two_models_of_one_request_keep_their_own_tenant_limits(pool: PgPool) {
     common::set_llm_tenant_limits(
         &pool,
         "m1",
-        json!({"frequency": {"max_calls_per_minute": 100}}),
+        json!({"throughput": {"max_requests_per_minute": 100}}),
     )
     .await;
     common::set_llm_tenant_limits(
         &pool,
         "m2",
-        json!({"frequency": {"max_calls_per_minute": 40}}),
+        json!({"throughput": {"max_requests_per_minute": 40}}),
     )
     .await;
     sqlx::query("UPDATE resource_groups SET llm_global_limits = $1::jsonb WHERE id = 'g2'")
-        .bind(json!({"frequency": {"max_calls_per_minute": 10}}).to_string())
+        .bind(json!({"throughput": {"max_requests_per_minute": 10}}).to_string())
         .execute(&pool)
         .await
         .expect("g2's own limits");
     let g1 = common::load_resource_group(&pool, "g1").await;
     let g2 = common::load_resource_group(&pool, "g2").await;
     let per_minute = |v: Option<serde_json::Value>| {
-        v.and_then(|v| v["frequency"]["max_calls_per_minute"].as_i64())
+        v.and_then(|v| v["throughput"]["max_requests_per_minute"].as_i64())
     };
     let statements = Statements::default();
     let _default = statements.install();
@@ -387,7 +387,7 @@ async fn two_models_of_one_request_keep_their_own_tenant_limits(pool: PgPool) {
                     .expect("rate dims");
                 assert_eq!(
                     tenant_bucket(&dims),
-                    (format!("llm:t:{T}:m:{model}"), tenant_cap),
+                    (format!("llm:t:{T}:m:{model}:rpm"), tenant_cap),
                     "({}, {model}) carries its model's own tenant-wide cap",
                     group.id
                 );
@@ -482,7 +482,7 @@ async fn a_failing_tenant_limits_read_is_not_memoized(pool: PgPool) {
     common::set_llm_tenant_limits(
         &pool,
         "m1",
-        json!({"frequency": {"max_calls_per_minute": 7}}),
+        json!({"throughput": {"max_requests_per_minute": 7}}),
     )
     .await;
     let g1 = common::load_resource_group(&pool, "g1").await;
@@ -514,7 +514,7 @@ async fn a_failing_tenant_limits_read_is_not_memoized(pool: PgPool) {
             let dims = usage::llm_rate_dims(&pool, &g1, "m1")
                 .await
                 .expect("readable again");
-            assert_eq!(tenant_bucket(&dims), (format!("llm:t:{T}:m:m1"), 7.0));
+            assert_eq!(tenant_bucket(&dims), (format!("llm:t:{T}:m:m1:rpm"), 7.0));
         }
         assert_eq!(
             statements.count(MODEL_LIMITS),

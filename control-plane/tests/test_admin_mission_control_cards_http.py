@@ -507,13 +507,14 @@ class TestGovernanceGaps:
         assert c["governance_gaps"] == 0
 
     def test_missing_declarations_are_counted(self, harness):
-        # Scoring declares no owner/intended_use/lifecycle/risk tier.
+        # Scoring declares no owner/intended_use/risk tier (its lifecycle
+        # stage is the one it was born with, proposed).
         c = by_id(get_cards(harness, parent_id=ORG))[SCORING]
-        assert c["governance_gaps"] == 4
+        assert c["governance_gaps"] == 3
 
     def test_org_gaps_roll_up_as_sums(self, harness):
         org = by_id(get_cards(harness))[ORG]
-        assert org["governance_gaps"] == 4
+        assert org["governance_gaps"] == 3
 
 
 class TestTrend:

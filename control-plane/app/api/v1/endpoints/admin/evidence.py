@@ -84,6 +84,12 @@ from app.database.models.witness import (
     WITNESS_SCOPES,
     Witness,
 )
+from app.api.v1.models.admin.evidence_documents import (
+    BuiltBundle,
+    BundleVerificationResult,
+    EvidenceBundleDocument,
+)
+from app.api.v1.pagination import OffsetPage, offset_pagination
 from app.services.evidence import core_client, merkle
 
 
@@ -101,6 +107,18 @@ from app.middleware.trusted_proxies import client_ip
 # ---------------------------------------------------------------------------
 
 
+#: Records: the explorer pages through a tenant's whole log.
+RECORDS_LIMIT_MAX = 200
+#: Signing keys: a tenant holds the deployment key and its own, active and
+#: retired; every rotation adds one, so the whole list is a few dozen at most.
+KEYS_LIMIT_MAX = 500
+
+
+class RecordChainRef(BrutorModel):
+    parent_record_id: str
+    relation: str = Field(..., description="confirms | supersedes | epoch_opens | assesses | adjudicates")
+
+
 class RecordSummary(BrutorModel):
     record_id: str
     log_id: str
@@ -113,7 +131,7 @@ class RecordSummary(BrutorModel):
     surface: str
     epoch: Optional[str] = None
     timestamp: Optional[str] = None
-    tags: Optional[Any] = None
+    tags: Optional[List[str]] = Field(None, description="Compliance tags of the row (prunable)")
     action_id: Optional[str] = None
     effect_type: Optional[str] = None
     effect_status: Optional[str] = None
@@ -122,14 +140,11 @@ class RecordSummary(BrutorModel):
         description="Derived effect mode (not_applicable | confirmed | dispatched_unconfirmed); null when the body was pruned",
     )
     human_disposed: Optional[bool] = None
-    chain: Optional[Dict[str, Any]] = None
+    chain: Optional[RecordChainRef] = None
 
 
-class RecordListResponse(BrutorModel):
+class RecordListResponse(OffsetPage):
     items: List[RecordSummary]
-    total: int
-    limit: int
-    offset: int
 
 
 class RecordLogRef(BrutorModel):
@@ -388,9 +403,24 @@ class KeyRotationOut(BrutorModel):
 
 
 class SigningKeyOut(BrutorModel):
-    kid: str
+    kid: str = Field(..., description="The public key in its normal form, hex (the only key material listed)")
     scope: str = Field(..., description="deployment | tenant")
     status: str = Field(..., description="active | retired")
+    source: Literal["stored", "environment"] = Field(
+        ...,
+        description=(
+            "stored: a key the core made or was given (a row of its own); environment: the deployment "
+            "key the core's environment configures (BRUTOR_EVIDENCE_SIGNING_KEY[_REF]) or one it lists "
+            "as retired (BRUTOR_EVIDENCE_RETIRED_KEYS)"
+        ),
+    )
+    valid_until: Optional[str] = Field(
+        None,
+        description=(
+            "RFC 3339: the instant from which the key signs nothing. A verifier accepts a signature "
+            "under a retired key only for what is dated before it; null on an active key"
+        ),
+    )
     created_at: Optional[str] = None
     retired_at: Optional[str] = None
     rotation_record_id: Optional[str] = None
@@ -399,15 +429,45 @@ class SigningKeyOut(BrutorModel):
     disabled_at: Optional[str] = None
 
 
-class SigningKeyListResponse(BrutorModel):
-    """Public key metadata only — the seed never leaves the core. The
-    deployment key configured in the core's environment has no row; the
-    tenant log's `kid` names the key its records are signed under now."""
+class SigningKeyListResponse(OffsetPage):
+    """Public key material only: every key a verifier of this tenant's
+    evidence trusts (the deployment's, stored and from the core's
+    environment, and the tenant's own), each with its window. The seed and
+    the key reference never leave the core. The tenant log's `kid` names the
+    key its records are signed under now."""
 
     items: List[SigningKeyOut]
-    total: int
     log_kid: Optional[str] = None
     per_tenant_key: bool = False
+
+
+def _published_keys() -> Dict[str, Dict[str, Any]]:
+    """The core's published keys by kid. Refused (503) when the core cannot
+    say: a list without the deployment keys of the core's environment is
+    pinned by an auditor, and then everything those keys signed fails
+    offline verification as signed by an untrusted key."""
+    doc = core_client.published_keys()
+    keys = None if core_client.is_error(doc) else doc.get("keys")
+    if not isinstance(keys, list):
+        detail = doc.get("detail") if core_client.is_error(doc) else "its key document lists no keys"
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The Core Gateway's published evidence keys cannot be read "
+                f"({detail}); a key list without the deployment's keys would make what they "
+                "signed fail offline verification. Try again when the Core Gateway answers."
+            ),
+        )
+    return {
+        str(k["kid"]).lower(): k
+        for k in keys
+        if isinstance(k, dict) and isinstance(k.get("kid"), str)
+    }
+
+
+def _valid_until(published: Optional[Dict[str, Any]]) -> Optional[str]:
+    value = (published or {}).get("valid_until")
+    return value if isinstance(value, str) else None
 
 
 class BundleSelector(BrutorModel):
@@ -609,6 +669,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         "/records",
         response_model=RecordListResponse,
         summary="Sealed action records for the tenant",
+        openapi_extra=offset_pagination(items="items", limit_max=RECORDS_LIMIT_MAX),
     )
     def list_records(
         ai_system_id: Optional[str] = Query(None),
@@ -618,7 +679,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         root_task_id: Optional[str] = Query(None),
         since: Optional[datetime] = Query(None, description="ISO 8601 — records at or after"),
         until: Optional[datetime] = Query(None, description="ISO 8601 — records at or before"),
-        limit: int = Query(50, ge=1, le=200),
+        limit: int = Query(50, ge=1, le=RECORDS_LIMIT_MAX),
         offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
@@ -640,7 +701,7 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         )
         total = q.count()
         rows = (
-            q.order_by(ActionRecord.timestamp.desc(), ActionRecord.seq.desc())
+            q.order_by(ActionRecord.timestamp.desc(), ActionRecord.seq.desc(), ActionRecord.record_id)
             .offset(offset)
             .limit(limit)
             .all()
@@ -1341,8 +1402,11 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
         "/keys",
         response_model=SigningKeyListResponse,
         summary="Signing key ids for this tenant's records (deployment + tenant), active and retired",
+        openapi_extra=offset_pagination(items="items", limit_max=KEYS_LIMIT_MAX),
     )
     def list_keys(
+        limit: int = Query(KEYS_LIMIT_MAX, ge=1, le=KEYS_LIMIT_MAX),
+        offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -1359,15 +1423,40 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
             .order_by(EvidenceSigningKey.created_at.desc(), EvidenceSigningKey.kid)
             .all()
         )
-        log = _tenant_log(db, resolved)
-        settings = db.get(EvidenceSettings, resolved)
+        published = _published_keys()
         items = [
-            SigningKeyOut(**{k: v for k, v in r.to_dict().items() if k != "tenant_id"})
+            SigningKeyOut(
+                **{k: v for k, v in r.to_dict().items() if k != "tenant_id"},
+                source="stored",
+                valid_until=_valid_until(published.get(r.kid.lower())),
+            )
             for r in rows
         ]
+        stored = {r.kid.lower() for r in rows}
+        # The core's environment keys: the deployment's, with no row. The
+        # document's tenant keys are other tenants' (by log id) or rows
+        # already listed: never taken from it.
+        env_keys = sorted(
+            (k for kid, k in published.items() if kid not in stored and k.get("scope") == "deployment"),
+            key=lambda k: (k.get("status") != "active", k["kid"]),
+        )
+        items += [
+            SigningKeyOut(
+                kid=k["kid"],
+                scope="deployment",
+                status=str(k.get("status") or "active"),
+                source="environment",
+                valid_until=_valid_until(k),
+            )
+            for k in env_keys
+        ]
+        log = _tenant_log(db, resolved)
+        settings = db.get(EvidenceSettings, resolved)
         return SigningKeyListResponse(
-            items=items,
+            items=items[offset:offset + limit],
             total=len(items),
+            limit=limit,
+            offset=offset,
             log_kid=log.kid if log is not None else None,
             per_tenant_key=bool(settings.per_tenant_key) if settings is not None else False,
         )
@@ -1375,6 +1464,10 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
     @router.post(
         "/bundles",
         summary="Build an evidence bundle through the core (records, proofs, heads, receipts)",
+        # The bundle is a hashed, signed document: served exactly as the core
+        # built it, never filtered through a model. The model only describes it.
+        response_model=None,
+        responses={200: {"model": BuiltBundle, "description": "The bundle with its identity and digest"}},
     )
     def build_bundle(
         request: Request,
@@ -1455,6 +1548,10 @@ def create_evidence_router(logger: BrutorLogger) -> APIRouter:
 
     @router.post(
         "/bundles/verify",
+        response_model=BundleVerificationResult,
+        # What the core (or, when it cannot run, the control plane) answered,
+        # member for member: an unset member stays absent.
+        response_model_exclude_unset=True,
         summary="Verify an evidence bundle through the core's verifier",
     )
     def verify_bundle(

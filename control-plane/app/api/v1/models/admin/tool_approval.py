@@ -9,6 +9,8 @@ from typing import Optional, List, Dict, Any
 from pydantic import Field, ConfigDict
 from app.core.model_base import BrutorModel
 
+from app.api.v1.pagination import OffsetPage
+
 
 class ToolApprovalSummary(BrutorModel):
     """Compact approval request for listing views"""
@@ -93,12 +95,9 @@ class ToolApprovalDetail(BrutorModel):
     )
 
 
-class ToolApprovalListResponse(BrutorModel):
+class ToolApprovalListResponse(OffsetPage):
     """Paginated list of approval requests"""
     items: List[ToolApprovalSummary]
-    total: int
-    page: int
-    page_size: int
     status_filter: Optional[str] = None
 
 

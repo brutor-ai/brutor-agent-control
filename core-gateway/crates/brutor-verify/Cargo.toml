@@ -30,6 +30,7 @@ wasm = ["dep:wasm-bindgen"]
 brutor-cose = { path = "../brutor-cose" }
 brutor-ctlog = { path = "../brutor-ctlog" }
 brutor-evidence = { path = "../brutor-evidence" }
+brutor-time = { path = "../brutor-time" }
 brutor-tsp = { path = "../brutor-tsp" }
 base64 = "0.22"
 ed25519-dalek = "2"

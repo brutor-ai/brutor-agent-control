@@ -19,6 +19,8 @@ on:
       - "control-plane/**"
       - "core-gateway/**"
       - "VERSION"
+      - "cli/skill/**"
+      - "cli/tests/fixtures/commands.json"
       - "scripts/tls_test_fixture.py"
       - "scripts/tls-test-fixture.sh"
       - ".github/workflows/control-plane.yml"
@@ -28,6 +30,8 @@ on:
       - "control-plane/**"
       - "core-gateway/**"
       - "VERSION"
+      - "cli/skill/**"
+      - "cli/tests/fixtures/commands.json"
       - "scripts/tls_test_fixture.py"
       - "scripts/tls-test-fixture.sh"
       - ".github/workflows/control-plane.yml"
@@ -48,10 +52,12 @@ defaults:
 
 jobs:
   test-community:
-    # A cold run (no pip cache) of the whole suite took about 50 minutes on the
-    # standard 2-vCPU runner on SQLite alone; its Postgres tests now run on
-    # Postgres in the same run.
-    timeout-minutes: 120
+    # A cold run (no pip cache) of the whole suite, its Postgres tests on
+    # Postgres, took 91 to 108 minutes on the standard 2-vCPU runner in the
+    # runs of 1 and 3 December, and about 126 at 6d04a746a (95 per cent at the
+    # old 120-minute timeout, every test passing); the timeout is half as much
+    # again (tests/test_ci_jobs.py).
+    timeout-minutes: 190
     name: Tests (Community Edition)
     runs-on: ubuntu-24.04
 

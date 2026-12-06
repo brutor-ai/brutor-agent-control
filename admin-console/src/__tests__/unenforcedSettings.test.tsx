@@ -22,6 +22,7 @@ import SkillGovernanceForm from '../components/groups/subtabs/SkillGovernanceFor
 import MediaGovernanceForm from '../components/groups/subtabs/MediaGovernanceForm';
 import LLMGovernanceForm from '../components/groups/subtabs/LLMGovernanceForm';
 import { storedUnavailable, withoutUnavailable } from '../lib/unavailableSettings';
+import type { MCPGlobalLimits } from '../lib/groupTypes';
 
 const lastChange = (onChange: ReturnType<typeof vi.fn>) => onChange.mock.calls[onChange.mock.calls.length - 1][0] as Record<string, unknown>;
 
@@ -39,7 +40,8 @@ describe('MCP limits', () => {
     const stored = {
         execution: { timeout_seconds: 30, memory_limit_mb: 512, cpu_limit_percent: 50, max_concurrency_per_user: 2 },
         data: { max_payload_size_mb: 4, max_context_window_percent: 20, max_rows_per_query: 100, max_items_per_response: 50 },
-    };
+        // Stored before it was refused: the contract declares the five null-only, so its type cannot hold them.
+    } as unknown as MCPGlobalLimits;
 
     it('offers timeout, concurrency and payload; not memory, CPU, context window, rows or items', () => {
         render(<MCPLimitsForm value={{}} onChange={vi.fn()} />);

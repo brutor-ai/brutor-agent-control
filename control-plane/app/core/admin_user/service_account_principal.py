@@ -33,8 +33,8 @@ NAME = "service_account"
 
 #: Permissions a service account never holds: whatever manages who may do
 #: what (administrators, roles, second factors, service accounts) stays with
-#: people, and so does deciding a tool approval: the decision is the human
-#: oversight the hold asked for, recorded as a human disposition.
+#: people, and so does deciding a tool approval or an AI System's contract:
+#: the decision is the human oversight it asks for, recorded as a person's.
 NOT_GRANTABLE = frozenset({
     "system:admin",
     "admin:user:create",
@@ -49,6 +49,7 @@ NOT_GRANTABLE = frozenset({
     "service_account:manage",
     "platform:catalog:manage",
     "tool_approval:manage",
+    "ai_system_contract:approve",
 })
 
 #: How often a token's last use is written (a request does not write a row each time).

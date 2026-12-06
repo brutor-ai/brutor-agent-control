@@ -102,7 +102,7 @@ ENTERPRISE_ONLY_TABLES: Dict[str, Tuple[str, ...]] = {
         "kb_oauth_states",
         "kb_source_memberships",
     ),
-    POLICY_AS_CODE: ("policy_bundles", "policy_bundle_events", "policy_templates"),
+    POLICY_AS_CODE: ("policy_bundles", "policy_bundle_versions", "policy_templates"),
     BATCH_JOBS: ("batch_jobs", "batch_requests"),
     MULTI_TENANT: ("system_admins", "system_admin_sessions", "system_admin_audit_logs", "platform_settings"),
     DISCOVERY: (
@@ -216,6 +216,7 @@ def composed_enterprise_features(extra: Iterable = ()) -> FrozenSet[str]:
     steps of its `Composition`.
     """
     from app.composition import routers, startup
+    from app.composition.config_kinds import CONFIG_KINDS
     from app.composition.extensions import PROVISIONING, SEEDING
     from app.composition.hooks import HOOKS
     from app.composition.identity import IDENTITY_PROTOCOLS
@@ -235,6 +236,7 @@ def composed_enterprise_features(extra: Iterable = ()) -> FrozenSet[str]:
         HOOKS.specs(),
         IDENTITY_PROTOCOLS.specs(),
         INBOX_CATEGORY_REGISTRY.specs(),
+        CONFIG_KINDS.specs(),
         extra,
     ):
         found |= _features_of(items)

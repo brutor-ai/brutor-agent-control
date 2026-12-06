@@ -291,6 +291,10 @@ class TestEndpointWiring:
     @pytest.mark.parametrize("fname,enum_name", sorted(WIRING.items()))
     def test_create_endpoint_calls_check_quota(self, fname, enum_name):
         src = admin_endpoint_module(fname).read_text()
+        # A create shared with configuration as code checks in its service.
+        shared = Path(__file__).resolve().parents[1] / "app" / "services" / fname
+        if fname in ("mcp_servers.py", "llm_models.py", "llm_providers.py", "agent_identities.py") and shared.exists():
+            src = shared.read_text()
         assert f"check_quota" in src and f"TenantResourceTypes.{enum_name}" in src, (
             f"{fname} must call TenantService.check_quota(..., "
             f"TenantResourceTypes.{enum_name}) in its create path"

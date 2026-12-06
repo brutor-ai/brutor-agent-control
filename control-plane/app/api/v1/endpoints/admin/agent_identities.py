@@ -11,12 +11,10 @@ proves against agent identity; issuance stays with the IdP.
 Read → AGENT_IDENTITY_READ; write → AGENT_IDENTITY_WRITE.
 """
 
-from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
-from ulid import ULID
 
 from app.api.v1.models.admin.agent_identity import (
     AgentGrantCreateRequest,
@@ -37,25 +35,20 @@ from app.api.v1.models.admin.agent_identity import (
 )
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
-from app.constants.tenant import TenantResourceTypes
-from app.services import grant_constraints, mcp_targets
-from app.services.tenant.tenant_service import TenantService
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
 from app.database.models.agent_identity import (
-    AGENT_BINDINGS_REFUSING_API_KEYS,
     AGENT_STATUS_DELETED,
     AgentGrant,
     AgentIdentity,
     ResourceGroupAgentMember,
 )
 from app.services import admin_audit
+from app.services import agent_identities
 from app.services import agent_implementation as impl
 from app.services import certificate_denials
-from app.services import workload_presets
-from app.core.refusal import Refusal
+from app.services import mcp_targets
 from app.core.sync_bridge import block_on
-from app.database.models.idp_server import IdPServer
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.api.v1.endpoints.admin.agent_identity_claims import create_agent_identity_claims_router
 from app.api.v1.endpoints.admin.agent_identity_deletion import (
@@ -63,14 +56,15 @@ from app.api.v1.endpoints.admin.agent_identity_deletion import (
     refuse_if_deleted,
 )
 
-#: The cache-invalidation type of an agent identity change, with the agent's
-#: id. The core evicts the verified tokens of that agent (workload and Brutor
-#: tokens), so a revoked or changed identity stops authenticating at once.
-INVALIDATION_AGENT_IDENTITY = "agent_identity"
+#: The cache-invalidation type of an agent identity change (the writes are
+#: in the shared service, `app/services/agent_identities.py`).
+INVALIDATION_AGENT_IDENTITY = agent_identities.INVALIDATION_AGENT_IDENTITY
 #: The cache-invalidation type of a certificate denial, with the denial's id:
 #: every replica reloads the deny list, so the next request with the
 #: certificate is refused (an open connection with it is closed).
 INVALIDATION_AGENT_CERTIFICATE_DENIAL = "agent_certificate_denial"
+
+
 
 
 def _state(a: AgentIdentity) -> dict:
@@ -84,81 +78,6 @@ def _view(a: AgentIdentity, denials: int) -> AgentIdentityResponse:
     return AgentIdentityResponse(**_state(a), certificate_denial_count=denials)
 
 
-def _check_binding(
-    db: Session, tid: str, binding: str, idp_server_id: Optional[str], claims: Optional[dict]
-) -> None:
-    """422 for a credential binding the identity could never satisfy:
-    `mtls` for an agent whose issuer is exchange-only (`entra`, `aws_iam`:
-    `exchange_only_issuer`), or is not a SPIFFE issuer with a trust bundle
-    source (`no_trust_bundle`), and `mtls` with pinned claims (a
-    certificate carries none)."""
-    from app.database.models.idp_trust_bundle_source import IdPTrustBundleSource
-
-    if binding != "mtls":
-        return
-    idp = (
-        db.query(IdPServer).filter(IdPServer.id == idp_server_id, IdPServer.tenant_id == tid).first()
-        if idp_server_id
-        else None
-    )
-    if idp is not None and idp.workload_kind in workload_presets.EXCHANGE_ONLY_KINDS:
-        raise Refusal(
-            422,
-            "credential_binding_unavailable",
-            f"credential_binding mtls: identity provider {idp.id} ({idp.workload_kind}) issues credentials the "
-            "gateway accepts only at the token exchange, never a certificate",
-            binding=binding,
-            reason="exchange_only_issuer",
-        )
-    has_bundle = (
-        idp is not None
-        and idp.workload_kind == workload_presets.SPIFFE
-        and db.query(IdPTrustBundleSource.id).filter(IdPTrustBundleSource.idp_server_id == idp.id).first() is not None
-    )
-    if not has_bundle:
-        raise Refusal(
-            422,
-            "credential_binding_unavailable",
-            "credential_binding mtls: the agent authenticates only with a verified certificate, which needs a "
-            "SPIFFE issuer with a trust bundle source",
-            binding=binding,
-            reason="no_trust_bundle",
-        )
-    if claims:
-        raise Refusal(
-            422,
-            "credential_binding_conflicts_with_required_claims",
-            "credential_binding mtls: a certificate carries no claims, so an agent that pins claims can never "
-            "authenticate with one; clear required_claims or choose another binding",
-            binding=binding,
-        )
-
-
-def _check_no_live_api_key(db: Session, tid: str, agent_id: str, binding: str) -> None:
-    """409 for a binding an API key can never satisfy (`mtls`, `pop`) while
-    a live (not revoked) key is bound to the agent: revoke or unbind the key
-    first. The gateway refuses such a key anyway; this keeps the console
-    from showing a key that cannot work."""
-    from app.database.models.api_key import APIKey
-
-    if binding not in AGENT_BINDINGS_REFUSING_API_KEYS:
-        return
-    keys = [
-        k for (k,) in db.query(APIKey.id).filter(
-            APIKey.tenant_id == tid, APIKey.agent_id == agent_id, APIKey.revoked.is_(False)
-        ).order_by(APIKey.id).all()
-    ]
-    if keys:
-        raise Refusal(
-            409,
-            "credential_binding_refuses_api_key",
-            f"credential_binding {binding}: the agent authenticates only with a certificate or proof of "
-            f"possession, and {len(keys)} API key(s) are bound to it; revoke or unbind them first",
-            binding=binding,
-            api_key_ids=keys,
-        )
-
-
 # One tenant-scoping rule for every admin route — see
 # app/core/admin_user/dependencies.py::resolve_tenant_id. This was a
 # five-line copy in twenty-five modules and had already drifted into two
@@ -170,59 +89,11 @@ from app.core.admin_user.dependencies import resolve_tenant_id as _resolve_tenan
 from app.core.admin_user.dependencies import acting_tenant_id
 
 
-def _parse_dt(value: Optional[str]):
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=400, detail=f"Invalid datetime: {value!r}")
 
-
-def _apply_implementation(db: Session, a: AgentIdentity, data: dict, by: Optional[str]) -> None:
-    """Validate and set the implementation declaration.
-    Only the keys present in `data` change. 422 on an invalid pattern.
-
-    `approved_versions` goes through the one writer that also keeps the
-    approval history: a run is judged by
-    the declaration in effect when it ran, so every change needs its
-    moment. `a` must already be in the session."""
-    try:
-        if "implementation_name" in data:
-            a.implementation_name = impl.normalise_implementation_name(data["implementation_name"])
-        if "approved_versions" in data:
-            impl.record_approved_versions(db, a, data["approved_versions"], by=by)
-        if "require_release" in data and data["require_release"] is not None:
-            a.require_release = bool(data["require_release"])
-    except impl.DeclarationError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-
-
-def _check_against_preset(
-    db: Session, tid: str, idp_server_id: Optional[str], subject: Optional[str], claims: Optional[dict]
-) -> None:
-    """422 for `required_claims` that are not a claim set, or for an
-    identity its issuer's workload preset would never authenticate; 404 for
-    an issuer the tenant does not have."""
-    try:
-        workload_presets.check_required_claims(claims)
-    except workload_presets.RequiredClaimsInvalid as refused:
-        raise refused.refusal() from None
-    if idp_server_id is None:
-        return
-    idp = db.query(IdPServer).filter(IdPServer.id == idp_server_id, IdPServer.tenant_id == tid).first()
-    if idp is None:
-        raise HTTPException(status_code=404, detail=f"Identity provider '{idp_server_id}' not found")
-    columns = {column.name: getattr(idp, column.name) for column in IdPServer.__table__.columns}
-    try:
-        workload_presets.check_agent(columns, subject, claims)
-    except workload_presets.AgentInvalidForPreset as refused:
-        raise refused.refusal() from None
-
-
-def _published(request: Request, a: AgentIdentity, action: str) -> None:
-    """Tell the gateways the identity changed (after the commit)."""
-    block_on(invalidate_proxy_cache(request, INVALIDATION_AGENT_IDENTITY, a.tenant_id, a.id, action))
+#: Datetimes as every write of an identity reads them.
+_parse_dt = agent_identities.parse_dt
+#: The one publisher of an identity change.
+_published = agent_identities.published
 
 
 def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
@@ -275,46 +146,8 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
     ) -> AgentIdentityResponse:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
-        # Feature + quota gates: agents surface + Max Agent Identities.
-        TenantService.check_feature_access(db, tid, 'a2a')
-        TenantService.check_quota(db, tid, TenantResourceTypes.AGENT_IDENTITIES)
-        if db.query(AgentIdentity).filter(
-            AgentIdentity.tenant_id == tid, AgentIdentity.name == body.name, AgentIdentity.deleted_at.is_(None)
-        ).first():
-            raise HTTPException(status_code=409, detail=f"Agent {body.name!r} already exists")
-        _check_against_preset(db, tid, body.idp_server_id, body.idp_subject, body.required_claims)
-        _check_binding(db, tid, body.credential_binding, body.idp_server_id, body.required_claims)
-        try:
-            row = AgentIdentity(
-                id=f"agent-{ULID()}",
-                tenant_id=tid,
-                name=body.name,
-                description=body.description,
-                owner_user_id=body.owner_user_id,
-                owner_label=body.owner_label,
-                idp_server_id=body.idp_server_id,
-                idp_subject=body.idp_subject,
-                source=body.source,
-                enabled=True,
-                status="active",
-                default_deny=body.default_deny,
-                enforcement_mode=body.enforcement_mode,
-                required_claims=body.required_claims,
-                credential_binding=body.credential_binding,
-                expires_at=_parse_dt(body.expires_at),
-                created_by=getattr(admin, "username", None) or getattr(admin, "id", None),
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        db.add(row)
-        _apply_implementation(db, row, body.model_dump(
-            include={"implementation_name", "approved_versions", "require_release"}),
-            by=getattr(admin, "username", None) or getattr(admin, "id", None))
-        db.flush()
-        admin_audit.record(request, db, admin, admin_type, action="agent_identity_create",
-                           resource_type="agent_identity", after=_state(row))
+        row = agent_identities.create(request, db, admin, admin_type, tid, body)
         db.commit()
-        _published(request, row, "create")
         return _view(row, 0)
 
     @router.get("/{agent_id}", response_model=AgentIdentityResponse, summary="Agent identity detail")
@@ -343,50 +176,10 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
         a = _agent_or_404(db, tid, agent_id)
-        refuse_if_deleted(a)
-        before = _state(a)
-        data = body.model_dump(exclude_unset=True)
-        # null keeps the binding (it has no "unset" state).
-        if data.get("credential_binding", ...) is None:
-            data.pop("credential_binding")
-        _check_against_preset(
-            db,
-            tid,
-            data.get("idp_server_id", a.idp_server_id),
-            data.get("idp_subject", a.idp_subject),
-            data.get("required_claims", a.required_claims),
-        )
-        _check_binding(
-            db,
-            tid,
-            data.get("credential_binding", a.credential_binding),
-            data.get("idp_server_id", a.idp_server_id),
-            data.get("required_claims", a.required_claims),
-        )
-        _check_no_live_api_key(db, tid, a.id, data.get("credential_binding", a.credential_binding))
-        try:
-            for field in ("name", "description", "owner_user_id", "owner_label",
-                          "idp_server_id", "idp_subject", "enabled", "status", "default_deny",
-                          "enforcement_mode", "credential_binding"):
-                if field in data:
-                    setattr(a, field, data[field])
-            if "required_claims" in data:
-                a.required_claims = data["required_claims"]
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        if "expires_at" in data:
-            a.expires_at = _parse_dt(data["expires_at"])
-        # null approved_versions in a PATCH means "not sent", like every
-        # other optional field here; clearing is an explicit [].
-        if data.get("approved_versions", ()) is None:
-            data.pop("approved_versions")
-        _apply_implementation(db, a, data,
-                              by=getattr(admin, "username", None) or getattr(admin, "id", None))
-        db.flush()
-        admin_audit.record(request, db, admin, admin_type, action="agent_identity_update",
-                           resource_type="agent_identity", before=before, after=_state(a))
+        # null approved_versions/approved_builds in a PATCH means "not sent",
+        # like every other optional field here; clearing is an explicit [].
+        agent_identities.update(request, db, admin, admin_type, tid, a, body.model_dump(exclude_unset=True))
         db.commit()
-        _published(request, a, "update")
         return _view(a, certificate_denials.live_counts(db, tid, [a.id]).get(a.id, 0))
 
     @router.post("/{agent_id}/revoke", response_model=AgentIdentityResponse, summary="Revoke an agent identity")
@@ -401,16 +194,8 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
         a = _agent_or_404(db, tid, agent_id)
-        refuse_if_deleted(a)
-        before = _state(a)
-        a.enabled = False
-        a.status = "suspended"
-        a.revoked_at = datetime.now(timezone.utc)
-        db.flush()
-        admin_audit.record(request, db, admin, admin_type, action="agent_identity_revoke",
-                           resource_type="agent_identity", before=before, after=_state(a))
+        agent_identities.revoke(request, db, admin, admin_type, tid, a)
         db.commit()
-        _published(request, a, "update")
         return _view(a, certificate_denials.live_counts(db, tid, [a.id]).get(a.id, 0))
 
     # ── Releases ──
@@ -487,42 +272,8 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
     ) -> AgentGrantResponse:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
-        refuse_if_deleted(_agent_or_404(db, tid, agent_id))
-        # The Community action types only, whatever an extension registered:
-        # an action type an extension adds is written through its own routes.
-        from app.composition.hooks import GRANT_ACTION_TYPES, community_values
-
-        action_types = community_values(GRANT_ACTION_TYPES)
-        if body.action_type not in action_types:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid action_type {body.action_type!r}; expected {list(action_types)}",
-            )
-        # A closed schema per action type: what the gateway enforces and
-        # nothing else (a key it does not know would be silently ignored).
-        # An `mcp_tool` grant names the server whose tool it governs.
-        mcp_targets.refuse_grant_target(body.action_type, body.target)
-        problems = grant_constraints.validate(body.action_type, body.constraints)
-        if problems:
-            raise grant_constraints.refusal(problems)
-        try:
-            row = AgentGrant(
-                id=f"grant-{ULID()}",
-                tenant_id=tid,
-                agent_id=agent_id,
-                action_type=body.action_type,
-                target=body.target,
-                effect=body.effect,
-                constraints=body.constraints,
-                enabled=True,
-                expires_at=_parse_dt(body.expires_at),
-                created_by=getattr(admin, "username", None) or getattr(admin, "id", None),
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        db.add(row)
-        admin_audit.record(request, db, admin, admin_type, action="agent_grant_create",
-                           resource_type="agent_grant", after=row)
+        row = agent_identities.add_grant(request, db, admin, admin_type, tid, _agent_or_404(db, tid, agent_id), body.action_type,
+                            body.target, body.effect, body.constraints, body.expires_at)
         db.commit()
         return AgentGrantResponse(**row.to_dict())
 
@@ -544,9 +295,7 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
         ).first()
         if row is None:
             raise HTTPException(status_code=404, detail="Grant not found")
-        db.delete(row)
-        admin_audit.record(request, db, admin, admin_type, action="agent_grant_delete",
-                           resource_type="agent_grant", before=admin_audit.snapshot(row))
+        agent_identities.delete_grant(request, db, admin, admin_type, tid, row)
         db.commit()
 
     # ── Memberships ──
@@ -581,21 +330,8 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
     ) -> AgentMembershipResponse:
         admin, admin_type = admin_and_type
         tid = _resolve_tenant_id(admin, admin_type, tenant_id)
-        refuse_if_deleted(_agent_or_404(db, tid, agent_id))
-        existing = db.query(ResourceGroupAgentMember).filter(
-            ResourceGroupAgentMember.tenant_id == tid,
-            ResourceGroupAgentMember.agent_id == agent_id,
-            ResourceGroupAgentMember.group_id == body.group_id,
-        ).first()
-        if existing:
-            return AgentMembershipResponse(**existing.to_dict())
-        row = ResourceGroupAgentMember(
-            tenant_id=tid, agent_id=agent_id, group_id=body.group_id, role=body.role,
-            added_by=getattr(admin, "username", None) or getattr(admin, "id", None),
-        )
-        db.add(row)
-        admin_audit.record(request, db, admin, admin_type, action="agent_membership_create",
-                           resource_type="agent_membership", after=row)
+        row = agent_identities.add_membership(request, db, admin, admin_type, tid, _agent_or_404(db, tid, agent_id),
+                                 body.group_id, body.role)
         db.commit()
         return AgentMembershipResponse(**row.to_dict())
 
@@ -618,9 +354,7 @@ def create_agent_identities_router(logger: BrutorLogger) -> APIRouter:
         ).first()
         if row is None:
             raise HTTPException(status_code=404, detail="Membership not found")
-        db.delete(row)
-        admin_audit.record(request, db, admin, admin_type, action="agent_membership_delete",
-                           resource_type="agent_membership", before=admin_audit.snapshot(row))
+        agent_identities.remove_membership(request, db, admin, admin_type, tid, row)
         db.commit()
 
     # ── Certificate denials ──

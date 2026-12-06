@@ -42,8 +42,8 @@ def _mint_and_approve(h, sid):
     r = h.client.post(f"/v1/admin/ai-systems/{sid}/contracts", headers=h.headers())
     assert r.status_code == 200, r.text
     cid = r.json()["contract"]["id"]
-    assert h.client.post(f"/v1/admin/contracts/{cid}/approve", headers=h.headers(), json={}).status_code == 200
-    assert h.client.post(f"/v1/admin/contracts/{cid}/promote", headers=h.headers()).status_code == 200
+    assert h.client.post(f"/v1/admin/contracts/{cid}/approve", headers=h.second_person_headers(), json={}).status_code == 200
+    assert h.client.post(f"/v1/admin/contracts/{cid}/promote", headers=h.second_person_headers()).status_code == 200
     return cid
 
 

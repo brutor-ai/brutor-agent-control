@@ -32,6 +32,7 @@ from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import (
+    AfterValidator,
     BeforeValidator,
     ConfigDict,
     Field,
@@ -41,6 +42,8 @@ from pydantic import (
 )
 from app.core.model_base import BrutorModel
 from pydantic.alias_generators import to_camel
+
+from app.services.a2a_v1.bounded import bounded_object
 
 
 def _b64_decode_if_string(value: Any) -> Any:
@@ -330,7 +333,7 @@ class AgentExtension(_A2AModel):
     uri: str
     description: Optional[str] = None
     required: bool = False
-    params: Optional[Dict[str, Any]] = None
+    params: Optional[bounded_object("params", "The extension's own parameters, as the extension defines them")] = None
 
 
 class AgentCapabilities(_A2AModel):
@@ -518,7 +521,26 @@ class AgentCardSignature(_A2AModel):
 
     protected: str
     signature: str
-    header: Optional[Dict[str, Any]] = None
+    header: Optional[bounded_object("header", "The signature's unprotected JWS header (RFC 7515)")] = None
+
+
+def _no_signatures(value: Any) -> Any:
+    """`null` for a card's signatures is none (proto3 JSON reads null as a
+    repeated field's default): an unsigned partner card may say so."""
+    return [] if value is None else value
+
+
+#: A card's signatures; `null` is none.
+CardSignatures = Annotated[Optional[List[AgentCardSignature]], AfterValidator(_no_signatures)]
+
+
+def distinct_skill_ids(skills: List[AgentSkill]) -> List[AgentSkill]:
+    """A card's skills, each id its own: a skill is named by its id (a
+    task's skill, the gateway's settings of it)."""
+    ids = [skill.id for skill in skills]
+    if len(set(ids)) != len(ids):
+        raise ValueError("two skills have the same id")
+    return skills
 
 
 class AgentCard(_A2AModel):
@@ -534,8 +556,13 @@ class AgentCard(_A2AModel):
     default_input_modes: List[str]
     default_output_modes: List[str]
     skills: List[AgentSkill]
-    signatures: List[AgentCardSignature] = Field(default_factory=list)
+    signatures: CardSignatures = Field(default_factory=list)
     icon_url: Optional[str] = None
+
+    @field_validator("skills")
+    @classmethod
+    def _distinct_skill_ids(cls, v: List[AgentSkill]) -> List[AgentSkill]:
+        return distinct_skill_ids(v)
 
     @field_validator("supported_interfaces")
     @classmethod

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApplyResult",
+  "description": "`ApplyResult`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ApplyResult"
+    },
+    "tenant_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The tenant."
+    },
+    "digest": {
+      "type": "string",
+      "description": "The merged plan's digest."
+    },
+    "summary": {
+      "$ref": "#/$defs/Summary",
+      "description": "Every part's counts together, as planned."
+    },
+    "committed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The parts that committed (`owner/stack`)."
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PartResult"
+      },
+      "description": "Each part, in the order applied."
+    },
+    "waiting": {
+      "type": "array",
+      "items": true,
+      "description": "The follow-ups that still wait (admission): apply again when they clear, or `--wait`."
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Warnings."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "digest",
+    "summary",
+    "committed",
+    "results",
+    "waiting",
+    "warnings"
+  ],
+  "$defs": {
+    "Summary": {
+      "type": "object",
+      "properties": {
+        "create": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to create."
+        },
+        "update": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to update."
+        },
+        "delete": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to delete (prune)."
+        },
+        "adopt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources no stack owns, to take over (`--adopt`)."
+        },
+        "noop": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources the documents state as they are."
+        },
+        "pending": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources whose change waits on something outside the apply (admission)."
+        },
+        "conflict": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources another stack owns."
+        },
+        "retained": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources the stack owns that the documents no longer name, kept (no prune)."
+        }
+      },
+      "required": [
+        "create",
+        "update",
+        "delete",
+        "adopt",
+        "noop",
+        "pending",
+        "conflict",
+        "retained"
+      ],
+      "description": "Counts of a plan's actions, over every part."
+    },
+    "PartResult": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "`agent-control`, or `provider:<name>`."
+        },
+        "stack": {
+          "type": "string",
+          "description": "The stack."
+        },
+        "expanded_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a stack an expansion generated: the provider."
+        },
+        "state": {
+          "type": "string",
+          "description": "`committed` (written), `unchanged` (nothing to write), `failed` (refused: nothing of this part was written), `not_attempted` (an earlier part failed)."
+        },
+        "result": {
+          "description": "The owner's `ApplyResult`, when it answered one."
+        },
+        "error": {
+          "description": "The error, when it failed."
+        }
+      },
+      "required": [
+        "owner",
+        "stack",
+        "state"
+      ],
+      "description": "One owner's and stack's outcome of an apply."
+    }
+  }
+}

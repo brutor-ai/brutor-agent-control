@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillUninstall",
+  "description": "A removed install.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillUninstall"
+    },
+    "skill": {
+      "$ref": "#/$defs/Installed",
+      "description": "What was removed."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "skill"
+  ],
+  "$defs": {
+    "Installed": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The skill's name."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version installed."
+        },
+        "content_hash": {
+          "type": "string",
+          "description": "The content hash the gateway stated for it."
+        },
+        "dir": {
+          "type": "string",
+          "description": "The directory it was written to."
+        },
+        "gateway": {
+          "type": "string",
+          "description": "The gateway it came from (empty for the skill the CLI ships)."
+        },
+        "profile": {
+          "type": "string",
+          "description": "The profile whose key fetched it (empty for the skill the CLI ships)."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Its files, relative, sorted."
+        },
+        "source": {
+          "$ref": "#/$defs/InstallSource",
+          "description": "Where it came from."
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "content_hash",
+        "dir",
+        "gateway",
+        "profile",
+        "files",
+        "source"
+      ],
+      "description": "One installed skill."
+    },
+    "InstallSource": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "gateway",
+          "description": "The gateway's standard distribution, to the profile's runtime key\n(`brutor skills install`)."
+        },
+        {
+          "type": "string",
+          "const": "cli",
+          "description": "This CLI: the `brutor-cli` skill it ships (`brutor setup --agent-skill`)."
+        }
+      ],
+      "description": "Where an installed skill came from."
+    }
+  }
+}

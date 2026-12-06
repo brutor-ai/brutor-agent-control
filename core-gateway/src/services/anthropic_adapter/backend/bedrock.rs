@@ -643,8 +643,8 @@ impl BedrockBackend {
     }
 
     /// The AWS region a row names: `aws_region` of its `provider_config`,
-    /// then `aws_region` of its metadata, then the region in a Bedrock
-    /// Runtime `api_url`. `None` for a row that names none: there is no
+    /// then the region in a Bedrock Runtime `api_url` (the row's metadata is
+    /// the operator's own and is never read). `None` for a row that names none: there is no
     /// default (such a row was signed for and sent to
     /// `us-east-1`, so the gateway decided where a tenant's prompts were
     /// processed).
@@ -657,15 +657,6 @@ impl BedrockBackend {
             && let Some(region) = creds.aws_region
         {
             return Some(region);
-        }
-        // Check metadata
-        if let Some(region) = model
-            .model_metadata
-            .as_ref()
-            .and_then(|m| m.get("aws_region"))
-            .and_then(|v| v.as_str())
-        {
-            return Some(region.to_string());
         }
         // Try to extract from URL
         if let Some(ref url) = model.api_url
@@ -850,10 +841,10 @@ mod tests {
         m
     }
 
-    /// A row that names its region in its metadata and has no `api_url`.
+    /// A row that names its region in its provider settings and has no `api_url`.
     fn test_model_in(region: &str, model_name: &str) -> LlmModel {
         let mut m = test_model(model_name, None);
-        m.model_metadata = Some(serde_json::json!({ "aws_region": region }));
+        m.provider_config = Some(serde_json::json!({ "aws_region": region }).to_string());
         m
     }
 
@@ -1057,16 +1048,6 @@ mod tests {
         assert_eq!(result, Some("chunk".to_string()));
     }
 
-    #[test]
-    fn region_from_metadata() {
-        let mut model = test_model("claude-sonnet-4-6-20250514", None);
-        model.model_metadata = Some(json!({"aws_region": "ap-southeast-1"}));
-        assert_eq!(
-            BedrockBackend::region(&model).as_deref(),
-            Some("ap-southeast-1")
-        );
-    }
-
     // ── provider_config credential tests ──────────────────────────────
 
     fn test_model_with_provider_config(model_name: &str) -> LlmModel {
@@ -1104,16 +1085,13 @@ mod tests {
     }
 
     /// `ACCESS_KEY_ID:SECRET_ACCESS_KEY` in `api_key` is not a
-    /// credential of a Bedrock row, with or without a session token in the
-    /// row's metadata. The credential is in `provider_config`.
+    /// credential of a Bedrock row. The credential is in `provider_config`.
     #[test]
     fn aws_credentials_are_not_read_from_api_key() {
         let mut model =
             crate::services::llm_adapter::make_test_model("bedrock", "claude-sonnet-4-6-20250514");
         model.api_key = Some("AKIALEGACY:legacy-secret".to_string());
         model.provider_config = None; // No provider_config
-        assert!(AwsCredentials::from_model(&model).is_none());
-        model.model_metadata = Some(json!({"aws_session_token": "legacy-token"}));
         assert!(AwsCredentials::from_model(&model).is_none());
         assert_eq!(
             BedrockBackend::row_problem(&model).map(|p| p.0),
@@ -1173,36 +1151,10 @@ mod tests {
     }
 
     #[test]
-    fn region_provider_config_takes_priority_over_metadata() {
-        let mut model = test_model_with_provider_config("claude-sonnet-4-6-20250514");
-        // Also set metadata region — provider_config should win
-        model.model_metadata = Some(json!({"aws_region": "eu-west-1"}));
-
-        assert_eq!(
-            BedrockBackend::region(&model).as_deref(),
-            Some("ap-northeast-1")
-        );
-    }
-
-    #[test]
-    fn region_falls_back_to_metadata_when_no_provider_config() {
-        let mut model =
-            crate::services::llm_adapter::make_test_model("bedrock", "claude-sonnet-4-6-20250514");
-        model.provider_config = None;
-        model.model_metadata = Some(json!({"aws_region": "eu-central-1"}));
-
-        assert_eq!(
-            BedrockBackend::region(&model).as_deref(),
-            Some("eu-central-1")
-        );
-    }
-
-    #[test]
     fn region_falls_back_to_url_when_no_config() {
         let mut model =
             crate::services::llm_adapter::make_test_model("bedrock", "claude-sonnet-4-6-20250514");
         model.provider_config = None;
-        model.model_metadata = None;
         model.api_url = Some("https://bedrock-runtime.sa-east-1.amazonaws.com".into());
 
         assert_eq!(BedrockBackend::region(&model).as_deref(), Some("sa-east-1"));
@@ -1213,7 +1165,6 @@ mod tests {
         let mut model =
             crate::services::llm_adapter::make_test_model("bedrock", "claude-sonnet-4-6-20250514");
         model.provider_config = None;
-        model.model_metadata = None;
         model.api_url = None;
 
         assert_eq!(BedrockBackend::region(&model), None, "no default region");

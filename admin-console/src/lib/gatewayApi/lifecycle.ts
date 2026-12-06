@@ -45,7 +45,7 @@ import type {
 } from '../aiSystemTypes';
 import type { OutcomesResponse } from '../runOutcomes';
 import { GatewayApiBase } from './base';
-import { pageQuery } from '../paging';
+import { fetchEveryPage, pageQuery } from '../paging';
 import type { ApiBodyExactly, ApiRequestBody, ApiResponse } from '../api/controlPlaneTypes';
 import { parseRunContinuity, type RunContinuitySettings, type RunContinuityValue } from '../runContinuity';
 
@@ -109,8 +109,13 @@ export class LifecycleApi extends GatewayApiBase {
     }
 
     async fetchAISystemContracts(aiSystemId: string): Promise<ContractListResponse> {
-        return this.request<ContractListResponse>(
-            `/v1/admin/ai-systems/${aiSystemId}/contracts`
+        // Every page: a long-lived system may hold more versions than one page serves.
+        return fetchEveryPage(
+            (page) =>
+                this.request<ContractListResponse>(
+                    `/v1/admin/ai-systems/${aiSystemId}/contracts${pageQuery(page)}`
+                ),
+            'contracts',
         );
     }
 

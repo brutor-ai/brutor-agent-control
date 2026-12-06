@@ -55,7 +55,7 @@ import {
     group,
     mockAcknowledgeUsageAlert,
     mockFetchGroupAlerts,
-    mockListPolicyBundles,
+    mockGetEffectivePolicy,
     resetGroupDetailsPanel,
 } from '../../../test/groups/groupDetailsPanel';
 import { SlotProvider } from '../../../app/SlotProvider';
@@ -308,10 +308,14 @@ describe('GroupDetailsPanel — with nothing contributed', () => {
     });
 
     it('asks nothing about policy bundles and shows no policy banner', async () => {
-        mockListPolicyBundles.mockResolvedValue({ bundles: [{ id: 'b-1', name: 'acme-baseline', version: '3' }] });
+        mockGetEffectivePolicy.mockResolvedValue({
+            group_id: 'rg-1', group_name: 'engineering', limits: {},
+            path: [{ group_id: 'rg-1', group_name: 'engineering', group_type: 'department', owner_stack: 'acme-baseline', bundle: 'acme-baseline', bundle_version: 3 }],
+            bundles: [{ name: 'acme-baseline', active_version: 3 }],
+        });
         renderBare();
         await waitFor(() => expect(mockFetchGroupAlerts).toHaveBeenCalled());
-        expect(mockListPolicyBundles).not.toHaveBeenCalled();
+        expect(mockGetEffectivePolicy).not.toHaveBeenCalled();
         expect(screen.queryByText(/Managed by policy/)).toBeNull();
     });
 

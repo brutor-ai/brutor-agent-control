@@ -676,6 +676,67 @@ async fn an_mcp_call_the_acl_refuses_spends_no_rate_allowance(pool: PgPool) {
     assert_eq!(us.counter_value(&key).await.unwrap(), 0);
 }
 
+/// Two configurations of one MCP server in the tenant, the caller's group
+/// granted the server through the second, whose binding carries the group's
+/// per-server limit (one call a minute of `read_customer`). The second call
+/// is refused. The route took a configuration of the tenant's (`LIMIT 1`, no
+/// order) instead of the group's own, read the limits of a binding the group
+/// does not have, and served every call (fail open).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn an_mcp_call_is_limited_by_the_binding_of_its_own_group(pool: PgPool) {
+    const T: &str = "t-lim-mcp-cfg";
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}),
+        ))
+        .mount(&mock)
+        .await;
+    common::seed_tenant(&pool, T).await;
+    common::seed_resource_group(&pool, "rg-limcfg-other", T).await;
+    common::seed_resource_group(&pool, "rg-limcfg-mine", T).await;
+    common::seed_end_user(&pool, 9812, T).await;
+    common::add_direct_membership(&pool, 9812, "rg-limcfg-mine", T).await;
+    common::seed_mcp_server_with_base_url(&pool, "ms-limcfg", T, "crm", &mock.uri()).await;
+    // The other group's configuration first: the one a tenant-wide pick finds.
+    common::seed_server_config(&pool, "sc-limcfg-a", T, "ms-limcfg").await;
+    common::bind_server_config_to_rg(&pool, "sc-limcfg-a", "rg-limcfg-other").await;
+    common::seed_server_config(&pool, "sc-limcfg-b", T, "ms-limcfg").await;
+    common::bind_server_config_to_rg(&pool, "sc-limcfg-b", "rg-limcfg-mine").await;
+    common::set_rg_server_limits(
+        &pool,
+        "sc-limcfg-b",
+        "rg-limcfg-mine",
+        json!({"per_tool": {"read_customer": {"max_calls_per_minute": 1}}}),
+    )
+    .await;
+    let key = common::seed_api_key(&pool, T, "rg-limcfg-mine", Some(9812), "limcfg-key").await;
+    let state = common::build_test_state(pool.clone());
+    let call = || {
+        common::build_post_request(
+            "/v1/proxy/mcp/ms-limcfg",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_customer", "arguments": {}}}),
+            Some(&key),
+            Some(T),
+        )
+    };
+    let first = common::build_mcp_proxy_app(state.clone())
+        .oneshot(call())
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK, "the first call is served");
+    let second = common::build_mcp_proxy_app(state.clone())
+        .oneshot(call())
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the group's own binding allows one call a minute"
+    );
+}
+
 /// An OpenAI Responses API stand-in that holds the request to the API's own
 /// contract: `max_output_tokens` is its only output limit, and a body naming
 /// a chat spelling is refused exactly as OpenAI refuses it (400

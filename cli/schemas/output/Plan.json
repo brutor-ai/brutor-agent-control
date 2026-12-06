@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Plan",
+  "description": "The merged plan (`brutor diff`, `apply --dry-run`).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Plan"
+    },
+    "tenant_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The tenant the plan is for."
+    },
+    "stack": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The stack of the hand-written documents."
+    },
+    "digest": {
+      "type": "string",
+      "description": "The digest of the plan: the saved plan's `plan_digest`."
+    },
+    "expires_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "When the earliest part expires (a saved plan applies until then)."
+    },
+    "summary": {
+      "$ref": "#/$defs/Summary",
+      "description": "Every part's counts together."
+    },
+    "changes": {
+      "type": "boolean",
+      "description": "Whether anything differs (`diff --exit-code`: exit 8)."
+    },
+    "parts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlanPart"
+      },
+      "description": "The parts, in the order they apply: Agent Control first, then the providers."
+    },
+    "expansions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExpansionRecord"
+      },
+      "description": "The expansions."
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Warnings: the owners', the expansions', and resources a tool generated that were changed by hand."
+    },
+    "saved_to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The saved plan file (`--save-plan`)."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "digest",
+    "summary",
+    "changes",
+    "parts",
+    "expansions",
+    "warnings"
+  ],
+  "$defs": {
+    "Summary": {
+      "type": "object",
+      "properties": {
+        "create": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to create."
+        },
+        "update": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to update."
+        },
+        "delete": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources to delete (prune)."
+        },
+        "adopt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources no stack owns, to take over (`--adopt`)."
+        },
+        "noop": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources the documents state as they are."
+        },
+        "pending": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources whose change waits on something outside the apply (admission)."
+        },
+        "conflict": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources another stack owns."
+        },
+        "retained": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Resources the stack owns that the documents no longer name, kept (no prune)."
+        }
+      },
+      "required": [
+        "create",
+        "update",
+        "delete",
+        "adopt",
+        "noop",
+        "pending",
+        "conflict",
+        "retained"
+      ],
+      "description": "Counts of a plan's actions, over every part."
+    },
+    "PlanPart": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "`agent-control`, or `provider:<name>`."
+        },
+        "provider_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The provider's version, for a provider's part."
+        },
+        "stack": {
+          "type": "string",
+          "description": "The stack."
+        },
+        "expanded_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a stack an expansion generated: the provider that expanded it."
+        },
+        "generated_from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a stack an expansion generated: the provider document it was\ngenerated from (`Kind/name`)."
+        },
+        "plan": {
+          "description": "The plan, as its owner answered it (Agent Control's `Plan`, or the provider's)."
+        }
+      },
+      "required": [
+        "owner",
+        "stack",
+        "plan"
+      ],
+      "description": "One part of a merged plan."
+    },
+    "ExpansionRecord": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "The provider."
+        },
+        "input_digest": {
+          "type": "string",
+          "description": "The digest of the documents sent."
+        },
+        "output_digest": {
+          "type": "string",
+          "description": "The digest of the documents it generated."
+        },
+        "stacks": {
+          "type": "array",
+          "items": true,
+          "description": "The stacks it generated, with the provider document each is generated from."
+        },
+        "generated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The documents it generated, by identity: `Kind/name`, or for a kind\nwhose names are unique within a scope `Kind/<scope>/name`\n(`RunPolicy/<AI System>/<name>`)."
+        },
+        "warnings": {
+          "type": "array",
+          "items": true,
+          "description": "Its warnings."
+        }
+      },
+      "required": [
+        "provider",
+        "input_digest",
+        "output_digest",
+        "stacks",
+        "generated",
+        "warnings"
+      ],
+      "description": "An expansion, as the plan records it."
+    }
+  }
+}

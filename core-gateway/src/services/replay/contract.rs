@@ -72,7 +72,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::services::agent_authz::{Grant, StoredGrant};
+use crate::services::agent_authz::{Grant, StoredGrant, with_model_names, with_skill_versions};
 use crate::services::autonomy::{self, Autonomy};
 
 /// The closure schema version that carries every term a replay evaluates.
@@ -312,6 +312,32 @@ impl Contract {
             }
         }
 
+        // A skill_exec grant that names the skill by its name covers every
+        // version of it the closure binds, as the gateway decides it live
+        // (`agent_authz::with_skill_versions`).
+        let mut skills: Vec<(String, String)> = Vec::new();
+        if let Some(entries) = composition.get("skills") {
+            let entries = entries
+                .as_array()
+                .ok_or_else(|| "composition.skills is not a list".to_string())?;
+            for (i, k) in entries.iter().enumerate() {
+                let at = format!("composition.skills[{i}]");
+                if let (Some(id), Some(name)) = (
+                    text(field(k, &at, "id")?, &at)?,
+                    text(field(k, &at, "name")?, &at)?,
+                ) {
+                    skills.push((id, name));
+                }
+            }
+        }
+
+        // An llm_call grant on the provider model a bound model calls
+        // covers that model, as the live gate decides it.
+        let model_names: Vec<(String, String)> = models
+            .iter()
+            .filter_map(|(name, provider)| Some((name.clone()?, provider.clone()?)))
+            .collect();
+
         let mut agents = BTreeMap::new();
         for (i, a) in list(composition, "composition", "agent_identities")?
             .iter()
@@ -329,7 +355,10 @@ impl Contract {
                 AgentTerms {
                     default_deny,
                     autonomy: autonomy::resolve([level.as_deref(), own.as_deref()]),
-                    grants: grants.remove(&agent_id).unwrap_or_default(),
+                    grants: with_model_names(
+                        with_skill_versions(grants.remove(&agent_id).unwrap_or_default(), &skills),
+                        &model_names,
+                    ),
                 },
             );
         }
@@ -614,6 +643,28 @@ pub(crate) mod tests {
         assert!(!a2.default_deny && a2.grants.is_empty());
         assert_eq!(a2.autonomy, Autonomy::ApprovalRequired);
         assert!(c.agent("a3").is_none());
+    }
+
+    /// A replay decides a skill grant by name as the live gate does: it
+    /// covers every version of the skill the closure binds.
+    #[test]
+    fn a_skill_grant_by_name_covers_every_version_the_closure_binds() {
+        let mut closure = closure();
+        closure["composition"]["skills"] = json!([
+            {"id": "skill-v1", "name": "refunds"},
+            {"id": "skill-v2", "name": "refunds"},
+            {"id": "skill-x", "name": "ledger"}
+        ]);
+        closure["agent_grants"] = json!([{
+            "id": "g-name", "agent_id": "a1", "action_type": "skill_exec", "target": "refunds",
+            "effect": "deny", "expires_at": null, "constraints": null
+        }]);
+        let c = Contract::from_closure("ctr", 3, "sys", &closure).unwrap();
+        let grants = &c.agent("a1").unwrap().grants;
+        let mut targets: Vec<&str> = grants.iter().map(|g| g.target.as_str()).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["refunds", "skill-v1", "skill-v2"]);
+        assert!(grants.iter().all(|g| g.id == "g-name"));
     }
 
     fn fixture() -> Value {

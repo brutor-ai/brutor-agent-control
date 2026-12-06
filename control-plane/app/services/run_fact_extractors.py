@@ -29,13 +29,14 @@ Every problem is reported at once (`422 fact_extractor_invalid`).
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session
 from ulid import ULID
 
-from app.constants.run_policies import FACT_EXTRACTOR_PHASES
+from app.constants.run_policies import FACT_EXTRACTOR_NAME_PATTERN, FACT_EXTRACTOR_PHASES
 from app.database.models.run_fact_extractor import RunFactExtractor
 from app.services.run_policies import RunPolicyRefusal
 from app.services.run_policy_grammar import (
@@ -48,6 +49,9 @@ from app.services.run_policy_grammar import (
     is_canonical_action,
     is_pointer,
 )
+from app.core.sync_bridge import block_on
+from app.services import admin_audit
+from app.services.cache_invalidation import INVALIDATION_RUN_POLICY, invalidate_proxy_cache
 
 FACTS_PER_EXTRACTOR = (1, 16)
 EXTRACTORS_PER_SYSTEM = 32
@@ -55,6 +59,7 @@ EXTRACTORS_PER_SYSTEM = 32
 CODE_INVALID = "fact_extractor_invalid"
 CODE_SOURCE_UNSUPPORTED = "fact_source_unsupported"
 CODE_EXISTS = "fact_extractor_exists"
+CODE_NAME_EXISTS = "fact_extractor_name_exists"
 CODE_NOT_FOUND = "fact_extractor_not_found"
 
 PROBLEMS: Dict[str, str] = {
@@ -76,9 +81,12 @@ PROBLEMS: Dict[str, str] = {
     "extractor_phase": "must be response or error",
     "extractor_limit": "an AI System has at most 32 fact extractors",
     "fact_source": "facts come only from mcp:, skill: and a2a: actions",
+    "extractor_name": "must match ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
 }
 
-_MEMBERS = ("action", "phase", "facts")
+_MEMBERS = ("name", "action", "phase", "facts")
+_NAME = re.compile(FACT_EXTRACTOR_NAME_PATTERN)
+NAME_MAX = 64
 _FACT_MEMBERS = ("name", "path", "type", "sensitive")
 
 
@@ -94,8 +102,10 @@ def registered_fact_sources() -> Tuple[str, ...]:
 def validate_extractor(extractor: Any, others: Sequence[Dict[str, Any]],
                        registered_sources: Sequence[str] = ()) -> Dict[str, Any]:
     """The extractor as stored, or a refusal. `others` are the system's other
-    extractors (`{action, phase}` each); `registered_sources` the fact sources
-    an extension registers (`registered_fact_sources()`)."""
+    extractors (`{action, phase, name}` each); `registered_sources` the fact
+    sources an extension registers (`registered_fact_sources()`). `name` is
+    optional: the stored dict carries it only when the extractor gives it
+    (a create derives one, `default_name`; an update keeps the stored one)."""
     registered = tuple(registered_sources)
     found: List[Tuple[str, str]] = []
 
@@ -120,6 +130,9 @@ def validate_extractor(extractor: Any, others: Sequence[Dict[str, Any]],
         raise RunPolicyRefusal(
             422, CODE_SOURCE_UNSUPPORTED, f"{action!r} cannot be a fact source.", [("/action", PROBLEMS["fact_source"])]
         )
+    ext_name = extractor.get("name")
+    if ext_name is not None and (not isinstance(ext_name, str) or not _NAME.fullmatch(ext_name)):
+        add("/name", "extractor_name")
     phase = extractor.get("phase")
     if "phase" not in extractor:
         add("/phase", "required")
@@ -162,11 +175,16 @@ def validate_extractor(extractor: Any, others: Sequence[Dict[str, Any]],
             raise RunPolicyRefusal(
                 409, CODE_EXISTS, f"This AI System already has a fact extractor for {action} ({phase}).",
             )
+        if ext_name is not None and any(o.get("name") == ext_name for o in others):
+            raise RunPolicyRefusal(
+                409, CODE_NAME_EXISTS, f"This AI System already has a fact extractor named {ext_name!r}.",
+            )
         if len(others) + 1 > EXTRACTORS_PER_SYSTEM:
             add("", "extractor_limit")
     if found:
         raise RunPolicyRefusal(422, CODE_INVALID, "The fact extractor is not valid.", found)
     return {
+        **({"name": ext_name} if ext_name is not None else {}),
         "action": action,
         "phase": phase,
         "facts": [
@@ -199,14 +217,31 @@ def get_extractor(db: Session, tenant_id: str, system_id: str, extractor_id: str
 
 def _others(db: Session, tenant_id: str, system_id: str, excluding: Optional[str]) -> List[Dict[str, Any]]:
     return [
-        {"action": r.action, "phase": r.phase}
+        {"action": r.action, "phase": r.phase, "name": r.name}
         for r in list_extractors(db, tenant_id, system_id)
         if r.id != excluding
     ]
 
 
+def default_name(action: str, phase: str) -> str:
+    """The name of an extractor whose request names none: its action and its
+    phase as a slug (`mcp:crm/get_order`, `response` ->
+    `mcp-crm-get-order-response`), the action cut so the phase always fits."""
+    head = re.sub(r"[^a-z0-9]+", "-", str(action).lower()).strip("-")
+    head = head[: NAME_MAX - len(phase) - 1].rstrip("-")
+    return f"{head}-{phase}" if head else phase
+
+
+def _named(db: Session, tenant_id: str, system_id: str, excluding: Optional[str], name: str) -> None:
+    if any(o["name"] == name for o in _others(db, tenant_id, system_id, excluding)):
+        raise RunPolicyRefusal(409, CODE_NAME_EXISTS, f"This AI System already has a fact extractor named {name!r}.")
+
+
 def create_extractor(db: Session, tenant_id: str, system_id: str, body: Any) -> RunFactExtractor:
     valid = validate_extractor(body, _others(db, tenant_id, system_id, None), registered_fact_sources())
+    if "name" not in valid:
+        valid["name"] = default_name(valid["action"], valid["phase"])
+        _named(db, tenant_id, system_id, None, valid["name"])
     now = datetime.now(timezone.utc)
     row = RunFactExtractor(id=f"rfx_{ULID()}", tenant_id=tenant_id, group_id=system_id, version=1,
                            created_at=now, updated_at=now, **valid)
@@ -216,13 +251,18 @@ def create_extractor(db: Session, tenant_id: str, system_id: str, body: Any) -> 
 
 
 def update_extractor(db: Session, tenant_id: str, system_id: str, extractor_id: str, body: Any) -> RunFactExtractor:
+    """Replace an extractor whole; a body without `name` keeps the stored one."""
     row = get_extractor(db, tenant_id, system_id, extractor_id)
     if row is None:
         raise RunPolicyRefusal(404, CODE_NOT_FOUND, f"Fact extractor {extractor_id!r} not found.")
     valid = validate_extractor(body, _others(db, tenant_id, system_id, extractor_id), registered_fact_sources())
+    name = valid.get("name", row.name)
     if (row.action, row.phase, row.facts) != (valid["action"], valid["phase"], valid["facts"]):
         row.action, row.phase, row.facts = valid["action"], valid["phase"], valid["facts"]
         row.version = (row.version or 0) + 1
+        row.updated_at = datetime.now(timezone.utc)
+    if name != row.name:
+        row.name = name
         row.updated_at = datetime.now(timezone.utc)
     db.flush()
     return row
@@ -237,8 +277,61 @@ def delete_extractor(db: Session, tenant_id: str, system_id: str, extractor_id: 
     return row
 
 
+# --- the writes of the admin API and of configuration as code ----------------
+
+
+def create(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, system: Any,
+           extractor: Any) -> RunFactExtractor:
+    """Create a fact extractor of `system`, audited, the gateway told at the
+    commit. The caller commits. A refusal is the admin API's (`Refusal`)."""
+    from app.services.run_policies import refusal_of
+
+    try:
+        row = create_extractor(db, tenant_id, system.id, extractor)
+    except RunPolicyRefusal as refusal:
+        raise refusal_of(refusal) from None
+    admin_audit.record(request, db, admin, admin_type, action="fact_extractor_create",
+                       resource_type="fact_extractor", resource_id=row.id, after=row)
+    block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, tenant_id, system.id, "create"))
+    return row
+
+
+def update(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, system: Any,
+           extractor_id: str, extractor: Any) -> RunFactExtractor:
+    """Replace a fact extractor of `system` whole, audited, the gateway told
+    at the commit. The caller commits."""
+    from app.services.run_policies import refusal_of
+
+    before = admin_audit.snapshot(get_extractor(db, tenant_id, system.id, extractor_id))
+    try:
+        row = update_extractor(db, tenant_id, system.id, extractor_id, extractor)
+    except RunPolicyRefusal as refusal:
+        raise refusal_of(refusal) from None
+    admin_audit.record(request, db, admin, admin_type, action="fact_extractor_update",
+                       resource_type="fact_extractor", resource_id=row.id, before=before, after=row)
+    block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, tenant_id, system.id, "update"))
+    return row
+
+
+def delete(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str, system: Any,
+           extractor_id: str) -> None:
+    """Delete a fact extractor of `system`, audited, the gateway told at the
+    commit. The caller commits."""
+    from app.services.run_policies import refusal_of
+
+    before = admin_audit.snapshot(get_extractor(db, tenant_id, system.id, extractor_id))
+    try:
+        delete_extractor(db, tenant_id, system.id, extractor_id)
+    except RunPolicyRefusal as refusal:
+        raise refusal_of(refusal) from None
+    admin_audit.record(request, db, admin, admin_type, action="fact_extractor_delete",
+                       resource_type="fact_extractor", resource_id=extractor_id, before=before)
+    block_on(invalidate_proxy_cache(request, INVALIDATION_RUN_POLICY, tenant_id, system.id, "delete"))
+
+
 __all__ = [
-    "CODE_EXISTS", "CODE_INVALID", "CODE_NOT_FOUND", "CODE_SOURCE_UNSUPPORTED", "EXTRACTORS_PER_SYSTEM",
+    "CODE_EXISTS", "CODE_INVALID", "CODE_NAME_EXISTS", "CODE_NOT_FOUND", "CODE_SOURCE_UNSUPPORTED",
+    "EXTRACTORS_PER_SYSTEM", "create", "default_name", "delete", "update",
     "PROBLEMS", "create_extractor", "delete_extractor", "get_extractor", "list_extractors", "update_extractor",
     "validate_extractor",
 ]

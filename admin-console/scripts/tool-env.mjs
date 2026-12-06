@@ -156,6 +156,20 @@ export function toolFlag(name, environment = process.env) {
 }
 
 /**
+ * The environment a build tool starts another tool in: its own, with build-tool switches of the registry turned on.
+ * Only a switch the registry defines (`read_by: tool`, type `boolean`) can be set this way.
+ * @param {readonly string[]} switches
+ * @param {Environment} [environment]
+ * @returns {Environment}
+ */
+export function toolEnvironmentWith(switches, environment = process.env) {
+  for (const name of switches) {
+    if (toolVariable(name).type !== 'boolean') throw new Error(`${name} is not a build-tool switch of the registry`);
+  }
+  return { ...environment, ...Object.fromEntries(switches.map((name) => [name, 'true'])) };
+}
+
+/**
  * A switch the container reads (`read_by: container`), as a run from source
  * reads it: the environment's value, else the registry's default. A value
  * that is no spelling of a switch is refused, by name.

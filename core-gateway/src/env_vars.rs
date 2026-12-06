@@ -1855,8 +1855,8 @@ pub static BRUTOR_EVIDENCE_SIGNING_KEY: EnvVar = EnvVar {
     description: "Ed25519 seed of the deployment's evidence key: every governed decision is \
                   sealed as a signed statement with it. Unset, and \
                   BRUTOR_EVIDENCE_SIGNING_KEY_REF unset: no record is sealed, traffic is \
-                  unaffected, and the console says so. Before replacing it, add its public key \
-                  to BRUTOR_EVIDENCE_RETIRED_KEYS.",
+                  unaffected, and the console says so. When replacing it, add its public key \
+                  and the instant it stopped signing to BRUTOR_EVIDENCE_RETIRED_KEYS.",
     example: "<output of: openssl rand -hex 32>",
     accepted: "exactly 64 hexadecimal characters (32 bytes)",
 };
@@ -1875,8 +1875,8 @@ pub static BRUTOR_EVIDENCE_SIGNING_KEY_REF: EnvVar = EnvVar {
                   signed inside the KMS or HSM, as EdDSA (an Ed25519 key) or ES256 (a P-256 \
                   key), and the private key never reaches the gateway. Checked at start: the \
                   gateway does not start when the key does not sign. Not together with \
-                  BRUTOR_EVIDENCE_SIGNING_KEY. Before replacing it, add its public key to \
-                  BRUTOR_EVIDENCE_RETIRED_KEYS.",
+                  BRUTOR_EVIDENCE_SIGNING_KEY. When replacing it, add its public key and the \
+                  instant it stopped signing to BRUTOR_EVIDENCE_RETIRED_KEYS.",
     example: "arn:aws:kms:eu-west-1:111122223333:key/7c2e9a14-3b5d-4f60-9e8a-1d2c3b4a5f60",
     accepted: "a key reference of the active key backend",
 };
@@ -1907,11 +1907,14 @@ pub static BRUTOR_EVIDENCE_RETIRED_KEYS: EnvVar = EnvVar {
     required: false,
     secret: false,
     edition: Edition::Both,
-    description: "Public keys of earlier deployment evidence keys. Still published and trusted \
-                  for verification; nothing is signed with them.",
-    example: "3f9a0c1e5b7d2f4a6c8e0b1d3f5a7c9e1b3d5f7a9c0e2b4d6f8a1c3e5b7d9f0a",
-    accepted: "comma-separated public keys in hex: Ed25519 (64 characters) or the DER \
-               SubjectPublicKeyInfo of a P-256 key (182 characters)",
+    description: "Earlier deployment evidence keys, each with the instant it stopped signing. \
+                  Still published (with that instant as valid_until) and trusted for what they \
+                  signed before it; a signature dated at or after it is refused, and nothing \
+                  is signed with them.",
+    example: "3f9a0c1e5b7d2f4a6c8e0b1d3f5a7c9e1b3d5f7a9c0e2b4d6f8a1c3e5b7d9f0a@2026-11-20T09:00:00Z",
+    accepted: "comma-separated KEY@RETIRED_AT: the public key in hex, Ed25519 (64 characters) or \
+               the DER SubjectPublicKeyInfo of a P-256 key (182 characters), and the RFC 3339 \
+               instant it stopped signing",
 };
 
 pub static BRUTOR_DEPLOYMENT_ID: EnvVar = EnvVar {

@@ -58,6 +58,7 @@ PUBLIC_RFCS = {
     6749: "The OAuth 2.0 Authorization Framework",
     6750: "The OAuth 2.0 Authorization Framework: Bearer Token Usage",
     6890: "Special-Purpose IP Address Registries",
+    6901: "JavaScript Object Notation (JSON) Pointer",
     6960: "X.509 Internet Public Key Infrastructure Online Certificate Status Protocol - OCSP",
     7009: "OAuth 2.0 Token Revocation",
     7515: "JSON Web Signature (JWS)",
@@ -74,6 +75,7 @@ PUBLIC_RFCS = {
     8259: "The JavaScript Object Notation (JSON) Data Interchange Format",
     8414: "OAuth 2.0 Authorization Server Metadata",
     8446: "The Transport Layer Security (TLS) Protocol Version 1.3",
+    8628: "OAuth 2.0 Device Authorization Grant",
     8693: "OAuth 2.0 Token Exchange",
     8705: "OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens",
     8707: "Resource Indicators for OAuth 2.0",
@@ -102,6 +104,7 @@ PUBLIC_DATES = {
     "2025-03-26": "Model Context Protocol specification revision",
     "2025-06-18": "Model Context Protocol specification revision",
     "2025-11-25": "Model Context Protocol specification revision",
+    "2026-07-28": "Model Context Protocol specification revision",
     "2022-11-28": "GitHub REST API version",
     "2022-06-28": "Notion API version",
 }
@@ -671,7 +674,7 @@ def check_the_scanner() -> None:
     for text, expected in SCANNER_EXAMPLES:
         got = [f"{line}: {kind}: {cited}" for line, kind, cited in offences(text)]
         assert got == expected, f"{text!r}: {got} != {expected}"
-    assert len(PUBLIC_RFCS) == 41
+    assert len(PUBLIC_RFCS) == 43
     assert all(len(title) > 8 for title in PUBLIC_RFCS.values())
     assert list(PUBLIC_RFCS) == sorted(PUBLIC_RFCS)
     assert PRIVATE_REPOSITORIES == sorted(set(PRIVATE_REPOSITORIES))

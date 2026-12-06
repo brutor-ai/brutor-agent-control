@@ -26,8 +26,10 @@ import {
     Hourglass,
     Fingerprint,
 } from 'lucide-react';
-import { ResourceGroup, UsageAlertInfo, GROUP_TYPE_LABELS } from '../../lib/groupTypes';
+import { ResourceGroup, UsageAlertInfo, GROUP_TYPE_LABELS, GroupType } from '../../lib/groupTypes';
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge, ManagedAsCodeBanner } from '../common/ManagedAsCode';
 import { useTenantTheme } from '../../context/TenantThemeContext';
 import GroupGeneralTab from './subtabs/GroupGeneralTab';
 import GroupUsageTab from './subtabs/GroupUsageTab';
@@ -153,7 +155,9 @@ interface Props {
 }
 
 const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initialTab, initialGeneralSection, initialGovernanceSection }) => {
-    const { fetchGroupAlerts, acknowledgeUsageAlert } = useGateway();
+    const { fetchGroupAlerts, acknowledgeUsageAlert, gatewayClient } = useGateway();
+    const ownership = useConfigOwnership(group.group_type === GroupType.AI_SYSTEM ? 'AISystem' : 'ResourceGroup', gatewayClient);
+    const managedBy = ownership.ownerOf(group.id);
     const { theme } = useTenantTheme();
     const primaryColor = theme.primary_color || '#1BB5E8';
 
@@ -374,7 +378,7 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
         const slotTab = contributedTabs.get(activeTab);
         if (slotTab) return slotTab.render({ group, onUpdate });
         switch (activeTab) {
-            case 'general':      return <GroupGeneralTab group={group} onUpdate={onUpdate} onDelete={onDelete} initialSubTab={initialGeneralSection} />;
+            case 'general':      return <GroupGeneralTab group={group} onUpdate={onUpdate} onDelete={onDelete} initialSubTab={initialGeneralSection} managedBy={managedBy} />;
             case 'usage':        return <GroupUsageTab group={group} />;
             case 'resources':    return renderResources();
             case 'members':      return <GroupMembersTab group={group} onUpdate={onUpdate} />;
@@ -407,6 +411,7 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
                                     </span>
                                 )}
                             </h1>
+                            <ManagedAsCodeBadge owner={managedBy} className="mt-1" />
                             {group.hierarchy_path && (
                                 <p className="text-sm text-muted mt-1">
                                     {group.hierarchy_path}
@@ -527,6 +532,8 @@ const GroupDetailsPanel: React.FC<Props> = ({ group, onUpdate, onDelete, initial
                         </div>
                     </div>
                 </div>
+
+                <ManagedAsCodeBanner owner={managedBy} className="mx-6 mb-2" />
 
                 {/* Items contributed to the `resource-group.header` slot (the
                     "Managed by policy" banner is). */}

@@ -1,0 +1,141 @@
+apiVersion: ai.brutor/config/v1
+kind: Agent
+metadata: {name: loan-screener, labels: {team: credit-risk}}
+spec:
+  version: 0.5.0
+  description: Pre-screens consumer loan applications.
+  systemKind: agent
+  riskTier: high
+  intendedUse: "Pre-screening of consumer credit applications; a human decides declines."
+  resourceGroupRef: {name: lending}
+  inputs: {schema: {$ref: schemas/run-input.json}}          # {application_id, amount}
+  scope:
+    - {key: application, from: "input.application_id"}
+  resources:
+    models: {fast: {modelRef: {name: gpt-5.2}}, strong: {modelRef: {name: gpt-5.5}}}
+    mcp: {applications: {mcpServerRef: {name: loan-applications}}, bureau: {mcpServerRef: {name: credit-bureau}}}
+    skills: {affordability: {source: code/affordability}}
+    delegates: {fraud: {agentCardRef: {name: brutor-demo-fraud-screener-agent}}}
+  memory:
+    longTerm: {scopes: [subject], subjectKey: application, write: {steps: [], maxPerRun: 0}, ttl: {subject: P180D}}
+  actions:
+    - {id: intake, kind: tool, tool: {server: applications, name: applications_get},
+       args: {application_id: "{{ input.application_id }}"}, output: {schema: {$ref: schemas/application.json}}}
+    - {id: credit_report, kind: tool, tool: {server: bureau, name: bureau_get_report},
+       args: {applicant_id: "{{ actions.intake.output.applicant_id }}"}, sensitive: true}
+    - id: affordability
+      kind: code
+      skill: affordability
+      script: scripts/check.py
+      args: {income: {$cel: "actions.intake.output.income"}, amount: {$cel: "input.amount"}}
+      output: {schema: {type: object, required: [verdict], properties: {verdict: {enum: [affordable, unaffordable]}}}}
+    - id: classify
+      kind: model
+      model: fast
+      context:
+        - {file: context/lending-policy.md}
+        - {from: "actions.credit_report.output", as: credit_report, maxTokens: 4000}
+      prompt: {file: prompts/classify.md.j2}
+      output: {schema: {type: object, required: [band], properties: {band: {enum: [low, medium, high]}}}}
+      temperature: 0
+    - id: fraud_screen
+      kind: delegate
+      delegate: fraud
+      capability: screen_applicant
+      message: {inline: "Screen applicant {{ actions.intake.output.applicant_id }}"}
+      expectOutcomes: [screening_completed.clear, screening_completed.review, screening_completed.hit]
+    - id: resolve_exceptions
+      title: Resolve exceptions
+      decision: {select: "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"}
+      kind: tool                                      # the planned variant: refer to an underwriter
+      tool: {server: applications, name: applications_add_note}
+      args: {application_id: "{{ input.application_id }}", note: "Referred: exception review"}
+      planner:
+        model: strong
+        prompt: {file: prompts/resolve.md.j2}
+        may: {tools: [bureau/bureau_get_history, applications/applications_get_documents], next: [decide]}
+        envelope:
+          maxTurns: 6
+          budget: {tokens: 20000, costUsd: 0.15, modelCalls: 6, toolCalls: 8, duration: PT3M}
+          onExhausted: fallback
+    - {id: decide, kind: model, model: strong, prompt: {file: prompts/decide.md.j2},
+       output: {schema: {$ref: schemas/decision.json}}}
+    - id: record
+      kind: tool
+      tool: {server: applications, name: applications_set_recommendation}
+      args: {application_id: "{{ input.application_id }}", recommendation: "{{ actions.decide.output.recommendation }}"}
+      closesRun: true
+      outcome:
+        from: "actions.decide.output.recommendation"
+        map: {approve: application_processed.loan_approved, decline: application_processed.loan_rejected,
+              refer: application_processed.loan_referred}
+      onHold: {mode: suspend, fallback: {action: hold_note, outcome: application_processed.held_for_underwriter}}
+    - id: record_decline
+      kind: tool
+      tool: {server: applications, name: applications_set_recommendation}
+      args: {application_id: "{{ input.application_id }}", recommendation: decline}
+      closesRun: true
+      outcome: application_processed.loan_rejected
+      onHold: {mode: suspend, fallback: {action: hold_note, outcome: application_processed.held_for_underwriter}}
+    - id: hold_note
+      kind: tool
+      tool: {server: applications, name: applications_add_note}
+      args: {application_id: "{{ input.application_id }}", note: "Held for underwriter"}
+      closesRun: true
+      outcome: application_processed.held_for_underwriter
+  loop:
+    kind: graph
+    start: intake
+    edges:
+      - {from: intake, to: credit_report}
+      - {from: credit_report, to: affordability}
+      - {from: affordability, to: classify, when: "output.verdict == 'affordable'"}
+      - {from: affordability, to: record_decline, when: "output.verdict == 'unaffordable'"}
+      - {from: classify, to: fraud_screen}
+      - {from: fraud_screen, to: resolve_exceptions, when: "actions.fraud_screen.outcome != 'screening_completed.clear'"}
+      - {from: fraud_screen, to: decide, when: "actions.fraud_screen.outcome == 'screening_completed.clear'"}
+      - {from: resolve_exceptions, to: decide, onlyIn: model}
+      - {from: resolve_exceptions, to: hold_note, onlyIn: planned}
+      - {from: decide, to: record}
+    bounds: {maxActionExecutions: 20, maxDuration: PT10M}
+  outcomes:
+    - id: application_processed
+      label: Application processed
+      countsTowardBaseline: true
+      variants:
+        - {id: loan_approved, label: "Recommended: approve", expect: {requiresCapabilities: [applications_set_recommendation]}}
+        - {id: loan_rejected, label: "Recommended: decline", expect: {requiresCapabilities: [applications_set_recommendation]}}
+        - {id: loan_referred, label: "Recommended: refer",   expect: {requiresCapabilities: [applications_set_recommendation]}}
+        - {id: held_for_underwriter, label: "Held for underwriter", expect: {requiresCapabilities: [applications_add_note]}}
+  envelope: {maxTokensPerRun: 60000, maxLlmCallsPerRun: 10, maxCostPerRunUsd: 0.40,
+             maxDelegationDepthPerRun: 2, maxDurationSecondsPerRun: 600}
+  dataScope:
+    mode: enforce
+    onUnbound: deny
+    keys: [{key: application, source: declared}]
+    rules:
+      - {tool: applications_get, argument: application_id, key: application}
+      - {tool: applications_set_recommendation, argument: application_id, key: application}
+      - {tool: applications_add_note, argument: application_id, key: application}
+  factExtractors:
+    - name: bureau-verified
+      spec: {action: "mcp:credit-bureau/bureau_verify_identity", phase: response, facts: [{name: verified, path: /verified, type: boolean}]}
+  runPolicies:
+    - name: verify-before-report
+      spec: {kind: requires, applies_to: {action: "mcp:credit-bureau/bureau_get_report"},
+             event: {action: "mcp:credit-bureau/bureau_verify_identity", phase: response, where: {fact: verified, eq: true}},
+             effect: deny, mode: audit}
+  approvals:
+    - {tool: {server: applications, name: applications_set_recommendation}, when: "args.recommendation == 'decline'"}
+  triggers:
+    - {id: api, kind: api}
+    - {id: intake-hook, kind: webhook, secret: {secretRef: {env: LOAN_INTAKE_WEBHOOK_SECRET}},
+       input: {application_id: "body.application_id", amount: "body.amount"}}
+  environments:
+    - {name: dev, runtimeRef: {name: laptop}, identity: {credential: boundKey}}
+    - {name: staging, runtimeRef: {name: k8s-eu-west}, identity: {credential: workload, via: kubernetes}, fixtures: true}
+    - name: prod
+      runtimeRef: {name: k8s-eu-west}
+      identity: {credential: workloadPop, via: spiffe, bind: pop}
+      promotion: {from: staging, requires: {evalSuites: [smoke], assuranceGate: assured_with_exceptions}}
+      overrides: {envelope: {maxCostPerRunUsd: 0.30}}

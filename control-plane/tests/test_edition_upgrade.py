@@ -127,7 +127,7 @@ def db(engine):
         conn.execute(text("DELETE FROM alembic_version"))
         conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('a010_head')"))
         insert_row(conn, "resource_groups", id="sys-1", name="Support agent", group_type="ai_system",
-                   description=SECRET, created_at=EARLIER)
+                   lifecycle_stage="proposed", description=SECRET, created_at=EARLIER)
         insert_row(conn, "ai_system_runs", id="run-1", root_task_id="root-1", ai_system_id="sys-1",
                    started_at=EARLIER, ended_at=EARLIER, created_at=EARLIER)
         insert_row(conn, "ai_system_contracts", id="ctr-1", ai_system_id="sys-1", version=1, contract_hash="h1",

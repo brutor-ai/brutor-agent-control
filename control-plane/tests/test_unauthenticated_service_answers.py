@@ -29,7 +29,7 @@ UNAUTHENTICATED_ANSWER_KEYS = {
     "/health": {"status", "timestamp"},
     "/auth/info": {"edition", "sign_in"},
 }
-SIGN_IN_KEYS = {"method", "admin_type", "endpoint"}
+SIGN_IN_KEYS = {"method", "admin_type", "endpoint", "client_kinds"}
 # The routes that answer a signed-in administrator only.
 SIGNED_IN_ONLY = ("/", "/version")
 FINGERPRINTS = ("version", "service", "uptime", "runtime", "features", "rbac")
@@ -69,12 +69,21 @@ def test_auth_info_names_the_edition_and_the_sign_in_routes_that_exist(h):
     assert body["sign_in"], body
     for entry in body["sign_in"]:
         assert set(entry) == SIGN_IN_KEYS, entry
-        assert entry["method"] == "password"
+        assert entry["method"] in ("password", "device"), entry
         assert entry["endpoint"] in mounted, entry
-    by_type = {entry["admin_type"]: entry["endpoint"] for entry in body["sign_in"]}
+    by_type = {entry["admin_type"]: entry["endpoint"] for entry in body["sign_in"] if entry["method"] == "password"}
     assert by_type["tenant"] == "/v1/admin/users/tenant/login"
     # The system administrator's sign-in is listed exactly when it is served.
     assert ("system" in by_type) == ("/v1/admin/users/system/login" in mounted)
+    # The session kinds each issues: a tenant administrator's password may
+    # give a CLI session; a system administrator's never does (the device
+    # sign-in only), and the device sign-in gives a CLI session.
+    kinds = {(e["method"], e["admin_type"]): e["client_kinds"] for e in body["sign_in"]}
+    assert kinds[("password", "tenant")] == ["console", "cli"]
+    if "system" in by_type:
+        assert kinds[("password", "system")] == ["console"]
+    if ("device", None) in kinds:
+        assert kinds[("device", None)] == ["cli"]
 
 
 def test_auth_info_names_the_edition_the_app_was_composed_as(h):

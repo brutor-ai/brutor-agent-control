@@ -60,14 +60,13 @@ def h():
 
 def _reg_body(**over) -> dict:
     n = _next()
-    return {"id": f"r{n}", "name": f"reg {n}", "url": f"https://reg{n}.example/", "auth_type": "none", **over}
+    return {"name": f"reg {n}", "url": f"https://reg{n}.example/", "auth_type": "none", **over}
 
 
 def _reg(h, tenant="t1", **over) -> dict:
     r = h.client.post(REG, json=_reg_body(**over), headers=h.headers(tenant))
     assert r.status_code in (200, 201), r.text
-    body = r.json()
-    return body.get("registry", body)
+    return r.json()
 
 
 def _reg_row(h, rid):

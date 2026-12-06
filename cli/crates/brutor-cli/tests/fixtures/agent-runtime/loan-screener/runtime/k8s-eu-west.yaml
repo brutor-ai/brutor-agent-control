@@ -1,0 +1,14 @@
+apiVersion: ai.brutor/config/v1
+kind: RuntimeTarget
+metadata: {name: k8s-eu-west, labels: {region: eu-west}}
+spec:
+  adapter: kubernetes
+  workers: {min: 2, max: 8, slotsPerWorker: 64}
+  egress: {extraAllow: [bureau.example.com]}
+  kubernetes:
+    namespace: agents
+    inCluster: true
+    serviceAccount: brutor-agent-worker
+    runtimeClassName: gvisor
+    resources: {requests: {cpu: 500m, memory: 512Mi}, limits: {memory: 1Gi}}
+    spire: {socketPath: /run/spire/agent.sock, audience: brutor}

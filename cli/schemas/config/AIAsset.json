@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/AIAsset.json",
+  "title": "AIAsset",
+  "description": "The governance of an AI asset in the asset register (/v1/admin/assets)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "AIAsset"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "The governance of one AI asset; `metadata.name` is its resource's name\n(or a manual asset's reference).",
+      "properties": {
+        "subjectKind": {
+          "anyOf": [
+            {
+              "enum": [
+                "Provider",
+                "Model",
+                "MCPServer",
+                "Skill",
+                "AISystem",
+                "RoutingGroup",
+                "AgentIdentity",
+                "AgentCard"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The kind of the governed resource, named by metadata.name; not with `external`",
+          "title": "Subjectkind"
+        },
+        "external": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalAsset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A manual asset (no resource of the tenant): metadata.name is its reference; not with `subjectKind`"
+        },
+        "displayName": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A manual asset's display name (a discovered asset's is its resource's)",
+          "title": "Displayname"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who is accountable for the asset",
+          "title": "Owner"
+        },
+        "lifecycleStage": {
+          "default": "active",
+          "description": "The asset's governance lifecycle",
+          "enum": [
+            "active",
+            "approved",
+            "deprecated",
+            "proposed",
+            "retired"
+          ],
+          "title": "Lifecyclestage",
+          "type": "string"
+        },
+        "riskTier": {
+          "anyOf": [
+            {
+              "enum": [
+                "minimal",
+                "limited",
+                "high",
+                "unacceptable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An AI System's risk tier (EU AI Act aligned); a component's derives from its systems",
+          "title": "Risktier"
+        },
+        "intendedUse": {
+          "anyOf": [
+            {
+              "maxLength": 10000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What the asset is used for",
+          "title": "Intendeduse"
+        },
+        "gpaiClassification": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "gpai",
+                "gpai_systemic_risk"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A model's general-purpose AI track; `none` and an omitted value both read as unassessed",
+          "title": "Gpaiclassification"
+        },
+        "operatedBy": {
+          "anyOf": [
+            {
+              "enum": [
+                "self",
+                "third_party"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who operates the asset: `third_party` for a constituent you do not control",
+          "title": "Operatedby"
+        },
+        "enforcementMode": {
+          "const": "off",
+          "default": "off",
+          "description": "Only `off` in this release: the gateway does not read the asset register",
+          "title": "Enforcementmode",
+          "type": "string"
+        },
+        "tags": {
+          "description": "The asset's tags (a set)",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 100,
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "title": "AIAssetSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "ExternalAsset": {
+      "additionalProperties": false,
+      "description": "A manual asset: no resource of the tenant stands behind it.",
+      "properties": {
+        "assetKind": {
+          "description": "What kind of AI asset it is",
+          "enum": [
+            "agent_card",
+            "agent_identity",
+            "ai_system",
+            "llm_model",
+            "llm_provider",
+            "mcp_server",
+            "routing_group",
+            "skill"
+          ],
+          "title": "Assetkind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "assetKind"
+      ],
+      "title": "ExternalAsset",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "AIAsset",
+      "metadata": {
+        "name": "support-chat"
+      },
+      "spec": {
+        "subjectKind": "Model",
+        "owner": "ml-platform",
+        "lifecycleStage": "approved",
+        "intendedUse": "Answers customer questions about their orders",
+        "gpaiClassification": "gpai",
+        "operatedBy": "third_party",
+        "tags": [
+          "customer-facing"
+        ]
+      }
+    },
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "AIAsset",
+      "metadata": {
+        "name": "vendor-x/claims-scorer"
+      },
+      "spec": {
+        "external": {
+          "assetKind": "llm_model"
+        },
+        "displayName": "Claims scorer (hosted by the vendor)",
+        "owner": "claims-team",
+        "lifecycleStage": "proposed",
+        "operatedBy": "third_party"
+      }
+    }
+  ],
+  "x-brutor-unmanaged": {
+    "spec.displayName": "a discovered asset's display name is its resource's, refreshed by the register's sync",
+    "spec.status": "the review status is the register's workflow (the sync flags an asset whose resource is gone)"
+  }
+}

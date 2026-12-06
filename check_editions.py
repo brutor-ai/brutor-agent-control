@@ -119,10 +119,17 @@ import ast
 _gate=e["control_plane"].get("licence_gated_route_prefixes") or {}
 _tff=e["control_plane"]["tenant_feature_flags"]
 _gate_flat={pf:flag for flag,pfs in _gate.items() for pf in pfs}
-_flagged=e["control_plane"].get("licence_flagged_features") or []
+# The licence flags of each Enterprise feature (`licence_flags`): what both
+# servers report as `licensed`, and the flags the gate may put on a feature's prefixes.
+_lflags=e.get("licence_flags") or {}
+_flagged=list(_lflags)
+for _f,_fl in _lflags.items():
+    if _f not in e["enterprise_features"]: bad.append(("licence_flags names a feature that is not an Enterprise feature",_f))
+    if not isinstance(_fl,list) or not _fl or len(set(_fl))!=len(_fl): bad.append(("licence_flags of a feature is not a list of distinct flags",_f,_fl))
 for _f in _flagged:
     for pf in e["control_plane"]["enterprise_route_prefixes"].get(_f,[]):
         if pf not in _gate_flat: bad.append(("control prefix of a licensed feature has no licence flag",_f,pf))
+        elif _gate_flat[pf] not in _lflags[_f]: bad.append(("control prefix is gated by a flag its feature's licence_flags do not list",_f,pf,_gate_flat[pf]))
 for pf in _gate_flat:
     if not any(pf in e["control_plane"]["enterprise_route_prefixes"].get(_f,[]) for _f in _flagged):
         bad.append(("licence-gated prefix is not a prefix of a licensed feature",pf))
@@ -442,7 +449,35 @@ RP=f"{CTL}/app/composition/routers.py"
 # registry imports them from.
 ftree=ast.parse(open(f"{CTL}/app/composition/features.py").read())
 consts={t.id:n.value.value for n in ftree.body if isinstance(n,ast.Assign) and isinstance(n.value,ast.Constant) for t in n.targets if isinstance(t,ast.Name)}
-if set(consts.values())!=set(feats)-{"clustering"}: bad.append(("feature names in features.py differ from editions.yaml",sorted(set(consts.values())^(set(feats)-{"clustering"}))))
+if set(consts.values())!=set(feats): bad.append(("feature names in features.py differ from editions.yaml",sorted(set(consts.values())^set(feats))))
+# The ids both servers report a capability for (`GET /version`, `GET /v1/version`):
+# every Enterprise feature of this file, named once in each server's Community code.
+_bf=[n for n in ftree.body if isinstance(n,ast.Assign) and any(getattr(t,"id","")=="BOUNDARY_FEATURES" for t in n.targets)]
+if len(_bf)!=1: bad.append(("control capability ids: BOUNDARY_FEATURES not defined once in app/composition/features.py",))
+_core_ids_src=open(f"{CORE}/src/services/edition.rs").read() if os.path.isfile(f"{CORE}/src/services/edition.rs") else ""
+_core_ids=re.search(r"pub const ENTERPRISE_FEATURES: &\[&str\] = &\[(.*?)\];",_core_ids_src,re.S)
+_core_ids=re.findall(r'"([a-z_]+)"',_core_ids.group(1)) if _core_ids else None
+if _core_ids is None: bad.append(("core capability ids: ENTERPRISE_FEATURES not found in src/services/edition.rs",))
+elif _core_ids!=sorted(feats) : bad.append(("core capability ids differ from editions.yaml enterprise_features (sorted, each once)",sorted(set(_core_ids)^set(feats)) or "order or duplicates"))
+# The licence flags of each feature, as each server's Enterprise licence code spells them.
+_cp_lf=f"{CTL}/enterprise/brutor_enterprise/licence/features.py"
+if absent("enterprise/brutor_enterprise/licence/features.py"): pass
+else:
+    _lf=None
+    for _n in ast.parse(open(_cp_lf).read()).body:
+        if isinstance(_n,ast.AnnAssign) and getattr(_n.target,"id","")=="FEATURE_LICENCE_FLAGS" and isinstance(_n.value,ast.Dict):
+            _lf={consts.get(getattr(k,"id",None),getattr(k,"value",None)):[getattr(x,"value",None) for x in getattr(v,"elts",[])] for k,v in zip(_n.value.keys,_n.value.values)}
+    if _lf is None: bad.append(("control licence flags: FEATURE_LICENCE_FLAGS not found",_cp_lf))
+    elif _lf!=_lflags: bad.append(("control FEATURE_LICENCE_FLAGS differs from licence_flags",_lf,_lflags))
+if absent("enterprise/src/licence.rs"): pass
+else:
+    _lrs=open(f"{CORE}/enterprise/src/licence.rs").read()
+    _m=re.search(r"const FEATURE_LICENCE_FLAGS: &\[\(&str, &\[&str\]\)\] = &\[(.*?)\];",_lrs,re.S)
+    if not _m: bad.append(("core licence flags: FEATURE_LICENCE_FLAGS not found in enterprise/src/licence.rs",))
+    else:
+        _rf={f:re.findall(r'"([a-z_]+)"',fl) for f,fl in re.findall(r'\(\s*"([a-z_]+)",\s*&\[([^\]]*)\]\s*,?\s*\)',_m.group(1))}
+        if _rf!=_lflags: bad.append(("core FEATURE_LICENCE_FLAGS differs from licence_flags",_rf,_lflags))
+print("capability ids:",len(feats),"(control and core); licence-flagged features:",len(_lflags))
 def imports(node):
     return {a.asname or a.name:n.module for n in ast.walk(node) if isinstance(n,ast.ImportFrom) for a in n.names}
 def endpoint_module(build,top,funcs):
@@ -867,7 +902,8 @@ for ed in ("community","enterprise"):
     smod,sfn=starget.split(":")
     spath=f"{_CPR}/"+("enterprise/" if ed=="enterprise" else "")+smod.replace(".","/")+".py"
     if not os.path.exists(spath) or not re.search(rf"^def {sfn}\(",open(spath).read(),re.M): bad.append(("control packaging: console script names a function that does not exist",ed,starget))
-    if os.path.exists(f"{_CPR}/{row['dockerfile']}") and f'"{row["factory"]}"' not in _dockerfile_cmd(f"{_CPR}/{row['dockerfile']}"):
+    # The image runs the factory, named as is or called (gunicorn's "module:factory()").
+    if os.path.exists(f"{_CPR}/{row['dockerfile']}") and not any(f'"{row["factory"]}{call}"' in _dockerfile_cmd(f"{_CPR}/{row['dockerfile']}") for call in ("", "()")):
         bad.append(("control packaging: the image does not run its edition's factory",ed,_dockerfile_cmd(f"{_CPR}/{row['dockerfile']}")))
 _eo={_req_name(d) for d in pk["enterprise_only_distributions"]}
 if _deps.get("community",set())&_eo: bad.append(("control packaging: Enterprise-only library is a Community dependency",sorted(_deps["community"]&_eo)))
@@ -1206,6 +1242,29 @@ if not absent("enterprise/brutor_enterprise/inbox_categories.py"):
     if _cats!={f:list(v) for f,v in e["control_plane"]["enterprise_inbox_categories"].items()}:
         bad.append(("Inbox categories declared in the code differ from enterprise_inbox_categories",_cats))
     print(f"control inbox categories: {sum(len(v) for v in _cats.values())}, all tagged enterprise")
+# --- Control plane configuration kinds (the Declarative Configuration API): the built-in kinds name
+# no feature (configuration as code is Community); every kind the Enterprise extension registers
+# (a ConfigKindSpec call under brutor_enterprise) names its feature and is in enterprise_config_kinds.
+_ck_src=open(f"{CTL}/app/composition/config_kinds.py").read()
+_ck_builtin=[_c for _c in ast.walk(ast.parse(_ck_src)) if isinstance(_c,ast.Call) and getattr(_c.func,"id","")=="ConfigKindSpec"]
+if not _ck_builtin: bad.append(("no built-in configuration kind found","app/composition/config_kinds.py"))
+for _c in _ck_builtin:
+    if any(k.arg=="feature" for k in _c.keywords): bad.append(("a built-in configuration kind names an Enterprise feature",ast.unparse(_c)[:60]))
+_ck_ent={}
+if not absent("enterprise/brutor_enterprise"):
+    for _root,_dirs,_files in os.walk(CPX):
+        for _f in _files:
+            if not _f.endswith(".py"): continue
+            for _c in ast.walk(ast.parse(open(os.path.join(_root,_f)).read())):
+                if isinstance(_c,ast.Call) and getattr(_c.func,"id","")=="ConfigKindSpec":
+                    _kw={k.arg:k.value for k in _c.keywords}
+                    _kind=_c.args[0].value if _c.args and isinstance(_c.args[0],ast.Constant) else (_kw["kind"].value if isinstance(_kw.get("kind"),ast.Constant) else None)
+                    _feat=_kw["feature"].value if isinstance(_kw.get("feature"),ast.Constant) else consts.get(getattr(_kw.get("feature"),"id",None))
+                    if _kind is None or _feat not in feats: bad.append(("Enterprise configuration kind without a constant name or a known feature",ast.unparse(_c)[:60])); continue
+                    _ck_ent.setdefault(_feat,[]).append(_kind)
+    if _ck_ent!={f:list(v) for f,v in (e["control_plane"].get("enterprise_config_kinds") or {}).items()}:
+        bad.append(("configuration kinds registered by the extension differ from enterprise_config_kinds",_ck_ent))
+print(f"control configuration kinds: {len(_ck_builtin)} built in (Community), {sum(len(v) for v in _ck_ent.values())} registered by the extension, all tagged enterprise")
 # The SDKs: every package directory under sdk/ (a pyproject.toml, a package.json or a .csproj) is
 # listed on one side; the Enterprise ones are under sdk/enterprise/, which the export leaves out
 # (release/export/layout.json enterprise_only, never ship) and whose workflows stay private (not in
@@ -1272,6 +1331,148 @@ if os.path.isdir(_sdk_root):
         _npm=open(os.path.join(_base,"release/sign/npm-mirror/publish.yml")).read()
         if f'PACKAGE: "{_sdk["published_ids"]["npm"]}"' not in _npm: bad.append(("sdk npm package id differs from the npm mirror workflow",_sdk["published_ids"]["npm"]))
         if _sdk["published_ids"]["python"]!=_sdk["packages"]["python"]["distribution"]: bad.append(("sdk python published id differs from its package's distribution",_sdk["published_ids"]["python"]))
+# The CLI: the Community workspace under cli/ ships in the public repository; the Enterprise extension
+# under cli/enterprise/ never does (layout.json enterprise_only) and its workflows stay private. Both
+# ways: every crate under cli/ outside the Enterprise root is listed and every listed crate exists; a
+# Community crate depends on no Enterprise crate (by path or by name); the Community workspace excludes
+# the Enterprise root; the binary is a Community crate's; the workflows lists match the root workflows
+# named cli*.yml and layout.json.
+import tomllib
+_cli=e.get("cli")
+_cli_root=os.path.join(_base,"cli")
+if _cli is None:
+    if os.path.isdir(_cli_root): bad.append(("cli: cli/ exists but editions.yaml has no cli section",))
+else:
+    _cent=_cli.get("enterprise_root","")
+    if _cent!="cli/enterprise": bad.append(("cli: the Enterprise root must be cli/enterprise",_cent))
+    def _cli_crates(root,skip_ent):
+        out={}
+        for _d,_dirs,_files in os.walk(root):
+            _rel=os.path.relpath(_d,_base).replace(os.sep,"/")
+            _dirs[:]=sorted(x for x in _dirs if x not in ("target","node_modules") and not x.startswith(".")
+                            and not (skip_ent and f"{_rel}/{x}"==_cent))
+            if "Cargo.toml" in _files:
+                try: _m=tomllib.load(open(os.path.join(_d,"Cargo.toml"),"rb"))
+                except tomllib.TOMLDecodeError as _x: bad.append(("cli: a manifest does not parse",_rel,str(_x))); continue
+                if "package" in _m: out[_rel]=_m
+        return out
+    _ccrates=_cli_crates(_cli_root,True) if os.path.isdir(_cli_root) else {}
+    _ecrates=_cli_crates(os.path.join(_base,_cent),False) if _cent and os.path.isdir(os.path.join(_base,_cent)) else {}
+    _clisted=list(_cli.get("community") or [])
+    if len(set(_clisted))!=len(_clisted): bad.append(("cli: a Community crate is listed twice",_clisted))
+    for _p in sorted(set(_ccrates)-set(_clisted)): bad.append(("cli crate not listed in editions.yaml cli.community",_p))
+    for _p in sorted(set(_clisted)-set(_ccrates)):
+        bad.append(("cli: a crate listed in editions.yaml cli.community is not found",_p) if not (_p==_cent or _p.startswith(_cent+"/"))
+                   else ("cli: a Community crate is under the Enterprise root",_p))
+    _enames={m["package"].get("name") for m in _ecrates.values()}
+    def _deps(m):
+        for _k in ("dependencies","dev-dependencies","build-dependencies"):
+            yield from (m.get(_k) or {}).items()
+        for _t in (m.get("target") or {}).values():
+            for _k in ("dependencies","dev-dependencies","build-dependencies"):
+                yield from (_t.get(_k) or {}).items()
+    for _p,_m in sorted(_ccrates.items()):
+        for _n,_spec in _deps(_m):
+            _pkg=_spec.get("package",_n) if isinstance(_spec,dict) else _n
+            _path=_spec.get("path") if isinstance(_spec,dict) else None
+            _to=os.path.relpath(os.path.normpath(os.path.join(_base,_p,_path)),_base).replace(os.sep,"/") if _path else None
+            if (_to and (_to==_cent or _to.startswith(_cent+"/"))) or _pkg in _enames:
+                bad.append(("cli: a Community crate depends on an Enterprise crate",_p,_n))
+    _ws=os.path.join(_cli_root,"Cargo.toml")
+    if os.path.isfile(_ws):
+        _w=tomllib.load(open(_ws,"rb")).get("workspace") or {}
+        _ent_dir=os.path.relpath(os.path.join(_base,_cent),_cli_root).replace(os.sep,"/")
+        if _ent_dir not in (_w.get("exclude") or []): bad.append(("cli: the Community workspace does not exclude the Enterprise root",_ent_dir))
+        if any(m==_ent_dir or m.startswith(_ent_dir+"/") or m=="*" for m in (_w.get("members") or [])): bad.append(("cli: the Community workspace's members name the Enterprise root",_w.get("members")))
+        for _n,_spec in (_w.get("dependencies") or {}).items():
+            _path=_spec.get("path") if isinstance(_spec,dict) else None
+            _to=os.path.relpath(os.path.normpath(os.path.join(_cli_root,_path)),_base).replace(os.sep,"/") if _path else None
+            if (_to and (_to==_cent or _to.startswith(_cent+"/"))) or (_spec.get("package",_n) if isinstance(_spec,dict) else _n) in _enames:
+                bad.append(("cli: a workspace dependency of the Community workspace is an Enterprise crate",_n))
+    elif os.path.isdir(_cli_root): bad.append(("cli: cli/Cargo.toml (the Community workspace) not found",))
+    _bins={b.get("name") for _m in _ccrates.values() for b in (_m.get("bin") or [])}
+    if _cli.get("binary") not in _bins: bad.append(("cli: the binary is no Community crate's [[bin]]",_cli.get("binary"),sorted(x for x in _bins if x)))
+    # The Community generated client (cli/crates/brutor-api/src/generated, written by `cargo xtask codegen`
+    # from cli/api-coverage.yaml) binds no Enterprise route of either plane, and the ledger it is
+    # generated from names no Enterprise document. (`xtask codegen` refuses both too; this holds the
+    # committed files to it.)
+    _gen=os.path.join(_cli_root,"crates","brutor-api","src","generated")
+    _eprefixes=[p.rstrip("/") for _sec in ("control_plane","core_gateway") for p in flat(e[_sec]["enterprise_route_prefixes"])]
+    _gpaths=[]
+    if os.path.isdir(_gen):
+        for _fn in sorted(os.listdir(_gen)):
+            if not _fn.endswith(".rs"): continue
+            _src=open(os.path.join(_gen,_fn),encoding="utf-8").read()
+            _gpaths+=[(_fn,m) for m in re.findall(r'Operation \{\s*method: [\w:]*Method::\w+,\s*path: "([^"]+)"',_src)]
+        for _fn,_pth in _gpaths:
+            for _pf in _eprefixes:
+                if _pth==_pf or _pth.startswith(_pf+"/"): bad.append(("cli: the Community generated client binds an Enterprise route",_fn,_pth,_pf))
+        if not _gpaths: bad.append(("cli: the generated client holds no operation",os.path.relpath(_gen,_base)))
+    elif os.path.isdir(_cli_root): bad.append(("cli: the generated client (cli/crates/brutor-api/src/generated) not found",))
+    _ledger=os.path.join(_cli_root,"api-coverage.yaml")
+    if os.path.isfile(_ledger):
+        for _sn,_sv in ((yaml.safe_load(open(_ledger,encoding="utf-8")) or {}).get("surfaces") or {}).items():
+            _doc=str((_sv or {}).get("document",""))
+            if "/enterprise/" in "/"+_doc: bad.append(("cli: the Community ledger names an Enterprise document",_sn,_doc))
+    elif os.path.isdir(_cli_root): bad.append(("cli: cli/api-coverage.yaml (the coverage ledger) not found",))
+    _wf_dir=os.path.join(_base,".github","workflows")
+    _wpub=list(_cli.get("workflows") or []); _wpriv=list(_cli.get("workflows_private") or [])
+    _wfound={w for w in (os.listdir(_wf_dir) if os.path.isdir(_wf_dir) else []) if re.fullmatch(r"cli([-.][A-Za-z0-9.-]*)?\.yml",w)}
+    for _w in sorted(set(_wpub)&set(_wpriv)): bad.append(("cli: a workflow is listed both public and private",_w))
+    for _w in sorted(_wpub):
+        if _w not in _wfound: bad.append(("cli: workflow not found",_w))
+    for _w in sorted(_wpriv):
+        if _w not in _wfound:
+            if ENT: bad.append(("cli: private workflow not found",_w))
+            else: skip(f"cli: {_w}")
+    for _w in sorted(_wfound-set(_wpub)-set(_wpriv)): bad.append(("cli: workflow not listed in editions.yaml cli",_w))
+    if ENT and os.path.isfile(_layout_json):
+        _lj=json.load(open(_layout_json))
+        if "cli" not in _lj.get("ship",[]): bad.append(("cli: layout.json does not ship cli",))
+        if _cent not in _lj.get("enterprise_only",[]): bad.append(("cli: the Enterprise root is not enterprise_only in layout.json",_cent))
+        for _x in _lj.get("ship",[]):
+            if _x==_cent or _x.startswith(_cent+"/"): bad.append(("cli: layout.json ships an Enterprise cli path",_x))
+        for _w in _wpub:
+            if _w not in _lj.get("workflows",[]): bad.append(("cli: a public cli workflow is not exported by layout.json",_w))
+        for _w in _wpriv:
+            if _w in _lj.get("workflows",[]): bad.append(("cli: a private cli workflow is exported",_w))
+    elif not ENT: skip("cli: release/export/layout.json")
+    # The Enterprise build: its binary is the crate `enterprise_package` names (a [[bin]] named as the
+    # Community one), which the Enterprise release and its licences file name; its ledger's surfaces each
+    # extend a Community document (`community_document`) and name only Enterprise documents; its
+    # generated client binds no operation of the Community client.
+    _epkg=_cli.get("enterprise_package")
+    if ENT and os.path.isdir(os.path.join(_base,_cent)):
+        _emf=[m for m in _ecrates.values() if m["package"].get("name")==_epkg]
+        if not _emf: bad.append(("cli: enterprise_package names no crate under the Enterprise root",_epkg))
+        elif _cli.get("binary") not in {b.get("name") for b in (_emf[0].get("bin") or [])}:
+            bad.append(("cli: the Enterprise package has no [[bin]] of the binary's name",_epkg,_cli.get("binary")))
+        for _w in _wpriv:
+            _wp=os.path.join(_wf_dir,_w)
+            if os.path.isfile(_wp):
+                for _named in re.findall(r"--package (\S+)",open(_wp,encoding="utf-8").read()):
+                    if _named!=_epkg: bad.append(("cli: a private workflow names another Enterprise package",_w,_named))
+        _eledger=os.path.join(_base,_cent,"api-coverage.yaml")
+        if not os.path.isfile(_eledger): bad.append(("cli: the Enterprise ledger (cli/enterprise/api-coverage.yaml) not found",))
+        else:
+            for _sn,_sv in ((yaml.safe_load(open(_eledger,encoding="utf-8")) or {}).get("surfaces") or {}).items():
+                _cd=str((_sv or {}).get("community_document",""))
+                if not _cd: bad.append(("cli: an Enterprise ledger surface extends no Community document",_sn))
+                elif "/enterprise/" in "/"+_cd: bad.append(("cli: an Enterprise ledger surface's community_document is an Enterprise document",_sn,_cd))
+        _egen=os.path.join(_base,_cent,"crates","brutor-api-enterprise","src","generated")
+        _opre=r'Operation \{\s*method: [\w:]*Method::(\w+),\s*path: "([^"]+)"'
+        _cops=set()
+        if os.path.isdir(_gen):
+            for _g in sorted(os.listdir(_gen)):
+                if _g.endswith(".rs"): _cops|=set(re.findall(_opre,open(os.path.join(_gen,_g),encoding="utf-8").read()))
+        if os.path.isdir(_egen):
+            for _fn in sorted(os.listdir(_egen)):
+                if not _fn.endswith(".rs"): continue
+                for _op in re.findall(_opre,open(os.path.join(_egen,_fn),encoding="utf-8").read()):
+                    if _op in _cops: bad.append(("cli: the Enterprise generated client binds a Community operation",_fn,*_op))
+        else: bad.append(("cli: the Enterprise generated client not found",os.path.relpath(_egen,_base)))
+    elif not ENT and _epkg: skip("cli: the Enterprise package")
+    print(f"cli crates: {len(_ccrates)} Community, {len(_ecrates)} Enterprise; workflows: {len(_wpub)} public, {len(_wpriv)} private; generated operations: {len(_gpaths)}")
 if skipped:
     _sk=sorted(set(skipped))
     print(f"not checked in the {LAYOUT} layout ({'the Enterprise trees and ' if not ENT else ''}the docs site {'are' if not ENT else 'is'} not in it): {len(_sk)} paths and checks")

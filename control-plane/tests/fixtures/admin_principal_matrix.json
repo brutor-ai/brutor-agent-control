@@ -167,6 +167,13 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "DELETE /v1/admin/config/stacks/{name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
  "DELETE /v1/admin/deployments/docker/containers/{container_name}": {
   "anonymous": 401,
   "system": 400,
@@ -432,6 +439,20 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "DELETE /v1/admin/policies/bundles/{name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "DELETE /v1/admin/policies/templates/{template_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
  },
  "DELETE /v1/admin/portal/invites/{invite_id}": {
   "anonymous": 401,
@@ -908,6 +929,13 @@
   "system_named": 404,
   "tenant": 404,
   "tenant_other": 404
+ },
+ "GET /v1/admin/agent-skills/runner-status": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
  },
  "GET /v1/admin/agent-skills/{skill_id}": {
   "anonymous": 401,
@@ -1462,13 +1490,6 @@
   "tenant": 200,
   "tenant_other": 200
  },
- "GET /v1/admin/argument-policies/export.yaml": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 200,
-  "tenant": 200,
-  "tenant_other": 200
- },
  "GET /v1/admin/argument-policies/{policy_id}": {
   "anonymous": 401,
   "system": 400,
@@ -1608,6 +1629,13 @@
   "system_named": 503,
   "tenant": 503,
   "tenant_other": 503
+ },
+ "GET /v1/admin/auth/device/{user_code}": {
+  "anonymous": 401,
+  "system": 403,
+  "system_named": 403,
+  "tenant": 403,
+  "tenant_other": 403
  },
  "GET /v1/admin/batch-jobs/statistics": {
   "anonymous": 401,
@@ -1803,6 +1831,48 @@
   "system": 400,
   "system_named": 200,
   "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/export": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/kinds": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/ownership": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/schema": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/stacks": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/config/stacks/{name}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
   "tenant_other": 403
  },
  "GET /v1/admin/currency-rates": {
@@ -2034,6 +2104,13 @@
   "system": 400,
   "system_named": 200,
   "tenant": 200,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/drift/{event_id}": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
   "tenant_other": 403
  },
  "GET /v1/admin/end-user-groups": {
@@ -2967,26 +3044,40 @@
   "tenant": 200,
   "tenant_other": 200
  },
- "GET /v1/admin/policies/bundles/{bundle_id}": {
+ "GET /v1/admin/policies/bundles/{name}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 404,
   "tenant": 404,
-  "tenant_other": 404
+  "tenant_other": 403
  },
- "GET /v1/admin/policies/bundles/{bundle_id}/diff": {
+ "GET /v1/admin/policies/bundles/{name}/diff": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/policies/bundles/{name}/export": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/policies/bundles/{name}/versions": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 404,
+  "tenant": 404,
+  "tenant_other": 403
+ },
+ "GET /v1/admin/policies/bundles/{name}/versions/{version}": {
   "anonymous": 401,
   "system": 400,
   "system_named": 422,
   "tenant": 422,
-  "tenant_other": 422
- },
- "GET /v1/admin/policies/bundles/{bundle_id}/events": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 200,
-  "tenant": 200,
-  "tenant_other": 200
+  "tenant_other": 403
  },
  "GET /v1/admin/policies/effective": {
   "anonymous": 401,
@@ -2994,27 +3085,6 @@
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
- },
- "GET /v1/admin/policies/export": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 422,
-  "tenant": 422,
-  "tenant_other": 422
- },
- "GET /v1/admin/policies/schema": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 200,
-  "tenant": 200,
-  "tenant_other": 200
- },
- "GET /v1/admin/policies/scopes": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 200,
-  "tenant": 200,
-  "tenant_other": 200
  },
  "GET /v1/admin/policies/templates": {
   "anonymous": 401,
@@ -5032,6 +5102,13 @@
   "tenant": 404,
   "tenant_other": 403
  },
+ "POST /v1/admin/ai-systems/{ai_system_id}/assurance/gate": {
+  "anonymous": 401,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
  "POST /v1/admin/ai-systems/{ai_system_id}/change-previews": {
   "anonymous": 401,
   "system": 400,
@@ -5235,13 +5312,6 @@
   "tenant": 422,
   "tenant_other": 422
  },
- "POST /v1/admin/argument-policies/import.yaml": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 400,
-  "tenant": 400,
-  "tenant_other": 400
- },
  "POST /v1/admin/assets": {
   "anonymous": 401,
   "system": 422,
@@ -5368,6 +5438,34 @@
   "tenant": 503,
   "tenant_other": 503
  },
+ "POST /v1/admin/auth/device": {
+  "anonymous": 200,
+  "system": 200,
+  "system_named": 200,
+  "tenant": 200,
+  "tenant_other": 200
+ },
+ "POST /v1/admin/auth/device/token": {
+  "anonymous": 422,
+  "system": 422,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 422
+ },
+ "POST /v1/admin/auth/device/{user_code}/approve": {
+  "anonymous": 401,
+  "system": 403,
+  "system_named": 403,
+  "tenant": 403,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/auth/device/{user_code}/deny": {
+  "anonymous": 401,
+  "system": 403,
+  "system_named": 403,
+  "tenant": 403,
+  "tenant_other": 403
+ },
  "POST /v1/admin/batch-jobs/query": {
   "anonymous": 401,
   "system": 500,
@@ -5430,6 +5528,20 @@
   "system_named": 422,
   "tenant": 422,
   "tenant_other": 422
+ },
+ "POST /v1/admin/config/apply": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 403
+ },
+ "POST /v1/admin/config/plan": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 403
  },
  "POST /v1/admin/contracts/{contract_id}/approve": {
   "anonymous": 401,
@@ -6369,35 +6481,28 @@
   "tenant": 422,
   "tenant_other": 422
  },
- "POST /v1/admin/policies/apply": {
+ "POST /v1/admin/policies/bundles/{name}/apply": {
   "anonymous": 401,
   "system": 400,
   "system_named": 422,
   "tenant": 422,
-  "tenant_other": 422
+  "tenant_other": 403
  },
- "POST /v1/admin/policies/bundles/{bundle_id}/rollback": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 200,
-  "tenant": 200,
-  "tenant_other": 200
- },
- "POST /v1/admin/policies/dry-run": {
+ "POST /v1/admin/policies/bundles/{name}/plan": {
   "anonymous": 401,
   "system": 400,
   "system_named": 422,
   "tenant": 422,
-  "tenant_other": 422
+  "tenant_other": 403
+ },
+ "POST /v1/admin/policies/bundles/{name}/rollback": {
+  "anonymous": 401,
+  "system": 400,
+  "system_named": 422,
+  "tenant": 422,
+  "tenant_other": 403
  },
  "POST /v1/admin/policies/templates": {
-  "anonymous": 401,
-  "system": 400,
-  "system_named": 422,
-  "tenant": 422,
-  "tenant_other": 422
- },
- "POST /v1/admin/policies/validate": {
   "anonymous": 401,
   "system": 400,
   "system_named": 422,

@@ -304,6 +304,7 @@ async fn write_approval_decision_log(
     decision: &str, // "approved" | "rejected"
     resolution_note: Option<&str>,
     approver_is_agent_owner: Option<bool>,
+    assurance: Option<&ApproverAssurance>,
     duration_ms: f64,
 ) {
     // The approver: a person's session.
@@ -412,6 +413,11 @@ async fn write_approval_decision_log(
     // hold: the owner may approve it, and the record says they did.
     if let Some(owner) = approver_is_agent_owner {
         resp_preview["approver_is_agent_owner"] = json!(owner);
+    }
+    // What the approver's credential proved, as the control plane checked
+    // it: the channel, the session's kind and the step-up.
+    if let Some(assurance) = assurance {
+        resp_preview["approver_assurance"] = assurance.to_json();
     }
     let resp_preview = serde_json::to_string(&resp_preview).unwrap_or_default();
 
@@ -911,6 +917,52 @@ pub struct Approver {
     /// The authenticated person, as separation of duties compares them
     /// with the requester ([`agent_approval::approver_standing`]).
     pub decider: agent_approval::Decider,
+    /// What the approver's credential proved beyond the session, when the
+    /// control plane decided on an administrator's behalf; recorded on the
+    /// decision row. `None` for a portal user's decision.
+    pub assurance: Option<ApproverAssurance>,
+}
+
+/// The audit channels an administrator's decision can come through (the
+/// control plane's `app/core/audit_attribution.py`).
+pub const ASSURANCE_CHANNELS: &[&str] =
+    &["api_token", "cli", "console", "service_account", "system"];
+/// The session kinds (the control plane's `app/core/admin_user/session_kinds.py`).
+pub const ASSURANCE_SESSION_KINDS: &[&str] = &["cli", "console"];
+/// What a decision's step-up was: a TOTP code checked, the person has no
+/// second factor, or the session's kind asks for none.
+pub const ASSURANCE_STEP_UPS: &[&str] = &["not_enrolled", "not_required", "totp"];
+
+/// What an administrator's credential proved, as the control plane checked
+/// it before asking the core to decide. Each member is one word of a closed
+/// vocabulary; anything else is refused (422), never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverAssurance {
+    pub channel: String,
+    #[serde(default)]
+    pub session_kind: Option<String>,
+    pub step_up: String,
+}
+
+impl ApproverAssurance {
+    /// Whether every member is a word of its vocabulary.
+    pub fn is_valid(&self) -> bool {
+        ASSURANCE_CHANNELS.contains(&self.channel.as_str())
+            && self
+                .session_kind
+                .as_deref()
+                .is_none_or(|k| ASSURANCE_SESSION_KINDS.contains(&k))
+            && ASSURANCE_STEP_UPS.contains(&self.step_up.as_str())
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "channel": self.channel,
+            "session_kind": self.session_kind,
+            "step_up": self.step_up,
+        })
+    }
 }
 
 /// A decision that was made.
@@ -1119,6 +1171,7 @@ async fn decide(
         decision.status(),
         note,
         approver_is_agent_owner,
+        approver.assurance.as_ref(),
         started_at.elapsed().as_secs_f64() * 1000.0,
     )
     .await;
@@ -1191,6 +1244,7 @@ async fn decide_as_portal_user(
         id: user_id.clone(),
         username,
         decider: agent_approval::Decider::EndUser(user_id.clone()),
+        assurance: None,
     };
     let decided = match decide(
         &state,
@@ -1317,6 +1371,10 @@ pub fn internal_router() -> Router<SharedState> {
 struct InternalApprover {
     id: String,
     username: String,
+    /// What the administrator's credential proved (channel, session kind,
+    /// step-up), recorded on the decision row.
+    #[serde(default)]
+    assurance: Option<ApproverAssurance>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1375,10 +1433,19 @@ async fn decide_internal(
             "approver.id and approver.username are required",
         );
     }
+    if let Some(assurance) = &req.approver.assurance
+        && !assurance.is_valid()
+    {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "approver.assurance: channel, session_kind and step_up must be words of their vocabularies",
+        );
+    }
     let approver = Approver {
         id: format!("admin:{admin_id}"),
         username: username.to_string(),
         decider: agent_approval::Decider::Administrator(admin_id.to_string()),
+        assurance: req.approver.assurance.clone(),
     };
 
     let row = match load_row(&state.db, &req.tenant_id, &req.approval_request_id).await {
@@ -1517,11 +1584,37 @@ pub async fn expire_pending_approvals(db: &sqlx::PgPool) -> Result<u64, sqlx::Er
 
 #[cfg(test)]
 mod tests {
+    use super::ApproverAssurance;
     use super::approval_status::{self, *};
     use brutor_time::{SignedDuration, UtcDateTime};
     use regex_lite::Regex;
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    #[test]
+    fn an_assurance_is_words_of_its_vocabularies() {
+        use serde_json::json;
+        let ok = |channel: &str, kind: Option<&str>, step_up: &str| ApproverAssurance {
+            channel: channel.into(),
+            session_kind: kind.map(Into::into),
+            step_up: step_up.into(),
+        };
+        assert!(ok("cli", Some("cli"), "totp").is_valid());
+        assert!(ok("console", Some("console"), "not_required").is_valid());
+        assert!(ok("api_token", None, "not_required").is_valid());
+        assert!(!ok("cli", Some("cli"), "sms").is_valid());
+        assert!(!ok("terminal", Some("cli"), "totp").is_valid());
+        assert!(!ok("cli", Some("app"), "totp").is_valid());
+        // A member it does not know is refused, never dropped.
+        let extra = serde_json::from_value::<ApproverAssurance>(json!({
+            "channel": "cli", "session_kind": "cli", "step_up": "totp", "verified": true
+        }));
+        assert!(extra.is_err());
+        assert_eq!(
+            ok("cli", Some("cli"), "totp").to_json(),
+            json!({"channel": "cli", "session_kind": "cli", "step_up": "totp"})
+        );
+    }
 
     #[test]
     fn approved_filter_includes_redeemed_approvals() {

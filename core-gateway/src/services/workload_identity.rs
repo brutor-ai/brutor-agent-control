@@ -1632,6 +1632,25 @@ mod tests {
         );
     }
 
+    /// A pinned decimal never fits a token's integer, nor the reverse: the
+    /// comparison is by JSON value and type, which is why the Control Plane
+    /// and the CLI refuse a pinned 1.0 and ask for the integer.
+    #[test]
+    fn a_pinned_decimal_never_fits_an_integer() {
+        let claims: Map<String, Value> = serde_json::from_str(
+            r#"{"run_attempt": 1, "ratio": 1.0, "big": 18446744073709551615}"#,
+        )
+        .unwrap();
+        let fits = |pinned: &str| claims_fit(&serde_json::from_str(pinned).unwrap(), &claims);
+        assert!(fits(r#"{"run_attempt": 1}"#).is_ok());
+        assert!(fits(r#"{"run_attempt": 1.0}"#).is_err());
+        assert!(fits(r#"{"run_attempt": 1e0}"#).is_err());
+        assert!(fits(r#"{"ratio": 1}"#).is_err());
+        // The largest integer the Control Plane takes is read as an integer.
+        assert!(fits(r#"{"big": 18446744073709551615}"#).is_ok());
+        assert!(fits(r#"{"big": 18446744073709551615.0}"#).is_err());
+    }
+
     #[test]
     fn numeric_dates_are_numbers() {
         let claims: Map<String, Value> = serde_json::from_value(serde_json::json!({

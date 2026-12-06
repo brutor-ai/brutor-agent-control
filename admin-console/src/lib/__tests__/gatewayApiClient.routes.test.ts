@@ -97,12 +97,12 @@ describe('GatewayApiClient route contract', () => {
   });
 
   it('reads every module of the client, wherever its file is', () => {
-    // The facade, the base, the registry, and one file per module: 34
-    // Community modules (partner integrations, exchange rates and run
-    // policies among them), 47 with the Enterprise ones.
+    // The facade, the base, the registry, and one file per module: 35
+    // Community modules (partner integrations, exchange rates, run policies
+    // and configuration ownership among them), 48 with the Enterprise ones.
     const names = CLIENT_SOURCES.map((file) => file.split('/').pop());
     expect(new Set(names).size).toBe(names.length);
-    expect(names.length - 3).toBe(enterpriseUnderTest() ? 47 : 34);
+    expect(names.length - 3).toBe(enterpriseUnderTest() ? 48 : 35);
   });
 
   it('calls only endpoints the Control Plane exposes', () => {

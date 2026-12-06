@@ -775,8 +775,8 @@ class TestOnPostgres:
             tx = c.begin()
             c.execute(text(
                 "INSERT INTO resource_groups (id, tenant_id, name, hierarchy_level, "
-                "inherit_from_parent, is_active, is_system, group_type) "
-                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM')"
+                "inherit_from_parent, is_active, is_system, group_type, lifecycle_stage) "
+                "VALUES ('sys-1','t1','sys',0,true,true,false,'AI_SYSTEM','proposed')"
             ))
             c.execute(text(run), {"id": "run-ok", "v": '{"resource": 1, "tool": 2}'})
             c.execute(text(segment), {"id": "seg-ok", "v": '{"tool": 2}'})

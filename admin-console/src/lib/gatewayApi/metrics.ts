@@ -685,6 +685,7 @@ export class MetricsApi extends GatewayApiBase {
      */
     async fetchTenantAuditLogs(params?: {
         limit?: number;
+        offset?: number;
         user_filter?: string;
         action_filter?: string;
         success_only?: boolean;
@@ -692,6 +693,7 @@ export class MetricsApi extends GatewayApiBase {
         const queryParams = new URLSearchParams();
 
         if (params?.limit) queryParams.set('limit', params.limit.toString());
+        if (params?.offset) queryParams.set('offset', params.offset.toString());
         if (params?.user_filter) queryParams.set('user_filter', params.user_filter);
         if (params?.action_filter) queryParams.set('action_filter', params.action_filter);
         if (params?.success_only !== undefined) queryParams.set('success_only', params.success_only.toString());

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.admin_user.session_kinds import ClientKind
 from app.database.models.admin import TenantAdmin, TenantAdminAuditLog, TenantAdminSession
 from app.services import auth_read_model
 from app.services.session_activity import touch_session_activity
@@ -109,6 +110,11 @@ def resolve_tenant(admin, tenant_id_query: Optional[str]) -> str:
             detail="Tenant admins can only act on their own tenant",
         )
     return own
+
+
+def session_model():
+    """A tenant administrator's sessions, of every kind."""
+    return TenantAdminSession
 
 
 def find_session(db: Session, session_id: str) -> Optional[TenantAdminSession]:
@@ -206,24 +212,43 @@ def complete_sign_in(
     subsequent requests pass the session lookup in verify_token (the JWT
     alone is not enough — the jti must resolve to an active session).
     """
+    from app.composition.principals import PRINCIPALS
+    from app.core.admin_user import cli_sessions
+
     tenant_id = challenge.get("tenant_id")
-    token = service.create_admin_jwt(
-        admin,
-        tenant_id,
-        db=db,
-        ip_address=ip_address,
-        user_agent=user_agent,
-    )
+    # The sign-in asked for a CLI session (`client_kind: cli`): its
+    # challenge says so, signed.
+    cli = cli_sessions.CliSignIn.of_claims(challenge)
+    if cli is not None:
+        session = cli_sessions.sign_in(
+            db, PRINCIPALS.get(NAME), admin, cli, ip_address=ip_address, user_agent=user_agent,
+        )
+    else:
+        session = {
+            "token": service.create_admin_jwt(
+                admin,
+                tenant_id,
+                db=db,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            ),
+            "session_kind": ClientKind.CONSOLE.value,
+        }
 
     from app.database.models.tenant import Tenant
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
 
+    # The members of the password step's answer (`issue_tenant_admin_login`),
+    # so a client reads a session the same whichever step issued it.
     return {
-        "token": token,
+        **session,
+        "admin_type": NAME,
         "admin": admin.to_dict(),
         "tenant_id": tenant_id,
         "tenant_display_name": tenant.display_name if tenant else None,
         "is_trial": tenant.is_trial if tenant else False,
         "trial_ends_at": tenant.trial_ends_at.isoformat() if tenant and tenant.trial_ends_at else None,
         "suspended": tenant.suspended if tenant else False,
+        "suspension_reason": tenant.suspension_reason if tenant else None,
+        "password_change_required": bool(admin.password_change_required),
     }

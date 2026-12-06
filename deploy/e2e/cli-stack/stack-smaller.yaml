@@ -1,0 +1,78 @@
+# The smaller stack of the end-to-end run: stack.yaml without the fraud
+# screener. `brutor apply -f stack-smaller.yaml --prune --yes` deletes the
+# fraud screener and keeps the rest.
+apiVersion: ai.brutor/config/v1
+kind: Stack
+metadata:
+  name: brutor-demo
+  description: The Brutor Demo System, Community sample
+spec:
+  prune: false
+---
+apiVersion: ai.brutor/config/v1
+kind: Provider
+metadata: {name: e2e-stub, stack: brutor-demo}
+spec:
+  displayName: End-to-end stub provider
+  category: self_hosted
+  defaultApiUrl: http://stub-model:8080/v1
+  notes: An OpenAI-compatible stub that answers every completion with one word
+---
+apiVersion: ai.brutor/config/v1
+kind: Model
+metadata: {name: brutor-e2e-stub, stack: brutor-demo}
+spec:
+  providerRef: {name: e2e-stub}
+  modelName: brutor-e2e-stub
+  mode: chat
+  apiUrl: http://stub-model:8080/v1
+  apiKey:
+    secretRef: {env: STUB_MODEL_KEY}
+  defaultMaxTokens: 256
+---
+apiVersion: ai.brutor/config/v1
+kind: Guardrail
+metadata: {name: applicant-pii, stack: brutor-demo}
+spec:
+  surfaces: [chat_input, mcp_input]
+  builtin:
+    pii: {enabled: true}
+---
+apiVersion: ai.brutor/config/v1
+kind: Skill
+metadata: {name: affordability-check, stack: brutor-demo}
+spec:
+  source: ./skills/affordability-check
+  publish: true
+  distribution: true
+---
+apiVersion: ai.brutor/config/v1
+kind: ResourceGroup
+metadata: {name: borealis-lending, stack: brutor-demo}
+spec:
+  groupType: business_unit
+  displayName: Borealis Consumer Finance, lending
+  owner: lending-platform@example.com
+---
+apiVersion: ai.brutor/config/v1
+kind: AISystem
+metadata: {name: loan-screening-agent, stack: brutor-demo}
+spec:
+  systemKind: agent
+  parentRef: {name: borealis-lending}
+  owner: lending-platform@example.com
+  intendedUse: Pre-screens consumer loan applications and refers every decline to a person
+  models:
+    - modelRef: {name: brutor-e2e-stub}
+  skills:
+    - skillRef: {name: affordability-check}
+  mcpServers:
+    - serverRef: {name: Agent Skills}
+  guardrailRefs:
+    - name: applicant-pii
+  limits:
+    llm:
+      budget: {monthlyLimitUsd: 50, hardStop: true}
+  outcomes:
+    - {id: referred, label: Referred to a person, countsTowardBaseline: true}
+    - {id: pre_approved, label: Pre-approved, countsTowardBaseline: true}

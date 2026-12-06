@@ -31,7 +31,7 @@ backend.
 ## Quick start
 
 In the packages the witness is the `witness` service of `deploy/compose/docker-compose.yml`, started
-with the rest of the platform (`./start.sh` fills the signing key and database password in `.env`);
+with the rest of the platform (`./docker-start.sh` fills the signing key and database password in `.env`);
 its read-only log endpoints are published on loopback only, at `127.0.0.1:${WITNESS_PORT:-8300}`.
 
 To build and try the image alone, from the repository root:

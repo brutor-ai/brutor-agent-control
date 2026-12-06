@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/Stack.json",
+  "title": "Stack",
+  "description": "A stack of configuration as code: its description, labels, default prune and generator (/v1/admin/config/stacks)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "Stack"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "A stack's own document.",
+      "properties": {
+        "include": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read by the client only: the path patterns (relative to the Stack document's directory, `**` any number of directories, `*` and `?` within one) of the files the stack is made of. The CLI removes it before it sends the document; the server never stores or digests it.",
+          "title": "Include",
+          "x-brutor-client-only": true
+        },
+        "prune": {
+          "default": false,
+          "description": "Whether an apply of the stack deletes the resources it owns that the documents no longer name, when the apply does not say (`--prune`, `--no-prune`). Stored: an apply without the Stack document prunes as the stored one says.",
+          "title": "Prune",
+          "type": "boolean"
+        }
+      },
+      "title": "StackSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {},
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "Stack",
+      "metadata": {
+        "name": "lending",
+        "description": "The lending team's configuration",
+        "labels": {
+          "team": "lending"
+        }
+      },
+      "spec": {
+        "include": [
+          "config/**/*.yaml"
+        ],
+        "prune": true
+      }
+    }
+  ]
+}

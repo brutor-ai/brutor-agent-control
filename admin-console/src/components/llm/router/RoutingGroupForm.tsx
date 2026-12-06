@@ -29,6 +29,7 @@ import {
 import AuditInfoTab from '../../common/AuditInfoTab';
 import ComplexityTierEditor from './ComplexityTierEditor';
 import { asyncHandler } from '../../../lib/asyncSafe';
+import { fallbackOptions, FallbackOption } from './fallbackTargets';
 
 /**
  * Inbound surfaces a routing group can serve. Mirrors the
@@ -126,7 +127,7 @@ const HELP_CONTENT: Record<string, React.ReactNode> = {
     ),
     fallbacks: (
         <div className="space-y-2 text-xs text-secondary">
-            <p>Define which alternative routing groups to try when primary models fail.</p>
+            <p>Define which alternative routing groups and models to try when the group's own models fail. Each list is tried in the order shown.</p>
             <div className="space-y-1.5">
                 <div className="p-1.5 bg-surface-alt rounded"><strong>General</strong> — Tried on any failure (timeouts, rate limits, API errors).</div>
                 <div className="p-1.5 bg-surface-alt rounded"><strong>Context Window</strong> — Tried when input exceeds model's context window.</div>
@@ -176,13 +177,13 @@ const FieldHint: React.FC<{ text: string }> = ({ text }) => (
     </p>
 );
 
-/** Multi-select picker for choosing fallback routing groups */
+/** Multi-select picker for choosing fallback routing groups and models, in the order they are tried */
 const FallbackGroupPicker: React.FC<{
     label: string;
     hint: string;
     selected: string[];
     onChange: (ids: string[]) => void;
-    options: { id: string; name: string }[];
+    options: FallbackOption[];
 }> = ({ label, hint, selected, onChange, options }) => {
     const [open, setOpen] = useState(false);
     const ref = useRef<HTMLDivElement>(null);
@@ -197,6 +198,7 @@ const FallbackGroupPicker: React.FC<{
     }, []);
 
     const available = options.filter(g => !selected.includes(g.id));
+    const known = (id: string) => options.find(o => o.id === id);
 
     const addGroup = (id: string) => {
         onChange([...selected, id]);
@@ -217,10 +219,7 @@ const FallbackGroupPicker: React.FC<{
         onChange(next);
     };
 
-    const getGroupName = (id: string) => {
-        const g = options.find(o => o.id === id);
-        return g ? g.name : id;
-    };
+    const KIND_LABELS = { RoutingGroup: 'Routing group', Model: 'Model' } as const;
 
     return (
         <div ref={ref}>
@@ -235,8 +234,10 @@ const FallbackGroupPicker: React.FC<{
                             className="inline-flex items-center gap-1 px-2 py-1 bg-primary-50 text-primary-800 border border-primary-200 rounded-md text-xs"
                         >
                             <span className="text-[10px] text-primary-400 font-mono mr-0.5">{idx + 1}</span>
-                            <span className="font-medium">{getGroupName(id)}</span>
-                            <span className="text-[10px] text-primary-400 font-mono">({id})</span>
+                            <span className="font-medium">{known(id)?.name ?? id}</span>
+                            <span className="text-[10px] text-primary-400">
+                                {known(id) ? KIND_LABELS[known(id)!.kind] : 'Not found'}
+                            </span>
                             <button
                                 type="button"
                                 onClick={() => moveUp(idx)}
@@ -273,8 +274,8 @@ const FallbackGroupPicker: React.FC<{
                 >
                     <span className={available.length === 0 ? 'text-muted' : 'text-secondary'}>
                         {available.length === 0
-                            ? (options.length === 0 ? 'No other routing groups available' : 'All groups added')
-                            : `Add fallback group (${available.length} available)…`}
+                            ? (options.length === 0 ? 'No routing groups or models available' : 'Everything added')
+                            : `Add fallback (${available.length} available)…`}
                     </span>
                     <ChevronDown className={`w-4 h-4 text-muted transition-transform ${open ? 'rotate-180' : ''}`} />
                 </button>
@@ -289,7 +290,7 @@ const FallbackGroupPicker: React.FC<{
                                 className="w-full flex items-center justify-between px-3 py-2 text-sm text-left hover:bg-primary-50 border-b border-gray-50 last:border-0"
                             >
                                 <span className="font-medium text-default">{g.name}</span>
-                                <span className="text-xs text-muted font-mono">{g.id}</span>
+                                <span className="text-xs text-muted">{KIND_LABELS[g.kind]}</span>
                             </button>
                         ))}
                     </div>
@@ -342,6 +343,8 @@ interface RoutingGroupFormProps {
     onCancel: () => void;
     /** All routing groups (for fallback picker). Current group is excluded automatically. */
     availableGroups?: { id: string; name: string }[];
+    /** The models a fallback list may name (the form leaves out virtual, disabled and retired ones). */
+    availableModels?: { id: string; name: string; mode?: string; enabled?: boolean; retire_date?: string | null }[];
     /** Members of THIS group — the only legal targets for a complexity tier. */
     groupModels?: { id: string; name: string }[];
     /** Existing tier map, when editing. */
@@ -361,6 +364,7 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                                                                onSubmit,
                                                                onCancel,
                                                                availableGroups = [],
+                                                               availableModels = [],
                                                            }) => {
     // ── State ────────────────────────────────────────────────────────────
     const [activeSection, setActiveSection] = useState('basic');
@@ -707,12 +711,12 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
             case 'fallbacks': {
                 // Exclude the current routing group from fallback options
                 const currentId = routingGroup?.id || formData.id;
-                const fallbackOptions = availableGroups.filter(g => g.id !== currentId);
+                const options = fallbackOptions(availableGroups, availableModels, currentId);
 
                 return (
                     <div className="space-y-5">
                         <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-800">
-                            Select routing groups to use as fallbacks. Order matters — first listed is tried first.
+                            Select routing groups and models to use as fallbacks. Order matters — first listed is tried first.
                             Use the arrow buttons to reorder.
                         </div>
                         <FallbackGroupPicker
@@ -720,35 +724,35 @@ const RoutingGroupForm: React.FC<RoutingGroupFormProps> = ({
                             hint="Tried on any failure (timeouts, rate limits, API errors)"
                             selected={formData._fallback_models}
                             onChange={(ids) => updateField('_fallback_models', ids)}
-                            options={fallbackOptions}
+                            options={options}
                         />
                         <FallbackGroupPicker
                             label="Context Window Fallbacks"
                             hint="Tried when input exceeds model's context window"
                             selected={formData._context_window_fallbacks}
                             onChange={(ids) => updateField('_context_window_fallbacks', ids)}
-                            options={fallbackOptions}
+                            options={options}
                         />
                         <FallbackGroupPicker
                             label="Content Policy Fallbacks"
                             hint="Tried when model rejects content due to safety filters"
                             selected={formData._content_policy_fallbacks}
                             onChange={(ids) => updateField('_content_policy_fallbacks', ids)}
-                            options={fallbackOptions}
+                            options={options}
                         />
                         <FallbackGroupPicker
                             label="Default Fallbacks"
                             hint="Catch-all fallbacks when no specific fallback type matches"
                             selected={formData._default_fallbacks}
                             onChange={(ids) => updateField('_default_fallbacks', ids)}
-                            options={fallbackOptions}
+                            options={options}
                         />
                         <div className="w-48">
                             <label className="block text-sm font-medium text-secondary mb-1">Max Fallback Attempts</label>
                             <input type="number" min="1" max="20" value={formData.max_fallbacks ?? ''}
                                    onChange={(e) => updateField('max_fallbacks', parseInt(e.target.value) || 5)}
                                    className="w-full px-3 py-2 border border-strong rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent" />
-                            <FieldHint text="Stop trying after this many fallback groups (default: 5)" />
+                            <FieldHint text="Stop trying after this many fallbacks (default: 5)" />
                         </div>
                     </div>
                 );

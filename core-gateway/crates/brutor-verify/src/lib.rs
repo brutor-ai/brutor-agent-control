@@ -68,8 +68,15 @@ pub mod codes {
     /// The statement's kid is not in the trusted set.
     pub const UNTRUSTED_KID: &str = "untrusted_kid";
     /// The trusted set lists the kid as retired (info — retired keys stay
-    /// trusted for what they signed).
+    /// trusted for what they signed before their `valid_until`).
     pub const KID_RETIRED: &str = "kid_retired";
+    /// A record dated, or a tree head issued, at or after the instant its
+    /// retired key stopped signing (`valid_until`): a retired key is
+    /// trusted for what it signed while it signed, never for later.
+    pub const SIGNED_AFTER_KEY_RETIRED: &str = "signed_after_key_retired";
+    /// A statement under a key with a window carries no date to compare to
+    /// it (a bare statement, or a record without a readable `timestamp`).
+    pub const SIGNING_TIME_UNREADABLE: &str = "signing_time_unreadable";
     /// The kid header is not the public key of the statement's declared
     /// algorithm in its normal form (EdDSA: 32-byte Ed25519; ES256: P-256
     /// SubjectPublicKeyInfo).

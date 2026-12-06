@@ -293,7 +293,8 @@ def mcp_server_token_writers(writers: tuple, packages: tuple) -> int:
 
 
 # The writes of the Community package's writers (one in the seed, one in the
-# catalogue, three in the server routes).
+# catalogue, three in the server writes shared by the routes and
+# configuration as code).
 SEALED_COMMUNITY = 5
 
 
@@ -303,7 +304,7 @@ class TestMcpServerAuthTokenIsStoredEncrypted:
     WRITERS = (
         "app/database/seed_shared_mcp_servers.py",
         "app/api/v1/endpoints/admin/mcp_catalog.py",
-        "app/api/v1/endpoints/admin/mcp_servers.py",
+        "app/services/mcp_servers.py",
     )
 
     def test_every_writer_of_the_column_stores_ciphertext(self):

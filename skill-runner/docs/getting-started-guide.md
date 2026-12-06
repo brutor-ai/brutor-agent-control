@@ -7,7 +7,8 @@ skills are and how an agent uses them, read
 it, <https://docs.brutor.ai/agent-skills/sandbox/>.
 
 The runner runs every script in a sandbox of its own (Linux namespaces, no
-capabilities, Landlock, seccomp, network only through its egress proxy) and
+capabilities, a private root, seccomp, Landlock where the kernel has it,
+network only through its egress proxy) and
 checks that sandbox when it starts. The sandbox needs Linux: on macOS or
 Windows run the runner in its container, as below. A runner whose self-test
 fails starts, answers `503` on `/health` and runs nothing.
@@ -16,7 +17,7 @@ fails starts, answers `503` on `/health` and runs nothing.
 
 - Docker (the runner image builds from the `Dockerfile` here, with the Core
   Gateway's pinned toolchain, Rust 1.100.0), or a Linux host with Rust 1.100,
-  user namespaces and Landlock (kernel 5.14 or later) for `cargo run`, and the
+  unprivileged user namespaces (kernel 5.14 or later) for `cargo run`, and the
   interpreters for the scripts you will run on `PATH`: `python3`, `bash`,
   `node`, and `tsx` for TypeScript.
 - `openssl`, `curl` and `python3` for the steps below.

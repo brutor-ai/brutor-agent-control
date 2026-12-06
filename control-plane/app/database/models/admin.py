@@ -15,16 +15,32 @@ This is the CLEAN version for fresh installations - no legacy JSON fields
 """
 
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
-from sqlalchemy import BigInteger, Column, String, Boolean, DateTime, ForeignKey, Text, JSON, Integer, Float, Index, UniqueConstraint, LargeBinary, text
+from sqlalchemy import BigInteger, CheckConstraint, Column, String, Boolean, DateTime, ForeignKey, Text, JSON, Integer, Float, Index, UniqueConstraint, LargeBinary, text
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 
 import bcrypt
 
 from app.database import Base
-from app.core.admin_user import lockout
+from app.core import audit_attribution
+from app.core.admin_user import lockout, session_kinds
+
+
+#: The attribute a request's verified session narrows an administrator's row
+#: with, for that request only (`app/core/admin_user/cli_sessions.py`): the
+#: permissions the session was granted. Absent: the session holds every
+#: permission the person holds. Never a column: the row is the person, the
+#: scope is the session's.
+SESSION_SCOPE_ATTR = "_brutor_session_scope"
+
+
+def within_session_scope(row: Any, permission_value: str) -> bool:
+    """Whether the session the request was verified with may use
+    `permission_value` (the person's own permissions are asked separately)."""
+    scope = row.__dict__.get(SESSION_SCOPE_ATTR)
+    return scope is None or permission_value in scope
 
 
 class SystemAdmin(Base):
@@ -96,8 +112,18 @@ class SystemAdmin(Base):
         return f"<SystemAdmin(id='{self.id}', username='{self.username}')>"
 
     def has_permission(self, permission_value: str) -> bool:
-        """Check if system admin has specific permission"""
-        return permission_value in self.permissions or "system:admin" in self.permissions
+        """Whether the system admin holds `permission_value`, within the
+        scope of the session the request was verified with."""
+        held = permission_value in self.permissions or "system:admin" in self.permissions
+        return held and within_session_scope(self, permission_value)
+
+    def get_effective_permissions(self) -> List[str]:
+        """The permissions the system admin may use in this request: its
+        own, or the ones its session's scope keeps of them."""
+        scope = self.__dict__.get(SESSION_SCOPE_ATTR)
+        if scope is not None:
+            return sorted(p for p in scope if self.has_permission(p))
+        return list(self.permissions or [])
 
     def set_password(self, password: str) -> None:
         """Hash and set password for sys admin"""
@@ -120,7 +146,7 @@ class SystemAdmin(Base):
             "is_active": self.is_active,
             "failed_sign_ins": self.failed_login_attempts or 0,
             "roles": ["super_admin"] if "system:admin" in self.permissions else [],
-            "permissions": self.permissions or [],
+            "permissions": self.get_effective_permissions(),
             "last_login": self.last_login.isoformat() if self.last_login else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "totp_enabled": self.totp_enabled or False,
@@ -361,22 +387,23 @@ class TenantAdmin(Base):
 
         # Check for SYSTEM_ADMIN permission (special case - bypasses all checks)
         role_permissions = self.role.get_permissions()
+        held = "system:admin" in role_permissions or permission_value in role_permissions
 
-        if "system:admin" in role_permissions:
-            return True  # System admin has all permissions
-
-        # Check if permission is in role
-        return permission_value in role_permissions
+        # And within the scope of the session the request was verified with.
+        return held and within_session_scope(self, permission_value)
 
     def has_role(self, role_name: str) -> bool:
         """Check if tenant admin has specific role by name"""
         return self.role and self.role.name == role_name
 
     def get_effective_permissions(self) -> List[str]:
-        """Get all effective permissions for this admin"""
+        """The permissions this admin may use in this request: its role's,
+        or the ones its session's scope keeps of them."""
         if not self.role:
             return []
-
+        scope = self.__dict__.get(SESSION_SCOPE_ATTR)
+        if scope is not None:
+            return sorted(p for p in scope if self.has_permission(p))
         return self.role.get_permissions()
 
     def set_password(self, password: str) -> None:
@@ -417,6 +444,47 @@ class TenantAdmin(Base):
         return data
 
 
+
+# The columns of a session's kind, on both admin session tables
+# (`app/core/admin_user/session_kinds.py`). A Console session leaves the
+# last three empty.
+SCOPE_COMMENT = (
+    "The permissions the session may use, granted at sign-in and never wider than the person's; "
+    "null: every permission the person holds"
+)
+SESSION_CLIENT_COMMENT = "Self-reported: the client's label (X-Brutor-Client) at sign-in, bounded"
+HOST_LABEL_COMMENT = "Self-reported: the host label the client gave at sign-in, bounded"
+MAX_HOST_LABEL_LEN = 128
+
+
+def _session_kind_columns():
+    return (
+        Column(String(16), nullable=False, default=session_kinds.ClientKind.CONSOLE.value,
+               server_default=session_kinds.ClientKind.CONSOLE.value, comment=session_kinds.KIND_COMMENT),
+        Column(JSON, nullable=True, comment=SCOPE_COMMENT),
+        Column(String(audit_attribution.MAX_CLIENT_LEN), nullable=True, comment=SESSION_CLIENT_COMMENT),
+        Column(String(MAX_HOST_LABEL_LEN), nullable=True, comment=HOST_LABEL_COMMENT),
+    )
+
+
+def _session_kind_check(table: str) -> CheckConstraint:
+    return CheckConstraint(session_kinds.kind_check(), name=f"ck_{table}_kind")
+
+
+def session_kind_fields(row: Any) -> Dict[str, Any]:
+    """What a session row says of its kind, for an answer."""
+    from app.core.admin_user import cli_sessions
+
+    idle = cli_sessions.idle_expires_at(row)
+    return {
+        "kind": row.kind,
+        "scope": list(row.scope) if row.scope is not None else None,
+        "client": row.client,
+        "host_label": row.host_label,
+        "idle_expires_at": idle.isoformat() if idle else None,
+    }
+
+
 class SystemAdminSession(Base):
     """Session tracking for system administrators"""
     __tablename__ = "system_admin_sessions"
@@ -440,10 +508,14 @@ class SystemAdminSession(Base):
     deactivated_at = Column(DateTime(timezone=True), nullable=True)
     deactivation_reason = Column(String(100), nullable=True)
 
+    # The session's kind (`app/core/admin_user/session_kinds.py`)
+    kind, scope, client, host_label = _session_kind_columns()
+
     # Relationships
     admin = relationship("SystemAdmin", back_populates="sessions")
 
     __table_args__ = (
+        _session_kind_check("system_admin_sessions"),
         Index('ix_system_admin_sessions_token_hash', 'token_hash'),
         Index('ix_system_admin_sessions_admin_active', 'admin_id', 'is_active'),
         Index('ix_system_admin_sessions_expires', 'expires_at'),
@@ -456,12 +528,16 @@ class SystemAdminSession(Base):
         return f"<SystemAdminSession(id='{self.id}', admin_id='{self.admin_id}', active={self.is_active})>"
 
     def is_expired(self) -> bool:
-        """Check if session is expired"""
+        """Whether the session has ended by time: past its expiry, or, for a
+        kind with an idle timeout, idle longer than it."""
+        from app.core.admin_user import cli_sessions
+
         now = datetime.now(timezone.utc)
         expires = self.expires_at
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
-        return now > expires
+        idle = cli_sessions.idle_expires_at(self)
+        return now > expires or (idle is not None and now >= idle)
 
     def deactivate(self, reason: str = "manual") -> None:
         """Deactivate this session"""
@@ -485,7 +561,8 @@ class SystemAdminSession(Base):
             "expires_at": self.expires_at.isoformat(),
             "last_activity": self.last_activity.isoformat(),
             "is_active": self.is_active,
-            "deactivation_reason": self.deactivation_reason
+            "deactivation_reason": self.deactivation_reason,
+            **session_kind_fields(self),
         }
 
 
@@ -513,10 +590,14 @@ class TenantAdminSession(Base):
     deactivated_at = Column(DateTime(timezone=True), nullable=True)
     deactivation_reason = Column(String(100), nullable=True)
 
+    # The session's kind (`app/core/admin_user/session_kinds.py`)
+    kind, scope, client, host_label = _session_kind_columns()
+
     # Relationships
     admin = relationship("TenantAdmin", back_populates="sessions")
 
     __table_args__ = (
+        _session_kind_check("tenant_admin_sessions"),
         Index('ix_tenant_admin_sessions_token_hash', 'token_hash'),
         Index('ix_tenant_admin_sessions_tenant_active', 'tenant_id', 'is_active'),
         Index('ix_tenant_admin_sessions_tenant_admin_active', 'tenant_id', 'admin_id', 'is_active'),
@@ -530,12 +611,16 @@ class TenantAdminSession(Base):
         return f"<TenantAdminSession(id='{self.id}', tenant_id='{self.tenant_id}', admin_id='{self.admin_id}', active={self.is_active})>"
 
     def is_expired(self) -> bool:
-        """Check if session is expired"""
+        """Whether the session has ended by time: past its expiry, or, for a
+        kind with an idle timeout, idle longer than it."""
+        from app.core.admin_user import cli_sessions
+
         now = datetime.now(timezone.utc)
         expires = self.expires_at
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
-        return now > expires
+        idle = cli_sessions.idle_expires_at(self)
+        return now > expires or (idle is not None and now >= idle)
 
     def deactivate(self, reason: str = "manual") -> None:
         """Deactivate this session"""
@@ -560,8 +645,44 @@ class TenantAdminSession(Base):
             "expires_at": self.expires_at.isoformat(),
             "last_activity": self.last_activity.isoformat(),
             "is_active": self.is_active,
-            "deactivation_reason": self.deactivation_reason
+            "deactivation_reason": self.deactivation_reason,
+            **session_kind_fields(self),
         }
+
+
+# The attribution columns of both admin audit trails
+# (`app/core/audit_attribution.py`). A row built without them (a sweep, a
+# command on the server) takes the context's: the request's, or the
+# system's outside a request.
+CHANNEL_COMMENT = (
+    "Verified: the channel of the credential the action came through, decided by the server "
+    "(console, cli, api_token, service_account, system)"
+)
+CLIENT_COMMENT = (
+    "Self-reported: the client's own label (X-Brutor-Client), bounded; a label, never an identity"
+)
+
+
+def _channel_check(table: str) -> CheckConstraint:
+    allowed = ", ".join(f"'{c}'" for c in sorted(audit_attribution.CHANNELS))
+    return CheckConstraint(f"channel IN ({allowed})", name=f"ck_{table}_channel")
+
+
+def _client_check(table: str) -> CheckConstraint:
+    # Postgres only (`~`); the in-process test database has no regular
+    # expressions.
+    return CheckConstraint(
+        f"client ~ '{audit_attribution.CLIENT_PATTERN}'", name=f"ck_{table}_client",
+    ).ddl_if(dialect="postgresql")
+
+
+def _channel_column() -> Column:
+    return Column(String(20), nullable=False, default=audit_attribution.current_channel, comment=CHANNEL_COMMENT)
+
+
+def _client_column() -> Column:
+    return Column(String(audit_attribution.MAX_CLIENT_LEN), nullable=True,
+                  default=audit_attribution.current_client, comment=CLIENT_COMMENT)
 
 
 class SystemAdminAuditLog(Base):
@@ -582,6 +703,8 @@ class SystemAdminAuditLog(Base):
     user_agent = Column(Text, nullable=True)
     request_method = Column(String(10), nullable=True)
     request_path = Column(String(500), nullable=True)
+    channel = _channel_column()
+    client = _client_column()
 
     # Result
     success = Column(Boolean, nullable=False)
@@ -600,6 +723,10 @@ class SystemAdminAuditLog(Base):
         Index('ix_system_admin_audit_logs_affected_tenant', 'affected_tenant_id', 'timestamp'),
         Index('ix_system_admin_audit_logs_success_timestamp', 'success', 'timestamp'),
         Index('ix_system_admin_audit_logs_ip', 'ip_address', 'timestamp'),
+        Index('ix_system_admin_audit_logs_channel', 'channel', 'timestamp'),
+        Index('ix_system_admin_audit_logs_client', 'client', 'timestamp'),
+        _channel_check('system_admin_audit_logs'),
+        _client_check('system_admin_audit_logs'),
         {'comment': 'Audit trail for system admin actions'}
     )
 
@@ -620,6 +747,8 @@ class SystemAdminAuditLog(Base):
             "details": self.details or {},
             "ip_address": self.ip_address,
             "user_agent": self.user_agent,
+            "channel": self.channel,
+            "client": self.client,
             "request_method": self.request_method,
             "request_path": self.request_path,
             "timestamp": self.timestamp.isoformat()
@@ -644,6 +773,8 @@ class TenantAdminAuditLog(Base):
     user_agent = Column(Text, nullable=True)
     request_method = Column(String(10), nullable=True)
     request_path = Column(String(500), nullable=True)
+    channel = _channel_column()
+    client = _client_column()
 
     # Result
     success = Column(Boolean, nullable=False)
@@ -662,6 +793,10 @@ class TenantAdminAuditLog(Base):
         Index('ix_tenant_admin_audit_logs_tenant_resource', 'tenant_id', 'resource_type', 'resource_id', 'timestamp'),
         Index('ix_tenant_admin_audit_logs_tenant_success_timestamp', 'tenant_id', 'success', 'timestamp'),
         Index('ix_tenant_admin_audit_logs_tenant_ip', 'tenant_id', 'ip_address', 'timestamp'),
+        Index('ix_tenant_admin_audit_logs_tenant_channel', 'tenant_id', 'channel', 'timestamp'),
+        Index('ix_tenant_admin_audit_logs_tenant_client', 'tenant_id', 'client', 'timestamp'),
+        _channel_check('tenant_admin_audit_logs'),
+        _client_check('tenant_admin_audit_logs'),
         {'comment': 'Audit trail for tenant admin actions'}
     )
 
@@ -682,6 +817,8 @@ class TenantAdminAuditLog(Base):
             "details": self.details or {},
             "ip_address": self.ip_address,
             "user_agent": self.user_agent,
+            "channel": self.channel,
+            "client": self.client,
             "request_method": self.request_method,
             "request_path": self.request_path,
             "timestamp": self.timestamp.isoformat()

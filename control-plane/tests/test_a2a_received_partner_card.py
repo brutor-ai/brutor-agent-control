@@ -184,6 +184,68 @@ class TestUnsigned:
         assert r.json()["published_as_received"] is False
         assert _row(harness, r.json()["id"]).received_card is None
 
+    @pytest.mark.parametrize("sigs", ["[]", "null"])
+    def test_an_unsigned_cards_stored_body_has_no_signatures(self, harness, remote, sigs):
+        # The gateway reads the stored body as an A2A v1.0 AgentCard, whose
+        # `signatures` is an array (serde refuses `null` for it): a card
+        # without signatures is stored without the member. An unsigned card
+        # has no bytes to keep, so nothing else of it changes.
+        body = TEMPLATE.replace("__SIGS__", sigs)
+        r = _import(harness, body.encode(), remote)
+        assert r.status_code == 201, r.text
+        stored = _row(harness, r.json()["id"]).card_json
+        expected = json.loads(body)
+        expected.pop("signatures")
+        assert stored == expected
+        assert r.json()["card_json"] == expected
+
+
+class TestStoredWithoutSignatures:
+    """Every card body is stored without a `signatures` member when it has
+    none, however it arrives (the admin API, configuration as code), and
+    so is the extended card."""
+
+    @pytest.mark.parametrize("sigs", [None, []])
+    def test_a_created_card(self, harness, sigs):
+        from tests.test_a2a_card_endpoints import strict_card
+
+        body = strict_card("plain", signatures=sigs)
+        extended = strict_card("plain", signatures=sigs)
+        r = harness.client.post("/v1/admin/agent-cards", headers=harness.login("t1"),
+                                json={"name": "plain", "card_json": body, "extended_card_json": extended})
+        assert r.status_code == 201, r.text
+        row = _row(harness, r.json()["id"])
+        assert "signatures" not in row.card_json
+        assert "signatures" not in row.extended_card_json
+
+    def test_an_updated_card_and_a_save_of_the_same_body_is_no_edit(self, harness):
+        from tests.test_a2a_card_endpoints import strict_card
+
+        h = harness.login("t1")
+        cid = harness.client.post("/v1/admin/agent-cards", headers=h,
+                                  json={"name": "plain", "card_json": strict_card("plain")}).json()["id"]
+        r = harness.client.patch(f"/v1/admin/agent-cards/{cid}", headers=h,
+                                 json={"card_json": strict_card("plain", signatures=None),
+                                       "extended_card_json": strict_card("plain", signatures=None)})
+        assert r.status_code == 200, r.text
+        row = _row(harness, cid)
+        assert "signatures" not in row.card_json
+        assert "signatures" not in row.extended_card_json
+        assert harness.client.post(f"/v1/admin/agent-cards/{cid}/sign", headers=h, json={}).status_code == 200
+        r = harness.client.patch(f"/v1/admin/agent-cards/{cid}", headers=h,
+                                 json={"card_json": strict_card("plain", signatures=None)})
+        assert r.status_code == 200, r.text
+        assert _row(harness, cid).trust_tier == "tenant_signed"
+
+    def test_the_model_itself(self):
+        card = AgentCard(card_json={"name": "n", "signatures": None},
+                         extended_card_json={"name": "n", "signatures": []})
+        assert card.card_json == {"name": "n"}
+        assert card.extended_card_json == {"name": "n"}
+        signed = [{"protected": "p", "signature": "s"}]
+        assert AgentCard(card_json={"name": "n", "signatures": signed}).card_json["signatures"] == signed
+        assert AgentCard(extended_card_json=None).extended_card_json is None
+
 
 class TestRefused:
     @pytest.mark.parametrize("sigs", [

@@ -128,6 +128,19 @@ describe('printContractDocument', () => {
         expect(html()).toContain('2026-07-02T00:00:00Z by sam');
     });
 
+    it('says nothing of self-approval when a second person approved', () => {
+        printContractDocument(contractDoc());
+        expect(html()).not.toContain('self-approved');
+    });
+
+    it('says a self-approved contract had no second person', () => {
+        const doc = contractDoc();
+        (doc.contract as Record<string, unknown>).self_approved = true;
+        printContractDocument(doc);
+        expect(html()).toContain('2026-07-02T00:00:00Z by sam');
+        expect(html()).toContain('self-approved: no second person');
+    });
+
     it('omits the approval row entirely when nothing was approved', () => {
         const doc = contractDoc();
         delete (doc.contract as Record<string, unknown>).approved_by;

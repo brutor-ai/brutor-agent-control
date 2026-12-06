@@ -114,8 +114,8 @@ def test_another_tenants_alert_is_not_touched_or_recorded(h):
 
 
 def test_a_create_or_a_resolve_with_a_field_it_does_not_know_is_refused(h):
-    r = h.client.post(POLICIES, json={"name": "p", "constraint_text": "x", "enabled": False}, headers=h.headers("t1"))
-    assert r.status_code == 422 and "enabled" in r.text
+    r = h.client.post(POLICIES, json={"name": "p", "constraint_text": "x", "fail_open": True}, headers=h.headers("t1"))
+    assert r.status_code == 422 and "fail_open" in r.text
     aid = _alert(h, "sysalert-extra")
     r = h.client.post(f"{ALERTS}/{aid}/resolve", json={"note": "typo of resolution_note"}, headers=h.headers("t1"))
     assert r.status_code == 422 and "note" in r.text

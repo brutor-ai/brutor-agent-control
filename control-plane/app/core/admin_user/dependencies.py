@@ -11,6 +11,8 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import APIKeyCookie, HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
+from app.core import audit_attribution
+from app.core.operation_permissions import declare
 from app.core.refusal import Refusal
 from app.constants.admin import AdminType
 from app.constants.tenant import TenantResourceTypes
@@ -20,7 +22,9 @@ from app.database.models.admin import TenantAdmin
 from app.core.admin_user import browser_session
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.tenant import Tenant
-from app.core.admin_user.services.unified_auth_service import UnifiedAuthService
+from app.core.admin_user import cli_sessions
+from app.core.admin_user.session_kinds import ClientKind
+from app.core.admin_user.services.unified_auth_service import UnifiedAuthService, _admin_type
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.composition.principals import PRINCIPALS
 from app.middleware.trusted_proxies import client_ip
@@ -33,8 +37,9 @@ session_cookie = APIKeyCookie(
     name=browser_session.SESSION_COOKIE,
     auto_error=False,
     description=(
-        "The Admin Console's session (HttpOnly). A write sent with it also carries "
-        "X-CSRF-Token and comes from a listed origin."
+        "The Admin Console's session (HttpOnly). A console on plain-HTTP loopback "
+        "(http://localhost) holds it as brutor_admin_session instead, without Secure. "
+        "A write sent with it also carries X-CSRF-Token and comes from a listed origin."
     ),
 )
 
@@ -150,14 +155,21 @@ def get_current_admin(
     found = browser_session.presented(request)
     if found is None:
         raise Refusal(401, SESSION_REQUIRED, "Authentication token required: sign in.")
-    refused_headers = browser_session.clearing_headers() if found.is_cookie else None
+    refused_headers = browser_session.clearing_headers(found) if found.is_cookie else None
 
     # An opaque token (a service account's `bsa_...`) is verified by the
     # principal that issues it, and never decoded as a session JWT. It is
     # never a cookie.
     claims = None
+    session_kind: Optional[str] = None
     bearer = PRINCIPALS.for_bearer(found.token)
-    if bearer is not None and not found.is_cookie:
+    if cli_sessions.looks_like(found.token):
+        # A CLI session (`bcs_...`) is verified against the person's session
+        # rows; it is a bearer token and never the console's cookie.
+        verified = None if found.is_cookie else cli_sessions.verify(db, found.token)
+        result = (verified[0], verified[1], _admin_type(verified[2])) if verified else None
+        session_kind = ClientKind.CLI.value
+    elif bearer is not None and not found.is_cookie:
         verified = bearer.verify_bearer(db, found.token, client_ip(request))
         result = (verified[0], verified[1], bearer.name) if verified else None
     elif bearer is not None:
@@ -165,6 +177,7 @@ def get_current_admin(
     else:
         claims = auth_service.token_claims(found.token, db)
         result = auth_service.verify_claims(claims, db) if claims else None
+        session_kind = ClientKind.CONSOLE.value
 
     if not result:
         raise Refusal(401, SESSION_ENDED, "Invalid or expired token: sign in again.", headers=refused_headers)
@@ -174,6 +187,17 @@ def get_current_admin(
 
     admin, session, admin_type = result
 
+    # The audit channel of the verified credential (`app/core/audit_attribution.py`):
+    # an opaque token's principal names it; a session is the console's when
+    # presented as the cookie, `cli` for a session of kind `cli`, else an API
+    # token. No header decides it.
+    if bearer is not None:
+        audit_attribution.confirm_channel(bearer.audit_channel)
+    else:
+        audit_attribution.confirm_channel(
+            audit_attribution.session_channel(via_cookie=found.is_cookie, session_kind=session_kind)
+        )
+
     refuse_until_password_changed(request, admin)
 
     # Store admin info in request.state for easy access
@@ -182,6 +206,10 @@ def get_current_admin(
     # `session` is None for a session verified a moment ago (the verifier
     # does not look it up again); its id is the token's `jti` either way.
     request.state.admin_session = session
+    # The verified session's kind (`app/core/admin_user/session_kinds.py`):
+    # what a decision made with it must also prove (`step_up.py`). None for
+    # automation's token, which is no person's session.
+    request.state.session_kind = session_kind
     request.state.admin_session_id = getattr(session, "id", None) or (claims or {}).get("jti")
 
     # For a principal pinned to a tenant, also store tenant_id
@@ -503,7 +531,6 @@ def require_permission(permission):
                     "required_permission": permission_str
                 },
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -562,7 +589,6 @@ def require_permissions(permissions: List[str]) -> Callable:
                     "required_permissions": permissions
                 },
                 ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
                 request_method=request.method,
                 request_path=str(request.url.path),
                 db=db
@@ -703,3 +729,10 @@ async def verify_tenant_owns_resource(
             status_code=404,
             detail=f"{resource_type} not found"  # Don't leak that it exists in another tenant
         )
+
+
+# What each of these requires, read by the OpenAPI document
+# (`app/core/operation_permissions.py`, the extension `x-brutor-permission`).
+declare(get_current_admin, "administrator")
+declare(require_system_admin, "system_administrator")
+declare(require_platform_admin, "platform_administrator")

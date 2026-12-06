@@ -9,43 +9,96 @@ tenant, no license key.
 
 ## Prerequisites
 
-- Docker with Compose v2 (Docker Desktop, or Docker Engine with the Compose
-  plugin). Check with `docker compose version`.
+`./docker-start.sh` checks each of these before it starts anything and prints
+one list of what is missing or must be upgraded (see [Start](#start)).
+
+- Docker Engine 23.0.0 or later (Docker Desktop, or Docker Engine on Linux):
+  the first that honours the `errnoRet` of the skill runner's seccomp profile
+  (Docker Engine 23.0 release notes: "Add support for `DefaultErrnoRet` in
+  `seccomp` profiles").
+- Docker Compose v2, 2.7.0 or later (`docker compose version`): the package's
+  Compose files use secrets from the environment and process limits (2.6.1)
+  and build secrets from the environment (2.7.0, docker/compose#9615).
+- For Agent Skill scripts: one file-system layer for the skill runner's
+  sandbox, its private root or Landlock (it uses both where it can). The
+  private root needs the mounts the package's seccomp profile
+  (skill-runner-seccomp.json) allows the runner; on Docker Desktop it holds
+  whatever its kernel. Landlock needs Linux 6.2 or later with `landlock` in
+  the `lsm=` boot parameter; on a Linux host whose Docker applies AppArmor
+  (Ubuntu, Debian) it is the layer that holds. The start script's check is
+  the authority for yours. With neither, everything else runs and skill
+  scripts are refused
+  (see [Agent Skill scripts are refused](#agent-skill-scripts-are-refused-sandbox_unavailable));
+  the gVisor overlay (`docker-compose.gvisor.yml`, with the `runsc` runtime)
+  is the other way to run them.
 - These ports free on your machine: 3002, 5050, 8100, 5432, 8300. Each
   can be changed in `.env`.
+- CPUs: at least 2 for Docker (the control plane and the gateway are limited
+  to 2 each; Docker refuses a limit above what it has).
 - Memory: the seven containers use about 0.5 GB at idle on a fresh install
   (control plane about 260 MB, PostgreSQL about 135 MB, the witness about
   50 MB, the rest under 20 MB each) and about 0.65 GB once a few AI Systems
-  have run. Give Docker at least 4 GB; the control plane is capped at 3 GB
-  and the gateway at 2 GB.
-- Disk: about 2.5 GB for the seven images, plus your data.
+  have run. Their limits add up to 6.25 GB (the control plane 3 GB, the
+  gateway 2 GB, the skill runner 1 GB, the witness 256 MB): give Docker at
+  least 3 GB, and 6.25 GB or more for heavy use.
+- Disk: about 3.8 GB for the seven images (0.11.33), plus your data; 20 GB
+  free leaves room for the database, the logs and uploaded media (10 GB by
+  default).
 
 Measured on an Apple silicon Mac with Docker Desktop.
 
 ## Start
 
 ```bash
-docker compose up -d
+./docker-start.sh           # macOS, Linux
+.\docker-start.ps1          # Windows (or docker-start.bat)
 ```
+
+It fills in any secret still empty in `.env` (a downloaded package has them
+all; a clone of the source repository has none), checks this machine, downloads
+the cloud IP ranges (see [Cloud IP ranges](#cloud-ip-ranges)), starts the stack,
+waits until it is healthy and prints the addresses. It asks nothing, so it
+also runs without a terminal. It never replaces a value that is already in
+`.env`; if one has been edited into something a component would refuse (a
+secret under 32 characters, for example), it names the line, says what it
+must be and starts nothing. An `.env` of a package from before this release
+does not carry over: start from the `.env` this package comes with.
+
+The check prints one list, `ok`, `info`, `WARNING` or `MISSING` per line,
+with what to do:
+
+- MISSING stops the start before anything is started: Docker not installed or
+  not running, Docker Engine older than 23.0.0, Compose older than 2.7.0,
+  fewer CPUs than a service is limited to, less memory than one service's
+  limit, less free disk than the images take, a port another program uses.
+- WARNING is printed and the start goes on: memory below the sum of the
+  limits, little free disk, and a skill sandbox that does not work on this
+  Docker. For the last it runs the skill runner's own sandbox self-test once,
+  in a throwaway container with the options Compose gives the service, and
+  removes it: where the self-test fails (its /health answers 503), the
+  warning is the runner's own cause, which names what to do, the stack
+  starts and Agent Skill scripts are refused until the cause is fixed.
+- info: a file-system layer the runner does without, and why (for example
+  `landlock: absent: covered by the private root; ...`).
+
+The start ends with a summary: the containers (`docker compose ps`), the
+addresses (with the API docs at the Control Plane's /docs), the first
+sign-in, the useful commands (logs, stop, restart, a pg_dump backup,
+./docker-cleanup.sh) and last the skill runner's state.
 
 The first start pulls the images, which takes a few minutes on a typical
 connection, and sets up the database. Once the images are on your machine a
 start from nothing takes about 25 seconds. `docker compose ps` shows every
-service as `healthy` when it is ready.
+service as `healthy` when it is ready (the skill runner stays `unhealthy`
+where its sandbox cannot work; nothing waits for it).
 
-`./start.sh` (macOS, Linux) and `.\start.ps1` (Windows) do the same, after
-downloading the cloud IP ranges (see [Cloud IP ranges](#cloud-ip-ranges)), and
-then wait and print the addresses. Use them if you cloned the source repository
-instead of downloading the package: they generate the secrets that a
-downloaded package already has in `.env`. They ask nothing, so they also run
-without a terminal. They never replace a value that is already in `.env`; if
-one has been edited into something a component would refuse (a secret under
-32 characters, for example), they name the line, say what it must be and
-start nothing. An `.env` of a package from before this release does not
-carry over: start from the `.env` this package comes with.
-`start.ps1` has not been run on Windows for this release (it
-was checked by reading it and by comparing its text with `start.sh`, which is
-run); `docker compose up -d` does not depend on it.
+By hand, without the checks: `docker compose up -d` starts a downloaded package
+(its `.env` is filled in).
+
+`docker-start.ps1` and `docker-cleanup.ps1` have not been run on Windows for
+this release: PowerShell's own parser read them, their functions were run
+under PowerShell 7 on Linux, and their text was compared with the bash
+scripts, which are run.
 
 ### Build from a clone
 
@@ -55,7 +108,7 @@ from its component directory instead of pulling it (PostgreSQL and Valkey are
 still pulled; every other setting stays the one in `docker-compose.yml`):
 
 ```bash
-COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./start.sh
+COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./docker-start.sh
 ```
 
 That fills the empty secrets in `.env`, builds, starts and waits until every
@@ -74,7 +127,7 @@ workload it runs as, instead of holding an API key. The `spire` profile of
 `docker-compose.yml` shows that on this machine:
 
 ```bash
-./start.sh --with-spire          # .\start.ps1 -WithSpire on Windows
+./docker-start.sh --with-spire          # .\docker-start.ps1 -WithSpire on Windows
 ```
 
 It starts the seven services as usual, then four more:
@@ -124,7 +177,7 @@ the gateway accepted its JWT-SVID and lists no model for it (its exit status
 3). The identity works, so the start ends with exit 0 and prints the next
 step: give a model its key (Resources > AI Models > Configuration, Edit, in
 the Admin Console; how: https://docs.brutor.ai/getting-started/first-llm-call/#1-add-your-provider-api-key)
-and run `./start.sh --with-spire` again (with `--with-mtls` if you started
+and run `./docker-start.sh --with-spire` again (with `--with-mtls` if you started
 with it), which assigns it. Any other failure of the sample agent (no
 JWT-SVID, the gateway refusing it, the gateway unreachable, no mutual TLS)
 ends the start with `ERROR: the sample agent's call did not succeed` and
@@ -186,7 +239,7 @@ certificate's key is proven in the TLS handshake, so a copied credential is
 of no use. The override `docker-compose.mtls.yml` adds it:
 
 ```bash
-./start.sh --with-spire --with-mtls      # .\start.ps1 -WithSpire -WithMtls on Windows
+./docker-start.sh --with-spire --with-mtls      # .\docker-start.ps1 -WithSpire -WithMtls on Windows
 ```
 
 The start script refuses the override without `--with-spire` (it needs the
@@ -205,7 +258,7 @@ trust domain and its key as the client certificate (`svid.pem` and
 `svid_key.pem`, as spiffe-helper writes them for a workload of yours):
 
 ```bash
-./start.sh --with-spire --print-bundle > bundle.pem
+./docker-start.sh --with-spire --print-bundle > bundle.pem
 curl --cacert bundle.pem --cert svid.pem --key svid_key.pem -H 'X-Tenant-ID: default' \
   https://localhost:8443/v1/proxy/llm/models
 ```
@@ -226,7 +279,7 @@ used from, or from two networks at once); it is never used to allow or refuse
 a call.
 
 No range file is in this package or in any Brutor image, and no IP database
-(ASN or country) either. `./start.sh` (`.\start.ps1`) downloads the ranges
+(ASN or country) either. `./docker-start.sh` (`.\docker-start.ps1`) downloads the ranges
 before each start, after naming the sources, with the gateway's own fetch (the
 one-shot service `cloud-ip-ranges`), into the folder `cloud-ip-ranges/` beside
 `docker-compose.yml`:
@@ -247,13 +300,13 @@ when its sha256 matches `PROVENANCE.json`, and reads the folder again within
 ten minutes of a change, without a restart.
 
 ```bash
-./start.sh --no-cloud-ranges          # start without the download: no address is labelled cloud
-./start.sh --azure-file ~/Downloads/ServiceTags_Public_20261117.json   # and the Azure file
-./start.sh --refresh-cloud-ranges     # download again and start nothing
+./docker-start.sh --no-cloud-ranges          # start without the download: no address is labelled cloud
+./docker-start.sh --azure-file ~/Downloads/ServiceTags_Public_20261117.json   # and the Azure file
+./docker-start.sh --refresh-cloud-ranges     # download again and start nothing
 ```
 
-On Windows: `.\start.ps1 -NoCloudRanges`, `.\start.ps1 -AzureFile <path>`,
-`.\start.ps1 -RefreshCloudRanges`. A download that fails does not stop the
+On Windows: `.\docker-start.ps1 -NoCloudRanges`, `.\docker-start.ps1 -AzureFile <path>`,
+`.\docker-start.ps1 -RefreshCloudRanges`. A download that fails does not stop the
 start: the gateway starts with the files already in the folder, or without
 the cloud label when there are none. `docker compose up -d` on its own
 downloads nothing; the same download by hand, as the folder's owner:
@@ -281,11 +334,11 @@ Identity tab), and the start scripts say so too. Refresh them on a schedule,
 from the package folder. On macOS or Linux, a crontab line (`crontab -e`):
 
 ```
-17 3 * * * cd /path/to/this/folder && ./start.sh --refresh-cloud-ranges >> refresh-cloud-ranges.log 2>&1
+17 3 * * * cd /path/to/this/folder && ./docker-start.sh --refresh-cloud-ranges >> refresh-cloud-ranges.log 2>&1
 ```
 
 On Windows, a daily Task Scheduler task that runs
-`powershell -NoProfile -ExecutionPolicy Bypass -File C:\path\to\this\folder\start.ps1 -RefreshCloudRanges`.
+`powershell -NoProfile -ExecutionPolicy Bypass -File C:\path\to\this\folder\docker-start.ps1 -RefreshCloudRanges`.
 A refresh that fails exits with 1, so the scheduler reports it; the files
 already there stay as they were.
 
@@ -352,6 +405,22 @@ The
 [getting-started guide](docs/getting-started-guide.md) continues from here:
 a first API key, a first call through the gateway and the demo system.
 
+## The Brutor CLI
+
+The downloaded package carries the Community build of the Brutor CLI (`brutor`)
+in `cli/`: the archives for Linux, macOS and Windows, both installers,
+`SHA256SUMS`, the SBOM and the Sigstore bundle of every file. The installer
+verifies the signature and the checksum before it installs anything, and
+needs no network when cosign is installed:
+
+```bash
+./cli/install.sh              # Linux, macOS
+.\cli\install.ps1           # Windows (PowerShell)
+```
+
+Other ways to install it, and how to verify a release by hand:
+https://docs.brutor.ai/cli/install/
+
 ## Keep `.env`
 
 `.env` holds the keys this installation encrypts and signs with. A stack
@@ -386,7 +455,7 @@ to its audit spill on the Docker volume `brutor-audit-wal` (`audit_wal` in
 it takes writes again, also after a restart. While no store takes records,
 the gateway refuses governed calls (HTTP 503 with `Retry-After`) rather than
 serve a call it cannot record. Keep the volume with the installation:
-`docker compose down -v` deletes it with the database.
+`./docker-cleanup.sh` deletes it with the database.
 
 ## Your own certificate authorities
 
@@ -437,7 +506,7 @@ To move an installation to a newer release:
 2. Download the newer package, unpack it and put the `.env` of this
    installation in its folder, in place of the one it came with. If your
    `.env` has a `BRUTOR_VERSION` line, set it to the new release.
-3. From the new folder, run `./start.sh` (`.\start.ps1` on Windows). Compare
+3. From the new folder, run `./docker-start.sh` (`.\docker-start.ps1` on Windows). Compare
    your `.env` with the one the new package came with first: a line the new
    release no longer reads has no effect, and a component refuses to start
    with a `BRUTOR_` name it does not know. The Control Plane brings
@@ -493,11 +562,19 @@ data when you do want to go back on that database.
 
 ```bash
 docker compose down                  # stop; data is kept
-docker compose down -v               # stop and delete all data
-docker compose down -v --rmi all     # uninstall: delete the data and the images too
+./docker-cleanup.sh                  # remove the installation (.\docker-cleanup.ps1 on Windows)
 ```
 
-After the last one, delete the package folder; nothing else was installed.
+`./docker-cleanup.sh` lists what it removes, then asks "Are you sure?": every
+container of this installation, its volumes (ALL ITS DATA: the database, the
+keys, the uploaded media), its networks, and the images its Compose files name
+(the base file, each overlay and every profile, resolved with this folder's
+`.env`), each by its exact `name:tag`. It removes nothing else: no `prune`,
+no image another project named. An image another container still uses is not
+removed, and the report says so. `--force` (`-Force`) does not ask; without a
+terminal and without `--force` it removes nothing.
+
+After it, delete the package folder; nothing else was installed.
 
 ## One installation per machine
 
@@ -518,7 +595,7 @@ first, from its own folder:
 docker compose down        # data is kept
 ```
 
-`docker compose down -v` instead also deletes its data.
+`./docker-cleanup.sh` there instead removes it, with its data and images.
 
 ## What is running
 
@@ -553,6 +630,36 @@ restart docker`) and start with the overlay:
 `docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d`.
 Guide: https://docs.brutor.ai/agent-skills/sandbox/#gvisor-backend
 
+## Agent Skill scripts are refused (sandbox_unavailable)
+
+The skill runner runs every script in a sandbox of its own and checks it when
+it starts and every ten minutes. Where a check fails, the runner stays up and
+`unhealthy`, refuses every script (`sandbox_unavailable`), and the rest of the
+installation (LLM, MCP and A2A governance) runs as usual. The Admin Console says
+why (System Operations, Overview: the skill runner's card; and Agent Skills),
+and so do `./docker-start.sh` and `docker compose logs skill-runner`:
+
+```text
+every check failed for one reason: ... no file-system layer holds, so no script runs. The
+private root could not be built (private root: mount /: Operation not permitted ...: run the
+runner with the profile shipped beside the package's compose file (skill-runner-seccomp.json)
+...). Landlock cannot stand in: this kernel has no Landlock ...; it needs Linux 6.2 or later
+with landlock in the lsm= boot parameter. Or run the gvisor backend
+```
+
+The cause names what to do; one of these is enough:
+
+- The private root: the package's seccomp profile, skill-runner-seccomp.json,
+  on the skill-runner service (as the compose file has it); where AppArmor
+  refuses the mounts, `security_opt` `apparmor=unconfined` for that service.
+- Landlock: a kernel 6.2 or later with `landlock` in the `lsm=` boot
+  parameter (Docker Desktop's kernel comes with its release).
+- Or gVisor: install the `runsc` runtime and start with the overlay,
+  `COMPOSE_FILE=docker-compose.yml:docker-compose.gvisor.yml ./docker-start.sh`.
+
+More: https://docs.brutor.ai/agent-skills/sandbox/ and
+https://docs.brutor.ai/installation/docker-compose/#agent-skill-scripts-are-refused.
+
 ## Known limits
 
 - The Community Edition runs on Docker Compose only, as one installation.
@@ -563,7 +670,7 @@ Guide: https://docs.brutor.ai/agent-skills/sandbox/#gvisor-backend
 - Uploaded and generated files are kept on the Docker volume `brutor-media`,
   up to 10 GiB (`BRUTOR_MEDIA_FILESYSTEM_MAX_BYTES` in `.env`); a write past
   the limit is refused. Back the volume up with the database;
-  `docker compose down -v` deletes both.
+  `./docker-cleanup.sh` deletes both.
 - Audit records waiting for the database are kept on the Docker volume
   `brutor-audit-wal`, up to 1 GiB; past that, and with the database and
   Redis both refusing records, governed calls are refused with HTTP 503 until

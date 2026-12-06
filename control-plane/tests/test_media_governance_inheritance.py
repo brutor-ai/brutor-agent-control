@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.api.v1.endpoints.admin.resource_groups import (
+from app.services.resource_groups import (
     _validate_media_governance_not_less_restrictive as relaxations,
 )
 from app.database.models.resource_group import (

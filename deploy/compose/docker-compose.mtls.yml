@@ -1,7 +1,7 @@
 # =============================================================================
 # Brutor Agent Control Community Edition - mutual TLS (optional, with SPIRE)
 #
-#   ./start.sh --with-spire --with-mtls     (.\start.ps1 -WithSpire -WithMtls)
+#   ./docker-start.sh --with-spire --with-mtls     (.\docker-start.ps1 -WithSpire -WithMtls)
 #
 # An override of docker-compose.yml, valid only with the spire profile (it
 # needs the SPIRE Agent; without the profile Compose refuses it): the core
@@ -19,7 +19,7 @@
 # up each renewal by itself (it checks the files every 60 seconds), with no
 # restart. Agents verify the gateway against the trust bundle their own
 # Workload API gives them, so a rotation of SPIRE's CA needs nothing on the
-# agent either. For curl, `./start.sh --with-spire --print-bundle` writes the
+# agent either. For curl, `./docker-start.sh --with-spire --print-bundle` writes the
 # current bundle to stdout (valid until SPIRE's next CA rotation); use
 # https://localhost:8443 (127.0.0.1 is not a name of the certificate).
 #

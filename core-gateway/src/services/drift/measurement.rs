@@ -40,7 +40,10 @@ use sha2::{Digest, Sha256};
 /// model call's context with cached tokens included, on every provider.
 /// `m0006_declared_tool_spend`: a part's `cost_units` (and so a run's and a
 /// segment's cost) includes its calls' declared tool spend.
-pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0006_declared_tool_spend";
+/// `m0007_client_header_product`: an `X-Brutor-Client` header written as a
+/// product token and its comment names its product (`client_label`), where
+/// it used to be dropped for the `User-Agent`'s.
+pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0007_client_header_product";
 
 /// sha256 over [`definitions`], normalised (comment lines dropped,
 /// whitespace collapsed) so a reformat or a comment does not trip it.
@@ -83,8 +86,12 @@ pub const MEASUREMENT_REGISTRY_HEAD: &str = "m0006_declared_tool_spend";
 /// Re-pinned without an entry (the lint clean-up): nested `if`s of the
 /// measured functions became let-chains and an error type of `agent_impl`
 /// changed; no condition, order or value changes.
+///
+/// Re-pinned with `m0007_client_header_product`: `client_label` reads the
+/// product name of a legal `X-Brutor-Client` label (the CLI's audit
+/// attribution, both servers' one grammar).
 pub const MEASUREMENT_DEFINITIONS_SHA256: &str =
-    "e2cd57e2767d5e3e2ef6e63cf836af76732f458bdd970cdc507a5b83344b801e";
+    "e88b28e18c37db37def26f356fe2dd802748bc4700d9aee61bf50a3de69960a1";
 
 /// The text of a top-level `pub fn <name>` in `source`, up to the `}` that
 /// closes it at column 0.
@@ -210,6 +217,6 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_digit())
         );
-        assert_eq!(MEASUREMENT_REGISTRY_HEAD, "m0006_declared_tool_spend");
+        assert_eq!(MEASUREMENT_REGISTRY_HEAD, "m0007_client_header_product");
     }
 }

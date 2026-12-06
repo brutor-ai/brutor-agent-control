@@ -34,6 +34,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import credential
 from app.api.v1.endpoints.integrations.findings import RESPONSES, answer, handle, read_capped
 from app.api.v1.models.integrations import ExternalFindingAccepted, request_body_document
 from app.core.sync_bridge import block_on
@@ -55,7 +56,10 @@ def create_internal_integrations_router() -> APIRouter:
             "listener. Answers as the public route."
         ),
         responses=RESPONSES,
-        openapi_extra=request_body_document(),
+        openapi_extra={
+            **request_body_document(),
+            **credential("the platform service key, with the partner's integration credential"),
+        },
     )
     def post_forwarded_finding(request: Request, db: Session = Depends(get_db)):
         return handle(request, db, ingest.FORWARDED)
@@ -78,6 +82,7 @@ def create_internal_integrations_router() -> APIRouter:
             422: {"description": "`integration_refusal_notice_invalid`: not the notice's fixed shape"},
             429: RESPONSES[429],
         },
+        openapi_extra=credential("the platform service key, with the partner's integration credential"),
     )
     def post_refusal_notice(request: Request, db: Session = Depends(get_db)):
         raw = block_on(read_capped(request, ingest.NOTICE_CAP_BYTES))

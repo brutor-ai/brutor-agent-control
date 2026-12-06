@@ -282,13 +282,7 @@ async fn seed(pool: &PgPool, upstream: &MockServer, shape: &Shape) -> String {
         .await;
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent' WHERE id = $1",
-    )
-    .bind(RG)
-    .execute(pool)
-    .await
-    .expect("an AI System");
+    common::make_ai_system(pool, RG, Some("agent")).await;
     common::seed_end_user(pool, 9871, T).await;
     common::add_direct_membership(pool, 9871, RG, T).await;
     common::seed_llm_provider(pool, "prov-hold", T, shape.provider).await;

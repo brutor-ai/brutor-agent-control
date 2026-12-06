@@ -28,10 +28,10 @@ describe('ToolApprovalsApi', () => {
     beforeEach(() => vi.clearAllMocks());
 
     it('lists with the filter and paging the caller gave, and with none when given none', async () => {
-        const page = { items: [], total: 0, page: 1, page_size: 100 };
+        const page = { items: [], total: 0, limit: 100, offset: 0 };
         const { c, request } = client(page);
-        await expect(c.listToolApprovals({ status_filter: 'expired', page: 2, page_size: 50 })).resolves.toBe(page);
-        expect(request).toHaveBeenLastCalledWith('/v1/admin/approvals?status_filter=expired&page=2&page_size=50');
+        await expect(c.listToolApprovals({ status_filter: 'expired', limit: 50, offset: 50 })).resolves.toBe(page);
+        expect(request).toHaveBeenLastCalledWith('/v1/admin/approvals?status_filter=expired&limit=50&offset=50');
         await c.listToolApprovals();
         expect(request).toHaveBeenLastCalledWith('/v1/admin/approvals');
         await c.listToolApprovals({ status_filter: 'all', trace_root_id: 'root/1' });

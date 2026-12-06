@@ -49,16 +49,7 @@ async fn rotate(enc: &EncryptionService) -> (String, String) {
 
 async fn system(pool: &PgPool) {
     common::seed_tenant(pool, T).await;
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent')",
-    )
-    .bind(SYS)
-    .bind(T)
-    .execute(pool)
-    .await
-    .unwrap();
+    common::seed_ai_system(pool, SYS, T, Some("agent")).await;
 }
 
 async fn rule(pool: &PgPool, id: &str, group_by: &str, max: i32) {

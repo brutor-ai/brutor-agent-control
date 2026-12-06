@@ -236,6 +236,14 @@ _CRITICAL_TABLES = {
 }
 
 
+def test_every_name_in_all_exists():
+    """The other direction: a name in ``__all__`` that the package does not
+    hold (a model that was renamed or deleted) makes ``from
+    app.database.models import *`` raise AttributeError."""
+    missing = sorted(name for name in models_pkg.__all__ if not hasattr(models_pkg, name))
+    assert not missing, f"Names in app/database/models/__init__.py __all__ that the package does not define: {missing}"
+
+
 def test_critical_tables_are_in_base_metadata():
     """Pin the set of tables the gateway depends on at boot. Each
     entry here was added because its absence caused a real incident."""

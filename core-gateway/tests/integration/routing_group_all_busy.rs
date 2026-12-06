@@ -90,8 +90,17 @@ async fn world(pool: &PgPool) -> World {
     common::seed_routing_group(pool, "grp-busy", T, "prov-busy", "simple").await;
     common::bind_llm_model_to_rg(pool, GROUP_MODEL, RG).await;
     for member in MEMBERS {
-        common::seed_llm_model_with_api_url(pool, member, T, "prov-busy", "test-gpt", &mock.uri())
-            .await;
+        // The members call one upstream model; each row has a name of its own.
+        common::seed_named_llm_model_with_api_url(
+            pool,
+            member,
+            T,
+            "prov-busy",
+            member,
+            "test-gpt",
+            &mock.uri(),
+        )
+        .await;
         sqlx::query("UPDATE llm_model SET routing_group_id = 'grp-busy' WHERE id = $1")
             .bind(member)
             .execute(pool)

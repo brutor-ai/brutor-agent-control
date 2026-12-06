@@ -4,7 +4,7 @@
 
 # The spire profile of the Community package, end to end, with a stub model:
 # no provider and no provider key. It runs the package's own start script as
-# a person does (deploy/compose/start.sh), so what it proves is what a
+# a person does (deploy/compose/docker-start.sh), so what it proves is what a
 # download does:
 #
 #   1. the stack starts; a stub model (deploy/e2e/stub_model.py) joins its
@@ -13,7 +13,7 @@
 #      assigns;
 #   2. the Control Plane refuses a SPIFFE issuer over plain http, and an https
 #      issuer whose keys are on plain http (422 idp_preset_invalid);
-#   3. ./start.sh --with-spire: the SPIRE Server with its bundle endpoint on
+#   3. ./docker-start.sh --with-spire: the SPIRE Server with its bundle endpoint on
 #      https://spire-server:8444 and the OIDC Discovery Provider on
 #      https://spire-oidc:8443, both under the installation's CA, the SPIRE
 #      Agent, the registration of the https issuer with the bundle endpoint
@@ -134,7 +134,7 @@ step "The stack, by the package's start script"
 # Its output (every image's build) stays in the log: a start that stalls is
 # seen where it stalled. An hour bounds it (a cold build from source takes
 # about 40 minutes on a hosted runner).
-bounded 3600 ./start.sh
+bounded 3600 ./docker-start.sh
 pass "every service healthy"
 
 step "The stub model on $NETWORK"
@@ -156,15 +156,15 @@ pass "registered"
 step "A SPIFFE issuer over plain http is refused"
 docker compose exec -T control-plane python -I /tmp/e2e_control_plane.py refuse-http
 
-step "./start.sh --with-spire"
+step "./docker-start.sh --with-spire"
 set +e
 # Shown as it runs, and kept for the checks below.
 spire_log=$(mktemp)
-bounded 1200 ./start.sh --with-spire 2>&1 | tee "$spire_log" | sed 's/^/   | /'
+bounded 1200 ./docker-start.sh --with-spire 2>&1 | tee "$spire_log" | sed 's/^/   | /'
 spire_status=${PIPESTATUS[0]}
 set -e
 spire_output=$(cat "$spire_log")
-[ "$spire_status" -eq 0 ] || fail "./start.sh --with-spire exited $spire_status"
+[ "$spire_status" -eq 0 ] || fail "./docker-start.sh --with-spire exited $spire_status"
 for expected in \
   "Starting SPIRE (trust domain brutor.local, issuer $ISSUER, bundle https://spire-server:8444)" \
   "issuer $ISSUER: registered" \

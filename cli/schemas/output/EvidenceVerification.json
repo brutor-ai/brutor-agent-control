@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvidenceVerification",
+  "description": "An evidence bundle's verification.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "EvidenceVerification"
+    },
+    "mode": {
+      "type": "string",
+      "description": "`offline` (this CLI's linked verifier, pinned keys, no network) or\n`server` (the server's verifier)."
+    },
+    "file": {
+      "type": "string",
+      "description": "The file verified."
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "No `error` finding."
+    },
+    "bundle_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The digest computed over the bundle."
+    },
+    "digest_matches": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Whether the computed digest equals the expected one (`null`: none expected)."
+    },
+    "pinned_keys": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "How many keys were pinned (offline)."
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VerifyCheck"
+      },
+      "description": "The checks that ran (offline)."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VerifyFinding"
+      },
+      "description": "The findings."
+    },
+    "facts": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Facts about the bundle (ids, sizes, roots, kids): trust them only when `ok`."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "mode",
+    "file",
+    "ok",
+    "pinned_keys",
+    "checks",
+    "findings",
+    "facts"
+  ],
+  "$defs": {
+    "VerifyCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "outcome": {
+          "type": "string",
+          "description": "`ok`, `failed` or `skipped`: only that the named check held for these inputs."
+        },
+        "detail": {
+          "type": "string",
+          "description": "What it established, one line."
+        }
+      },
+      "required": [
+        "name",
+        "outcome",
+        "detail"
+      ],
+      "description": "One check that ran."
+    },
+    "VerifyFinding": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Stable across releases."
+        },
+        "severity": {
+          "type": "string",
+          "description": "`error`, `warning` or `info`; any `error` fails the verification."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Prose."
+        },
+        "record_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The record it is about, when it is about one."
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "detail"
+      ],
+      "description": "One finding, with its stable code."
+    }
+  }
+}

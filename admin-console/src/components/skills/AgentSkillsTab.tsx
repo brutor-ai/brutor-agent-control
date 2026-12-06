@@ -23,6 +23,8 @@ import {
     Trash2
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useAuth } from '../../hooks/useAuth';
 import { useLocalStorageString } from '../../hooks/useLocalStorage';
 import {
@@ -34,6 +36,7 @@ import {
 } from '../../lib/agentSkillTypes';
 import AgentSkillCard from './AgentSkillCard';
 import AgentSkillListItem from './AgentSkillListItem';
+import SkillRunnerBanner from './SkillRunnerBanner';
 import AgentSkillDetailPanel from './AgentSkillDetailPanel';
 import AgentSkillImportModal from './AgentSkillImportModal';
 import SkillAdmissionPolicyDialog from './SkillAdmissionPolicyDialog';
@@ -86,6 +89,9 @@ const AgentSkillsTab: React.FC = () => {
         listSkillAssets, getSkillAsset, createSkillAsset, updateSkillAsset, deleteSkillAsset,
     } = useGateway();
     const { hasPermission } = useAuth();
+    // A skill is owned by name: every version of it (the Skill kind's resource id).
+    const ownership = useConfigOwnership('Skill', gatewayClient);
+    const managed = useManagedEditGuard();
     // Written out so each is a check the console can be held to (permissionStrings.test.ts).
     const canPublish = hasPermission('agent_skill:publish');
     const canScan = hasPermission('agent_skill:update') || canPublish;
@@ -541,6 +547,8 @@ const AgentSkillsTab: React.FC = () => {
                     </div>
                 </div>
 
+                <SkillRunnerBanner />
+
                 {/* Search + Filters Bar */}
                 <div className="flex items-center space-x-3">
                     {/* Search */}
@@ -722,13 +730,14 @@ const AgentSkillsTab: React.FC = () => {
                             <AgentSkillCard
                                 key={skill.id}
                                 skill={skill}
-                                onEdit={() => { setDetailSkill(skill); setDetailTab('overview'); }}
-                                onDelete={() => handleDeleteSkill(skill.id)}
+                                onEdit={() => managed.guard(ownership.ownerOf(skill.name), 'edit', () => { setDetailSkill(skill); setDetailTab('overview'); })}
+                                managedBy={ownership.ownerOf(skill.name)}
+                                onDelete={() => managed.guard(ownership.ownerOf(skill.name), 'delete', () => handleDeleteSkill(skill.id))}
                                 onCopy={() => handleCopySkill(skill)}
                                 onOpenTab={(tab) => openDetail(skill, tab)}
-                                onPublish={canPublish ? asyncHandler(() => handlePublish(skill.id), 'publish') : undefined}
+                                onPublish={canPublish ? () => managed.guard(ownership.ownerOf(skill.name), 'edit', asyncHandler(() => handlePublish(skill.id), 'publish')) : undefined}
                                 onValidate={asyncHandler(() => handleValidate(skill.id), 'validate')}
-                                onArchive={skill.status === 'revoked' ? undefined : asyncHandler(() => handleArchive(skill.id), 'archive')}
+                                onArchive={skill.status === 'revoked' ? undefined : () => managed.guard(ownership.ownerOf(skill.name), 'edit', asyncHandler(() => handleArchive(skill.id), 'archive'))}
                                 selectable={selectionMode}
                                 selected={selectedIds.has(skill.id)}
                                 onToggleSelect={() => toggleSelect(skill.id)}
@@ -755,13 +764,14 @@ const AgentSkillsTab: React.FC = () => {
                             <AgentSkillListItem
                                 key={skill.id}
                                 skill={skill}
-                                onEdit={() => { setDetailSkill(skill); setDetailTab('overview'); }}
-                                onDelete={() => handleDeleteSkill(skill.id)}
+                                onEdit={() => managed.guard(ownership.ownerOf(skill.name), 'edit', () => { setDetailSkill(skill); setDetailTab('overview'); })}
+                                managedBy={ownership.ownerOf(skill.name)}
+                                onDelete={() => managed.guard(ownership.ownerOf(skill.name), 'delete', () => handleDeleteSkill(skill.id))}
                                 onCopy={() => handleCopySkill(skill)}
                                 onOpenTab={(tab) => openDetail(skill, tab)}
-                                onPublish={canPublish ? asyncHandler(() => handlePublish(skill.id), 'publish') : undefined}
+                                onPublish={canPublish ? () => managed.guard(ownership.ownerOf(skill.name), 'edit', asyncHandler(() => handlePublish(skill.id), 'publish')) : undefined}
                                 onValidate={asyncHandler(() => handleValidate(skill.id), 'validate')}
-                                onArchive={skill.status === 'revoked' ? undefined : asyncHandler(() => handleArchive(skill.id), 'archive')}
+                                onArchive={skill.status === 'revoked' ? undefined : () => managed.guard(ownership.ownerOf(skill.name), 'edit', asyncHandler(() => handleArchive(skill.id), 'archive'))}
                                 selectable={selectionMode}
                                 selected={selectedIds.has(skill.id)}
                                 onToggleSelect={() => toggleSelect(skill.id)}
@@ -778,6 +788,8 @@ const AgentSkillsTab: React.FC = () => {
             </div>
 
             {/* ============ MODALS ============ */}
+
+            {managed.dialog}
 
             {/* Detail Panel (slide-over). Drives create + edit + view
                 via the single unified form.
@@ -800,10 +812,10 @@ const AgentSkillsTab: React.FC = () => {
                         await handleUpdateSkill(detailSkill.id, data);
                         return undefined;
                     }}
-                    onDelete={() => {
+                    onDelete={() => managed.guard(ownership.ownerOf(detailSkill.name), 'delete', () => {
                         handleDeleteSkill(detailSkill.id);
                         setDetailSkill(null);
-                    }}
+                    })}
                     onPublish={asyncHandler(() => handlePublish(detailSkill.id), 'publish')}
                     canPublish={canPublish}
                     canScan={canScan}

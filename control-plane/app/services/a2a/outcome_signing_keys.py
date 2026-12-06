@@ -27,9 +27,13 @@ the `kid` it was verified under, so it stays explainable after the removal.
 from __future__ import annotations
 
 import base64
-from typing import Any, Dict, List, Optional
+import re
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 
-from app.constants.outcomes import MAX_OUTCOME_SIGNING_KEYS, SIGNING_KID_RE
+from pydantic import AfterValidator, ValidationError, WithJsonSchema
+from pydantic_core import InitErrorDetails, PydanticCustomError
+
+from app.constants.outcomes import MAX_OUTCOME_SIGNING_KEYS, SIGNING_KID_PATTERN, SIGNING_KID_RE
 from app.core.refusal import Refusal
 
 REFUSAL_CODE = "outcome_signing_jwks_invalid"
@@ -151,4 +155,90 @@ def normalised_or_refused(value: Any) -> Optional[Dict[str, Any]]:
         raise refusal(refused) from None
 
 
-__all__ = ["KEY_TYPES", "REFUSAL_CODE", "SigningKeysRefused", "normalise", "normalised_or_refused", "refusal"]
+# ---------------------------------------------------------------------------
+# The published schema: `normalise` as JSON Schema
+# ---------------------------------------------------------------------------
+
+#: A coordinate: canonical unpadded base64url of 32 bytes (43 characters,
+#: the last one carrying 4 bits and 2 zero bits).
+COORDINATE_PATTERN = r"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+
+DESCRIPTION = (
+    f"The public keys the agent signs its outcome basis with, a JWK Set (RFC 7517): 1 to "
+    f"{MAX_OUTCOME_SIGNING_KEYS} keys, each an Ed25519 key (kty OKP, alg EdDSA) or a P-256 key (kty EC, alg ES256), "
+    "with a kid unique in the set; coordinates are canonical unpadded base64url of 32 bytes, an EC key a point "
+    "on P-256. Public keys only: a private member (d, p, q, dp, dq, qi, oth, k) or any other member is refused. "
+    "Not part of the card the agent publishes nor of its signature"
+)
+
+
+def _jwk(kty: str, crv: str, alg: str, coordinates: Tuple[str, ...]) -> Dict[str, Any]:
+    coordinate = {"type": "string", "pattern": COORDINATE_PATTERN,
+                  "description": "Canonical unpadded base64url of 32 bytes"}
+    return {
+        "type": "object",
+        "title": f"{crv} public key",
+        "additionalProperties": False,
+        "required": ["kty", "crv", "kid", *coordinates],
+        "properties": {
+            "kty": {"const": kty},
+            "crv": {"const": crv},
+            "kid": {"type": "string", "pattern": SIGNING_KID_PATTERN,
+                    "description": "The key id, unique in the set: the signature's kid selects the key"},
+            **{c: coordinate for c in coordinates},
+            "alg": {"const": alg, "description": "The key's own algorithm"},
+            "use": {"const": "sig"},
+        },
+    }
+
+
+#: The JWK Set `normalise` stores, as the admin API and the `AgentCard`
+#: kind publish it (the kid's uniqueness and an EC point being on its
+#: curve are stated, as JSON Schema cannot check them).
+JWK_SET_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": DESCRIPTION,
+    "additionalProperties": False,
+    "required": ["keys"],
+    "properties": {"keys": {
+        "type": "array", "minItems": 1, "maxItems": MAX_OUTCOME_SIGNING_KEYS,
+        "items": {"oneOf": [_jwk("OKP", "Ed25519", "EdDSA", ("x",)), _jwk("EC", "P-256", "ES256", ("x", "y"))]},
+    }},
+}
+
+_FIELD_PART = re.compile(r"\.([A-Za-z_]+)|\[(\d+)\]")
+
+
+def located(field: str) -> Tuple[Any, ...]:
+    """The location inside the set of a refusal's `field`
+    (`outcome_signing_jwks.keys[0].x` -> `("keys", 0, "x")`)."""
+    rest = field[len("outcome_signing_jwks"):]
+    return tuple(name if name else int(index) for name, index in _FIELD_PART.findall(rest))
+
+
+def file_annotation(code_prefix: str) -> Any:
+    """The annotation of a document's key set: checked by `normalise`, each
+    refusal at its place in the set (`keys[0].x`), typed `code_prefix` plus
+    the refusal's problem; published as `JWK_SET_SCHEMA`."""
+
+    def check(value: Any) -> Any:
+        if value is None:
+            return None
+        try:
+            normalise(value)
+        except SigningKeysRefused as refused:
+            message = refused.message.replace("outcome_signing_jwks", "the key set")
+            raise ValidationError.from_exception_data("outcome_signing_jwks", [InitErrorDetails(
+                type=PydanticCustomError(code_prefix + refused.problem, "{message}", {"message": message}),
+                loc=located(refused.field), input=value)]) from None
+        return value
+
+    published = {"anyOf": [JWK_SET_SCHEMA, {"type": "null"}], "description": DESCRIPTION}
+    return Annotated[Optional[Any], AfterValidator(check), WithJsonSchema(published)]
+
+
+#: The admin API's request member: `normalise`d by the request models.
+API_SCHEMA = WithJsonSchema({"anyOf": [JWK_SET_SCHEMA, {"type": "null"}]})
+
+
+__all__ = ["API_SCHEMA", "COORDINATE_PATTERN", "JWK_SET_SCHEMA", "file_annotation", "located", "KEY_TYPES", "REFUSAL_CODE", "SigningKeysRefused", "normalise", "normalised_or_refused", "refusal"]

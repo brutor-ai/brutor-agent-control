@@ -42,17 +42,26 @@ async fn upstream() -> MockServer {
     mock
 }
 
-/// Two rows named "dup-model": the other team's is weighted higher, so a
-/// tenant-wide pick lands on it.
+/// Two rows of the upstream model "dup-model", each with a name of its own
+/// (a name is unique in its tenant, `uq_llm_model_tenant_name`): the other
+/// team's is weighted higher, so a tenant-wide pick lands on it.
 async fn two_rows_one_name(pool: &PgPool, mock: &MockServer) -> (String, String) {
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, "rg-mine", T).await;
     common::seed_resource_group(pool, "rg-sales", T).await;
     common::seed_llm_provider(pool, "prov-d", T, "openai").await;
-    common::seed_llm_model_with_api_url(pool, "m-sales", T, "prov-d", "dup-model", &mock.uri())
+    for (id, name) in [("m-sales", "Sales dup-model"), ("m-mine", "Mine dup-model")] {
+        common::seed_named_llm_model_with_api_url(
+            pool,
+            id,
+            T,
+            "prov-d",
+            name,
+            "dup-model",
+            &mock.uri(),
+        )
         .await;
-    common::seed_llm_model_with_api_url(pool, "m-mine", T, "prov-d", "dup-model", &mock.uri())
-        .await;
+    }
     sqlx::query("UPDATE llm_model SET routing_weight = 100 WHERE id = 'm-sales'")
         .execute(pool)
         .await

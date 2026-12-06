@@ -94,7 +94,7 @@ pub const ENTERPRISE_ONLY_TABLES: &[(&str, &str)] = &[
     ("kb_oauth_states", "knowledge_base"),
     ("kb_source_memberships", "knowledge_base"),
     ("policy_bundles", "policy_as_code"),
-    ("policy_bundle_events", "policy_as_code"),
+    ("policy_bundle_versions", "policy_as_code"),
     ("policy_templates", "policy_as_code"),
     ("batch_jobs", "batch_jobs"),
     ("batch_requests", "batch_jobs"),

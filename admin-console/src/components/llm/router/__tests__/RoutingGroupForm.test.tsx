@@ -70,6 +70,10 @@ const others = [
     { id: 'g-a', name: 'Group A' },
     { id: 'g-b', name: 'Group B' },
 ];
+const models = [
+    { id: 'm-1', name: 'gpt-main', provider: 'openai' },
+    { id: 'm-2', name: 'claude-main', provider: 'anthropic' },
+];
 
 const defaults = {
     version: '1.0',
@@ -126,13 +130,13 @@ function group(overrides: Record<string, unknown> = {}): RoutingGroup {
 
 function renderCreate() {
     return render(
-        <RoutingGroupForm isEditing={false} onSubmit={onSubmit} onCancel={onCancel} availableGroups={others} />
+        <RoutingGroupForm isEditing={false} onSubmit={onSubmit} onCancel={onCancel} availableGroups={others} availableModels={models} />
     );
 }
 
 function renderEdit(g: RoutingGroup = group()) {
     return render(
-        <RoutingGroupForm routingGroup={g} isEditing onSubmit={onSubmit} onCancel={onCancel} availableGroups={others} />
+        <RoutingGroupForm routingGroup={g} isEditing onSubmit={onSubmit} onCancel={onCancel} availableGroups={others} availableModels={models} />
     );
 }
 
@@ -166,7 +170,7 @@ function picker(label: string): HTMLElement {
 
 function addFallback(label: string, groupName: string) {
     const root = picker(label);
-    fireEvent.click(within(root).getByRole('button', { name: /Add fallback group/ }));
+    fireEvent.click(within(root).getByRole('button', { name: /Add fallback \(/ }));
     fireEvent.click(within(root).getByRole('button', { name: new RegExp(`^${groupName}`) }));
 }
 
@@ -411,25 +415,50 @@ describe('RoutingGroupForm', () => {
             renderEdit();
             section('Fallbacks');
             const root = picker('General Fallbacks');
-            fireEvent.click(within(root).getByRole('button', { name: 'Add fallback group (2 available)…' }));
+            fireEvent.click(within(root).getByRole('button', { name: 'Add fallback (4 available)…' }));
             expect(within(root).queryByRole('button', { name: /^Self/ })).toBeNull();
 
             fireEvent.click(within(root).getByRole('button', { name: /^Group A/ }));
             addFallback('General Fallbacks', 'Group B');
-            expect(within(root).getByRole('button', { name: 'All groups added' })).toBeTruthy();
+            addFallback('General Fallbacks', 'gpt-main');
+            addFallback('General Fallbacks', 'claude-main');
+            expect(within(root).getByRole('button', { name: 'Everything added' })).toBeTruthy();
+        });
+
+        it('offers routing groups and models, each with its type, and sends them in the order picked', async () => {
+            renderCreate();
+            fillRequired();
+            section('Fallbacks');
+            const root = picker('General Fallbacks');
+            fireEvent.click(within(root).getByRole('button', { name: /Add fallback \(/ }));
+            expect(within(root).getByRole('button', { name: /^Group A.*Routing group/ })).toBeTruthy();
+            expect(within(root).getByRole('button', { name: /^gpt-main.*Model/ })).toBeTruthy();
+            fireEvent.click(within(root).getByRole('button', { name: /^gpt-main/ }));
+            addFallback('General Fallbacks', 'Group A');
+            addFallback('General Fallbacks', 'claude-main');
+            expect(root.textContent).toMatch(/1gpt-mainModel.*2Group ARouting group.*3claude-mainModel/);
+            expect((await submitCreate()).fallback_models).toEqual(['m-1', 'g-a', 'm-2']);
+        });
+
+        it('shows a stored entry by name with its type, and an unknown one by its id, marked', () => {
+            renderEdit(group({ fallback_models: ['m-2', 'g-b', 'gone-id'] }));
+            section('Fallbacks');
+            const root = picker('General Fallbacks');
+            expect(root.textContent).toMatch(/1claude-mainModel.*2Group BRouting group.*3gone-idNot found/);
+            expect(root.textContent).not.toMatch(/\(m-2\)/);
         });
 
         it('says when there is nothing to fall back to', () => {
             render(<RoutingGroupForm isEditing={false} onSubmit={onSubmit} onCancel={onCancel} />);
             section('Fallbacks');
-            expect(screen.getAllByRole('button', { name: 'No other routing groups available' })).toHaveLength(4);
+            expect(screen.getAllByRole('button', { name: 'No routing groups or models available' })).toHaveLength(4);
         });
 
         it('closes the picker on an outside click', () => {
             renderCreate();
             section('Fallbacks');
             const root = picker('General Fallbacks');
-            fireEvent.click(within(root).getByRole('button', { name: /Add fallback group/ }));
+            fireEvent.click(within(root).getByRole('button', { name: /Add fallback \(/ }));
             expect(within(root).getByRole('button', { name: /^Group A/ })).toBeTruthy();
             fireEvent.mouseDown(document.body);
             expect(within(root).queryByRole('button', { name: /^Group A/ })).toBeNull();

@@ -53,3 +53,15 @@ repos:
           - "10"
           - --skip-license-insertion-comment
           - Brutor AI Ltd.
+      - id: insert-license
+        name: insert the header (cli)
+        files: ^cli/.*\.rs$
+        args:
+          - --license-filepath
+          - core-gateway/license-header.txt
+          - --comment-style
+          - //
+          - --detect-license-in-X-top-lines
+          - "10"
+          - --skip-license-insertion-comment
+          - Brutor AI Ltd.

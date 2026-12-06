@@ -58,7 +58,7 @@ describe('the API client', () => {
     it('names the chosen tenant on its admin requests, on every instance', async () => {
         setActingTenant('acme');
         expect(actingTenant()).toBe('acme');
-        expect(await requested('/v1/admin/approvals?page_size=100')).toBe('http://control-plane.test/v1/admin/approvals?page_size=100&tenant_id=acme');
+        expect(await requested('/v1/admin/approvals?limit=100')).toBe('http://control-plane.test/v1/admin/approvals?limit=100&tenant_id=acme');
     });
 
     it('names none once the choice is cleared', async () => {

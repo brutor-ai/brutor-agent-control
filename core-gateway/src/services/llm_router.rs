@@ -3521,7 +3521,6 @@ mod tests {
             user_identifier: None,
             api_version: None,
             extra_headers: None,
-            model_metadata: None,
             drop_params: None,
             additional_drop_params: None,
             thinking_enabled: None,

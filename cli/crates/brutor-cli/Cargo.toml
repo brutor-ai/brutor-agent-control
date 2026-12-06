@@ -1,0 +1,111 @@
+[package]
+name = "brutor-cli"
+description = "Brutor CLI: one command line for people and agents (the `brutor` binary)"
+# The platform's version, a place of release/version/set_version.py (the workspace's says the same).
+version = "0.11.34"
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A library and the Community binary. The Enterprise build is a binary of the
+# Enterprise workspace that calls `brutor_cli::run` with its extension.
+[lib]
+name = "brutor_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "brutor"
+path = "src/main.rs"
+
+# External subcommands and the credential channel on Windows: a harness of
+# its own, because the test executable is also the external subcommand it
+# runs (see the file).
+[[test]]
+name = "external_windows"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "color", "wrap_help"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+# Documents keep their fields in the order written: apiVersion, kind, then the body.
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+schemars = { version = "1.2", default-features = false, features = ["derive", "std", "preserve_order"] }
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+httpdate = "1"
+unicode-width = "0.2"
+ctrlc = "3.5"
+url = "2"
+zeroize = { version = "1", features = ["serde"] }
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# The generated client of the Brutor APIs; the HTTP transport here drives it.
+brutor-api = { path = "../brutor-api" }
+# HTTP over rustls only (no OpenSSL: deny.toml bans it), trusting the OS
+# roots so a corporate CA installed on the host works, plus a profile's own
+# `ca_file`. One current-thread runtime per call: the CLI runs one request at a time.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "multipart"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
+# The profiles file.
+toml = "1"
+# `brutor setup` edits a tool's TOML file (Codex) keeping its comments and
+# layout. Already in the tree (toml's own parser family), same licence.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# A skill file the MCP Skills extension serves as a `blob` (base64).
+base64 = "0.22"
+# The SHA-256 of a file a command writes (`-o FILE`).
+sha2 = "0.10"
+# Offline verification of evidence bundles (`brutor evidence verify --offline`):
+# the Core Gateway's verifier library, the same checks as the `brutor-verify`
+# binary and the static verifier page, without its command line.
+brutor-verify = { path = "../../../core-gateway/crates/brutor-verify", default-features = false }
+# `brutor validate`: the configuration kinds' JSON Schemas, offline (no
+# remote reference is ever fetched: default features off).
+jsonschema = { version = "0.33", default-features = false }
+# The host label a device sign-in shows the approver.
+hostname = "0.4"
+# "Did you mean" for a command that is neither built in nor on PATH.
+strsim = "0.11"
+
+# The credential channel of an external subcommand (`src/channel.rs`): an
+# inherited AF_UNIX socket pair, a request carrying its reply socket
+# (SCM_RIGHTS). Already in the tree through ctrlc.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "fs"] }
+
+# The credential channel on Windows (`src/channel.rs`): a named pipe with an
+# unguessable name and an owner-only security descriptor (interprocess: safe
+# named pipes, the client's and the server's process ids), served only to
+# the processes of a job object the external subcommand runs in (win32job:
+# safe job objects), the name's random part from the OS (getrandom, already
+# in the tree).
+[target.'cfg(windows)'.dependencies]
+interprocess = { version = "2.4", default-features = false }
+win32job = "2.1"
+widestring = "1"
+getrandom = "0.4"
+
+# The OS credential stores: the macOS Keychain, the Windows Credential
+# Manager, and on Linux the Secret Service through the pure-Rust zbus client
+# (no libdbus, so a static musl build links), with its own executor
+# (async-io: no Tokio runtime needed around a keychain call).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+# A real HTTP server for the transport's and the commands' tests.
+wiremock = "0.6"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }

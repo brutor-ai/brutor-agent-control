@@ -110,9 +110,8 @@ async fn rg_daily_tokens_blocks_with_model_id(pool: PgPool) {
 // ===========================================================================
 // END-TO-END through the real /v1/proxy/llm/chat/completions route, routing
 // through a ROUTING GROUP (model_id = "rg-...") that resolves to a member —
-// the EXACT production path. The NEW throughput shape + routing indirection
-// is what the only pre-existing e2e 429 test (proxy_pipeline::s3) did NOT
-// cover (it used the legacy `frequency` shape + a directly-bound model).
+// the EXACT production path. The routing indirection is what the direct
+// e2e 429 test (proxy_pipeline::s3, a directly-bound model) does not cover.
 // ===========================================================================
 
 /// Seed a routing group whose member models point at `mock_uri`, bind both
@@ -126,7 +125,8 @@ async fn seed_routing_topology(pool: &PgPool, rgroup: &str, mock_uri: &str) {
     crate::common::bind_llm_model_to_rg(pool, &format!("rg-{rgroup}"), "g1").await;
     // Two chat members reachable at the mock upstream.
     for m in ["mem-a", "mem-b"] {
-        crate::common::seed_llm_model_with_api_url(pool, m, T, "pe", "test-gpt", mock_uri).await;
+        crate::common::seed_named_llm_model_with_api_url(pool, m, T, "pe", m, "test-gpt", mock_uri)
+            .await;
         // Wire the member into the routing group (get_group_models keys on this).
         sqlx::query("UPDATE llm_model SET routing_group_id = $1 WHERE id = $2")
             .bind(rgroup)

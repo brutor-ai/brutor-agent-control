@@ -428,6 +428,22 @@
       "derived_hex": "fe9d8e138c52f01cfd9e8ca26c09752d7eb9f384c827900240db416610174513",
       "kid": "boot-4f112d0d1e5",
       "purpose": "asserted-id"
+    },
+    {
+      "bootstrap_derived_hex": "7adcc8989d167725682dfb6ac542e83cc53a5c10425705072b2fb8f807cbd95d",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "",
+      "derived_hex": "f5763a926fb517907d49f1c2f79388378202ee6a6acf86e81ce15a8b810cb8e6",
+      "kid": "kr-0123456789ab",
+      "purpose": "config-as-code"
+    },
+    {
+      "bootstrap_derived_hex": "b40d2eeddfb76ee5ca228c0e3ee23d69bc94f9528078efe305c3484853017292",
+      "bootstrap_kid": "boot-4f112d0d1e5",
+      "context": "tenant-a",
+      "derived_hex": "edd8a5bcc50d525d57bc5c478b9dd4d87fb545921b17753e8e3d54f17002970f",
+      "kid": "kr-0123456789ab",
+      "purpose": "config-as-code"
     }
   ],
   "description": "brutor-keyring v2 vectors: reproduce every value byte for byte",
@@ -582,6 +598,11 @@
     "carried-continuity": {
       "cited": false,
       "min_decrypt_only_secs": 120,
+      "rotates": true
+    },
+    "config-as-code": {
+      "cited": false,
+      "min_decrypt_only_secs": 3660,
       "rotates": true
     },
     "dpop-resource-nonce": {

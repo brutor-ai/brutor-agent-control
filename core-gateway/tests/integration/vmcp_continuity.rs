@@ -67,14 +67,12 @@ async fn upstream() -> MockServer {
 
 async fn seed_system(pool: &PgPool, id: &str) {
     common::seed_resource_group(pool, id, T).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-         run_continuity = 'optional' WHERE id = $1",
-    )
-    .bind(id)
-    .execute(pool)
-    .await
-    .expect("the AI System");
+    common::make_ai_system(pool, id, Some("agent")).await;
+    sqlx::query("UPDATE resource_groups SET run_continuity = 'optional' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("the AI System");
 }
 
 /// An agent key bound to `group`.

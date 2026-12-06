@@ -15,7 +15,7 @@ spend-rate sections AND for the corrected cooldown semantics
 (longer cooldown = more restrictive, not less).
 """
 
-from app.api.v1.endpoints.admin.resource_groups import (
+from app.services.resource_groups import (
     _check_sibling_sum_against_parent,
     _validate_not_less_restrictive,
     _INVERTED_RESTRICTIVE_FIELDS,

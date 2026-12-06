@@ -132,9 +132,9 @@ async fn topology_with(pool: &PgPool, upstream: &str, surface: Surface, park: Pa
         .await
         .expect("bind key to agent");
     if park == Park::Demoted {
+        common::make_ai_system(pool, &rg, Some("agent")).await;
         sqlx::query(
-            "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-             autonomy_level = 'approval_required' WHERE id = $1",
+            "UPDATE resource_groups SET autonomy_level = 'approval_required' WHERE id = $1",
         )
         .bind(&rg)
         .execute(pool)

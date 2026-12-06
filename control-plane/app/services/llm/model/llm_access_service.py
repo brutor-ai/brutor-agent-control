@@ -636,12 +636,19 @@ class LLMAccessService:
         # Diff against current bindings instead of delete-all + re-insert, so
         # bindings that stay keep their per-binding `limits` and
         # `portal_visible` (the old approach wiped both on every edit).
-        existing_ids = {
-            row[0]
-            for row in db.query(resource_group_llm_models.c.resource_group_id)
+        # A row derived from a routing group the group binds is the routing
+        # group's (`app/services/routing_group_bindings.py`): this list
+        # neither removes it nor makes it a direct binding (the group's
+        # `POST .../llm-models` does), it is left to follow the routing group.
+        rows = (
+            db.query(resource_group_llm_models.c.resource_group_id,
+                     resource_group_llm_models.c.bound_via_routing_group_id)
             .filter(resource_group_llm_models.c.llm_model_id == model_id)
             .all()
-        }
+        )
+        derived = {group_id for group_id, via in rows if via is not None}
+        existing_ids = {group_id for group_id, via in rows if via is None}
+        target_ids = target_ids - derived
 
         # Remove only the bindings no longer targeted.
         to_remove = existing_ids - target_ids

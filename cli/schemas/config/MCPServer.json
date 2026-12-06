@@ -1,0 +1,1097 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/MCPServer.json",
+  "title": "MCPServer",
+  "description": "An MCP server the tenant configured, its token by reference (/v1/admin/mcp-servers)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "MCPServer"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "description": "An MCP server the tenant configured; `metadata.name` is its name.",
+      "properties": {
+        "baseUrl": {
+          "description": "Server base URL (e.g., http://localhost:3000)",
+          "title": "Baseurl",
+          "type": "string"
+        },
+        "mcpEndpointPath": {
+          "default": "",
+          "description": "MCP endpoint path (e.g., /mcp or /api/mcp), joined onto baseUrl. A plain path only: no @, ?, #, \\, empty segment, dot-segment or control character.",
+          "title": "Mcpendpointpath",
+          "type": "string"
+        },
+        "authType": {
+          "default": "none",
+          "description": "How the gateway authenticates to the server: none; bearer (the static authToken); oauth (the caller's own token, obtained through the identity provider); oauth_client_credentials (a service token the gateway obtains itself with the OAuth App Client named by service_oauth_client_id).",
+          "title": "Authtype",
+          "type": "string"
+        },
+        "timeout": {
+          "default": 30.0,
+          "description": "Request timeout in seconds",
+          "title": "Timeout",
+          "type": "number"
+        },
+        "maxConcurrentRequests": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Requests to this server in flight at once on one gateway instance (every MCP request counts; a listener stream gives its place back once its answer starts). Each instance of a cluster allows this many; a ceiling across instances is a group's `execution.maxConcurrencyPerGroup`. A positive whole number; null is the default of 10.",
+          "title": "Maxconcurrentrequests"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the server is enabled",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "mcpAppsEnabled": {
+          "default": true,
+          "description": "Governance flag for the MCP Apps extension. When False, the gateway suppresses `_meta.ui.resourceUri` for this server (the portal will not render iframe-based UI bundles for any of its tools). Default True.",
+          "title": "Mcpappsenabled",
+          "type": "boolean"
+        },
+        "trustedFactSource": {
+          "default": false,
+          "description": "Whether run policies may rely on this server's results as facts. Setting it needs mcp:server:update and run_policy:manage. Per-tool overrides: /tool-fact-trust.",
+          "title": "Trustedfactsource",
+          "type": "boolean"
+        },
+        "tenantLimits": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "Tenant-wide MCP limits of this server (camelCase): every group's limits on the server are folded with them, the most restrictive applying. An MCP limits document: execution (timeoutSeconds, maxConcurrencyPerUser, maxConcurrencyPerGroup), data (maxPayloadSizeMb), frequency (maxCallsPerMinute, maxCallsPerHour, maxCallsPerDay, burstLimit, cooldownSeconds, dailyWarningPercent) and perTool (keyed by tool name)",
+              "properties": {
+                "execution": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "How long a call may take and how many may be in flight at once.",
+                      "properties": {
+                        "timeoutSeconds": {
+                          "anyOf": [
+                            {
+                              "exclusiveMinimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Seconds one MCP call may take in total, a streamed call included (retries and the whole answer count). It also caps the wait for the answer to start, together with the server's own timeout (the lower applies). A positive number. Null leaves it unset.",
+                          "title": "Timeout Seconds"
+                        },
+                        "maxConcurrencyPerUser": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls of one identity in flight at once. The identity is the agent; else the user, across all of the user's keys and sessions; else the identity provider's subject; else the key of a group-scoped key. Only `tools/call` counts: protocol traffic (initialize, tools/list, ...) and the listener stream do not. Stated on an ancestor group, the value applies to each descendant group separately: every group gets the whole allowance, not a share of it. A positive whole number. Null leaves it unset.",
+                          "title": "Max Concurrency Per User"
+                        },
+                        "maxConcurrencyPerGroup": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls of the group in flight at once, across every gateway instance. Only `tools/call` counts: protocol traffic (initialize, tools/list, ...) and the listener stream do not. Stated on an ancestor group, the value applies to each descendant group separately: every group gets the whole allowance, not a share of it. A positive whole number. Null leaves it unset.",
+                          "title": "Max Concurrency Per Group"
+                        },
+                        "memoryLimitMb": {
+                          "default": null,
+                          "description": "Not available in this release: leave it unset",
+                          "title": "Memory Limit Mb",
+                          "type": "null"
+                        },
+                        "cpuLimitPercent": {
+                          "default": null,
+                          "description": "Not available in this release: leave it unset",
+                          "title": "Cpu Limit Percent",
+                          "type": "null"
+                        }
+                      },
+                      "title": "McpExecutionLimitsDocument",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "data": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "How much a call may carry.",
+                      "properties": {
+                        "maxPayloadSizeMb": {
+                          "anyOf": [
+                            {
+                              "exclusiveMinimum": 0,
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Megabytes (MiB) the request and the answer of one MCP call may each carry. The request is never allowed above 10 MiB, whatever is set; answers are not capped while this is unset. A positive number. Null leaves it unset.",
+                          "title": "Max Payload Size Mb"
+                        },
+                        "maxContextWindowPercent": {
+                          "default": null,
+                          "description": "Not available in this release: leave it unset",
+                          "title": "Max Context Window Percent",
+                          "type": "null"
+                        },
+                        "maxRowsPerQuery": {
+                          "default": null,
+                          "description": "Not available in this release: leave it unset",
+                          "title": "Max Rows Per Query",
+                          "type": "null"
+                        },
+                        "maxItemsPerResponse": {
+                          "default": null,
+                          "description": "Not available in this release: leave it unset",
+                          "title": "Max Items Per Response",
+                          "type": "null"
+                        }
+                      },
+                      "title": "McpDataLimitsDocument",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "frequency": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "Rate limits of tool calls: a token bucket (a rate a minute and its\nburst), quotas an hour and a day, a cooldown after a refusal.",
+                      "properties": {
+                        "maxCallsPerMinute": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls a minute (the bucket's refill)",
+                          "title": "Max Calls Per Minute"
+                        },
+                        "maxCallsPerHour": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls an hour",
+                          "title": "Max Calls Per Hour"
+                        },
+                        "maxCallsPerDay": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls a day",
+                          "title": "Max Calls Per Day"
+                        },
+                        "burstLimit": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Calls above the rate taken at once",
+                          "title": "Burst Limit"
+                        },
+                        "cooldownSeconds": {
+                          "anyOf": [
+                            {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Seconds refused after a rate is exceeded",
+                          "title": "Cooldown Seconds"
+                        },
+                        "dailyWarningPercent": {
+                          "anyOf": [
+                            {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Warn at this percentage of the daily quota",
+                          "title": "Daily Warning Percent"
+                        }
+                      },
+                      "title": "McpFrequencyLimitsDocument",
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Rate limits of the server's tool calls"
+                },
+                "perTool": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "patternProperties": {
+                        "\\S": {
+                          "additionalProperties": false,
+                          "description": "Rate limits of tool calls: a token bucket (a rate a minute and its\nburst), quotas an hour and a day, a cooldown after a refusal.",
+                          "properties": {
+                            "maxCallsPerMinute": {
+                              "anyOf": [
+                                {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Calls a minute (the bucket's refill)",
+                              "title": "Max Calls Per Minute"
+                            },
+                            "maxCallsPerHour": {
+                              "anyOf": [
+                                {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Calls an hour",
+                              "title": "Max Calls Per Hour"
+                            },
+                            "maxCallsPerDay": {
+                              "anyOf": [
+                                {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Calls a day",
+                              "title": "Max Calls Per Day"
+                            },
+                            "burstLimit": {
+                              "anyOf": [
+                                {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Calls above the rate taken at once",
+                              "title": "Burst Limit"
+                            },
+                            "cooldownSeconds": {
+                              "anyOf": [
+                                {
+                                  "minimum": 1,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Seconds refused after a rate is exceeded",
+                              "title": "Cooldown Seconds"
+                            },
+                            "dailyWarningPercent": {
+                              "anyOf": [
+                                {
+                                  "maximum": 100,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "default": null,
+                              "description": "Warn at this percentage of the daily quota",
+                              "title": "Daily Warning Percent"
+                            }
+                          },
+                          "title": "McpFrequencyLimitsDocument",
+                          "type": "object"
+                        }
+                      },
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Rate limits of one tool, keyed by tool name",
+                  "title": "Per Tool"
+                }
+              },
+              "title": "McpLimitsDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tenant-wide MCP limits of this server (camelCase): every group's limits on the server are folded with them, the most restrictive applying. An MCP limits document: execution (timeoutSeconds, maxConcurrencyPerUser, maxConcurrencyPerGroup), data (maxPayloadSizeMb), frequency (maxCallsPerMinute, maxCallsPerHour, maxCallsPerDay, burstLimit, cooldownSeconds, dailyWarningPercent) and perTool (keyed by tool name)",
+          "title": "Tenantlimits"
+        },
+        "tenantGovernance": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "Tenant-wide default MCP governance of this server (camelCase): defaultToolAccess, defaultResourceAccess, defaultPromptAccess, defaultResourceTemplateAccess (enabled, approval_required or disabled) and approvalTimeoutSeconds, a ceiling on the approval window (min-wins with the group and filter windows); the most restrictive of it and the groups' applies",
+              "properties": {
+                "defaultToolAccess": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "enabled",
+                        "approval_required",
+                        "disabled"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Tools: `enabled`, `approval_required` (the call is held for a person) or `disabled`. Across a group and its ancestors the strictest applies.",
+                  "title": "Default Tool Access"
+                },
+                "defaultResourceAccess": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "enabled",
+                        "approval_required",
+                        "disabled"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Resources: `enabled`, `approval_required` (the call is held for a person) or `disabled`. Across a group and its ancestors the strictest applies.",
+                  "title": "Default Resource Access"
+                },
+                "defaultPromptAccess": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "enabled",
+                        "approval_required",
+                        "disabled"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Prompts: `enabled`, `approval_required` (the call is held for a person) or `disabled`. Across a group and its ancestors the strictest applies.",
+                  "title": "Default Prompt Access"
+                },
+                "defaultResourceTemplateAccess": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "enabled",
+                        "approval_required",
+                        "disabled"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Resource templates: `enabled`, `approval_required` (the call is held for a person) or `disabled`. Across a group and its ancestors the strictest applies.",
+                  "title": "Default Resource Template Access"
+                },
+                "approvalTimeoutSeconds": {
+                  "anyOf": [
+                    {
+                      "maximum": 604800,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A ceiling on the approval window, in seconds (1 to 604800, 7 days): the shortest of it and the group and capability filter windows applies (min-wins).",
+                  "title": "Approval Timeout Seconds"
+                }
+              },
+              "title": "McpGovernanceDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tenant-wide default MCP governance of this server (camelCase): defaultToolAccess, defaultResourceAccess, defaultPromptAccess, defaultResourceTemplateAccess (enabled, approval_required or disabled) and approvalTimeoutSeconds, a ceiling on the approval window (min-wins with the group and filter windows); the most restrictive of it and the groups' applies",
+          "title": "Tenantgovernance"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Geographic region this MCP server serves from (us-east-1, eu-west-1, …), or 'global' for no specific commitment. Read by the residency check in the Rust proxy and intersected with the tenant's data_residency profile; NULL = unspecified, and the tenant's block_global flag decides whether unspecified is allowed. Lowercase alphanumeric plus hyphen/underscore.",
+          "title": "Region"
+        },
+        "toolPricing": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "The server's price table as declared (camelCase; tool and prompt names as they are): currency (ISO 4217), defaultPerCall, tools (by tool name: perCall, chargeOn), resources (defaultPerRead, uris: pattern, perRead, chargeOn), prompts (defaultPerGet, names: by prompt name, perGet, chargeOn) and source. A price is a JSON number of the currency; the tenant's rate converts it to US dollars when it is saved.",
+              "properties": {
+                "currency": {
+                  "description": "An ISO 4217 currency code in upper case",
+                  "pattern": "^[A-Z]{3}$",
+                  "title": "Currency",
+                  "type": "string"
+                },
+                "defaultPerCall": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The price of a call of a tool not named",
+                  "title": "Default Per Call"
+                },
+                "tools": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "description": "A tool's price; an entry without one marks the tool unpriced.",
+                    "properties": {
+                      "perCall": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        ],
+                        "default": null,
+                        "description": "The price of one call",
+                        "title": "Per Call"
+                      },
+                      "chargeOn": {
+                        "default": null,
+                        "description": "When the price is charged: dispatch (the default: when the call is sent upstream) or success (only when it answers without an error); only with a price",
+                        "enum": [
+                          "dispatch",
+                          "success"
+                        ],
+                        "title": "Charge On",
+                        "type": "string"
+                      }
+                    },
+                    "title": "ToolPrice",
+                    "type": "object"
+                  },
+                  "default": null,
+                  "description": "Prices per tool name",
+                  "maxProperties": 500,
+                  "propertyNames": {
+                    "maxLength": 128,
+                    "minLength": 1
+                  },
+                  "title": "Tools",
+                  "type": "object"
+                },
+                "resources": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Prices of resource reads",
+                  "properties": {
+                    "defaultPerRead": {
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "default": null,
+                      "description": "The price of a read no pattern prices",
+                      "title": "Default Per Read"
+                    },
+                    "uris": {
+                      "default": null,
+                      "description": "Prices per URI pattern",
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "The price of a read of the resources a URI or URI template matches.",
+                        "properties": {
+                          "pattern": {
+                            "description": "An absolute URI or a URI template ({name} or {+name} expressions)",
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "title": "Pattern",
+                            "type": "string"
+                          },
+                          "perRead": {
+                            "anyOf": [
+                              {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "minimum": 0,
+                                "type": "number"
+                              }
+                            ],
+                            "default": null,
+                            "description": "The price of one read",
+                            "title": "Per Read"
+                          },
+                          "chargeOn": {
+                            "default": null,
+                            "description": "When the price is charged: dispatch (the default: when the call is sent upstream) or success (only when it answers without an error); only with a price",
+                            "enum": [
+                              "dispatch",
+                              "success"
+                            ],
+                            "title": "Charge On",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "pattern"
+                        ],
+                        "title": "ResourceUriPrice",
+                        "type": "object"
+                      },
+                      "maxItems": 500,
+                      "title": "Uris",
+                      "type": "array"
+                    }
+                  },
+                  "title": "ResourcePrices",
+                  "type": "object"
+                },
+                "prompts": {
+                  "additionalProperties": false,
+                  "default": null,
+                  "description": "Prices of prompt gets",
+                  "properties": {
+                    "defaultPerGet": {
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      ],
+                      "default": null,
+                      "description": "The price of a get of a prompt not named",
+                      "title": "Default Per Get"
+                    },
+                    "names": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "perGet": {
+                            "anyOf": [
+                              {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "minimum": 0,
+                                "type": "number"
+                              }
+                            ],
+                            "default": null,
+                            "description": "The price of one get",
+                            "title": "Per Get"
+                          },
+                          "chargeOn": {
+                            "default": null,
+                            "description": "When the price is charged: dispatch (the default: when the call is sent upstream) or success (only when it answers without an error); only with a price",
+                            "enum": [
+                              "dispatch",
+                              "success"
+                            ],
+                            "title": "Charge On",
+                            "type": "string"
+                          }
+                        },
+                        "title": "PromptPrice",
+                        "type": "object"
+                      },
+                      "default": null,
+                      "description": "Prices per prompt name",
+                      "maxProperties": 500,
+                      "propertyNames": {
+                        "maxLength": 128,
+                        "minLength": 1
+                      },
+                      "title": "Names",
+                      "type": "object"
+                    }
+                  },
+                  "title": "PromptPrices",
+                  "type": "object"
+                },
+                "source": {
+                  "default": null,
+                  "description": "Where the prices come from",
+                  "maxLength": 500,
+                  "title": "Source",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "currency"
+              ],
+              "title": "McpToolPricingDocument",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The server's price table as declared (camelCase; tool and prompt names as they are): currency (ISO 4217), defaultPerCall, tools (by tool name: perCall, chargeOn), resources (defaultPerRead, uris: pattern, perRead, chargeOn), prompts (defaultPerGet, names: by prompt name, perGet, chargeOn) and source. A price is a JSON number of the currency; the tenant's rate converts it to US dollars when it is saved.",
+          "title": "Toolpricing"
+        },
+        "authToken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The static token of a bearer server, by reference"
+        },
+        "identityProviderRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The tenant's identity provider, by name"
+        },
+        "serviceClientRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The OAuth app client of an oauth_client_credentials server, by name"
+        },
+        "serverConfigs": {
+          "description": "The server's configurations, by name (unique per server); one not stated is deleted. The resource groups granted one are the groups' (a ResourceGroup binds it).",
+          "items": {
+            "$ref": "#/$defs/ServerConfigSpec"
+          },
+          "title": "Serverconfigs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "baseUrl"
+      ],
+      "title": "MCPServerSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "EnvSecret": {
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "description": "An environment variable of the client",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+          "title": "Env",
+          "type": "string"
+        }
+      },
+      "required": [
+        "env"
+      ],
+      "title": "EnvSecret",
+      "type": "object"
+    },
+    "FileSecret": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "A file the client reads (as data, never run)",
+          "maxLength": 4096,
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "title": "FileSecret",
+      "type": "object"
+    },
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    },
+    "SecretRef": {
+      "additionalProperties": false,
+      "description": "A secret, by reference only: `{secretRef: {env: NAME}}` or\n`{secretRef: {file: PATH}}`. A literal value is refused. The client\nresolves it and sends the value beside the documents (`secrets`).",
+      "properties": {
+        "secretRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvSecret"
+            },
+            {
+              "$ref": "#/$defs/FileSecret"
+            }
+          ],
+          "description": "Where the client reads the secret",
+          "title": "Secretref"
+        }
+      },
+      "required": [
+        "secretRef"
+      ],
+      "title": "SecretRef",
+      "type": "object"
+    },
+    "ServerConfigSpec": {
+      "additionalProperties": false,
+      "description": "A configuration of the server: how the gateway reaches it for a user and how the portal shows it.",
+      "properties": {
+        "name": {
+          "description": "Configuration name",
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional description",
+          "title": "Description"
+        },
+        "priority": {
+          "default": 100,
+          "description": "Priority for selection (lower = higher priority)",
+          "minimum": 1,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "isDefault": {
+          "default": false,
+          "description": "Whether this is the default config",
+          "title": "Isdefault",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether this config is enabled",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "displayName": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Display name for user portal",
+          "title": "Displayname"
+        },
+        "displayDescription": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Display description for user portal",
+          "title": "Displaydescription"
+        },
+        "iconUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Icon URL for user portal",
+          "title": "Iconurl"
+        },
+        "oauthClientRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The OAuth app client users sign in with, by name (an OAuth server's configuration needs one); set when the configuration is created"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ServerConfigSpec",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "MCPServer",
+      "metadata": {
+        "name": "crm"
+      },
+      "spec": {
+        "baseUrl": "https://crm.example.com",
+        "mcpEndpointPath": "/mcp",
+        "authType": "bearer",
+        "authToken": {
+          "secretRef": {
+            "env": "CRM_MCP_TOKEN"
+          }
+        },
+        "serverConfigs": [
+          {
+            "name": "default",
+            "isDefault": true
+          }
+        ]
+      }
+    }
+  ]
+}

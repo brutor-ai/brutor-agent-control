@@ -198,45 +198,55 @@ def test_a_json_integer_within_a_doubles_range_is_read(body):
 
 
 # ---------------------------------------------------------------------------
-# The argument-policy import
+# An argument policy's threshold, through the configuration API
+#
+# The YAML imports are gone (`POST .../argument-policies/import.yaml`
+# among them): a document is read by the CLI, whose YAML reader refuses a
+# number JSON has not (`cli/crates/brutor-cli/src/config/yaml.rs`), and
+# arrives as JSON at the configuration API, which refuses a number past a
+# double's range as every JSON body is refused, and writes nothing.
 # ---------------------------------------------------------------------------
 
-BASE = "/v1/admin/argument-policies"
-PRESENT = {"allow_only_if": "field_present", "values": ["amount"]}
+BASE = "/v1/admin/config"
+_n = {"i": 0}
+
+
+def _encryption():
+    from app.services.config_manager import ConfigManager
+    from app.services.oauth.encryption_service import EncryptionService
+
+    return EncryptionService(config_manager=ConfigManager(logger=BrutorLogger("t"), validate=False))
 
 
 @pytest.fixture(scope="module")
 def h():
+    from app.api.v1.endpoints.admin.config import create_config_router
+
     for url in throwaway_pg_database("arg_policy_non_finite"):
         harness = build_admin_harness(
-            [create_argument_policies_router(BrutorLogger("test-arg-policy-non-finite"))], database_url=url
+            [create_config_router(BrutorLogger("test-arg-policy-non-finite"), encryption_service=_encryption()),
+             create_argument_policies_router(BrutorLogger("test-arg-policy-non-finite"))], database_url=url
         )
         yield harness
         harness.close()
 
 
-def _document(name: str, value: str, analyzer_config: str = "") -> str:
-    return (
-        "policies:\n"
-        f"- name: {name}\n"
-        "  surface: mcp_input\n"
-        "  target: '*/transfer_funds'\n"
-        "  argument_key: '*'\n"
-        "  analyzer: json\n"
-        f"{analyzer_config}"
-        "  rules:\n"
-        "  - allow_only_if: field_present\n"
-        "    values: [amount]\n"
-        "  - deny_if: field_gt\n"
-        "    field: amount\n"
-        f"    value: {value}\n"
-    )
+def _body(name: str, value: str) -> str:
+    """The apply request as raw JSON text, the threshold written as given."""
+    _n["i"] += 1
+    document = json.dumps({
+        "apiVersion": "ai.brutor/config/v1", "kind": "ArgumentPolicy", "metadata": {"name": name},
+        "spec": {"surface": "mcp_input", "target": "*/transfer_funds", "argumentKey": "*", "analyzer": "json",
+                 "rules": [{"allowOnlyIf": "field_present", "values": ["amount"]},
+                           {"denyIf": "field_gt", "field": "amount", "value": "__V__"}]},
+    })
+    text = json.dumps({"documents": [json.loads(document)], "stack": f"nf-{_n['i']}"})
+    return text.replace('"__V__"', value)
 
 
-def _import(h, text: str):
-    return h.client.post(
-        f"{BASE}/import.yaml", content=text.encode(), headers={**h.headers("t1"), "content-type": "application/x-yaml"}
-    )
+def _apply(h, text: str):
+    return h.client.post(f"{BASE}/apply", content=text.encode(),
+                         headers={**h.headers("t1"), "content-type": "application/json"})
 
 
 def _stored(h, name: str):
@@ -247,59 +257,40 @@ def _stored(h, name: str):
         s.close()
 
 
-@pytest.mark.parametrize("value, why", [
-    (".nan", NON_FINITE_MESSAGE), (".Inf", NON_FINITE_MESSAGE), ("-.INF", NON_FINITE_MESSAGE),
-    ("!!float nan", NON_FINITE_MESSAGE), ("1.0e+999", OUT_OF_RANGE_MESSAGE), (PAST_A_DOUBLE, OUT_OF_RANGE_MESSAGE),
-    ("-" + PAST_A_DOUBLE + ".0", OUT_OF_RANGE_MESSAGE), ("1" * 5000, OUT_OF_RANGE_MESSAGE),
-])
-def test_an_import_with_a_threshold_json_has_not_is_refused_and_writes_nothing(h, value, why):
+@pytest.mark.parametrize("value", ["1.0e+999", PAST_A_DOUBLE, "-" + PAST_A_DOUBLE + ".0", "1" * 5000])
+def test_a_threshold_past_a_doubles_range_is_refused_and_writes_nothing(h, value):
     name = f"nf-{abs(hash(value)) % 10**8}"
-    text = _document(name, value)
-    r = _import(h, text)
+    r = _apply(h, _body(name, value))
     assert r.status_code == 422, r.text
-    assert r.json() == {"detail": [{
-        "type": "yaml_invalid", "loc": ["body", text.index("value: ") + len("value: ")],
-        "msg": "YAML decode error", "input": REDACTED, "ctx": {"error": why},
-    }]}
+    assert OUT_OF_RANGE_MESSAGE in r.text
     assert _stored(h, name) is None
 
 
-def test_a_number_json_has_not_anywhere_in_the_document_refuses_the_whole_import(h):
-    """Nothing in the document is written: the first entry is valid, the
-    second holds an infinity deep in its analyzer configuration."""
-    first = _document("nf-whole-a", "1000")
-    second = _document("nf-whole-b", "1000", "  analyzer_config:\n    schema: {properties: {amount: {maximum: .inf}}}\n")
-    text = first + second[len("policies:\n"):]
-    r = _import(h, text)
-    assert r.status_code == 422, r.text
-    assert r.json()["detail"][0]["ctx"] == {"error": NON_FINITE_MESSAGE}
-    assert _stored(h, "nf-whole-a") is None and _stored(h, "nf-whole-b") is None
-
-
-@pytest.mark.parametrize("value", ["'.nan'", "nan", "inf", '"Infinity"', "1e999", "'-1.5s'"])
+@pytest.mark.parametrize("value", ['".nan"', '"Infinity"', '"1e999"'])
 def test_a_threshold_written_as_text_is_not_a_number_and_is_refused_as_one(h, value):
-    """Quoted, or a plain scalar YAML does not read as a number: text, which
-    a numeric comparison refuses (the entry's error), never a NaN."""
     name = f"nf-text-{abs(hash(value)) % 10**8}"
-    r = _import(h, _document(name, value))
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["created"] == [] and "requires a numeric 'value'" in body["errors"][0]["error"]
+    r = _apply(h, _body(name, value))
+    assert r.status_code == 422, r.text
     assert _stored(h, name) is None
 
 
-def test_text_that_looks_like_a_non_finite_number_is_an_equality_operand_as_written(h):
-    text = _document("nf-eq", "1").replace("deny_if: field_gt", "deny_if: field_eq").replace("value: 1", "value: '.nan'")
-    r = _import(h, text)
-    assert r.status_code == 200, r.text
-    assert r.json()["created"] == ["nf-eq"]
-    assert _stored(h, "nf-eq").rules[1]["value"] == ".nan"
+@pytest.mark.parametrize("value", [str(2**53 + 1), "-" + str(2**53 + 1), AT_A_DOUBLE])
+@pytest.mark.parametrize("what", ["plan", "apply"])
+def test_an_integer_no_double_holds_exactly_is_refused_at_its_path_never_a_500(h, value, what):
+    # A document's integer past 2^53 cannot be canonicalized (the plan's
+    # digest) or read alike by every reader: a 422 naming where it stands.
+    name = f"nf-int-{abs(hash(value + what)) % 10**8}"
+    r = h.client.post(f"{BASE}/{what}", content=_body(name, value).encode(),
+                      headers={**h.headers("t1"), "content-type": "application/json"})
+    assert r.status_code == 422, r.text
+    assert "documents[0].spec.rules[1].value" in r.text and value.lstrip("-") not in r.text
+    assert _stored(h, name) is None
 
 
 @pytest.mark.parametrize("value, stored", [("-0.0", -0.0), ("1.7976931348623157e+308", sys.float_info.max),
-                                           (AT_A_DOUBLE, int(sys.float_info.max)), ("1_000", 1000)])
-def test_a_finite_threshold_is_imported(h, value, stored):
+                                           (str(2**53), 2**53), ("1000", 1000)])
+def test_a_finite_threshold_is_applied(h, value, stored):
     name = f"nf-ok-{abs(hash(value)) % 10**8}"
-    r = _import(h, _document(name, value))
-    assert r.status_code == 200 and r.json()["created"] == [name], r.text
+    r = _apply(h, _body(name, value))
+    assert r.status_code == 200, r.text
     assert _stored(h, name).rules[1]["value"] == stored

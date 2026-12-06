@@ -1,0 +1,406 @@
+{
+  "recorded_by": "control-plane/tests/test_cli_server_answers.py",
+  "exchanges": [
+    {
+      "name": "device_start",
+      "method": "POST",
+      "path": "/v1/admin/auth/device",
+      "request": {
+        "client_kind": "cli",
+        "host_label": "{{host_label}}",
+        "read_only": false
+      },
+      "status": 200,
+      "response": {
+        "device_code": "{{device_code}}",
+        "user_code": "{{user_code}}",
+        "verification_uri": "https://admin.suite.test/device",
+        "verification_uri_complete": "https://admin.suite.test/device?user_code={{user_code}}",
+        "expires_in": "{{expires_in}}",
+        "interval": 5
+      }
+    },
+    {
+      "name": "device_token_pending",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 400,
+      "response": {
+        "detail": {
+          "code": "authorization_pending",
+          "message": "Waiting for the person to approve in the Admin Console.",
+          "interval": 5
+        }
+      }
+    },
+    {
+      "name": "device_token_slow_down",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 400,
+      "response": {
+        "detail": {
+          "code": "slow_down",
+          "message": "Poll at most every 10 seconds.",
+          "interval": 10
+        }
+      }
+    },
+    {
+      "name": "device_token_issued",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 200,
+      "response": {
+        "access_token": "{{access_token}}",
+        "token_type": "bearer",
+        "expires_in": "{{expires_in}}",
+        "session_kind": "cli",
+        "session_id": "{{session_id}}",
+        "session_expires_at": "{{session_expires_at}}",
+        "idle_timeout_seconds": 28800,
+        "scope": null,
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "username": "admin_t1"
+      }
+    },
+    {
+      "name": "device_token_used",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 400,
+      "response": {
+        "detail": {
+          "code": "invalid_grant",
+          "message": "This device code is not one that waits for a session."
+        }
+      }
+    },
+    {
+      "name": "session_cli",
+      "method": "GET",
+      "path": "/v1/admin/session",
+      "request": null,
+      "status": 200,
+      "response": {
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "expires_at": "{{expires_at}}",
+        "csrf_token": null,
+        "session_kind": "cli",
+        "channel": "cli",
+        "scope": null,
+        "idle_expires_at": "{{idle_expires_at}}",
+        "step_up_for_decisions": true
+      }
+    },
+    {
+      "name": "device_token_denied",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 400,
+      "response": {
+        "detail": {
+          "code": "access_denied",
+          "message": "The sign-in was denied in the Admin Console."
+        }
+      }
+    },
+    {
+      "name": "device_token_expired",
+      "method": "POST",
+      "path": "/v1/admin/auth/device/token",
+      "request": {
+        "device_code": "{{device_code}}",
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+      },
+      "status": 400,
+      "response": {
+        "detail": {
+          "code": "expired_token",
+          "message": "The sign-in expired: run brutor login again."
+        }
+      }
+    },
+    {
+      "name": "password_cli",
+      "method": "POST",
+      "path": "/v1/admin/users/tenant/login",
+      "request": {
+        "client_kind": "cli",
+        "host_label": "{{host_label}}",
+        "read_only": false,
+        "password": "{{password}}",
+        "username": "admin_t1"
+      },
+      "status": 200,
+      "response": {
+        "access_token": "{{access_token}}",
+        "token_type": "bearer",
+        "expires_in": "{{expires_in}}",
+        "session_kind": "cli",
+        "session_id": "{{session_id}}",
+        "session_expires_at": "{{session_expires_at}}",
+        "idle_timeout_seconds": 28800,
+        "scope": null,
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "tenant_display_name": "T1",
+        "is_trial": false,
+        "trial_ends_at": null,
+        "suspended": false,
+        "suspension_reason": null,
+        "password_change_required": false,
+        "admin": {
+          "id": "{{id}}",
+          "admin_type": "tenant",
+          "tenant_id": "t1",
+          "username": "admin_t1",
+          "email": "admin@t1.example",
+          "full_name": null,
+          "is_active": true,
+          "failed_sign_ins": 0,
+          "role_id": "role-t1-admin",
+          "role_name": "Tenant Admin",
+          "roles": [
+            "Tenant Admin"
+          ],
+          "permissions": "{{permissions}}",
+          "last_login": "{{last_login}}",
+          "created_at": "{{created_at}}",
+          "avatar_url": null,
+          "totp_enabled": false,
+          "password_change_required": false
+        }
+      }
+    },
+    {
+      "name": "password_cli_read_only",
+      "method": "POST",
+      "path": "/v1/admin/users/tenant/login",
+      "request": {
+        "client_kind": "cli",
+        "host_label": "{{host_label}}",
+        "read_only": true,
+        "password": "{{password}}",
+        "username": "admin_t1",
+        "scope": [
+          "admin:audit:read",
+          "agent_identity:read"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "access_token": "{{access_token}}",
+        "token_type": "bearer",
+        "expires_in": "{{expires_in}}",
+        "session_kind": "cli",
+        "session_id": "{{session_id}}",
+        "session_expires_at": "{{session_expires_at}}",
+        "idle_timeout_seconds": 28800,
+        "scope": [
+          "admin:audit:read",
+          "agent_identity:read"
+        ],
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "tenant_display_name": "T1",
+        "is_trial": false,
+        "trial_ends_at": null,
+        "suspended": false,
+        "suspension_reason": null,
+        "password_change_required": false,
+        "admin": {
+          "id": "{{id}}",
+          "admin_type": "tenant",
+          "tenant_id": "t1",
+          "username": "admin_t1",
+          "email": "admin@t1.example",
+          "full_name": null,
+          "is_active": true,
+          "failed_sign_ins": 0,
+          "role_id": "role-t1-admin",
+          "role_name": "Tenant Admin",
+          "roles": [
+            "Tenant Admin"
+          ],
+          "permissions": "{{permissions}}",
+          "last_login": "{{last_login}}",
+          "created_at": "{{created_at}}",
+          "avatar_url": null,
+          "totp_enabled": false,
+          "password_change_required": false
+        }
+      }
+    },
+    {
+      "name": "password_cli_enrollment_required",
+      "method": "POST",
+      "path": "/v1/admin/users/tenant/login",
+      "request": {
+        "client_kind": "cli",
+        "host_label": "{{host_label}}",
+        "read_only": false,
+        "password": "{{password}}",
+        "username": "admin_t1"
+      },
+      "status": 200,
+      "response": {
+        "requires_2fa_enrollment": true,
+        "temp_token": "{{temp_token}}",
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "tenant_display_name": "T1",
+        "admin": {
+          "username": "admin_t1",
+          "email": "admin@t1.example"
+        }
+      }
+    },
+    {
+      "name": "password_cli_2fa_challenge",
+      "method": "POST",
+      "path": "/v1/admin/users/tenant/login",
+      "request": {
+        "client_kind": "cli",
+        "host_label": "{{host_label}}",
+        "read_only": false,
+        "password": "{{password}}",
+        "username": "admin_t1"
+      },
+      "status": 200,
+      "response": {
+        "requires_2fa": true,
+        "temp_token": "{{temp_token}}",
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "tenant_display_name": "T1",
+        "admin": {
+          "username": "admin_t1",
+          "email": "admin@t1.example"
+        }
+      }
+    },
+    {
+      "name": "login_2fa_cli",
+      "method": "POST",
+      "path": "/v1/admin/users/login/2fa",
+      "request": {
+        "code": "{{code}}",
+        "temp_token": "{{temp_token}}"
+      },
+      "status": 200,
+      "response": {
+        "access_token": "{{access_token}}",
+        "token_type": "bearer",
+        "expires_in": "{{expires_in}}",
+        "session_kind": "cli",
+        "session_id": "{{session_id}}",
+        "session_expires_at": "{{session_expires_at}}",
+        "idle_timeout_seconds": 28800,
+        "scope": null,
+        "admin_type": "tenant",
+        "tenant_id": "t1",
+        "tenant_display_name": "T1",
+        "is_trial": false,
+        "trial_ends_at": null,
+        "suspended": false,
+        "suspension_reason": null,
+        "password_change_required": false,
+        "admin": {
+          "id": "{{id}}",
+          "admin_type": "tenant",
+          "tenant_id": "t1",
+          "username": "admin_t1",
+          "email": "admin@t1.example",
+          "full_name": null,
+          "is_active": true,
+          "failed_sign_ins": 0,
+          "role_id": "role-t1-admin",
+          "role_name": "Tenant Admin",
+          "roles": [
+            "Tenant Admin"
+          ],
+          "permissions": "{{permissions}}",
+          "last_login": "{{last_login}}",
+          "created_at": "{{created_at}}",
+          "avatar_url": null,
+          "totp_enabled": true,
+          "password_change_required": false
+        }
+      }
+    },
+    {
+      "name": "decision_step_up_required",
+      "method": "POST",
+      "path": "/v1/admin/approvals/a-1/approve",
+      "request": {
+        "note": "checked"
+      },
+      "status": 428,
+      "response": {
+        "detail": {
+          "code": "step_up_required",
+          "message": "A decision made from the CLI needs a fresh code from your authenticator: send X-Brutor-Step-Up: totp=<code>.",
+          "header": "X-Brutor-Step-Up",
+          "methods": [
+            "totp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "decision_step_up_failed",
+      "method": "POST",
+      "path": "/v1/admin/approvals/a-1/approve",
+      "request": {
+        "note": "checked"
+      },
+      "status": 401,
+      "response": {
+        "detail": {
+          "code": "step_up_failed",
+          "message": "The code is wrong or was used already: wait for the next code of your authenticator."
+        }
+      }
+    },
+    {
+      "name": "decision_with_step_up",
+      "method": "POST",
+      "path": "/v1/admin/approvals/a-1/approve",
+      "request": {
+        "note": "checked"
+      },
+      "status": 200,
+      "response": {
+        "id": "{{id}}",
+        "status": "approved",
+        "resolved_by": "admin:x",
+        "resolved_at": "{{resolved_at}}",
+        "approval_token": "tok",
+        "message": "Tool call 'send_payment' approved"
+      }
+    }
+  ]
+}

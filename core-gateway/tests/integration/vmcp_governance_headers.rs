@@ -95,13 +95,7 @@ async fn world(pool: &PgPool) -> World {
     let a = upstream().await;
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent' WHERE id = $1",
-    )
-    .bind(RG)
-    .execute(pool)
-    .await
-    .expect("the AI System");
+    common::make_ai_system(pool, RG, Some("agent")).await;
     common::seed_end_user(pool, USER, T).await;
     common::add_direct_membership(pool, USER, RG, T).await;
     common::seed_mcp_server_with_base_url(pool, A, T, A, &a.uri()).await;

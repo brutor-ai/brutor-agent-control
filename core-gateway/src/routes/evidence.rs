@@ -624,10 +624,20 @@ async fn verify_bundle(
         Ok(t) => t,
         Err(r) => return r.into(),
     };
+    // The deployment's own retired keys keep their windows whatever trust
+    // set the caller names: a retired key's later signature is no evidence.
+    let key_valid_until = match key::key_valid_until(&state.db).await {
+        Ok(w) => w,
+        Err(e) => {
+            return crate::services::db_errors::unavailable("the evidence key set", &e)
+                .into_response();
+        }
+    };
     let v = brutor_evidence::bundle::verify(
         &body.bundle,
         &brutor_evidence::bundle::VerifyOptions {
             trusted_kids: Some(trusted),
+            key_valid_until,
             expected_digest: body.bundle_digest.clone(),
         },
     );

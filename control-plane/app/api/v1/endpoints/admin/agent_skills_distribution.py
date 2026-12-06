@@ -34,9 +34,8 @@ from app.core.logging_system import BrutorLogger
 from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.database.models.agent_skill import AgentSkill
-from app.database.models.agent_skill_distribution import AgentSkillDistributionClearance
 from app.database.models.resource_mixins import actor_name
-from app.services import admin_audit
+from app.services import agent_skill_admin as skill_admin
 from app.services import agent_skill_distribution as distribution
 from app.services.cache_invalidation import invalidate_proxy_cache
 
@@ -95,19 +94,10 @@ def create_agent_skills_distribution_router(logger: BrutorLogger) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
         return skill
 
-    def _recorded(db: Session, skill: AgentSkill) -> Dict[str, Any]:
-        """What a change here changes, as stored: the switch and the clearance
-        (read, never decided again: `distribution.state` may decide)."""
-        clearance = db.get(AgentSkillDistributionClearance, skill.id)
-        return {"skill_id": skill.id, "distribution_enabled": bool(skill.distribution_enabled),
-                "clearance": clearance.to_dict() if clearance is not None else None}
+    _recorded = skill_admin.distribution_recorded
 
     def _audit(request, db, admin, admin_type, tenant_id, action, skill, before, details):
-        admin_audit.record(request, db, admin, admin_type, action=action,
-                           resource_type=TenantResourceTypes.AGENT_SKILLS.value, resource_id=skill.id,
-                           tenant_id=tenant_id, before=before, after=_recorded(db, skill),
-                           details={"skill_name": skill.name, "version": skill.version,
-                                    "content_hash": skill.content_hash, **details})
+        skill_admin.audit_distribution(request, db, admin, admin_type, tenant_id, action, skill, before, details)
 
     @router.get(
         "/agent-skills/{skill_id}/distribution",
@@ -148,19 +138,7 @@ def create_agent_skills_distribution_router(logger: BrutorLogger) -> APIRouter:
     ):
         admin, tenant_id, admin_type = admin_and_tenant
         skill = _skill(db, tenant_id, skill_id, lock=True)
-        before = _recorded(db, skill)
-        skill.distribution_enabled = body.enabled
-        db.flush()
-        clearance = distribution.refresh(db, skill, decided_by=actor_name(admin))
-        if before["distribution_enabled"] != body.enabled:
-            _audit(request, db, admin, admin_type, tenant_id, "agent_skill_distribution_update", skill, before, {
-                "clearance_admitted": clearance.admitted if clearance is not None else None,
-            })
-            logger.info("Agent Skill standard distribution switched", context={
-                "skill_id": skill_id, "skill_name": skill.name, "version": skill.version,
-                "tenant_id": tenant_id, "distribution_enabled": body.enabled,
-            })
-        block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill_id, "distribution"))
+        skill_admin.set_distribution(request, db, admin, admin_type, tenant_id, skill, body.enabled, logger)
         return distribution.state(db, skill, decided_by=actor_name(admin))
 
     @router.post(

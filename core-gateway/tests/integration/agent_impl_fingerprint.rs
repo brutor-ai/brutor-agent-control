@@ -59,16 +59,7 @@ struct Fixture<'a> {
 impl<'a> Fixture<'a> {
     async fn new(pool: &'a PgPool, tenant: &'a str, system: &'a str, agent: &'a str) -> Self {
         common::seed_tenant(pool, tenant).await;
-        sqlx::query(
-            "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-             name, is_active, is_system, group_type, system_kind) \
-             VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent')",
-        )
-        .bind(system)
-        .bind(tenant)
-        .execute(pool)
-        .await
-        .expect("seed system");
+        common::seed_ai_system(pool, system, tenant, Some("agent")).await;
         sqlx::query(
             "INSERT INTO agent_identities (id, tenant_id, name, source, enabled, status, default_deny) \
              VALUES ($1, $2, $1, 'manual', true, 'active', false)",

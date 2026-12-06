@@ -92,7 +92,7 @@ import FactSourceTrustToggle from '../common/FactSourceTrustToggle';
 import { downloadBlobAsFile } from '../../lib/agentSkillTypes';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
-import { GroupHierarchyTree } from '../../lib/groupTypes';
+import { GroupHierarchyTree, type SkillGlobalLimits } from '../../lib/groupTypes';
 // Tenant-wide per-skill Limits/Policies reuse the classic RG skill forms (DRY).
 import AuditInfoTab from '../common/AuditInfoTab';
 import SkillConformancePanel from './SkillConformancePanel';
@@ -427,9 +427,7 @@ const AgentSkillDetailPanel: React.FC<AgentSkillDetailPanelProps> = ({
     const [editErrors, setEditErrors] = useState<ValidationErrors>({});
     const [savingEdits, setSavingEdits] = useState(false);
     // Tenant-wide default Limits / Policies (min-wins with each Resource Group).
-    const [tenantLimits, setTenantLimits] = useState<Record<string, any>>(
-        (skill.tenant_limits as Record<string, any>) || {},
-    );
+    const [tenantLimits, setTenantLimits] = useState<SkillGlobalLimits>(skill.tenant_limits ?? {});
     // A skill's own governance is not acted on in this release: it is not
     // offered, and one stored before is shown read-only on the Limits tab.
     const storedTenantGovernance = Object.entries((skill.tenant_governance as Record<string, unknown> | null) ?? {}).filter(

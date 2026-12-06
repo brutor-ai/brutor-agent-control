@@ -10,15 +10,25 @@ known limits.
 ## Start
 
 ```bash
-docker compose up -d
+./docker-start.sh          # macOS, Linux; .\docker-start.ps1 (or docker-start.bat) on Windows
 ```
 
 The package's `.env` already holds the secrets and the administrator's
 password, generated for your download. There is nothing to edit.
 
+The script checks this machine first and prints one list: Docker installed and
+running, Docker Engine 23.0.0 or later, Compose 2.7.0 or later, the CPUs,
+memory and disk Docker has, the ports, and the skill sandbox (the skill
+runner's own self-test, run once in a throwaway container). A MISSING line
+stops it before anything starts, with what to do; a WARNING does not. Where the
+skill sandbox cannot work (a kernel without Landlock), everything starts and
+Agent Skill scripts are refused until it is fixed: the package's README.md,
+"Agent Skill scripts are refused", says what to do.
+
 The first start pulls the images and sets up the database. With the images
 already on the machine, `docker compose up -d` returned after 16.7 seconds and
-all seven services were healthy after 22.5 seconds.
+all seven services were healthy after 22.5 seconds. `docker compose up -d` is
+the manual way to start, without the checks.
 
 ```bash
 docker compose ps
@@ -45,11 +55,12 @@ docker compose logs core | grep Edition
 {"level":"INFO","fields":{"message":"Edition check passed: community edition"}, ...}
 ```
 
-`./start.sh` (macOS, Linux) and `.\start.ps1` (Windows) run the same
+`./docker-start.sh` (macOS, Linux) and `.\docker-start.ps1` (Windows) run
 `docker compose up`, then wait until the stack is healthy and print the
-addresses. They ask no questions. Use them if you cloned the source repository
-instead of downloading the package: they generate the values a downloaded
-package already has in `.env`.
+addresses (the skill runner is not waited for: the end says whether Agent
+Skill scripts run). They ask no questions. From a clone of the source
+repository they also generate the values a downloaded package already has in
+`.env`.
 
 Do not export `COMPOSE_PROJECT_NAME` in your shell. The package sets its own
 Compose project name, `brutor-agent-control`; an exported one overrides it, and
@@ -194,8 +205,12 @@ Control, Approvals, or with `./demo.sh approve`.
 
 ```bash
 docker compose down        # stop; data is kept
-docker compose down -v     # stop and delete all data
+./docker-cleanup.sh        # remove the installation: lists, then asks
 ```
+
+`./docker-cleanup.sh` removes this installation's containers, its volumes (all
+its data), its networks and the images its Compose files name, each by its
+exact name:tag; nothing else (no prune). `--force` does not ask.
 
 If the demo system is running, stop it first with `./demo.sh down`:
 `docker compose down` removes `brutor-network`, which the demo's containers are

@@ -195,8 +195,12 @@ class AISystemSummary(BrutorModel):
             "against the root systems of its run segments."
         ),
     )
-    lifecycle_stage: Optional[LifecycleStage] = Field(
-        None, description="proposed | approved | active | deprecated | retired"
+    lifecycle_stage: LifecycleStage = Field(
+        ...,
+        description=(
+            "proposed | approved | active | deprecated | retired. Always set: "
+            "an AI System is born proposed and moves only through the lifecycle gate."
+        ),
     )
     eu_ai_act_risk_tier: Optional[EuAiActRiskTier] = Field(
         None, description="minimal | limited | high | unacceptable"

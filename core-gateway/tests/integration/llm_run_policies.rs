@@ -54,16 +54,13 @@ pub(crate) async fn topology(pool: &PgPool, mock_uri: &str, stage: &str) -> (Str
         "network_findings_include_workload": false, "key_refused_network_classes": []
     });
     IdentityPolicy::validate(&policy).expect("the AI System's identity policy is a valid one");
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-         lifecycle_stage = $2, identity_policy = $3 WHERE id = $1",
-    )
-    .bind(RG)
-    .bind(stage)
-    .bind(&policy)
-    .execute(pool)
-    .await
-    .expect("make the group an AI System");
+    common::make_ai_system_in_stage(pool, RG, Some("agent"), stage).await;
+    sqlx::query("UPDATE resource_groups SET identity_policy = $2 WHERE id = $1")
+        .bind(RG)
+        .bind(&policy)
+        .execute(pool)
+        .await
+        .expect("make the group an AI System");
     common::seed_end_user(pool, 9871, &tenant).await;
     common::add_direct_membership(pool, 9871, RG, &tenant).await;
     common::seed_llm_provider(pool, "prov-rp", &tenant, "openai").await;
@@ -74,6 +71,7 @@ pub(crate) async fn topology(pool: &PgPool, mock_uri: &str, stage: &str) -> (Str
 }
 
 pub(crate) async fn insert_policy(pool: &PgPool, tenant: &str, rule: &Value) {
+    crate::common::seed_names_a_policy_names(pool, tenant, rule).await;
     let stored = run_policy::StoredPolicy::from_rule(rule, 1, true);
     sqlx::query(
         "INSERT INTO run_policies (tenant_id, group_id, id, kind, definition, effect, mode, version, enabled) \

@@ -38,6 +38,8 @@ import MissionControl from '../components/monitoring/MissionControl';
 import MissionControlDashboard from '../components/monitoring/MissionControlDashboard';
 import AssuranceInboxPage from '../components/monitoring/AssuranceInboxPage';
 import ApprovalsPage from '../components/approvals/ApprovalsPage';
+import DeviceSignInPage from '../components/auth/DeviceSignInPage';
+import { DEVICE_SCREEN, userCodeOfScreen } from '../lib/deviceSignIn';
 import ServerConfigTab from '../components/mcp/ServerConfigTab';
 import GuardrailsTab from '../components/guardrails/GuardrailsTab';
 import ArgumentPoliciesTab from '../components/argument-policies/ArgumentPoliciesTab';
@@ -137,6 +139,14 @@ export const SCREENS: readonly ScreenRoute[] = [
         name: 'approvals',
         ids: ['approvals'],
         render: () => <ApprovalsPage />,
+    },
+    {
+        // The CLI's device sign-in: opened from `<console>/device`, not from
+        // the navigation (`lib/deviceSignIn.ts`).
+        name: 'device-sign-in',
+        ids: [DEVICE_SCREEN],
+        prefixes: [`${DEVICE_SCREEN}:`],
+        render: ({ activeTab }) => <DeviceSignInPage key={activeTab} initialCode={userCodeOfScreen(activeTab)} />,
     },
     {
         // The RG-card dashboard is the landing page.

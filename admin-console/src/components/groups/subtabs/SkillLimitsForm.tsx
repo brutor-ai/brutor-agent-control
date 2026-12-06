@@ -26,10 +26,10 @@ import { fieldCapacity } from '../../../lib/limitCapacity';
 import { GroupSkillLimitsHelpModal } from './GroupSkillLimitsHelpModal';
 
 interface SkillLimitsFormProps {
-    value: SkillGlobalLimits | Record<string, any>;
-    onChange: (next: SkillGlobalLimits | Record<string, any>) => void;
-    inherited?: SkillGlobalLimits | Record<string, any> | null;
-    effective?: SkillGlobalLimits | Record<string, any> | null;
+    value: SkillGlobalLimits;
+    onChange: (next: SkillGlobalLimits) => void;
+    inherited?: SkillGlobalLimits | null;
+    effective?: SkillGlobalLimits | null;
     capacity?: LimitCapacityInfo | null;
     disabled?: boolean;
 }

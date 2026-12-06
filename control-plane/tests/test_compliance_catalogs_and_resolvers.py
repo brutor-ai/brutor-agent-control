@@ -470,6 +470,10 @@ class TestSealing:
         assert rec["disposition"] == {"decision": "accept", "approver": "human", "human_disposed": True,
                                       "authority": "ctr-1"}
         assert rec["context"]["contract_version"] == "3"
+        assert rec["context"]["self_approved"] == "false"
+        contract.self_approved = True
+        sealing_hooks.seal_epoch_boundary(db, contract)
+        assert sent[-1][1][0]["context"]["self_approved"] == "true"
         contract.approved_by = None
         sealing_hooks.seal_epoch_boundary(db, contract)
         assert sent[-1][1][0]["disposition"]["approver"] == "policy"
@@ -648,8 +652,9 @@ class TestSealingHooksOverHttp:
         r = harness.client.post(f"/v1/admin/ai-systems/{SYS_HIGH}/contracts", headers=h)
         assert r.status_code in (200, 201), r.text
         cid = r.json()["contract"]["id"]
-        assert harness.client.post(f"/v1/admin/contracts/{cid}/approve", headers=h, json={}).status_code == 200
-        r = harness.client.post(f"/v1/admin/contracts/{cid}/promote", headers=h, json={})
+        second = harness.second_person_headers(TENANT)
+        assert harness.client.post(f"/v1/admin/contracts/{cid}/approve", headers=second, json={}).status_code == 200
+        r = harness.client.post(f"/v1/admin/contracts/{cid}/promote", headers=second, json={})
         assert r.status_code == 200, r.text  # sealing failed; the promotion stands
         assert r.json()["status"] == "active"
         rec = sent[-1][0]

@@ -9,7 +9,7 @@ encrypting key version to it, in every sealed column of the schema
 A pass walks a column in key order, a page at a time. A value already under
 the encrypting version is left alone; any other is opened and sealed again
 for the same row (its table, column, key and tenant: `columns.py`) and, in
-a JSON or YAML document, the same place (its JSON Pointer: `places.py`), and
+a JSON document, the same place (its JSON Pointer: `places.py`), and
 written back only if the row still holds the value that was read
 (compare and set, each row in its own statement). So a pass:
 
@@ -30,11 +30,8 @@ it (the database is unreachable) does nothing either.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-
-import yaml
 
 from sqlalchemy import text
 
@@ -48,8 +45,6 @@ LOCK = "brutor.keyring.reencrypt"
 PAGE_SIZE = 200
 #: The most values of one pass reported one by one; the rest are counted.
 MAX_VALUE_EVENTS = 20
-#: Where an envelope may be inside an `EMBEDDED` value.
-_EMBEDDED = re.compile(r"bk1\.[A-Za-z0-9_-]+")
 
 
 @dataclass
@@ -154,7 +149,7 @@ def plan(column: SealedColumn, value: str, context_at: Callable[[Optional[str]],
             out.not_sealed = bool(value)
             return out
         new = rewrap.token(column, context_at(None), value, out)
-    elif column.shape is Shape.JSON:
+    else:
         try:
             doc = json.loads(value)
         except ValueError:
@@ -166,26 +161,6 @@ def plan(column: SealedColumn, value: str, context_at: Callable[[Optional[str]],
         }
         changed = places.replace_json_strings(doc, replacements)
         new = value if changed == doc else stored_json.dumps(changed)
-    else:
-        try:
-            found = places.yaml_scalars(value)
-        except yaml.YAMLError:
-            out.failures.append("the column does not hold a YAML document")
-            return out
-        sealed = {p: s.value for p, s in found.scalars.items() if envelope.is_envelope(s.value)}
-        if any(envelope.is_envelope(v) for v in found.ambiguous.values()):
-            out.failures.append("an envelope at more than one place of the document (a YAML alias or a repeated key)")
-            return out
-        if len(sealed) != len(_EMBEDDED.findall(value)):
-            out.failures.append("an envelope that is not a whole value written at its place in the document")
-            return out
-        replacements = {p: rewrap.token(column, context_at(p), token, out) for p, token in sealed.items()}
-        changed = {p: t for p, t in replacements.items() if t != sealed[p]}
-        try:
-            new = places.replace_yaml_scalars(value, changed)
-        except places.UnplaceableDocument as e:
-            out.failures.append(str(e))
-            return out
     if new != value and not out.failures:
         out.rewritten = new
     elif new != value:
@@ -195,46 +170,27 @@ def plan(column: SealedColumn, value: str, context_at: Callable[[Optional[str]],
     return out
 
 
-#: The keys whose values are secrets inside a JSON or embedded column.
+#: The keys whose values are secrets inside a JSON column.
 SECRET_KEYS = frozenset({"api_key", "aws_secret_access_key", "aws_session_token"})
-_YAML_SECRET = re.compile(r"^\s*-?\s*(api_key|aws_secret_access_key|aws_session_token)\s*:\s*(.+?)\s*$", re.M)
 
 
 def clear_text(column: SealedColumn, value: Optional[str]) -> List[str]:
     """Where `value` of `column` holds a secret that is not an envelope: the
     whole value of a `WHOLE` column; the secret keys of a JSON column (and
-    each `*_encrypted` key) and of an embedded YAML document, each by its
-    JSON Pointer.
+    each `*_encrypted` key), each by its JSON Pointer.
     Empty for NULL. A sealed column holds an envelope or NULL, nothing else."""
     if value is None:
         return []
     if column.shape is Shape.WHOLE:
         return [] if envelope.is_envelope(value) else ["(the value)"]
-    found: List[str] = []
-    if column.shape is Shape.JSON:
-        try:
-            doc = json.loads(value)
-        except ValueError:
-            return ["(not JSON)"]
-
-        for pointer, leaf in places.json_strings(doc):
-            name = pointer.rsplit("/", 1)[-1]
-            if (name in SECRET_KEYS or name.endswith("_encrypted")) and leaf and not envelope.is_envelope(leaf):
-                found.append(pointer)
-        return found
     try:
-        scalars = places.yaml_scalars(value).scalars
-    except yaml.YAMLError:
-        # Not a document the scan can read: each line that names a secret.
-        for match in _YAML_SECRET.finditer(value):
-            text = match.group(2).strip().strip('"').strip("'")
-            if text and not envelope.is_envelope(text):
-                found.append(match.group(1))
-        return found
-    for pointer, scalar in scalars.items():
+        doc = json.loads(value)
+    except ValueError:
+        return ["(not JSON)"]
+    found: List[str] = []
+    for pointer, leaf in places.json_strings(doc):
         name = pointer.rsplit("/", 1)[-1]
-        if (name in SECRET_KEYS or name.endswith("_encrypted")) and scalar.value \
-                and not envelope.is_envelope(scalar.value):
+        if (name in SECRET_KEYS or name.endswith("_encrypted")) and leaf and not envelope.is_envelope(leaf):
             found.append(pointer)
     return found
 
@@ -242,14 +198,12 @@ def clear_text(column: SealedColumn, value: Optional[str]) -> List[str]:
 def _headers(column: SealedColumn, value: str) -> List[envelope.EnvelopeHeader]:
     if column.shape is Shape.WHOLE:
         tokens: Iterable[str] = [value]
-    elif column.shape is Shape.JSON:
+    else:
         try:
             doc = json.loads(value)
         except ValueError:
             return []
         tokens = [leaf for _, leaf in places.json_strings(doc)]
-    else:
-        tokens = _EMBEDDED.findall(value)
     return [h for h in (envelope.header(t) for t in tokens) if h is not None]
 
 

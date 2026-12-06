@@ -22,13 +22,11 @@ same row and column and to its place in the document: its JSON Pointer
 purpose, bound to their tenant and key id; the token issuers' keys
 likewise, bound to their issuer and key id.
 
-A column holds envelopes in one of three shapes:
+A column holds envelopes in one of two shapes:
 
 * `WHOLE`: the value is one envelope (or NULL);
 * `JSON`: a JSON document whose string leaves include envelopes (provider
-  lists, export destination settings);
-* `EMBEDDED`: text with envelopes inside it (a YAML policy document whose
-  secrets are sealed in place, each a whole scalar of the document).
+  lists, export destination settings).
 """
 
 from __future__ import annotations
@@ -44,7 +42,6 @@ from app.services.keyring.purpose import Purpose
 class Shape(enum.Enum):
     WHOLE = "whole"
     JSON = "json"
-    EMBEDDED = "embedded"
 
 
 def _token_key_context(row: Dict[str, str]) -> bytes:
@@ -148,9 +145,6 @@ SEALED_COLUMNS: Tuple[SealedColumn, ...] = (
     SealedColumn("audit_export_destinations", "config", "id", Shape.JSON, "json"),
     # The abuse-detection preset's address-hash key, sealed for its row and column.
     SealedColumn("audit_export_destinations", "address_hmac_key_encrypted", "id"),
-    # Policy bundles carry provider secrets sealed in place.
-    SealedColumn("policy_bundles", "yaml_content", "id", Shape.EMBEDDED),
-    SealedColumn("policy_bundles", "resolved_config", "id", Shape.JSON, "json"),
     # Signing keys.
     SealedColumn(
         "a2a_card_signing_keys", "private_key_encrypted", "id",

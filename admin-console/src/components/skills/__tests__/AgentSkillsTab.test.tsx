@@ -35,6 +35,8 @@ const gatewayClient = {
     archiveAgentSkill: vi.fn(),
     importAgentSkills: vi.fn(),
     listAgentSkillExecutions: vi.fn(),
+    // The skill runner's banner (SkillRunnerBanner) asks once per mount.
+    getSkillRunnerStatus: vi.fn(),
 };
 const gateway = {
     gatewayClient,
@@ -173,6 +175,7 @@ describe('AgentSkillsTab', () => {
         granted.set = new Set(['agent_skill:publish', 'agent_skill:update', 'agent_skill:admission:manage']);
         vi.spyOn(console, 'error').mockImplementation(() => {});
         gatewayClient.listAgentSkills.mockResolvedValue(list(DRAFT, PUBLISHED, DISABLED));
+        gatewayClient.getSkillRunnerStatus.mockResolvedValue({ state: 'ready', detail: '', effect: '', failed_checks: {} });
         gatewayClient.createAgentSkill.mockResolvedValue({ skill: { id: 'new-id' }, auto_bound_server_group_ids: [] });
         gatewayClient.updateAgentSkill.mockResolvedValue({ auto_bound_server_group_ids: [] });
         gatewayClient.deleteAgentSkill.mockResolvedValue({});
@@ -195,6 +198,20 @@ describe('AgentSkillsTab', () => {
             expect(screen.getByText(/3 skills total/)).toBeTruthy();
             expect(screen.getByText(/1 published/)).toBeTruthy();
             expect(screen.getByText(/1 drafts/)).toBeTruthy();
+        });
+
+        it("says above the skills when the skill runner cannot run their scripts, and lists them all the same", async () => {
+            gatewayClient.getSkillRunnerStatus.mockResolvedValue({
+                state: 'unavailable',
+                detail: 'landlock: this kernel has no Landlock; run the runner on Linux 6.2 or later',
+                effect: 'Agent Skill scripts are refused (sandbox_unavailable)',
+                backend: 'native',
+                failed_checks: { landlock: 'fail: no Landlock' },
+                checked_at: '2026-12-02T10:00:00Z',
+            });
+            await load();
+            expect(await screen.findByTestId('skill-runner-banner')).toHaveTextContent('Linux 6.2 or later');
+            expect(screen.getByText(/3 skills total/)).toBeTruthy();
         });
 
         it('puts enabled skills first, then sorts by name', async () => {

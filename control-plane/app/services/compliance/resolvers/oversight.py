@@ -307,7 +307,7 @@ def out_of_grant_refused(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
 def least_privilege_declared(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
     contract = ctx.db.execute(
         text(
-            "SELECT id, version, contract_hash, approved_by FROM ai_system_contracts "
+            "SELECT id, version, contract_hash, approved_by, self_approved FROM ai_system_contracts "
             "WHERE tenant_id = :t AND ai_system_id = :sid AND status = 'active' "
             "ORDER BY version DESC LIMIT 1"
         ),
@@ -316,6 +316,9 @@ def least_privilege_declared(ctx: ResolverContext, spec: EvidenceSpec) -> Outcom
     decl = declaration_record(ctx)
     facts = {"active_contract_version": contract[1] if contract else None,
              "contract_human_approval": bool(contract and contract[3]),
+             # The person who minted it approved it (an installation that
+             # allows self-approval): said, never folded into "approved".
+             "contract_self_approved": bool(contract and contract[4]),
              "declaration_sealed": bool(decl)}
     refs = [{"type": "contract", "id": contract[0], "hash": contract[2]}] if contract else []
     if contract is None:

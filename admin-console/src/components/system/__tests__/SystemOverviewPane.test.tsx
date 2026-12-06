@@ -42,7 +42,7 @@ const RESPONSE = {
         card('qdrant', 'q', { status: 'down' }),
         card('llm_upstream', 'm1', { status: 'degraded', target_route: 'ai-models' }),
         card('mcp_server', 's1', { status: 'disabled' }),
-        card('skill_runner', 'future', { status: 'unknown' }),
+        card('skill_runner', 'skill_runner', { status: 'down', target_route: 'agent-skills', detail: 'Skill scripts are refused. Cause: landlock' }),
     ],
 };
 
@@ -80,7 +80,7 @@ describe('SystemOverviewPane', () => {
         expect(infra.getByText('database-pg')).toBeInTheDocument();
         expect(infra.getByText('redis-r')).toBeInTheDocument();
         expect(infra.getByText('qdrant-q')).toBeInTheDocument();
-        expect(infra.getByText('skill_runner-future')).toBeInTheDocument();
+        expect(infra.getByText('skill_runner-skill_runner')).toBeInTheDocument();
         expect(within(sectionOf('LLM Upstreams')).getByText('llm_upstream-m1')).toBeInTheDocument();
         expect(within(sectionOf('MCP Servers')).getByText('mcp_server-s1')).toBeInTheDocument();
         expect(infra.getByText('12 ms')).toBeInTheDocument();
@@ -104,6 +104,13 @@ describe('SystemOverviewPane', () => {
         fireEvent.click(screen.getByTestId('system-overview-card-llm_upstream-m1'));
         expect(onTabChange).toHaveBeenCalledWith('ai-models');
         expect(screen.getByTestId('system-overview-card-database-pg')).toBeDisabled();
+    });
+
+    it('the skill runner card shows its cause and deep-links to Agent Skills', async () => {
+        await open();
+        expect(within(sectionOf('Infrastructure')).getByText('Skill scripts are refused. Cause: landlock')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('system-overview-card-skill_runner-skill_runner'));
+        expect(onTabChange).toHaveBeenCalledWith('agent-skills');
     });
 
     it('without a navigation handler even a routed card is inert', async () => {

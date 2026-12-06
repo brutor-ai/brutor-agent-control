@@ -6354,11 +6354,14 @@ pub(crate) async fn invalidate_model_cache(
     path = "/v1/proxy/llm/models",
     tag = "LLM",
     summary = "List available models (OpenAI-compatible)",
-    description = "Returns the list of models available to the authenticated user based on their resource group assignments. Compatible with the OpenAI GET /v1/models endpoint.",
+    description = "Returns the list of models available to the authenticated user based on their resource group assignments, in the order of their name then id. Compatible with the OpenAI GET /v1/models endpoint, which ignores the paging: `limit` (1 to 1000, default 1000) and `offset` choose a page, and `total` counts every model the caller may call.",
+    params(crate::routes::offset_page::OffsetPageQuery),
     responses(
-        (status = 200, description = "List of available models", body = Value),
+        (status = 200, description = "List of available models", body = ModelList),
+        (status = 400, description = "`limit` outside 1 to 1000 or `offset` below 0"),
         (status = 401, description = "Authentication required"),
     ),
+    extensions(("x-brutor-pagination" = json!({"style": "offset", "limit_max": 1000, "items": "data"}))),
     security(
         ("api_key" = []),
         ("bearer" = []),
@@ -6369,7 +6372,16 @@ pub(crate) async fn list_models(
     client_addr: crate::routes::request::Caller,
     headers: HeaderMap,
     tenant: Option<axum::Extension<TenantContext>>,
+    crate::services::url_params::Query(page): crate::services::url_params::Query<
+        crate::routes::offset_page::OffsetPageQuery,
+    >,
 ) -> Response {
+    let Some(bounds) = page.bounds() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            crate::routes::offset_page::BAD_PAGE,
+        );
+    };
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(id) => id,
         Err(resp) => return resp.into(),
@@ -6430,11 +6442,21 @@ pub(crate) async fn list_models(
     // `owned_by` is the provider slug, stamped after the load.
     state.provider_cache.stamp_models(&mut models).await;
 
-    let data: Vec<Value> = models.iter().map(model_to_openai_object).collect();
-    Json(json!({
-        "object": "list",
-        "data": data
-    }))
+    // A total order (name, then id) so pages never overlap or skip.
+    models.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let total = models.len() as i64;
+    let data: Vec<ModelObject> = bounds
+        .slice(models)
+        .iter()
+        .map(model_to_openai_object)
+        .collect();
+    Json(ModelList {
+        object: "list".to_owned(),
+        data,
+        total,
+        limit: bounds.limit,
+        offset: bounds.offset,
+    })
     .into_response()
 }
 
@@ -6540,14 +6562,48 @@ pub(crate) async fn get_model(
 // Model response helpers
 // ---------------------------------------------------------------------------
 
+/// A model as the OpenAI `/v1/models` answer shows it (the list's items and
+/// the retrieval answer).
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelObject {
+    /// The name a call names the model by.
+    pub id: String,
+    /// Always `model`.
+    pub object: String,
+    /// When the model was created, Unix seconds (0 when unknown).
+    pub created: i64,
+    /// The provider's slug.
+    pub owned_by: String,
+}
+
+/// The model list: a page of the models the caller may call.
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelList {
+    /// Always `list`.
+    pub object: String,
+    /// The page's models, in the order of their name then id.
+    pub data: Vec<ModelObject>,
+    /// Every model the caller may call, over all pages.
+    #[schema(minimum = 0)]
+    pub total: i64,
+    /// The most models this page holds.
+    #[schema(minimum = 1)]
+    pub limit: i64,
+    /// How many models come before this page.
+    #[schema(minimum = 0)]
+    pub offset: i64,
+}
+
 /// Convert an `LlmModel` to the OpenAI `/v1/models` response object format.
-fn model_to_openai_object(model: &crate::models::db::LlmModel) -> Value {
-    json!({
-        "id": model.model_name,
-        "object": "model",
-        "created": model.created_at.map(|t| t.unix_seconds()).unwrap_or(0),
-        "owned_by": model.provider,
-    })
+fn model_to_openai_object(model: &crate::models::db::LlmModel) -> ModelObject {
+    ModelObject {
+        id: model.model_name.clone(),
+        object: "model".to_owned(),
+        created: model.created_at.map(|t| t.unix_seconds()).unwrap_or(0),
+        owned_by: model.provider.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7679,7 +7735,7 @@ mod tests {
             ..Default::default()
         };
 
-        let obj = model_to_openai_object(&model);
+        let obj = serde_json::to_value(model_to_openai_object(&model)).unwrap();
         assert_eq!(obj["id"], "claude-sonnet-4-20250514");
         assert_eq!(obj["object"], "model");
         assert_eq!(obj["owned_by"], "anthropic");
@@ -7695,7 +7751,7 @@ mod tests {
             ..Default::default()
         };
 
-        let obj = model_to_openai_object(&model);
+        let obj = serde_json::to_value(model_to_openai_object(&model)).unwrap();
         assert_eq!(obj["id"], "gpt-4o");
         assert_eq!(obj["created"], 0);
     }
@@ -7709,7 +7765,7 @@ mod tests {
             ..Default::default()
         };
 
-        let obj = model_to_openai_object(&model);
+        let obj = serde_json::to_value(model_to_openai_object(&model)).unwrap();
         // OpenAI clients expect `id` to be the model identifier they pass in requests
         assert_eq!(obj["id"], "claude-sonnet-4-20250514");
     }
@@ -7729,7 +7785,10 @@ mod tests {
             },
         ];
 
-        let data: Vec<Value> = models.iter().map(model_to_openai_object).collect();
+        let data: Vec<Value> = models
+            .iter()
+            .map(|m| serde_json::to_value(model_to_openai_object(m)).unwrap())
+            .collect();
         let response = json!({
             "object": "list",
             "data": data

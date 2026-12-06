@@ -78,7 +78,8 @@ def _policy(db, pid, group="sys", **over):
 
 
 def _extractor(db, rid, action, phase="response", facts=FACTS, group="sys"):
-    db.add(RunFactExtractor(id=rid, tenant_id="t1", group_id=group, action=action, phase=phase, facts=facts))
+    db.add(RunFactExtractor(id=rid, tenant_id="t1", group_id=group, name=rid.replace("_", "-").lower(), action=action,
+                            phase=phase, facts=facts))
     db.flush()
 
 

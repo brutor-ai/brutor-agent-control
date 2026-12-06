@@ -86,7 +86,7 @@ impl OpenAiModerationDetector {
     ///   "enabled": true,
     ///   "api_key": "sk-...",
     ///   "endpoint": "https://api.openai.com/v1/moderations",
-    ///   "timeout_ms": 2000
+    ///   "config": { "timeout_ms": 2000 }
     /// }
     /// ```
     ///
@@ -119,8 +119,10 @@ impl OpenAiModerationDetector {
             .to_string();
         super::detector::check_endpoint("openai_moderation", &endpoint)?;
 
+        // Brutor's settings for the provider are the entry's `config`.
         let timeout_ms = provider_cfg
-            .get("timeout_ms")
+            .get("config")
+            .and_then(|c| c.get("timeout_ms"))
             .and_then(|v| v.as_u64())
             .unwrap_or(OPENAI_DEFAULT_TIMEOUT_MS);
 
@@ -389,9 +391,25 @@ mod openai_tests {
         let cfg = json!({
             "api_key": "sk-test",
             "endpoint": format!("{}/v1/moderations", server.uri()),
-            "timeout_ms": 1000
+            "config": { "timeout_ms": 1000 }
         });
         OpenAiModerationDetector::build(&cfg, &thresholds, reqwest::Client::new()).unwrap()
+    }
+
+    /// The call's timeout is Brutor's setting in the entry's `config`; a
+    /// member of the entry itself is not a setting.
+    #[test]
+    fn the_timeout_is_the_configs() {
+        let build = |cfg: Value| {
+            OpenAiModerationDetector::build(&cfg, &Value::Null, reqwest::Client::new()).unwrap()
+        };
+        let set = build(json!({"api_key": "sk", "config": {"timeout_ms": 750}}));
+        assert_eq!(set.timeout, std::time::Duration::from_millis(750));
+        let outside = build(json!({"api_key": "sk", "timeout_ms": 750}));
+        assert_eq!(
+            outside.timeout,
+            std::time::Duration::from_millis(OPENAI_DEFAULT_TIMEOUT_MS)
+        );
     }
 
     fn moderation_body(scores: Value) -> Value {

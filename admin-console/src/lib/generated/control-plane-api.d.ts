@@ -39,9 +39,9 @@ export interface paths {
          * Get Auth Info
          * @description How to sign in: public, read before anyone has signed in.
          *
-         *     The edition and the sign-in routes this process serves, nothing else:
-         *     no version, no feature list (they fingerprint the build). The
-         *     signed-in `/version` has the version.
+         *     The edition and the sign-in methods this process serves, nothing
+         *     else: no version, no feature list (they fingerprint the build). The
+         *     signed-in `/version` has the version and the capabilities.
          */
         get: operations["get_auth_info_auth_info_get"];
         put?: never;
@@ -711,10 +711,13 @@ export interface paths {
         };
         /**
          * List Agent Skills
-         * @description List Agent Skills with tenant isolation.
+         * @description List Agent Skills with tenant isolation, newest first, a page at a time
+         *             (`limit`, `offset`; `total` counts every match over all pages).
          *
          *             Supports filtering by status, enabled, and category.
-         *             Group filtering: use include_groups=true to get group membership info.
+         *             include_groups (default true) fills each skill's `groups`;
+         *             include_content (default false) fills its `skill_md_content`,
+         *             `skill_md`, `skill_sidecar` and `content_manifest`.
          */
         get: operations["list_skills_v1_admin_agent_skills_get"];
         put?: never;
@@ -879,6 +882,32 @@ export interface paths {
          *             operator assigns it to groups, enables it and publishes it.
          */
         post: operations["import_skills_v1_admin_agent_skills_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/agent-skills/runner-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The skill runner's state
+         * @description Whether Agent Skill scripts can run: the skill runner's state as the
+         *             Core Gateway sees it (`ready`, `unavailable`, `unreachable`,
+         *             `not_configured`; `unknown` when the gateway does not answer), why,
+         *             and what it means. `unavailable` is a runner whose sandbox self-test
+         *             fails (a kernel without Landlock, for one): every script is refused
+         *             (`sandbox_unavailable`) and the detail names the remedy. Kept for
+         *             ten seconds.
+         */
+        get: operations["get_runner_status_v1_admin_agent_skills_runner_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1382,7 +1411,7 @@ export interface paths {
         };
         /**
          * Scan evidence of an Agent Skill version
-         * @description Every scan of the version, newest first (`current=true`: only of its current content hash). Findings carry rule, category, severity, analyser, file path and line: never the content.
+         * @description Every scan of the version, newest first (`current=true`: only of its current content hash), a page at a time (`limit`, `offset`; `total` counts them all). Findings carry rule, category, severity, analyser, file path and line: never the content.
          */
         get: operations["list_scans_v1_admin_agent_skills__skill_id__scans_get"];
         put?: never;
@@ -1752,6 +1781,26 @@ export interface paths {
          * @description Frozen once written. Recomputing it later would answer 'what is true now' rather than 'what was true then', and evidence that changes when the system does is not evidence.
          */
         post: operations["capture_assurance_v1_admin_ai_systems__ai_system_id__assurance_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/ai-systems/{ai_system_id}/assurance/gate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The release gate: does the Assurance Report meet what a release requires?
+         * @description Decided from the Assurance Report alone (the status, its order, open unexplained drift and the contract in force are the report's), plus the lifecycle: the system must be active or meet every requirement to become active. Every condition is evaluated and listed; `passed` is false when any fails. With `snapshot`, the report is captured as an immutable snapshot first (needs resourcegroup:update) and the decision is over the frozen report. Every decision is audited.
+         */
+        post: operations["assurance_gate_v1_admin_ai_systems__ai_system_id__assurance_gate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2453,7 +2502,7 @@ export interface paths {
         put?: never;
         /**
          * Attempt a lifecycle transition
-         * @description Refuses with the **full** list of missing evidence rather than the first failure. A gate that reports one problem at a time sends an operator round the loop once per requirement.
+         * @description Refuses with the **full** list of missing evidence rather than the first failure. A gate that reports one problem at a time sends an operator round the loop once per requirement. With `dry_run=true` the gate decides the same move, over the same inputs and the same checks, and answers 200 with the decision, allowed or not: the stage is not changed and nothing is recorded.
          */
         post: operations["transition_v1_admin_ai_systems__ai_system_id__lifecycle_post"];
         delete?: never;
@@ -3135,7 +3184,7 @@ export interface paths {
         };
         /**
          * List tool approval requests
-         * @description List and filter tool approval requests with pagination.
+         * @description List and filter tool approval requests, newest first, with limit/offset pagination.
          */
         get: operations["list_approvals_v1_admin_approvals_get"];
         put?: never;
@@ -3226,79 +3275,6 @@ export interface paths {
         put?: never;
         /** Create an argument policy */
         post: operations["create_policy_v1_admin_argument_policies_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/argument-policies/export.yaml": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Export all argument policies for the tenant as YAML
-         * @description Download every argument policy in this tenant as a single
-         *     YAML document. The output is canonical (sorted keys) and
-         *     round-trippable through `POST /import.yaml`, so operators
-         *     can version-control policies in git and apply them via CI.
-         *
-         *     Group assignments are exported by group **name** rather than
-         *     ID so the YAML file is portable across environments where
-         *     IDs differ (dev / staging / prod). The importer resolves
-         *     names back to IDs in the target tenant.
-         */
-        get: operations["export_yaml_v1_admin_argument_policies_export_yaml_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/argument-policies/import.yaml": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Apply a YAML policy bundle (idempotent upsert by name)
-         * @description Idempotent import. Accepts the YAML produced by
-         *     `GET /export.yaml`. For each entry:
-         *
-         *     - If no policy named `<name>` exists → CREATE
-         *     - If one exists and differs → UPDATE
-         *     - If one exists and matches → UNCHANGED
-         *     - If validation fails → ERROR (others continue, response
-         *       reports which entries failed)
-         *
-         *     Group assignments are resolved by name within the tenant;
-         *     names that don't resolve are reported in `unresolved_groups`
-         *     but the policy is still written.
-         *
-         *     An entry that states `revision` (the export does) is a change made
-         *     against that revision: when it would change a policy that has moved
-         *     on since, nothing in the document is written and the answer is 409
-         *     `stale_revision`. An entry that changes nothing is not checked, and
-         *     an entry without `revision` is applied whatever the policy's.
-         *
-         *     Request body is raw YAML (Content-Type:
-         *     application/x-yaml or text/yaml).
-         *
-         *     A number JSON has not (`.nan`, `.inf`, `-.inf`, `1.0e+999`, an
-         *     integer past a double's range) anywhere in the document refuses it
-         *     whole with 422 (`yaml_invalid`, located at the number), as a JSON
-         *     body holding one is refused.
-         */
-        post: operations["import_yaml_v1_admin_argument_policies_import_yaml_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3944,6 +3920,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/auth/device": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a device sign-in (RFC 8628)
+         * @description What `brutor login` calls. Public, and limited per address like a password sign-in. Answers the client's `device_code`, the `user_code` the person compares, the Admin Console page to open, the polling `interval` and `expires_in` (ten minutes).
+         */
+        post: operations["start_v1_admin_auth_device_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/device/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Poll a device sign-in for its session (RFC 8628)
+         * @description Public; the `device_code` is the credential. Until the person decides, `400 authorization_pending`; sooner than `interval`, `400 slow_down` (with the new `interval`); denied, `400 access_denied`; past ten minutes, `400 expired_token`; a code that is not a waiting one (or was used), `400 invalid_grant`. After an approval, the CLI session, once.
+         */
+        post: operations["token_v1_admin_auth_device_token_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/device/{user_code}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What a device sign-in asks for, before deciding
+         * @description For the Admin Console's page, signed in there (`403 console_session_required` otherwise). Limited per account and address; a code that names no waiting sign-in is audited and answered `404 device_code_not_found`.
+         */
+        get: operations["look_up_v1_admin_auth_device__user_code__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/device/{user_code}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a device sign-in: the client receives a CLI session
+         * @description In the Admin Console, signed in there, with the session's CSRF token. The CLI session is yours, with the scope the client asked for within your permissions (`granted_scope`). Approve only a code your own terminal shows. Audited.
+         */
+        post: operations["approve_v1_admin_auth_device__user_code__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/device/{user_code}/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deny a device sign-in
+         * @description In the Admin Console, signed in there, with the session's CSRF token. Audited.
+         */
+        post: operations["deny_v1_admin_auth_device__user_code__deny_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/compliance/ai-systems/{ai_system_id}/profile": {
         parameters: {
             query?: never;
@@ -4542,6 +4618,149 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/config/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply a set of configuration documents */
+        post: operations["apply_v1_admin_config_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export the live configuration as documents */
+        get: operations["export_v1_admin_config_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/kinds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The configuration kinds */
+        get: operations["list_kinds_v1_admin_config_kinds_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/ownership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The resources configuration stacks own ("Managed as code")
+         * @description What the Admin Console marks "Managed as code (stack ...)" and warns
+         *     about before an edit: an edit in the console is a change outside the
+         *     stack, which its next plan reports (`changed_outside`) and its next
+         *     apply puts back. Without `kind`, the kinds the caller may read.
+         */
+        get: operations["ownership_v1_admin_config_ownership_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Plan a set of configuration documents (writes nothing) */
+        post: operations["plan_v1_admin_config_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The JSON Schema of each kind and of the plan documents */
+        get: operations["get_schema_v1_admin_config_schema_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/stacks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The stacks and what they own */
+        get: operations["list_stacks_v1_admin_config_stacks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/config/stacks/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One stack */
+        get: operations["get_stack_v1_admin_config_stacks__name__get"];
+        put?: never;
+        post?: never;
+        /** Release a stack (deletes its Stack document, no resource) */
+        delete: operations["release_stack_v1_admin_config_stacks__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/contracts/{contract_id}/approve": {
         parameters: {
             query?: never;
@@ -4551,7 +4770,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Record approval of a draft contract */
+        /**
+         * Record approval of a draft contract
+         * @description Needs `ai_system_contract:approve` (never a service account's). The person who minted the draft may not approve it (`403 self_approval_refused`), unless the installation allows self-approval (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED): then the approval is recorded with `self_approved: true`, in the answer, the contract's document, the sealed promotion record and the audit row. A draft a service account minted may be approved by any person holding the permission. Made with a CLI session, it also needs a fresh second-factor code (`X-Brutor-Step-Up`).
+         */
         post: operations["approve_contract_v1_admin_contracts__contract_id__approve_post"];
         delete?: never;
         options?: never;
@@ -4568,7 +4790,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Make this contract the one governing runs */
+        /**
+         * Make this contract the one governing runs
+         * @description Needs `ai_system_contract:approve` (never a service account's) and an approved draft. The person who minted the draft may not promote it (`403 self_approval_refused`), unless the installation allows self-approval (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED): then the audit row records `self_promoted: true`. Made with a CLI session, it also needs a fresh second-factor code (`X-Brutor-Step-Up`).
+         */
         post: operations["promote_contract_v1_admin_contracts__contract_id__promote_post"];
         delete?: never;
         options?: never;
@@ -4585,7 +4810,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Refuse a draft contract */
+        /**
+         * Refuse a draft contract
+         * @description Needs `ai_system_contract:approve` (never a service account's). Open to the person who minted the draft. Made with a CLI session, it also needs a fresh second-factor code (`X-Brutor-Step-Up`).
+         */
         post: operations["reject_contract_v1_admin_contracts__contract_id__reject_post"];
         delete?: never;
         options?: never;
@@ -4705,6 +4933,23 @@ export interface paths {
         };
         /** Tenant-wide drift feed */
         get: operations["list_drift_v1_admin_drift_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/drift/{event_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One drift finding, whatever its status or age */
+        get: operations["get_drift_event_v1_admin_drift__event_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6852,7 +7097,8 @@ export interface paths {
         };
         /**
          * List LLMs
-         * @description List LLMs with tenant isolation.
+         * @description List LLMs with tenant isolation, newest first, a page at a time
+         *             (`limit`, `offset`; `total` counts every match over all pages).
          *
          *             Tenant isolation:
          *             - Tenant admins: Only see their tenant's models
@@ -7425,7 +7671,8 @@ export interface paths {
         };
         /**
          * List MCP servers
-         * @description List MCP servers.
+         * @description List MCP servers, newest first, a page at a time (`limit`, `offset`;
+         *             `total` counts every match over all pages).
          *
          *             Tenant isolation:
          *             - Tenant admins: Only see their tenant's servers
@@ -9357,7 +9604,7 @@ export interface paths {
         };
         /**
          * List API keys for a resource group
-         * @description Get all API keys scoped to this resource group
+         * @description Get the API keys scoped to this resource group, oldest first
          */
         get: operations["get_group_api_keys_v1_admin_resource_groups__group_id__api_keys_get"];
         put?: never;
@@ -10659,7 +10906,7 @@ export interface paths {
         };
         /**
          * The current session
-         * @description The session of the request's credential: the session cookie of a browser sign-in or a bearer token. Gives the CSRF token a page sends as `X-CSRF-Token` on every write it makes with the cookie, and when the session ends. Never the session token itself.
+         * @description The session of the request's credential: the session cookie of a browser sign-in or a bearer token. Gives the CSRF token a page sends as `X-CSRF-Token` on every write it makes with the cookie, and when the session ends; its kind, the audit channel it is recorded under, its scope and, for a CLI session, its idle deadline (what `brutor whoami` prints). Never the session token itself.
          */
         get: operations["current_session_v1_admin_session_get"];
         put?: never;
@@ -11668,15 +11915,25 @@ export interface paths {
          *                 - System admins can view logs for all tenants
          *
          *                 **Query Parameters**:
-         *                 - `limit`: Entries per page (default: 100, 1 to 1000)
-         *                 - `offset`: Entries to skip (default: 0)
+         *                 - `limit`: Maximum number of logs to return (default: 100, max: 1000)
+         *                 - `offset`: How many matching logs to skip (newest first)
          *                 - `user_filter`: Filter by admin_id
          *                 - `action_filter`: Filter by action type (partial match)
          *                 - `success_only`: Filter by success status (true/false)
+         *                 - the filters of the search, the facets and the download, with
+         *                   the same meaning: `admin_ids`, `actions`, `resource_types`,
+         *                   `ip_addresses`, `request_methods`, `channels`, `clients` (each
+         *                   may be repeated, each value matched exactly; OR within one,
+         *                   AND across them), `success`, `hours_ago`, `start_time`,
+         *                   `end_time`, `q`
          *
-         *                 **Returns**: One page of the tenant admin audit logs from the
-         *                 `tenant_admin_audit_logs` table, newest first, with the `total`
-         *                 of every entry the filters match
+         *                 **Attribution**: `channel` is verified (decided by the server
+         *                 from the credential); `client` is self-reported (the caller's
+         *                 `X-Brutor-Client` label).
+         *
+         *                 **Returns**: a page of the tenant admin audit logs from the
+         *                 `tenant_admin_audit_logs` table (`logs`, with `total` over all
+         *                 pages, `limit` and `offset`)
          *                 **NOT**: MCP proxy transport logs
          */
         get: operations["get_tenant_audit_logs_v1_admin_users_audit_logs_get"];
@@ -11716,10 +11973,15 @@ export interface paths {
          *
          *                 **Filters**: the filters of the list (`POST /audit-logs/search`),
          *                 as query parameters with the same meaning: `admin_ids`, `actions`,
-         *                 `resource_types`, `ip_addresses`, `request_methods` (each may be
-         *                 repeated, and each value is matched exactly), `success`,
-         *                 `hours_ago`, `start_time`, `end_time`, `q`. The file holds the
-         *                 rows the filtered list shows.
+         *                 `resource_types`, `ip_addresses`, `request_methods`, `channels`,
+         *                 `clients` (each may be repeated, and each value is matched
+         *                 exactly), `success`, `hours_ago`, `start_time`, `end_time`, `q`.
+         *                 The file holds the rows the filtered list shows.
+         *
+         *                 **Attribution**: every row has `channel` (verified: decided by the
+         *                 server from the credential) and `client` (self-reported: the
+         *                 caller's `X-Brutor-Client` label). The metadata says which is
+         *                 which (`attribution`).
          *
          *                 Synchronous cap: 50,000 rows. Each invocation is recorded in the
          *                 admin audit trail (`action = "export_audit_logs"`).
@@ -12147,6 +12409,13 @@ export interface paths {
          *             `session_expires_at`, and a second step's `temp_token` is a cookie
          *             too. Any other caller gets `access_token` (or `temp_token`) in the
          *             body and no cookie.
+         *
+         *             `client_kind: cli` asks for a CLI session instead (what `brutor login
+         *             --password-stdin` sends): `access_token` is an opaque `bcs_` token,
+         *             with `session_kind: cli`, `scope`, `session_expires_at` and
+         *             `idle_timeout_seconds`; `scope` and `read_only` narrow it within the
+         *             person's permissions. A second factor owed completes it the same
+         *             way. A browser is refused it (`400 cli_session_not_for_browser`).
          */
         post: operations["tenant_admin_login_v1_admin_users_tenant_login_post"];
         delete?: never;
@@ -12734,9 +13003,15 @@ export interface paths {
         };
         /**
          * Get Version
-         * @description The control plane's version and edition: for a signed-in
-         *     administrator only (an unauthenticated version helps whoever looks for
-         *     a deployment of a vulnerable release).
+         * @description The control plane's version, edition, API and capabilities: for a
+         *     signed-in administrator only (an unauthenticated version helps
+         *     whoever looks for a deployment of a vulnerable release).
+         *
+         *     `features` has every Enterprise feature of the edition boundary:
+         *     `available` when this application is composed of it, `licensed` as
+         *     the licence grants it (null without a licence). `api` names the
+         *     OpenAPI document this application serves and its digest, which a
+         *     client generated from a recorded document compares with its own.
          */
         get: operations["get_version_version_get"];
         put?: never;
@@ -13695,9 +13970,10 @@ export interface components {
             is_active?: boolean;
             /**
              * Lifecycle Stage
-             * @description proposed | approved | active | deprecated | retired
+             * @description proposed | approved | active | deprecated | retired. Always set: an AI System is born proposed and moves only through the lifecycle gate.
+             * @enum {string}
              */
-            lifecycle_stage?: ("proposed" | "approved" | "active" | "deprecated" | "retired") | null;
+            lifecycle_stage: "proposed" | "approved" | "active" | "deprecated" | "retired";
             liveness?: components["schemas"]["AISystemLiveness"] | null;
             /** Name */
             name: string;
@@ -13765,6 +14041,16 @@ export interface components {
             system_name?: string | null;
             /** Tier */
             tier?: string | null;
+        };
+        /**
+         * APIKeyActionResponse
+         * @description The answer of enabling, disabling or revoking an API key
+         */
+        APIKeyActionResponse: {
+            /** Key Id */
+            key_id: string;
+            /** Message */
+            message: string;
         };
         /**
          * APIKeyCreate
@@ -14370,6 +14656,82 @@ export interface components {
             tenant_id: string;
         };
         /**
+         * AdminAuditLogEntry
+         * @description One row of the administrators' audit trail.
+         */
+        AdminAuditLogEntry: {
+            /** Action */
+            action: string;
+            /** Admin Id */
+            admin_id?: string | null;
+            /** Admin Type */
+            admin_type: string;
+            /**
+             * Channel
+             * @description Verified: decided by the server from the credential
+             */
+            channel?: string | null;
+            /**
+             * Client
+             * @description Self-reported: the caller's `X-Brutor-Client` label
+             */
+            client?: string | null;
+            /**
+             * Details
+             * @description What the action recorded (never a secret)
+             */
+            details: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id: string;
+            /** Ip Address */
+            ip_address?: string | null;
+            /** Request Method */
+            request_method?: string | null;
+            /** Request Path */
+            request_path?: string | null;
+            /** Resource Id */
+            resource_id?: string | null;
+            /** Resource Type */
+            resource_type?: string | null;
+            /** Success */
+            success: boolean;
+            /** Tenant Id */
+            tenant_id: string;
+            /**
+             * Timestamp
+             * @description ISO 8601
+             */
+            timestamp: string;
+            /** User Agent */
+            user_agent?: string | null;
+        };
+        /**
+         * AdminAuditLogPage
+         * @description A page of the audit trail, newest first.
+         */
+        AdminAuditLogPage: {
+            filters_applied: components["schemas"]["AuditLogFiltersApplied"];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /** Logs */
+            logs: components["schemas"]["AdminAuditLogEntry"][];
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
+            total: number;
+        };
+        /**
          * AdminResponse
          * @description Admin user response (for creation, updates, etc.)
          * @example {
@@ -14483,6 +14845,11 @@ export interface components {
              */
             admin_type: string;
             /**
+             * Channel
+             * @description The audit channel the request's actions are recorded under (verified)
+             */
+            channel: string;
+            /**
              * Csrf Token
              * @description What every write authenticated by the session cookie sends as `X-CSRF-Token`. None for a session presented as a bearer token, which needs none.
              */
@@ -14492,6 +14859,24 @@ export interface components {
              * @description When the session ends (ISO 8601, UTC)
              */
             expires_at?: string | null;
+            /**
+             * Idle Expires At
+             * @description A CLI session: when it ends unless a request comes first (ISO 8601, UTC)
+             */
+            idle_expires_at?: string | null;
+            /**
+             * Scope
+             * @description A narrowed session: the permissions it may use; null for all the person holds
+             */
+            scope?: string[] | null;
+            /** @description The session's kind (`console`, `cli`); none for automation's token */
+            session_kind?: components["schemas"]["ClientKind"] | null;
+            /**
+             * Step Up For Decisions
+             * @description A decision (approval, contract) made with this session needs `X-Brutor-Step-Up: totp=<code>` (when the person has a second factor)
+             * @default false
+             */
+            step_up_for_decisions?: boolean;
             /**
              * Tenant Id
              * @description The session's tenant; none for an administrator of no tenant
@@ -14536,6 +14921,15 @@ export interface components {
             admission: {
                 [key: string]: unknown;
             };
+        };
+        /** AgeFigures */
+        AgeFigures: {
+            /** Count */
+            count: number;
+            /** P50 */
+            p50?: number | null;
+            /** P95 */
+            p95?: number | null;
         };
         /**
          * AgentCapabilityUsageInfo
@@ -14706,7 +15100,41 @@ export interface components {
              * @description The public keys this agent signs the outcome basis it reports with, as a JWK Set: {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "...", "x": "..."}, {"kty": "EC", "crv": "P-256", "kid": "...", "x": "...", "y": "..."}]}. 1 to 8 public keys (Ed25519 for EdDSA, P-256 for ES256), each with a unique kid of 1 to 64 characters of A-Z a-z 0-9 . _ -, optionally alg and use "sig". Private key material and any other member are refused with 422 outcome_signing_jwks_invalid and the offending field and problem. The signature's kid selects the key. To rotate, add the new key, then remove the old one later. null on PATCH removes them (the agent then signs nothing). Not part of the card the agent publishes nor of its signature.
              */
             outcome_signing_jwks?: {
-                [key: string]: unknown;
+                keys: ({
+                    /**
+                     * @description The key's own algorithm
+                     * @constant
+                     */
+                    alg?: "EdDSA";
+                    /** @constant */
+                    crv: "Ed25519";
+                    /** @description The key id, unique in the set: the signature's kid selects the key */
+                    kid: string;
+                    /** @constant */
+                    kty: "OKP";
+                    /** @constant */
+                    use?: "sig";
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    x: string;
+                } | {
+                    /**
+                     * @description The key's own algorithm
+                     * @constant
+                     */
+                    alg?: "ES256";
+                    /** @constant */
+                    crv: "P-256";
+                    /** @description The key id, unique in the set: the signature's kid selects the key */
+                    kid: string;
+                    /** @constant */
+                    kty: "EC";
+                    /** @constant */
+                    use?: "sig";
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    x: string;
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    y: string;
+                })[];
             } | null;
             /**
              * Region
@@ -15311,7 +15739,41 @@ export interface components {
              * @description The public keys this agent signs the outcome basis it reports with, as a JWK Set: {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "...", "x": "..."}, {"kty": "EC", "crv": "P-256", "kid": "...", "x": "...", "y": "..."}]}. 1 to 8 public keys (Ed25519 for EdDSA, P-256 for ES256), each with a unique kid of 1 to 64 characters of A-Z a-z 0-9 . _ -, optionally alg and use "sig". Private key material and any other member are refused with 422 outcome_signing_jwks_invalid and the offending field and problem. The signature's kid selects the key. To rotate, add the new key, then remove the old one later. null on PATCH removes them (the agent then signs nothing). Not part of the card the agent publishes nor of its signature.
              */
             outcome_signing_jwks?: {
-                [key: string]: unknown;
+                keys: ({
+                    /**
+                     * @description The key's own algorithm
+                     * @constant
+                     */
+                    alg?: "EdDSA";
+                    /** @constant */
+                    crv: "Ed25519";
+                    /** @description The key id, unique in the set: the signature's kid selects the key */
+                    kid: string;
+                    /** @constant */
+                    kty: "OKP";
+                    /** @constant */
+                    use?: "sig";
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    x: string;
+                } | {
+                    /**
+                     * @description The key's own algorithm
+                     * @constant
+                     */
+                    alg?: "ES256";
+                    /** @constant */
+                    crv: "P-256";
+                    /** @description The key id, unique in the set: the signature's kid selects the key */
+                    kid: string;
+                    /** @constant */
+                    kty: "EC";
+                    /** @constant */
+                    use?: "sig";
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    x: string;
+                    /** @description Canonical unpadded base64url of 32 bytes */
+                    y: string;
+                })[];
             } | null;
             /**
              * Region
@@ -15407,6 +15869,23 @@ export interface components {
             idp_server_id?: string | null;
             /** Name */
             name: string;
+        };
+        /** AgentFinding */
+        AgentFinding: {
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            release?: components["schemas"]["AgentReleaseSummary"] | null;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "high" | "medium";
         };
         /** AgentFormVerdictView */
         AgentFormVerdictView: {
@@ -15508,6 +15987,11 @@ export interface components {
         /** AgentIdentityCreateRequest */
         AgentIdentityCreateRequest: {
             /**
+             * Approved Builds
+             * @description The builds an approver accepts, beside the versions: content digests of the agent's prompts, context and procedure, each 'sha256:' and 64 lower-case hex digits, at most 64. Stored sorted and de-duplicated. Empty = builds not pinned (only versions are checked). Part of the contract closure of every AI System the identity is a member of.
+             */
+            approved_builds?: string[];
+            /**
              * Approved Versions
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
              */
@@ -15557,10 +16041,10 @@ export interface components {
             require_release?: boolean;
             /**
              * Required Claims
-             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), integers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. A decimal number is refused, 1.0 too (a token's 1 never equals a pinned 1.0): write the integer. null = no claim constraint.
              */
             required_claims?: {
-                [key: string]: unknown;
+                [key: string]: string | number | boolean;
             } | null;
             /**
              * Source
@@ -15600,6 +16084,11 @@ export interface components {
         };
         /** AgentIdentityResponse */
         AgentIdentityResponse: {
+            /**
+             * Approved Builds
+             * @description The builds an approver accepts, beside the versions: content digests of the agent's prompts, context and procedure, each 'sha256:' and 64 lower-case hex digits, at most 64. Stored sorted and de-duplicated. Empty = builds not pinned (only versions are checked). Part of the contract closure of every AI System the identity is a member of.
+             */
+            approved_builds?: string[];
             /**
              * Approved Versions
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
@@ -15671,10 +16160,10 @@ export interface components {
             require_release?: boolean;
             /**
              * Required Claims
-             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), integers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. A decimal number is refused, 1.0 too (a token's 1 never equals a pinned 1.0): write the integer. null = no claim constraint.
              */
             required_claims?: {
-                [key: string]: unknown;
+                [key: string]: string | number | boolean;
             } | null;
             /** Revoked At */
             revoked_at?: string | null;
@@ -15700,6 +16189,11 @@ export interface components {
         };
         /** AgentIdentityUpdateRequest */
         AgentIdentityUpdateRequest: {
+            /**
+             * Approved Builds
+             * @description The builds an approver accepts, beside the versions: content digests of the agent's prompts, context and procedure, each 'sha256:' and 64 lower-case hex digits, at most 64. Stored sorted and de-duplicated. Empty = builds not pinned (only versions are checked). Part of the contract closure of every AI System the identity is a member of. null = not sent; [] clears.
+             */
+            approved_builds?: string[] | null;
             /**
              * Approved Versions
              * @description The release versions an approver accepts: exact versions or a prefix ending in '.*' (e.g. '1.4.*'). Stored sorted and de-duplicated. Empty = observe only. Part of the contract closure of every AI System the identity is a member of.
@@ -15742,10 +16236,10 @@ export interface components {
             require_release?: boolean | null;
             /**
              * Required Claims
-             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint. An explicit null clears it.
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), integers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. A decimal number is refused, 1.0 too (a token's 1 never equals a pinned 1.0): write the integer. null = no claim constraint. An explicit null clears it.
              */
             required_claims?: {
-                [key: string]: unknown;
+                [key: string]: string | number | boolean;
             } | null;
             /** Status */
             status?: ("active" | "suspended") | null;
@@ -15910,6 +16404,24 @@ export interface components {
             name_matches?: boolean | null;
             /** Run Count */
             run_count: number;
+            /**
+             * Trust
+             * @enum {string}
+             */
+            trust: "verified" | "declared";
+            /** Version */
+            version: string;
+        };
+        /** AgentReleaseSummary */
+        AgentReleaseSummary: {
+            /** Approved */
+            approved?: boolean | null;
+            /** Build */
+            build?: string | null;
+            /** Last Seen At */
+            last_seen_at?: string | null;
+            /** Name */
+            name: string;
             /**
              * Trust
              * @enum {string}
@@ -16163,11 +16675,9 @@ export interface components {
             } | null;
             /**
              * Tenant Limits
-             * @description Tenant-wide default skill limits (min-wins with RG).
+             * @description The skill's limits across the tenant, a skill limits document: executions a day and a month and the warning percentages (`execution`). Every group's limits on the skill are folded with them, the most restrictive applying. A key the gateway does not read is refused.
              */
-            tenant_limits?: {
-                [key: string]: unknown;
-            } | null;
+            tenant_limits?: components["schemas"]["SkillLimitsDocument"] | null;
             /**
              * Trusted Fact Source
              * @description Whether run policies may rely on this skill's outputs as facts; one flag for every version of the skill. Setting it needs agent_skill:update and run_policy:manage. Omitted: a new version keeps the skill's current trust (off for a new skill).
@@ -16396,21 +16906,31 @@ export interface components {
         };
         /**
          * AgentSkillListResponse
-         * @description Response for listing skills
+         * @description One page of the tenant's skills (`total`, `limit` and `offset` from `OffsetPage`).
          */
         AgentSkillListResponse: {
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
             /** @description The skill size limits an import is held to */
             limits: components["schemas"]["AgentSkillLimits"];
             /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
              * Skills
-             * @description Dictionary of skills by ID
+             * @description The page's skills by ID, in the page's order (newest first). The members `groups` (include_groups) and `skill_md_content`, `skill_md`, `skill_sidecar` and `content_manifest` (include_content) are filled only when the call asks for them.
              */
             skills: {
                 [key: string]: components["schemas"]["AgentSkillResponse"];
             };
             /**
              * Total
-             * @description Total number of skills
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -16559,7 +17079,10 @@ export interface components {
              * @default []
              */
             group_ids?: string[];
-            /** Groups */
+            /**
+             * Groups
+             * @description The groups the skill is assigned to, in full. Null when the call asked include_groups=false.
+             */
             groups?: components["schemas"]["AgentSkillGroupInfo"][] | null;
             /**
              * Has Workflow
@@ -16915,10 +17438,11 @@ export interface components {
             tenant_governance?: {
                 [key: string]: unknown;
             } | null;
-            /** Tenant Limits */
-            tenant_limits?: {
-                [key: string]: unknown;
-            } | null;
+            /**
+             * Tenant Limits
+             * @description The skill's limits across the tenant, a skill limits document: executions a day and a month and the warning percentages (`execution`). Every group's limits on the skill are folded with them, the most restrictive applying. A key the gateway does not read is refused.
+             */
+            tenant_limits?: components["schemas"]["SkillLimitsDocument"] | null;
             /**
              * Trusted Fact Source
              * @description Whether run policies may rely on the skill's outputs as facts (every version); needs agent_skill:update and run_policy:manage
@@ -17195,6 +17719,22 @@ export interface components {
             message?: string | null;
             /** Status */
             status: string;
+        };
+        /**
+         * ApiDocument
+         * @description The API document of this composition.
+         */
+        ApiDocument: {
+            /**
+             * Document
+             * @description `control-plane-community` or `control-plane-enterprise`.
+             */
+            document: string;
+            /**
+             * Sha256
+             * @description SHA-256 (lowercase hex) of the RFC 8785 (JCS) text of the OpenAPI document this application serves, without `info.version`.
+             */
+            sha256: string;
         };
         /**
          * ApprovalRemindersUpdate
@@ -17585,19 +18125,180 @@ export interface components {
             role_id: string;
         };
         /**
-         * AssuranceHistory
-         * @description One page of the captured snapshots, the latest first.
+         * AssuranceCertificate
+         * @description A captured snapshot as a portable, verifiable certificate: the report,
+         *     its digest and (when the deployment has an audit key) the Ed25519 signature.
          */
+        AssuranceCertificate: {
+            attestation: components["schemas"]["Attestation"];
+            certificate: components["schemas"]["CertificateIdentity"];
+            report: components["schemas"]["AssuranceReportDocument"];
+            /** Spec */
+            spec: string;
+            /** Spec Version */
+            spec_version: string;
+        };
+        /** AssuranceDimension */
+        AssuranceDimension: {
+            /** Detail */
+            detail: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "partial" | "missing";
+        };
+        /** AssuranceDimensions */
+        AssuranceDimensions: {
+            behavioural_stability: components["schemas"]["AssuranceDimension"];
+            contract_assurance: components["schemas"]["AssuranceDimension"];
+            execution_evidence: components["schemas"]["AssuranceDimension"];
+            independent_evidence: components["schemas"]["AssuranceDimension"];
+            operational_evidence: components["schemas"]["AssuranceDimension"];
+        };
+        /** AssuranceExecutiveSummary */
+        AssuranceExecutiveSummary: {
+            /** Conclusion */
+            conclusion: string;
+            dimensions: components["schemas"]["AssuranceDimensions"];
+            level: components["schemas"]["AssuranceLevel"];
+            /** Recommended Action */
+            recommended_action: string;
+            status: components["schemas"]["AssuranceStatus"];
+            /** What Prevents Full Assurance */
+            what_prevents_full_assurance: string[];
+            /** What We Know */
+            what_we_know: string;
+            /** Why It Matters */
+            why_it_matters: string;
+        };
+        /** AssuranceGateCondition */
+        AssuranceGateCondition: {
+            /**
+             * Condition
+             * @enum {string}
+             */
+            condition: "assurance_status" | "open_unexplained_drift" | "current_contract" | "lifecycle";
+            /**
+             * Detail
+             * @description One sentence, for a person
+             */
+            detail: string;
+            /**
+             * Evidence Ref
+             * @description Where the evidence is: a JSON Pointer (RFC 6901) into the Assurance Report the gate decided over (the snapshot's, when one was captured)
+             */
+            evidence_ref: string;
+            /**
+             * Observed
+             * @description What the report says
+             */
+            observed: boolean | number | string | null;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Required
+             * @description What the gate requires
+             */
+            required: boolean | number | string | null;
+            /**
+             * Unmet Requirements
+             * @description `lifecycle`: the lifecycle requirement keys the move to active does not meet
+             */
+            unmet_requirements?: string[];
+        };
+        /** AssuranceGateRequest */
+        AssuranceGateRequest: {
+            /**
+             * Max Open Drift
+             * @description At most this many unexplained drift findings open in the period; null: not checked
+             */
+            max_open_drift?: number | null;
+            /**
+             * Period Hours
+             * @description The report's period
+             * @default 720
+             */
+            period_hours?: number;
+            /**
+             * Require
+             * @description The weakest assurance status the release accepts. The order, strongest first: assured, assured_with_exceptions, conditionally_assured; violations and insufficient_evidence never pass.
+             * @enum {string}
+             */
+            require: "assured" | "assured_with_exceptions" | "conditionally_assured";
+            /**
+             * Require Current Contract
+             * @description An approved contract must be in force and match the configuration that runs
+             * @default false
+             */
+            require_current_contract?: boolean;
+            /**
+             * Snapshot
+             * @description Capture an immutable snapshot of the report and decide over it (needs resourcegroup:update); its id is the release record's
+             * @default false
+             */
+            snapshot?: boolean;
+        };
+        /** AssuranceGateResult */
+        AssuranceGateResult: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Conditions
+             * @description Every condition evaluated, in order
+             */
+            conditions: components["schemas"]["AssuranceGateCondition"][];
+            /**
+             * Failures
+             * @description The conditions that failed, in order
+             */
+            failures: components["schemas"]["AssuranceGateCondition"][];
+            /**
+             * Generated At
+             * @description When the report the gate decided over was built
+             */
+            generated_at: string;
+            /**
+             * Passed
+             * @description Every condition passed
+             */
+            passed: boolean;
+            /** Period Hours */
+            period_hours: number;
+            /**
+             * Require
+             * @enum {string}
+             */
+            require: "assured" | "assured_with_exceptions" | "conditionally_assured";
+            /**
+             * Snapshot Id
+             * @description The captured snapshot (its certificate: `.../assurance/history/{id}/export`)
+             */
+            snapshot_id?: string | null;
+            /**
+             * Status
+             * @description The report's assurance status
+             * @enum {string}
+             */
+            status: "assured" | "assured_with_exceptions" | "conditionally_assured" | "violations" | "insufficient_evidence";
+        };
+        /** AssuranceHistory */
         AssuranceHistory: {
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Reports */
             reports: components["schemas"]["AssuranceSummary"][];
             /**
              * Total
-             * @description Every snapshot of the system, not only this page's.
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -17610,6 +18311,102 @@ export interface components {
             disposition: string;
             /** Note */
             note: string;
+        };
+        /**
+         * AssuranceLevel
+         * @description The maturity ladder: cumulative, with the criteria printed beside it.
+         */
+        AssuranceLevel: {
+            capped_by?: components["schemas"]["LevelCappedBy"] | null;
+            /** Caps */
+            caps?: components["schemas"]["LevelCap"][] | null;
+            /** Label */
+            label: string;
+            /** Ladder */
+            ladder: components["schemas"]["LadderEntry"][];
+            /**
+             * Level
+             * @description -1: not even observable in the period
+             */
+            level: number;
+            /** Means */
+            means: string;
+            next?: components["schemas"]["LevelNextStep"] | null;
+            /** Rungs */
+            rungs: components["schemas"]["LadderRung"][];
+            /** Scale */
+            scale: string;
+            /**
+             * Uncapped Level
+             * @description The level the dimensions earned, before section caps
+             */
+            uncapped_level?: number | null;
+        };
+        /**
+         * AssuranceReportDocument
+         * @description `ai.brutor/ai-system-assurance-report`: the four guarantees with their
+         *     evidence, and what the platform did not observe.
+         */
+        AssuranceReportDocument: {
+            alive: components["schemas"]["ReportAlive"];
+            assurance_summary?: components["schemas"]["AssuranceExecutiveSummary"] | null;
+            baselines?: components["schemas"]["ReportBaselines"] | null;
+            bounded: components["schemas"]["ReportBounded"];
+            changes: components["schemas"]["ReportChanges"];
+            composition?: components["schemas"]["ReportComposition"] | null;
+            conformance: components["schemas"]["ReportConformance"];
+            /** Consumptions */
+            consumptions?: components["schemas"]["ConsumptionFigures"][] | null;
+            contract_compliance: components["schemas"]["ContractCompliance"];
+            coverage?: components["schemas"]["ReportCoverage"] | null;
+            delegate_outcome_basis?: components["schemas"]["DelegateOutcomeBasis"] | null;
+            /** Dependency Health */
+            dependency_health?: components["schemas"]["DependencyHealthEntry"][] | null;
+            doing_its_job: components["schemas"]["ReportDoingItsJob"];
+            /** Evidence */
+            evidence: components["schemas"]["ExternalEvidence"][];
+            exceptions: components["schemas"]["ReportExceptions"];
+            /** Extension Sections */
+            extension_sections?: components["schemas"]["ExtensionSection"][] | null;
+            /** Generated At */
+            generated_at: string;
+            health: components["schemas"]["ReportHealth"];
+            human_review?: components["schemas"]["ReportHumanReview"] | null;
+            identity: components["schemas"]["ReportIdentity"];
+            identity_assurance?: components["schemas"]["IdentityAssurance"] | null;
+            judgement_exclusions?: components["schemas"]["JudgementExclusions"] | null;
+            non_drifting: components["schemas"]["ReportNonDrifting"];
+            /** Not Covered */
+            not_covered: string[];
+            obligation_evidence?: components["schemas"]["ReportObligationEvidence"] | null;
+            /** Period Hours */
+            period_hours: number;
+            /** Recommended Controls */
+            recommended_controls?: components["schemas"]["RecommendedControl"][] | null;
+            run_policies?: components["schemas"]["RunPoliciesSection"] | null;
+            /** Schema Version */
+            schema_version?: number | null;
+            service?: components["schemas"]["ServiceFacts"] | null;
+            /** Signal Basis */
+            signal_basis?: ("runs" | "segments") | null;
+            /** Spec */
+            spec: string;
+            /** Spec Version */
+            spec_version: string;
+            tool_spend?: components["schemas"]["ToolSpend"] | null;
+            verdict: components["schemas"]["ReportVerdict"];
+        };
+        /** AssuranceStatus */
+        AssuranceStatus: {
+            /** Basis Note */
+            basis_note: string;
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "assured" | "assured_with_exceptions" | "conditionally_assured" | "violations" | "insufficient_evidence";
+            /** Label */
+            label: string;
         };
         /** AssuranceSummary */
         AssuranceSummary: {
@@ -17638,6 +18435,321 @@ export interface components {
             trigger: string;
             /** Verdict Status */
             verdict_status?: string | null;
+        };
+        /**
+         * Attestation
+         * @description The manifest of the frozen report (its digest, system, period) and the
+         *     deployment's signature over it, or the reason there is none. A snapshot
+         *     captured before reports were signed carries only `signed` and `unsigned_reason`.
+         */
+        Attestation: {
+            /** Ai System Id */
+            ai_system_id?: string | null;
+            /** Canonical Version */
+            canonical_version?: string | null;
+            /** Contract Hash */
+            contract_hash?: string | null;
+            /** Contract Version */
+            contract_version?: number | null;
+            /** Generated At */
+            generated_at?: string | null;
+            /** Kind */
+            kind?: string | null;
+            /** Period Hours */
+            period_hours?: number | null;
+            /** Public Key */
+            public_key?: string | null;
+            /**
+             * Report Sha256
+             * @description hex SHA-256 of the canonical JSON of the report
+             */
+            report_sha256?: string | null;
+            /** Signature */
+            signature?: string | null;
+            /** Signed */
+            signed: boolean;
+            /** Spec Version */
+            spec_version?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
+            /** Unsigned Reason */
+            unsigned_reason?: string | null;
+        };
+        /**
+         * AudioSpeechGovernance
+         * @description Speech synthesis: the voices and formats allowed, the input's length and the speed's range.
+         */
+        AudioSpeechGovernance: {
+            /**
+             * Max Input Characters
+             * @description The longest input synthesized, in characters
+             */
+            max_input_characters?: number | null;
+            /**
+             * Response Format Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            response_format_whitelist?: string[] | null;
+            /**
+             * Speed Max
+             * @description The fastest speed allowed
+             */
+            speed_max?: number | null;
+            /**
+             * Speed Min
+             * @description The slowest speed allowed
+             */
+            speed_min?: number | null;
+            /**
+             * Voice Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            voice_whitelist?: string[] | null;
+        };
+        /**
+         * AudioSpeechLimits
+         * @description Speech synthesis: the input characters synthesized, besides requests and dollars.
+         */
+        AudioSpeechLimits: {
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Characters
+             * @description Input characters synthesized a day
+             */
+            daily_characters?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Characters
+             * @description Input characters synthesized a month
+             */
+            monthly_characters?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+        };
+        /**
+         * AudioSpeechModelLimits
+         * @description A audio_speech model's tenant-wide limits: the LLM limits document's sections and, beside them, the mode's media limits.
+         */
+        AudioSpeechModelLimits: {
+            budget?: components["schemas"]["LlmBudgetLimits"] | null;
+            concurrency?: components["schemas"]["LlmConcurrencyLimits"] | null;
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Characters
+             * @description Input characters synthesized a day
+             */
+            daily_characters?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Characters
+             * @description Input characters synthesized a month
+             */
+            monthly_characters?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+            requests?: components["schemas"]["LlmRequestLimits"] | null;
+            throughput?: components["schemas"]["LlmThroughputLimits"] | null;
+            tokens?: components["schemas"]["LlmTokenLimits"] | null;
+        };
+        /**
+         * AudioTranscriptionGovernance
+         * @description Transcription: the languages and formats allowed and the largest audio.
+         */
+        AudioTranscriptionGovernance: {
+            /**
+             * Language Allowlist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            language_allowlist?: string[] | null;
+            /**
+             * Max Audio Size Mb
+             * @description The largest audio file, in megabytes
+             */
+            max_audio_size_mb?: number | null;
+            /**
+             * Require Prompt Guardrail
+             * @description Always true: the guardrails check the prompt of a transcription (false is refused)
+             * @constant
+             */
+            require_prompt_guardrail?: true;
+            /**
+             * Response Format Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            response_format_whitelist?: string[] | null;
+        };
+        /**
+         * AudioTranscriptionLimits
+         * @description Transcription: the seconds of audio transcribed, besides requests and dollars.
+         */
+        AudioTranscriptionLimits: {
+            /**
+             * Daily Audio Seconds
+             * @description Seconds of audio transcribed a day
+             */
+            daily_audio_seconds?: number | null;
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Audio Seconds
+             * @description Seconds of audio transcribed a month
+             */
+            monthly_audio_seconds?: number | null;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+        };
+        /**
+         * AudioTranscriptionModelLimits
+         * @description A audio_transcription model's tenant-wide limits: the LLM limits document's sections and, beside them, the mode's media limits.
+         */
+        AudioTranscriptionModelLimits: {
+            budget?: components["schemas"]["LlmBudgetLimits"] | null;
+            concurrency?: components["schemas"]["LlmConcurrencyLimits"] | null;
+            /**
+             * Daily Audio Seconds
+             * @description Seconds of audio transcribed a day
+             */
+            daily_audio_seconds?: number | null;
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Audio Seconds
+             * @description Seconds of audio transcribed a month
+             */
+            monthly_audio_seconds?: number | null;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+            requests?: components["schemas"]["LlmRequestLimits"] | null;
+            throughput?: components["schemas"]["LlmThroughputLimits"] | null;
+            tokens?: components["schemas"]["LlmTokenLimits"] | null;
         };
         /**
          * AuditChainListResponse
@@ -17774,12 +18886,49 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** AuditLogFacetValue */
+        AuditLogFacetValue: {
+            /**
+             * Count
+             * @description How many rows of the filter have it
+             */
+            count: number;
+            /**
+             * Value
+             * @description The column's value (`success` is a boolean)
+             */
+            value: boolean | string;
+        };
+        /**
+         * AuditLogFacets
+         * @description The most frequent values of each facetable column, among the rows of the
+         *     filter, most frequent first.
+         */
+        AuditLogFacets: {
+            /**
+             * Facets
+             * @description By column: `admin_id`, `action`, `resource_type`, `success`, `ip_address`, `request_method`, `channel` (verified) and `client` (self-reported)
+             */
+            facets: {
+                [key: string]: components["schemas"]["AuditLogFacetValue"][];
+            };
+        };
         /** AuditLogFacetsRequest */
         AuditLogFacetsRequest: {
             /** Actions */
             actions?: string[] | null;
             /** Admin Ids */
             admin_ids?: string[] | null;
+            /**
+             * Channels
+             * @description Channels (verified: decided by the server from the credential)
+             */
+            channels?: components["schemas"]["Channel"][] | null;
+            /**
+             * Clients
+             * @description Client labels, exact (self-reported by the client in X-Brutor-Client)
+             */
+            clients?: string[] | null;
             /** End Time */
             end_time?: string | null;
             /**
@@ -17801,7 +18950,7 @@ export interface components {
             per_field_limit?: number;
             /**
              * Q
-             * @description Free text over action, resource, IP address and path
+             * @description Free text over action, resource, IP address, path and client
              */
             q?: string | null;
             /** Request Methods */
@@ -17818,12 +18967,65 @@ export interface components {
              */
             tenant_id?: string | null;
         };
+        /**
+         * AuditLogFiltersApplied
+         * @description The filters the list applied: the three of its own, then those it
+         *     shares with the search, the facets and the download (only when given).
+         */
+        AuditLogFiltersApplied: {
+            /** Action Filter */
+            action_filter?: string | null;
+            /** Actions */
+            actions?: string[] | null;
+            /** Admin Ids */
+            admin_ids?: string[] | null;
+            /** Channels */
+            channels?: string[] | null;
+            /** Clients */
+            clients?: string[] | null;
+            /**
+             * End Time
+             * @description ISO 8601
+             */
+            end_time?: string | null;
+            /** Hours Ago */
+            hours_ago?: number | null;
+            /** Ip Addresses */
+            ip_addresses?: string[] | null;
+            /** Q */
+            q?: string | null;
+            /** Request Methods */
+            request_methods?: string[] | null;
+            /** Resource Types */
+            resource_types?: string[] | null;
+            /**
+             * Start Time
+             * @description ISO 8601
+             */
+            start_time?: string | null;
+            /** Success */
+            success?: boolean | null;
+            /** Success Only */
+            success_only?: boolean | null;
+            /** User Filter */
+            user_filter?: string | null;
+        };
         /** AuditLogSearchRequest */
         AuditLogSearchRequest: {
             /** Actions */
             actions?: string[] | null;
             /** Admin Ids */
             admin_ids?: string[] | null;
+            /**
+             * Channels
+             * @description Channels (verified: decided by the server from the credential)
+             */
+            channels?: components["schemas"]["Channel"][] | null;
+            /**
+             * Clients
+             * @description Client labels, exact (self-reported by the client in X-Brutor-Client)
+             */
+            clients?: string[] | null;
             /** End Time */
             end_time?: string | null;
             /**
@@ -17845,7 +19047,7 @@ export interface components {
             offset?: number;
             /**
              * Q
-             * @description Free text over action, resource, IP address and path
+             * @description Free text over action, resource, IP address, path and client
              */
             q?: string | null;
             /** Request Methods */
@@ -17868,6 +19070,16 @@ export interface components {
             actions?: string[] | null;
             /** Admin Ids */
             admin_ids?: string[] | null;
+            /**
+             * Channels
+             * @description Channels (verified: decided by the server from the credential)
+             */
+            channels?: components["schemas"]["Channel"][] | null;
+            /**
+             * Clients
+             * @description Client labels, exact (self-reported by the client in X-Brutor-Client)
+             */
+            clients?: string[] | null;
             /** End Time */
             end_time?: string | null;
             /**
@@ -17889,7 +19101,7 @@ export interface components {
             prefix?: string;
             /**
              * Q
-             * @description Free text over action, resource, IP address and path
+             * @description Free text over action, resource, IP address, path and client
              */
             q?: string | null;
             /** Request Methods */
@@ -17910,6 +19122,19 @@ export interface components {
              * @description System administrators only: one tenant's trail
              */
             tenant_id?: string | null;
+        };
+        /**
+         * AuthInfoResponse
+         * @description How to sign in: the edition and the sign-in methods, nothing else.
+         */
+        AuthInfoResponse: {
+            /**
+             * Edition
+             * @enum {string}
+             */
+            edition: "community" | "enterprise";
+            /** Sign In */
+            sign_in: components["schemas"]["SignInMethod"][];
         };
         /**
          * AutoRegisterOAuthAppClientRequest
@@ -18124,6 +19349,51 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** BaselineEpoch */
+        BaselineEpoch: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "runs" | "segments";
+            /**
+             * Bucket
+             * @description 'all' covers every bucket of the metric; else one outcome bucket
+             */
+            bucket: string;
+            /**
+             * Caller System Id
+             * @description 'all' covers every caller of the metric
+             */
+            caller_system_id: string;
+            /** Declared At */
+            declared_at?: string | null;
+            /** Declared By */
+            declared_by?: string | null;
+            /** Drift Event Id */
+            drift_event_id?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "accepted_change" | "false_positive" | "measurement_change" | "catalogue_change";
+            /** Measurement Change Id */
+            measurement_change_id?: string | null;
+            /** Metric Key */
+            metric_key: string;
+            /** Reason */
+            reason?: string | null;
+            /** Record Id */
+            record_id?: string | null;
+            /** Sealed At */
+            sealed_at?: string | null;
+            /** Starts At */
+            starts_at: string;
+        };
         /** BaselineEpochListResponse */
         BaselineEpochListResponse: {
             /** Epochs */
@@ -18190,6 +19460,40 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** BaselineMetric */
+        BaselineMetric: {
+            /** Basis */
+            basis: string;
+            /** Computed At */
+            computed_at?: string | null;
+            /**
+             * Distribution
+             * @description Normalised frequencies of a categorical metric
+             */
+            distribution?: {
+                [key: string]: number;
+            } | null;
+            /** Mad */
+            mad?: number | null;
+            /** Median */
+            median?: number | null;
+            /** Metric Key */
+            metric_key: string;
+            /** P50 */
+            p50?: number | null;
+            /** P90 */
+            p90?: number | null;
+            /** P99 */
+            p99?: number | null;
+            /** Sample Count */
+            sample_count: number;
+            /** State */
+            state: string;
+            /** Window End */
+            window_end?: string | null;
+            /** Window Start */
+            window_start?: string | null;
+        };
         /** BaselineResponse */
         BaselineResponse: {
             /** Actor Id */
@@ -18246,6 +19550,19 @@ export interface components {
             window_end?: string | null;
             /** Window Start */
             window_start?: string | null;
+        };
+        /** BasisConformanceCounts */
+        BasisConformanceCounts: {
+            /** Capped */
+            capped: number;
+            /** Invalid */
+            invalid: number;
+            /** Missing */
+            missing: number;
+            /** None */
+            none: number;
+            /** Ok */
+            ok: number;
         };
         /** BindLlmModel */
         BindLlmModel: {
@@ -18471,6 +19788,29 @@ export interface components {
             /** Warnings */
             warnings?: string[];
         };
+        /**
+         * BuiltBundle
+         * @description What the core answers to a build: the bundle with its identity.
+         */
+        BuiltBundle: {
+            bundle: components["schemas"]["EvidenceBundleDocument"];
+            /** Bundle Digest */
+            bundle_digest: string;
+            /** Bundle Id */
+            bundle_id: string;
+            /**
+             * Disclosure Id
+             * @description Set when an audience was named
+             */
+            disclosure_id?: string | null;
+            /** Persisted */
+            persisted: boolean;
+            /**
+             * Record Id
+             * @description The `ai.brutor.bundle` record sealing the digest
+             */
+            record_id?: string | null;
+        };
         /** BulkAcknowledgeRequest */
         BulkAcknowledgeRequest: {
             /** Item Ids */
@@ -18580,6 +19920,129 @@ export interface components {
             framework_id?: string | null;
             selector: components["schemas"]["BundleSelector"];
         };
+        /** BundleCompleteness */
+        BundleCompleteness: {
+            /** Closure Depth */
+            closure_depth: number;
+            /** Missing */
+            missing: string[];
+            /**
+             * Payloads Mode
+             * @constant
+             */
+            payloads_mode: "none";
+            /**
+             * Records Mode
+             * @enum {string}
+             */
+            records_mode: "complete" | "declared_incomplete";
+            /**
+             * Selection
+             * @enum {string}
+             */
+            selection: "contiguous" | "producer-selected";
+            /** Suppressed Fields */
+            suppressed_fields: string[];
+        };
+        /** BundleConsistency */
+        BundleConsistency: {
+            /** From Size */
+            from_size: number;
+            /** Path */
+            path: string[];
+            /** To Size */
+            to_size: number;
+        };
+        /**
+         * BundleExtensions
+         * @description Vendor extensions of a bundle, by namespaced key. The control plane
+         *     sets one: the Evidence Report a monthly bundle is rooted at.
+         */
+        BundleExtensions: {
+            "ai.brutor/evidence-report/v1"?: components["schemas"]["EvidenceReportExtension"] | null;
+        };
+        /** BundleFinding */
+        BundleFinding: {
+            /**
+             * Check
+             * @description Set when the verifier itself could not run: `verifier`
+             */
+            check?: string | null;
+            /** Code */
+            code: string;
+            /** Detail */
+            detail: string;
+            /** Record Id */
+            record_id?: string | null;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "error" | "warning" | "info";
+        };
+        /** BundleHead */
+        BundleHead: {
+            /** Receipts */
+            receipts?: components["schemas"]["BundleReceipt"][];
+            /** Statement B64 */
+            statement_b64: string;
+            /** Transparent Statement B64 */
+            transparent_statement_b64?: string | null;
+        };
+        /** BundleManifest */
+        BundleManifest: {
+            /** Bundle Id */
+            bundle_id: string;
+            /** Catalog Version */
+            catalog_version?: string | null;
+            completeness: components["schemas"]["BundleCompleteness"];
+            /** Framework Id */
+            framework_id?: string | null;
+            /** Issuer */
+            issuer: string;
+            /** Kids */
+            kids: string[];
+            /** Kind */
+            kind: string;
+            /** Log Id */
+            log_id: string;
+            /** Produced At */
+            produced_at: string;
+            /** Root Record Id */
+            root_record_id?: string | null;
+            selector: components["schemas"]["BundleSelectorDoc"];
+            verification: components["schemas"]["BundleVerificationBlock"];
+            /** Version */
+            version: number;
+        };
+        /** BundleProof */
+        BundleProof: {
+            /** Leaf Index */
+            leaf_index: number;
+            /** Path */
+            path: string[];
+            /** Record Id */
+            record_id: string;
+            /** Tree Size */
+            tree_size: number;
+        };
+        /** BundleReceipt */
+        BundleReceipt: {
+            /** Grade */
+            grade: string;
+            /** Kind */
+            kind: string;
+            /** Receipt B64 */
+            receipt_b64: string;
+        };
+        /** BundleRecordEntry */
+        BundleRecordEntry: {
+            record: components["schemas"]["SealedRecord"];
+            /** Seq */
+            seq: number;
+            /** Statement B64 */
+            statement_b64: string;
+        };
         /**
          * BundleSelector
          * @description Exactly one of: `record_ids`, `root_task_id`, or `ai_system_id`
@@ -18596,6 +20059,57 @@ export interface components {
             root_task_id?: string | null;
             /** To */
             to?: string | null;
+        };
+        /**
+         * BundleSelectorDoc
+         * @description Exactly one of: `record_ids`, `root_task_id`, or `ai_system_id` with a window.
+         */
+        BundleSelectorDoc: {
+            /** Ai System Id */
+            ai_system_id?: string | null;
+            /** From */
+            from?: string | null;
+            /** Record Ids */
+            record_ids?: string[] | null;
+            /** Root Task Id */
+            root_task_id?: string | null;
+            /** To */
+            to?: string | null;
+        };
+        /** BundleSelfReport */
+        BundleSelfReport: {
+            /** Heads */
+            heads: number;
+            /** Proofs */
+            proofs: number;
+            /** Records */
+            records: number;
+        };
+        /** BundleVerificationBlock */
+        BundleVerificationBlock: {
+            self_report: components["schemas"]["BundleSelfReport"];
+        };
+        /** BundleVerificationResult */
+        BundleVerificationResult: {
+            /** Bundle Digest */
+            bundle_digest?: string | null;
+            /**
+             * Digest Matches
+             * @description Present when the request named an expected digest: whether it equals the computed one
+             */
+            digest_matches?: boolean | null;
+            /** Findings */
+            findings: components["schemas"]["BundleFinding"][];
+            /** Heads Verified */
+            heads_verified?: number | null;
+            /** Missing */
+            missing: string[];
+            /** Ok */
+            ok: boolean;
+            /** Proofs Verified */
+            proofs_verified?: number | null;
+            /** Records Verified */
+            records_verified?: number | null;
         };
         /** BundleVerifyRequest */
         BundleVerifyRequest: {
@@ -19647,6 +21161,28 @@ export interface components {
             /** Name */
             name: string;
         };
+        /** CeilingClaim */
+        CeilingClaim: {
+            /** Max Cost Per Run Usd */
+            max_cost_per_run_usd: number;
+            /** Requirements */
+            requirements?: string[] | null;
+            /** Rests On Unpriced Calls */
+            rests_on_unpriced_calls: number;
+            /** Runs */
+            runs: number;
+            /** Runs Within */
+            runs_within: number;
+            /** Statement */
+            statement: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "within" | "within_partial" | "withheld" | "breached";
+            /** Unpriced Row Ids */
+            unpriced_row_ids?: string[] | null;
+        };
         /**
          * CertificateDenialCreateRequest
          * @description Deny one certificate of the agent before it expires: by its leaf
@@ -19705,6 +21241,21 @@ export interface components {
             spiffe_id?: string | null;
             /** X5T S256 */
             x5t_s256: string;
+        };
+        /** CertificateIdentity */
+        CertificateIdentity: {
+            /** Captured At */
+            captured_at?: string | null;
+            /** Captured By */
+            captured_by?: string | null;
+            /** Contract Hash */
+            contract_hash?: string | null;
+            /** Contract Version */
+            contract_version?: number | null;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Trigger */
+            trigger: string;
         };
         /**
          * ChangeOptions
@@ -19828,6 +21379,12 @@ export interface components {
              */
             status: string;
         };
+        /**
+         * Channel
+         * @description The channel of an admin audit row (the `channel` column).
+         * @enum {string}
+         */
+        Channel: "console" | "cli" | "api_token" | "service_account" | "system";
         /**
          * ChannelConfigInput
          * @description Accepts either kind's fields; validated per kind at the endpoint.
@@ -20089,6 +21646,46 @@ export interface components {
             username: string;
         };
         /**
+         * CitedReport
+         * @description The latest Evidence Report of one framework, cited.
+         */
+        CitedReport: {
+            /** Bundle Id */
+            bundle_id?: string | null;
+            /** Cadence */
+            cadence: string;
+            /** Catalog Version */
+            catalog_version?: string | null;
+            /** Declared */
+            declared: {
+                [key: string]: number;
+            };
+            /** Framework Id */
+            framework_id: string;
+            /** Indicator */
+            indicator: {
+                [key: string]: number;
+            };
+            /** Judged */
+            judged: {
+                [key: string]: number;
+            };
+            /** Obligations In Scope */
+            obligations_in_scope?: number | null;
+            /** Period End */
+            period_end?: string | null;
+            /** Period Start */
+            period_start?: string | null;
+            /** Recomputed */
+            recomputed: {
+                [key: string]: number;
+            };
+            /** Record Id */
+            record_id?: string | null;
+            /** Report Id */
+            report_id: string;
+        };
+        /**
          * ClaudeDesktopExportRequest
          * @description Body for POST /admin/end-users/{user_id}/claude-desktop-config.
          */
@@ -20188,6 +21785,12 @@ export interface components {
             /** Valid Until */
             valid_until?: string | null;
         };
+        /**
+         * ClientKind
+         * @description The kind of an administrator's session (the session rows' `kind`).
+         * @enum {string}
+         */
+        ClientKind: "console" | "cli";
         /** ClientLabel */
         ClientLabel: {
             /** Declared */
@@ -20241,6 +21844,29 @@ export interface components {
              */
             window_starts_at?: string | null;
         };
+        /** CloudLabelCalls */
+        CloudLabelCalls: {
+            /** Calls */
+            calls: number;
+            /** Label */
+            label: string;
+        };
+        /** CloudRangeStatus */
+        CloudRangeStatus: {
+            /** Fetched At */
+            fetched_at?: string | null;
+            /** Level */
+            level?: ("fresh" | "warning" | "critical" | "stale") | null;
+            /** Loaded */
+            loaded: boolean;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws" | "gcp" | "azure";
+            /** Stale */
+            stale: boolean;
+        };
         /** CompileAssistRequest */
         CompileAssistRequest: {
             /** Question */
@@ -20256,6 +21882,60 @@ export interface components {
             output?: string | null;
         };
         /**
+         * ComplexityBoundaries
+         * @description The tier boundaries of the complexity score (0 to 1): a prompt scoring
+         *     at most `simple_max` is simple, at most `medium_max` medium, at most
+         *     `complex_max` complex, and above it reasoning.
+         */
+        ComplexityBoundaries: {
+            /**
+             * Complex Max
+             * @description The highest score of a complex prompt (default 0.60)
+             */
+            complex_max?: number | null;
+            /**
+             * Medium Max
+             * @description The highest score of a medium prompt (default 0.35)
+             */
+            medium_max?: number | null;
+            /**
+             * Simple Max
+             * @description The highest score of a simple prompt (default 0.15)
+             */
+            simple_max?: number | null;
+        };
+        /**
+         * ComplexityConfigDocument
+         * @description Overrides of the complexity scorer's defaults, as the gateway reads
+         *     them (`llm_router::complexity_config_for`): the tier boundaries, the
+         *     dimension weights and the keyword lists (matched case-insensitively). A
+         *     member not stated keeps its default.
+         */
+        ComplexityConfigDocument: {
+            boundaries?: components["schemas"]["ComplexityBoundaries"] | null;
+            /**
+             * Code Keywords
+             * @description Words that mark code
+             */
+            code_keywords?: string[] | null;
+            /**
+             * Reasoning Keywords
+             * @description Words that mark reasoning
+             */
+            reasoning_keywords?: string[] | null;
+            /**
+             * Simple Keywords
+             * @description Words that mark a simple prompt
+             */
+            simple_keywords?: string[] | null;
+            /**
+             * Technical Keywords
+             * @description Words that mark technical content
+             */
+            technical_keywords?: string[] | null;
+            weights?: components["schemas"]["ComplexityWeights"] | null;
+        };
+        /**
          * ComplexityTier
          * @description Complexity tiers, cheapest -> most capable.
          *
@@ -20265,6 +21945,52 @@ export interface components {
          * @enum {string}
          */
         ComplexityTier: "simple" | "medium" | "complex" | "reasoning";
+        /**
+         * ComplexityWeights
+         * @description The weight of each dimension of the complexity score (0 or more).
+         */
+        ComplexityWeights: {
+            /**
+             * Code Presence
+             * @description Code in the prompt (default 0.30)
+             */
+            code_presence?: number | null;
+            /**
+             * Multi Step
+             * @description Multi-step instructions (default 0.03)
+             */
+            multi_step?: number | null;
+            /**
+             * Question Complexity
+             * @description Questions in the prompt
+             */
+            question_complexity?: number | null;
+            /**
+             * Reasoning Markers
+             * @description Reasoning keywords (default 0.25)
+             */
+            reasoning_markers?: number | null;
+            /**
+             * Simple Indicators
+             * @description Simple keywords, scored down (default 0.05)
+             */
+            simple_indicators?: number | null;
+            /**
+             * Technical Terms
+             * @description Technical keywords (default 0.25)
+             */
+            technical_terms?: number | null;
+            /**
+             * Token Count
+             * @description The prompt's length (default 0.10)
+             */
+            token_count?: number | null;
+            /**
+             * Tool Presence
+             * @description Tools offered with the request
+             */
+            tool_presence?: number | null;
+        };
         /** ComplianceDatedObligation */
         ComplianceDatedObligation: {
             /** Applies From */
@@ -20470,6 +22196,17 @@ export interface components {
             /** Title */
             title: string;
         };
+        /** CompositionCaller */
+        CompositionCaller: {
+            /** Accepted */
+            accepted: boolean;
+            /** Observed Calls */
+            observed_calls: number;
+            /** System Id */
+            system_id: string;
+            /** System Name */
+            system_name?: string | null;
+        };
         /**
          * CompositionConnection
          * @description One connector line of the Simple graph — THE rule is
@@ -20589,6 +22326,56 @@ export interface components {
             updated_at?: string | null;
             /** Updated By */
             updated_by?: string | null;
+        };
+        /**
+         * CompositionEdge
+         * @description One declared dependency, with its current status from the same
+         *     dependency-health entries the health block carries.
+         */
+        CompositionEdge: {
+            /** Agent Card Id */
+            agent_card_id?: string | null;
+            /** Agent Card Name */
+            agent_card_name?: string | null;
+            assumptions?: components["schemas"]["DependencyAssumptions"] | null;
+            /**
+             * Assurance Basis
+             * @enum {string}
+             */
+            assurance_basis: "tested" | "assumed";
+            boundary?: components["schemas"]["BoundaryMetrics"] | null;
+            /** Caps Root */
+            caps_root: boolean;
+            contract?: components["schemas"]["DependencyContractRef"] | null;
+            /** Contributes To Decision */
+            contributes_to_decision: boolean;
+            /**
+             * Criticality
+             * @enum {string}
+             */
+            criticality: "critical" | "degradable";
+            /** Depends On System Id */
+            depends_on_system_id?: string | null;
+            /** Depends On System Name */
+            depends_on_system_name?: string | null;
+            /** Edge Id */
+            edge_id: string;
+            /** Failing Signal */
+            failing_signal?: string | null;
+            /** Fallback */
+            fallback?: string | null;
+            outcome_basis?: components["schemas"]["EdgeOutcomeBasis"] | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "shared_service" | "external";
+            separability?: components["schemas"]["EdgeSeparability"] | null;
+            /** Status */
+            status?: string | null;
+            supplier_information: components["schemas"]["SupplierInformation"];
+            /** Supplier Legal Entity */
+            supplier_legal_entity?: string | null;
         };
         /** CompositionFinding */
         CompositionFinding: {
@@ -20740,6 +22527,697 @@ export interface components {
             }[];
         } & {
             [key: string]: unknown;
+        };
+        /** ConfigAppliedResource */
+        ConfigAppliedResource: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "create" | "update" | "delete" | "adopt" | "noop" | "pending";
+            /** Applied Digest */
+            applied_digest?: string | null;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Resource Id */
+            resource_id?: string | null;
+        };
+        /**
+         * ConfigApplyResult
+         * @description The result of an apply (`ai.brutor/config-plan/v1`, kind `ConfigApplyResult`).
+         */
+        ConfigApplyResult: {
+            /**
+             * Api Version
+             * @default ai.brutor/config-plan/v1
+             * @constant
+             */
+            api_version?: "ai.brutor/config-plan/v1";
+            /**
+             * Committed
+             * @description Whether anything was written (false: the plan was empty)
+             */
+            committed: boolean;
+            /** Followups */
+            followups?: components["schemas"]["ConfigFollowup"][];
+            /**
+             * Kind
+             * @default ApplyResult
+             * @constant
+             */
+            kind?: "ApplyResult";
+            /** Plan Digest */
+            plan_digest: string;
+            /** Resources */
+            resources: components["schemas"]["ConfigAppliedResource"][];
+            /** Stack */
+            stack: string;
+            summary: components["schemas"]["ConfigPlanSummary"];
+            /** Tenant Id */
+            tenant_id: string;
+        };
+        /**
+         * ConfigBundle
+         * @description A bundle as the server received it (the digest covers its bytes).
+         */
+        ConfigBundle: {
+            /**
+             * Bytes
+             * @description The archive's size
+             */
+            bytes: number;
+            /**
+             * Filename
+             * @description `<name>.zip`
+             */
+            filename: string;
+            /**
+             * Sha256
+             * @description `sha256:<hex>` of the archive's bytes
+             */
+            sha256: string;
+        };
+        /** ConfigExport */
+        ConfigExport: {
+            /**
+             * Api Version
+             * @default ai.brutor/config-export/v1
+             * @constant
+             */
+            api_version?: "ai.brutor/config-export/v1";
+            /**
+             * Documents
+             * @description `ai.brutor/config/v1` documents, camelCase
+             */
+            documents: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Kind
+             * @default Export
+             * @constant
+             */
+            kind?: "Export";
+            /**
+             * Skipped Kinds
+             * @description Kinds left out: the caller may not read them
+             */
+            skipped_kinds?: string[];
+            /** Tenant Id */
+            tenant_id: string;
+            /** Warnings */
+            warnings?: string[];
+        };
+        /** ConfigFieldChange */
+        ConfigFieldChange: {
+            /**
+             * After
+             * @description The value the documents state (absent for a delete); a secret as its fingerprint
+             */
+            after?: unknown;
+            /**
+             * Before
+             * @description The live value (absent for a create); a secret as its fingerprint
+             */
+            before?: unknown;
+            /**
+             * Path
+             * @description The field, as a path into the document (`spec.builtin.pii.action`)
+             */
+            path: string;
+            /**
+             * Secret
+             * @description The field is a secret: `before` and `after` are fingerprints, never values
+             * @default false
+             */
+            secret?: boolean;
+        };
+        /** ConfigFollowup */
+        ConfigFollowup: {
+            /**
+             * Code
+             * @description The refusal code of a failed follow-up
+             */
+            code?: string | null;
+            /**
+             * Detail
+             * @description Why it was skipped or failed; never a secret
+             */
+            detail?: string | null;
+            /**
+             * Kind
+             * @description `proxy_cache_invalidation`: the core reloads what changed (published at the commit); `mcp_capability_discovery`: the control plane discovers the MCP server's tools, resources and prompts (run after the commit); `contract_mint`: a draft contract of the AI System is minted from its resolved configuration when that changed (run after the commit, asked for with `mint_contracts`); `skill_scan`: admission's scanners scan the version the apply validated (queued after the commit, run by the Core Gateway); `skill_publication`: a version the documents publish waits on admission (state pending until an apply after it clears)
+             * @enum {string}
+             */
+            kind: "proxy_cache_invalidation" | "mcp_capability_discovery" | "contract_mint" | "skill_scan" | "skill_publication";
+            resource: components["schemas"]["ConfigResourceRef"];
+            /**
+             * State
+             * @description planned (in a plan), queued (published at the commit), pending (waits on something outside the apply: admission; apply again when it clears), done, skipped (nothing to do, `detail` says why) or failed (`detail` and `code` say why; the commit stands)
+             * @enum {string}
+             */
+            state: "planned" | "queued" | "pending" | "done" | "skipped" | "failed";
+        };
+        /** ConfigKind */
+        ConfigKind: {
+            /**
+             * Api Version
+             * @default ai.brutor/config/v1
+             */
+            api_version?: string;
+            /**
+             * Applies
+             * @description False for a kind that may only be referenced here (a later feature applies it)
+             * @default true
+             */
+            applies?: boolean;
+            /** Description */
+            description: string;
+            /**
+             * Feature
+             * @description The Enterprise Edition feature the kind belongs to, if any
+             */
+            feature?: string | null;
+            /** Kind */
+            kind: string;
+            /**
+             * Natural Key
+             * @description The key a resource of the kind is planned, owned and listed by (a plan's `name`): a template of the document's fields. `{path}` is that field, other text is literal; ` | ` separates alternatives, the first whose fields the document sets applies. `{metadata.name}` for most kinds; `{spec.systemRef.name}/{metadata.name}` for a kind named within its AI System
+             */
+            natural_key: string;
+            /**
+             * Order
+             * @description Apply order: creates and updates go down it, deletes up it
+             */
+            order: number;
+            permissions: components["schemas"]["ConfigKindPermissions"];
+            /**
+             * References
+             * @description The kinds this kind's documents may reference
+             */
+            references?: string[];
+        };
+        /** ConfigKindList */
+        ConfigKindList: {
+            /** Kinds */
+            kinds: components["schemas"]["ConfigKind"][];
+        };
+        /** ConfigKindPermissions */
+        ConfigKindPermissions: {
+            /** Create */
+            create: string;
+            /** Delete */
+            delete: string;
+            /** Read */
+            read: string;
+            /** Update */
+            update: string;
+        };
+        /**
+         * ConfigOwnedResource
+         * @description A resource a stack owns: what the Admin Console marks "Managed as code".
+         */
+        ConfigOwnedResource: {
+            /** Applied At */
+            applied_at?: string | null;
+            /** Applied By */
+            applied_by?: string | null;
+            /** Generated By */
+            generated_by?: string | null;
+            /** Kind */
+            kind: string;
+            /**
+             * Managed By
+             * @description The feature that keeps the stack (`policy_bundle`), when it is not the configuration API
+             */
+            managed_by?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Resource Id
+             * @description The resource's id (a Skill's is its name: every version of it)
+             */
+            resource_id: string;
+            /** Stack */
+            stack: string;
+        };
+        /** ConfigOwnershipList */
+        ConfigOwnershipList: {
+            /** Resources */
+            resources: components["schemas"]["ConfigOwnedResource"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * ConfigPlan
+         * @description A plan (`ai.brutor/config-plan/v1`, kind `ConfigPlan`). Nothing is written
+         *     to make one. A saved plan is this document, applied as it is.
+         */
+        ConfigPlan: {
+            /** Adopt */
+            adopt: boolean;
+            /**
+             * Api Version
+             * @default ai.brutor/config-plan/v1
+             * @constant
+             */
+            api_version?: "ai.brutor/config-plan/v1";
+            /** Expires At */
+            expires_at: string;
+            /**
+             * Fingerprint Kid
+             * @description The key version of the plan's secret fingerprints
+             */
+            fingerprint_kid?: string | null;
+            /** Followups */
+            followups?: components["schemas"]["ConfigFollowup"][];
+            /**
+             * Forgotten
+             * @description Ownership of resources deleted another way: the apply removes it
+             */
+            forgotten?: components["schemas"]["ConfigResourceRef"][];
+            /** Generated At */
+            generated_at: string;
+            /**
+             * Kind
+             * @default Plan
+             * @constant
+             */
+            kind?: "Plan";
+            /**
+             * Mint Contracts
+             * @description Whether the apply mints draft contracts after the commit
+             * @default false
+             */
+            mint_contracts?: boolean;
+            /**
+             * Missing Permissions
+             * @description What of that the caller lacks: an apply refuses with 403 `permissions_missing`
+             */
+            missing_permissions?: string[];
+            /**
+             * Plan Digest
+             * @description Digest of everything the plan decides (not its times or signature)
+             */
+            plan_digest: string;
+            /** Prune */
+            prune: boolean;
+            /**
+             * Prune Only
+             * @description The only owned resources the plan may prune (null: every one the documents no longer name)
+             */
+            prune_only?: components["schemas"]["ConfigResourceKey"][] | null;
+            /**
+             * Required Permissions
+             * @description What an apply of this plan needs
+             */
+            required_permissions?: string[];
+            /** Resources */
+            resources: components["schemas"]["ConfigPlannedResource"][];
+            /**
+             * Retained
+             * @description Owned resources the documents no longer name, kept (no prune)
+             */
+            retained?: components["schemas"]["ConfigResourceRef"][];
+            /**
+             * Signature
+             * @description The server's signature of the digest, tenant and expiry
+             */
+            signature: string;
+            /** Stack */
+            stack: string;
+            summary: components["schemas"]["ConfigPlanSummary"];
+            /** Tenant Id */
+            tenant_id: string;
+            /** Warnings */
+            warnings?: string[];
+        };
+        /** ConfigPlanSummary */
+        ConfigPlanSummary: {
+            /**
+             * Adopt
+             * @default 0
+             */
+            adopt?: number;
+            /**
+             * Conflict
+             * @default 0
+             */
+            conflict?: number;
+            /**
+             * Create
+             * @default 0
+             */
+            create?: number;
+            /**
+             * Delete
+             * @default 0
+             */
+            delete?: number;
+            /**
+             * Noop
+             * @default 0
+             */
+            noop?: number;
+            /**
+             * Pending
+             * @default 0
+             */
+            pending?: number;
+            /**
+             * Retained
+             * @description Resources the stack owns that the documents no longer name, kept (no prune)
+             * @default 0
+             */
+            retained?: number;
+            /**
+             * Update
+             * @default 0
+             */
+            update?: number;
+        };
+        /** ConfigPlannedResource */
+        ConfigPlannedResource: {
+            /**
+             * Action
+             * @description pending: the documents differ from the live resource only in what waits on something outside the apply (`deferred`: a skill version admission has not cleared); the apply writes nothing for it
+             * @enum {string}
+             */
+            action: "create" | "update" | "delete" | "adopt" | "noop" | "pending" | "conflict";
+            /**
+             * Additional Permissions
+             * @description The other permissions the write needs: of a part of the resource another permission guards, of another resource the write changes (a policy a group attaches, a skill version it pins)
+             */
+            additional_permissions?: string[];
+            /**
+             * Changed Outside
+             * @description The live resource differs from what the stack last applied: someone changed it another way. Null when unknown (not owned, or the fingerprints' key version has been retired).
+             */
+            changed_outside?: boolean | null;
+            /** Changes */
+            changes?: components["schemas"]["ConfigFieldChange"][];
+            /**
+             * Conflict
+             * @description For a conflict: `owned_by_other_stack`
+             */
+            conflict?: string | null;
+            /**
+             * Deferred
+             * @description The fields of `changes` the apply leaves for later, and why (`spec.publish: pending_admission`): a version admission has not cleared is never published, selected or pinned
+             */
+            deferred?: string[];
+            /**
+             * Dependents
+             * @description For a delete: what refers to the resource (bindings that go with it)
+             */
+            dependents?: components["schemas"]["ConfigResourceRef"][];
+            /**
+             * Desired Digest
+             * @description Digest of the document's normalized form
+             */
+            desired_digest?: string | null;
+            /**
+             * Effects
+             * @description What else the write changes (another resource stops being the default)
+             */
+            effects?: string[];
+            /**
+             * Generated By
+             * @description The `ai.brutor/generated-by` label of the document
+             */
+            generated_by?: string | null;
+            /** Kind */
+            kind: string;
+            /**
+             * Live Digest
+             * @description Digest of the live resource's normalized document
+             */
+            live_digest?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Owner Stack
+             * @description The stack that owns the live resource, if any
+             */
+            owner_stack?: string | null;
+            /**
+             * Required Permission
+             * @description The permission the write needs
+             */
+            required_permission?: string | null;
+            /**
+             * Resource Id
+             * @description The live resource's id (absent for a create)
+             */
+            resource_id?: string | null;
+            /** @description For a `Skill`: the version, its bundle and admission */
+            skill?: components["schemas"]["ConfigSkillPlan"] | null;
+            /**
+             * Unmanaged
+             * @description Fields of the live resource the kind does not manage, with their live values: not managed by files, never changed by an apply. Part of `live_digest`, so a change to one since the last apply makes `changed_outside` true.
+             */
+            unmanaged?: components["schemas"]["ConfigUnmanagedField"][];
+        };
+        /**
+         * ConfigResourceKey
+         * @description A resource by its natural key.
+         */
+        ConfigResourceKey: {
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+        };
+        /** ConfigResourceRef */
+        ConfigResourceRef: {
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Resource Id */
+            resource_id?: string | null;
+        };
+        /** ConfigSchema */
+        ConfigSchema: {
+            /**
+             * Api Version
+             * @default ai.brutor/config/v1
+             */
+            api_version?: string;
+            /**
+             * Contract
+             * @description The JSON Schemas of the plan and apply documents: the configuration provider contract
+             */
+            contract: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+            /**
+             * Kinds
+             * @description The JSON Schema of each kind's document
+             */
+            kinds: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        /**
+         * ConfigSkillAdmission
+         * @description Admission's decision on the version the document delivers, as the
+         *     product's publish would take it (`POST /agent-skills/{id}/publish`).
+         */
+        ConfigSkillAdmission: {
+            /** Policy Version */
+            policy_version?: number | null;
+            /**
+             * Requirements
+             * @description Each requirement of the admission policy: requirement, satisfied, state, detail
+             */
+            requirements?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * State
+             * @description published (the version is already), admitted (the apply publishes it), pending (a requirement waits on a scan that has not run or finished, or on the version's first validation: the apply leaves the publication, and what rests on it, for an apply after admission clears it), refused (a requirement is not met: findings, an untrusted origin, a publisher who is an author; the apply leaves the publication for later too), not_requested (`publish: false`)
+             * @enum {string}
+             */
+            state: "published" | "admitted" | "pending" | "refused" | "not_requested";
+        };
+        /**
+         * ConfigSkillPlan
+         * @description What a `Skill` document delivers.
+         */
+        ConfigSkillPlan: {
+            admission: components["schemas"]["ConfigSkillAdmission"];
+            bundle: components["schemas"]["ConfigBundle"];
+            /**
+             * Bundle Digest
+             * @description The portable bundle digest of the content the version holds
+             */
+            bundle_digest: string;
+            /**
+             * Content Hash
+             * @description The version's content hash, as the database computes it when the version leaves draft
+             */
+            content_hash?: string | null;
+            /**
+             * New Version
+             * @description The apply imports it (no version of that number exists)
+             */
+            new_version: boolean;
+            /**
+             * Settings Digest
+             * @description The digest of the version's `brutor.skill.yaml` settings
+             */
+            settings_digest: string;
+            /**
+             * Version
+             * @description The version, from the bundle's `brutor.skill.yaml`
+             */
+            version: string;
+        };
+        /** ConfigStack */
+        ConfigStack: {
+            /**
+             * Document
+             * @description The stack's own `Stack` document as stored (every field; never `spec.include`), or none when no Stack document was applied for it. A `metadata.labels` `ai.brutor/generated-by` makes the stack generated: a plan of it takes only documents of that generator (409 `stack_generated`)
+             */
+            document?: {
+                [key: string]: unknown;
+            } | null;
+            /** Generated By */
+            generated_by?: string[];
+            /** Kinds */
+            kinds: {
+                [key: string]: number;
+            };
+            /** Last Applied At */
+            last_applied_at?: string | null;
+            /** Last Applied By */
+            last_applied_by?: string | null;
+            /**
+             * Managed By
+             * @description The feature that keeps the stack (`policy_bundle`): only it may apply or release it
+             */
+            managed_by?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Resources
+             * @description How many resources the stack owns (its own Stack document apart)
+             */
+            resources: number;
+        };
+        /** ConfigStackDetail */
+        ConfigStackDetail: {
+            /**
+             * Document
+             * @description The stack's own `Stack` document as stored (every field; never `spec.include`), or none when no Stack document was applied for it. A `metadata.labels` `ai.brutor/generated-by` makes the stack generated: a plan of it takes only documents of that generator (409 `stack_generated`)
+             */
+            document?: {
+                [key: string]: unknown;
+            } | null;
+            /** Generated By */
+            generated_by?: string[];
+            /** Kinds */
+            kinds: {
+                [key: string]: number;
+            };
+            /** Last Applied At */
+            last_applied_at?: string | null;
+            /** Last Applied By */
+            last_applied_by?: string | null;
+            /**
+             * Managed By
+             * @description The feature that keeps the stack (`policy_bundle`): only it may apply or release it
+             */
+            managed_by?: string | null;
+            /** Members */
+            members: components["schemas"]["ConfigStackMember"][];
+            /** Name */
+            name: string;
+            /**
+             * Resources
+             * @description How many resources the stack owns (its own Stack document apart)
+             */
+            resources: number;
+        };
+        /** ConfigStackList */
+        ConfigStackList: {
+            /** Stacks */
+            stacks: components["schemas"]["ConfigStack"][];
+            /** Total */
+            total: number;
+        };
+        /** ConfigStackMember */
+        ConfigStackMember: {
+            /** Applied At */
+            applied_at?: string | null;
+            /** Applied By */
+            applied_by: string;
+            /** Applied Digest */
+            applied_digest: string;
+            /** Channel */
+            channel: string;
+            /** Exists */
+            exists: boolean;
+            /** Generated By */
+            generated_by?: string | null;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Resource Id */
+            resource_id: string;
+        };
+        /** ConfigStackReleased */
+        ConfigStackReleased: {
+            /**
+             * Document Deleted
+             * @description Whether the stack's stored Stack document was deleted
+             * @default false
+             */
+            document_deleted?: boolean;
+            /** Name */
+            name: string;
+            /**
+             * Released
+             * @description How many resources the stack no longer owns (none was deleted)
+             */
+            released: number;
+        };
+        /** ConfigUnmanagedField */
+        ConfigUnmanagedField: {
+            /**
+             * Path
+             * @description The field, as a path into the document (`spec.routingGroup`)
+             */
+            path: string;
+            /**
+             * Reason
+             * @description Why files do not manage it: the writer that does
+             */
+            reason: string;
+            /**
+             * Value
+             * @description Its live value
+             */
+            value?: unknown;
+        };
+        /** ConformanceFinding */
+        ConformanceFinding: {
+            /** Detail */
+            detail: string;
+            /** Kind */
+            kind: string;
+            /** Severity */
+            severity: string;
+            /** Subject */
+            subject?: string | null;
         };
         /**
          * ConnectionListResponse
@@ -20918,14 +23396,14 @@ export interface components {
         ConsequenceResponse: {
             /**
              * Limit
-             * @default 0
+             * @description The largest number of items this page holds
              */
-            limit?: number;
+            limit: number;
             /**
              * Offset
-             * @default 0
+             * @description How many matching items come before this page
              */
-            offset?: number;
+            offset: number;
             /**
              * Pairs
              * @description One page of the pairs, in time order
@@ -20935,12 +23413,44 @@ export interface components {
             run_id: string;
             /**
              * Total
-             * @description Every pair within the look-ahead, not only this page's
-             * @default 0
+             * @description Every item that matches, over all pages
              */
-            total?: number;
+            total: number;
             /** Within */
             within: number;
+        };
+        /**
+         * ConsumptionFigures
+         * @description The commits of one `consumes` run policy that relied on a delegate's verdict.
+         */
+        ConsumptionFigures: {
+            /** Action */
+            action?: string | null;
+            /** Audit Would Refuse By Reason */
+            audit_would_refuse_by_reason: {
+                [key: string]: number;
+            };
+            /** Consumed */
+            consumed: number;
+            consumed_age_seconds: components["schemas"]["AgeFigures"];
+            /** Dependency Id */
+            dependency_id?: string | null;
+            /** Effect */
+            effect?: ("deny" | "approval_required") | null;
+            /** Held By Reason */
+            held_by_reason: {
+                [key: string]: number;
+            };
+            /** Mode */
+            mode?: ("audit" | "enforce") | null;
+            /** Outcome Id */
+            outcome_id?: string | null;
+            /** Policy Id */
+            policy_id: string;
+            /** Refused By Reason */
+            refused_by_reason: {
+                [key: string]: number;
+            };
         };
         /**
          * ContextSignal
@@ -20987,6 +23497,280 @@ export interface components {
              */
             utilization_measured_runs?: number;
         };
+        /**
+         * ContractClosure
+         * @description The resolved authorization closure the hash covers.
+         */
+        ContractClosure: {
+            /** A2A Pending Timeout Seconds */
+            a2a_pending_timeout_seconds?: number | null;
+            /** Agent Grants */
+            agent_grants?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Ai System */
+            ai_system: {
+                [key: string]: unknown;
+            };
+            /** Approval Reminders */
+            approval_reminders?: {
+                [key: string]: unknown;
+            } | null;
+            /** Approval Window Seconds */
+            approval_window_seconds?: number | null;
+            /** Autonomy Level */
+            autonomy_level?: string | null;
+            /** Composition */
+            composition: {
+                [key: string]: unknown;
+            };
+            /** Data Scope */
+            data_scope?: {
+                [key: string]: unknown;
+            } | null;
+            /** Dependencies */
+            dependencies?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Fact Extractors */
+            fact_extractors?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Governance */
+            governance: {
+                [key: string]: unknown;
+            };
+            /** Identity Policy */
+            identity_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /** Inheritance Chain */
+            inheritance_chain?: string[] | null;
+            /** Inherits From Parent */
+            inherits_from_parent?: boolean | null;
+            /** Limits */
+            limits: {
+                [key: string]: unknown;
+            };
+            /** Mcp Capability Gates */
+            mcp_capability_gates?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Operating Envelope */
+            operating_envelope?: {
+                [key: string]: unknown;
+            } | null;
+            /** Outcomes */
+            outcomes?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Response Policies */
+            response_policies?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Run Continuity */
+            run_continuity?: string | null;
+            /** Run Policies */
+            run_policies?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Schema Version */
+            schema_version: number;
+            /** Skill Activation */
+            skill_activation?: {
+                [key: string]: unknown;
+            } | null;
+            /** Trusted Agent Cards */
+            trusted_agent_cards?: string[] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ContractCompliance */
+        ContractCompliance: {
+            /** Config Drifted */
+            config_drifted: boolean;
+            envelope?: components["schemas"]["EnvelopeEvaluation"] | null;
+            /** Under Signature */
+            under_signature: boolean;
+            /** Unsigned Declaration */
+            unsigned_declaration?: string | null;
+        };
+        /**
+         * ContractDiffItem
+         * @description One change between two contract versions. Every item names its
+         *     `bucket` and `kind`; the other members depend on the kind (the field
+         *     changed, its old and new value, the resource).
+         */
+        ContractDiffItem: {
+            /** Agent */
+            agent?: unknown | null;
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Bucket */
+            bucket?: string | null;
+            /** Capability */
+            capability?: unknown | null;
+            /** Change */
+            change?: unknown | null;
+            /** Detail */
+            detail?: string | null;
+            /** Field */
+            field?: string | null;
+            /** From */
+            from?: unknown | null;
+            /** Id */
+            id?: string | null;
+            /** Kind */
+            kind?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Path */
+            path?: unknown | null;
+            /** Policy */
+            policy?: unknown | null;
+            /** Section */
+            section?: string | null;
+            /** Server Config Id */
+            server_config_id?: string | null;
+            /** Skill */
+            skill?: unknown | null;
+            /** Source */
+            source?: unknown | null;
+            /** Subject */
+            subject?: unknown | null;
+            /** To */
+            to?: unknown | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * ContractDiffResponse
+         * @description `GET .../contracts/{version}/diff`: the STORED diff of the version.
+         */
+        ContractDiffResponse: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Diff From Version */
+            diff_from_version?: number | null;
+            summary: components["schemas"]["ContractDiffSummary"];
+            /** Version */
+            version: number;
+        };
+        /**
+         * ContractDiffSummary
+         * @description What changed in a contract version, split by direction.
+         */
+        ContractDiffSummary: {
+            /** Changed */
+            changed?: components["schemas"]["ContractDiffItem"][];
+            /**
+             * Changed Count
+             * @default 0
+             */
+            changed_count?: number;
+            /**
+             * Has Widened Permissions
+             * @default false
+             */
+            has_widened_permissions?: boolean;
+            /** Narrowed */
+            narrowed?: components["schemas"]["ContractDiffItem"][];
+            /**
+             * Narrowed Count
+             * @default 0
+             */
+            narrowed_count?: number;
+            /** Widened */
+            widened?: components["schemas"]["ContractDiffItem"][];
+            /**
+             * Widened Count
+             * @default 0
+             */
+            widened_count?: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * ContractDocument
+         * @description `GET .../contracts/{version}/export`.
+         */
+        ContractDocument: {
+            closure: components["schemas"]["ContractClosure"];
+            contract: components["schemas"]["ContractDocumentContract"];
+            /** Generated At */
+            generated_at: string;
+            /**
+             * Spec
+             * @constant
+             */
+            spec: "ai.brutor/ai-system-contract";
+            /** Spec Version */
+            spec_version: string;
+            system: components["schemas"]["ContractDocumentSystem"];
+            /** Tenant Id */
+            tenant_id?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ContractDocumentContract */
+        ContractDocumentContract: {
+            /** Approved At */
+            approved_at?: string | null;
+            /** Approved By */
+            approved_by?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Diff From Version */
+            diff_from_version?: number | null;
+            diff_summary?: components["schemas"]["ContractDiffSummary"] | null;
+            /** Hash */
+            hash: string;
+            /** Hash Algorithm */
+            hash_algorithm?: string | null;
+            /** Promoted At */
+            promoted_at?: string | null;
+            /**
+             * Self Approved
+             * @description The approver is the person who minted the contract: no second person approved it.
+             * @default false
+             */
+            self_approved?: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "draft" | "active" | "superseded" | "rejected";
+            /** Version */
+            version: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ContractDocumentSystem */
+        ContractDocumentSystem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** System Kind */
+            system_kind?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ContractHistoryEntry */
+        ContractHistoryEntry: {
+            /** Approved By */
+            approved_by?: string | null;
+            /** Hash */
+            hash: string;
+            /** Status */
+            status: string;
+            /** Version */
+            version: number;
+            /** Widened */
+            widened: boolean;
+        };
         /** ContractListResponse */
         ContractListResponse: {
             /** Active Version */
@@ -20999,7 +23783,26 @@ export interface components {
             config_drifted?: boolean;
             /** Contracts */
             contracts: components["schemas"]["ContractResponse"][];
-            /** Total */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Self Approval Allowed
+             * @description This installation lets the person who minted a draft approve and promote it (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED, set by the operator, never per tenant). Off: another person must.
+             * @default false
+             */
+            self_approval_allowed?: boolean;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /** ContractRef */
@@ -21017,12 +23820,19 @@ export interface components {
             approved_at?: string | null;
             /** Approved By */
             approved_by?: string | null;
+            /** Approved By Principal */
+            approved_by_principal?: string | null;
             /** Contract Hash */
             contract_hash: string;
             /** Created At */
             created_at?: string | null;
             /** Created By */
             created_by?: string | null;
+            /**
+             * Created By Principal
+             * @description Who minted the draft: a person (`tenant`, `system`) or automation (`service_account`). A person who minted a draft may not approve or promote it.
+             */
+            created_by_principal?: string | null;
             /** Diff From Version */
             diff_from_version?: number | null;
             /** Diff Summary */
@@ -21049,12 +23859,52 @@ export interface components {
             resolved_closure?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Self Approved
+             * @description The recorded approval is that of the person who minted the draft: no second person approved it. Possible only on an installation that allows self-approval (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED); recorded in the contract's document, the sealed promotion record and the audit row.
+             * @default false
+             */
+            self_approved?: boolean;
             /** Short Hash */
             short_hash: string;
             /** Status */
             status: string;
             /** Version */
             version: number;
+        };
+        /** ContractVersionRef */
+        ContractVersionRef: {
+            /** Approved By */
+            approved_by?: string | null;
+            /** Hash */
+            hash: string;
+            /** Promoted At */
+            promoted_at?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * ControlPlaneHealthResponse
+         * @description The probe's answer. Always status 200: an unhealthy database is
+         *     `degraded`, with `database` set to `unhealthy` (the member is absent
+         *     while healthy).
+         */
+        ControlPlaneHealthResponse: {
+            /**
+             * Database
+             * @description Present only when the database did not answer.
+             */
+            database?: "unhealthy" | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "healthy" | "degraded";
+            /**
+             * Timestamp
+             * @description ISO 8601, UTC.
+             */
+            timestamp: string;
         };
         /**
          * CostPerRunSignal
@@ -22341,28 +25191,48 @@ export interface components {
              */
             store_skill_content?: boolean;
         };
-        /** DataScopeBody */
+        /**
+         * DataScopeBody
+         * @description A data scope, as the admin API takes it (every field has its default);
+         *     closed, as configuration as code's `dataScope` is.
+         */
         DataScopeBody: {
             /** Keys */
-            keys?: {
-                [key: string]: unknown;
-            }[];
+            keys?: components["schemas"]["DataScopeKey"][];
             /**
              * Mode
              * @default audit
+             * @enum {string}
              */
-            mode?: string;
+            mode?: "off" | "audit" | "enforce";
             /**
              * On Unbound
              * @default deny
+             * @enum {string}
              */
-            on_unbound?: string;
+            on_unbound?: "deny" | "allow";
             /** Rules */
-            rules?: {
-                [key: string]: unknown;
-            }[];
+            rules?: components["schemas"]["DataScopeRule"][];
             /** Unscoped Tools */
             unscoped_tools?: string[];
+        };
+        /**
+         * DataScopeKey
+         * @description A kind of record the scope names: `customer`, `account`.
+         */
+        DataScopeKey: {
+            /**
+             * Key
+             * @description The key: lower-case letters, digits, '_' or '-'
+             */
+            key: string;
+            /**
+             * Source
+             * @description declared: the run declares its values; subject: the caller's own (one key at most)
+             * @default declared
+             * @enum {string}
+             */
+            source?: "declared" | "subject";
         };
         /** DataScopeResponse */
         DataScopeResponse: {
@@ -22406,6 +25276,27 @@ export interface components {
             version?: number;
             /** Warnings */
             warnings?: string[];
+        };
+        /**
+         * DataScopeRule
+         * @description Which argument of a tool names a record of a key.
+         */
+        DataScopeRule: {
+            /**
+             * Argument
+             * @description The argument, a dotted path ('customer_id', 'accounts[].owner')
+             */
+            argument: string;
+            /**
+             * Key
+             * @description The declared key it names
+             */
+            key: string;
+            /**
+             * Tool
+             * @description The tool: an MCP tool as <server id>/<tool>, or skill:<name>, a2a:<card> or model:<function>
+             */
+            tool: string;
         };
         /**
          * DbVacuumRequest
@@ -22546,6 +25437,61 @@ export interface components {
              */
             warn_share: number;
         };
+        /** DelegateByOutcome */
+        DelegateByOutcome: {
+            /** Capped */
+            capped: number;
+            /** Invalid */
+            invalid: number;
+            /** Missing */
+            missing: number;
+            /** Ok */
+            ok: number;
+            /** Outcome Id */
+            outcome_id: string;
+        };
+        /** DelegateHealthDimension */
+        DelegateHealthDimension: {
+            /** Deviation Share */
+            deviation_share?: number | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Measured Segments */
+            measured_segments?: number | null;
+            /** Score */
+            score?: number | null;
+        };
+        /** DelegateInboxFindings */
+        DelegateInboxFindings: {
+            /** Open */
+            open: number;
+            /** Raised In Period */
+            raised_in_period: number;
+        };
+        /**
+         * DelegateOutcomeBasis
+         * @description The outcomes this system returned as a delegate, judged against the
+         *     basis its contract asks for.
+         */
+        DelegateOutcomeBasis: {
+            by_conformance: components["schemas"]["BasisConformanceCounts"];
+            /** By Outcome */
+            by_outcome: components["schemas"]["DelegateByOutcome"][];
+            /** Deviations */
+            deviations: number;
+            health_dimension: components["schemas"]["DelegateHealthDimension"];
+            inbox_findings: components["schemas"]["DelegateInboxFindings"];
+            /** Key Unavailable */
+            key_unavailable: number;
+            /** Requiring Basis */
+            requiring_basis: number;
+            /** Segments Judged */
+            segments_judged: number;
+            /** Statement */
+            statement: string;
+            /** Title */
+            title: string;
+        };
         /** DeleteFederationLinkResponse */
         DeleteFederationLinkResponse: {
             removed: components["schemas"]["FederationLink"];
@@ -22641,6 +25587,20 @@ export interface components {
             reason: "dependency";
             /** System Id */
             system_id?: string | null;
+        };
+        /**
+         * DependencyContractRef
+         * @description The contract an edge relies on: the target's active one, or the pinned one.
+         */
+        DependencyContractRef: {
+            /** Hash */
+            hash?: string | null;
+            /** Id */
+            id: string;
+            /** Pinned */
+            pinned: boolean;
+            /** Version */
+            version: number;
         };
         /** DependencyCreate */
         DependencyCreate: {
@@ -22900,6 +25860,197 @@ export interface components {
              * @description Number of unhealthy deployments
              */
             unhealthy: number;
+        };
+        /**
+         * DeviceAuthorizationRequest
+         * @description A client asks for a session (RFC 8628 §3.1).
+         */
+        DeviceAuthorizationRequest: {
+            /**
+             * Client Kind
+             * @description The kind of session asked for: `cli` (the one a device sign-in issues)
+             * @default cli
+             * @constant
+             */
+            client_kind?: "cli";
+            /**
+             * Host Label
+             * @description A name for the machine the client runs on, shown to the approver
+             */
+            host_label?: string | null;
+            /**
+             * Read Only
+             * @description Keep only the approver's read-only permissions
+             * @default false
+             */
+            read_only?: boolean;
+            /**
+             * Scope
+             * @description The permissions asked for, of the approver's; omitted: all the approver holds
+             */
+            scope?: string[] | null;
+        };
+        /**
+         * DeviceAuthorizationResponse
+         * @description RFC 8628 §3.2.
+         */
+        DeviceAuthorizationResponse: {
+            /**
+             * Device Code
+             * @description The client's polling secret. Never shown to the person
+             */
+            device_code: string;
+            /**
+             * Expires In
+             * @description Seconds the request waits for the person
+             */
+            expires_in: number;
+            /**
+             * Interval
+             * @description The fewest seconds between two polls
+             */
+            interval: number;
+            /**
+             * User Code
+             * @description What the person compares and types in the Console (`BCDF-GHJK`)
+             */
+            user_code: string;
+            /**
+             * Verification Uri
+             * @description The Admin Console page that takes the code
+             */
+            verification_uri: string;
+            /**
+             * Verification Uri Complete
+             * @description The same page with the code filled in
+             */
+            verification_uri_complete: string;
+        };
+        /**
+         * DeviceAuthorizationView
+         * @description What the person sees before deciding.
+         */
+        DeviceAuthorizationView: {
+            /**
+             * Client
+             * @description Self-reported: the client's label (X-Brutor-Client)
+             */
+            client?: string | null;
+            client_kind: components["schemas"]["ClientKind"];
+            /** Created At */
+            created_at: string;
+            /** Expires At */
+            expires_at: string;
+            /**
+             * Granted Scope
+             * @description What approving grants: the request, within your permissions; null: all you hold
+             */
+            granted_scope?: string[] | null;
+            /**
+             * Host Label
+             * @description Self-reported: the machine's name the client gave
+             */
+            host_label?: string | null;
+            /**
+             * Ip Address
+             * @description The address the client started from
+             */
+            ip_address?: string | null;
+            /**
+             * Not Held
+             * @description Asked for, but not yours to grant: left out
+             */
+            not_held?: string[];
+            /** Read Only */
+            read_only: boolean;
+            /**
+             * Requested Scope
+             * @description What the client asked for; null: all you hold
+             */
+            requested_scope?: string[] | null;
+            /**
+             * User Agent
+             * @description Self-reported: the client's User-Agent
+             */
+            user_agent?: string | null;
+            /** User Code */
+            user_code: string;
+        };
+        /** DeviceDecisionResponse */
+        DeviceDecisionResponse: {
+            /** Granted Scope */
+            granted_scope?: string[] | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "approved" | "denied";
+            /** User Code */
+            user_code: string;
+        };
+        /**
+         * DeviceTokenRequest
+         * @description RFC 8628 §3.4.
+         */
+        DeviceTokenRequest: {
+            /** Device Code */
+            device_code: string;
+            /**
+             * Grant Type
+             * @description RFC 8628's grant type
+             * @default urn:ietf:params:oauth:grant-type:device_code
+             * @constant
+             */
+            grant_type?: "urn:ietf:params:oauth:grant-type:device_code";
+        };
+        /**
+         * DeviceTokenResponse
+         * @description The CLI session an approval issued (RFC 8628 §3.5, a token response).
+         */
+        DeviceTokenResponse: {
+            /**
+             * Access Token
+             * @description The CLI session's opaque `bcs_` token, given once
+             */
+            access_token: string;
+            /**
+             * Admin Type
+             * @description The approver's kind of administrator
+             */
+            admin_type: string;
+            /**
+             * Expires In
+             * @description Seconds until the session ends at the latest
+             */
+            expires_in: number;
+            /** Idle Timeout Seconds */
+            idle_timeout_seconds: number;
+            /**
+             * Scope
+             * @description The permissions it may use; null: all the person holds
+             */
+            scope?: string[] | null;
+            /** Session Expires At */
+            session_expires_at: string;
+            /** Session Id */
+            session_id: string;
+            session_kind: components["schemas"]["ClientKind"];
+            /**
+             * Tenant Id
+             * @description The approver's tenant; none for an administrator of no tenant
+             */
+            tenant_id?: string | null;
+            /**
+             * Token Type
+             * @default bearer
+             * @constant
+             */
+            token_type?: "bearer";
+            /**
+             * Username
+             * @description The approver: the person the session is
+             */
+            username: string;
         };
         /**
          * DigestListResponse
@@ -23177,6 +26328,37 @@ export interface components {
             /** Share */
             share: number | null;
         };
+        /** DriftEventEntry */
+        DriftEventEntry: {
+            /** Attributed Cause */
+            attributed_cause: string;
+            /** Baseline Value */
+            baseline_value?: number | null;
+            /** Basis */
+            basis: string;
+            /** Caller System Id */
+            caller_system_id?: string | null;
+            /** Detected At */
+            detected_at?: string | null;
+            /** Direction */
+            direction?: ("up" | "down" | "shift") | null;
+            /** Drift Class */
+            drift_class: string;
+            /** Effect Size */
+            effect_size?: number | null;
+            /** Metric Key */
+            metric_key: string;
+            /** Observed Value */
+            observed_value?: number | null;
+            /** Resolution Kind */
+            resolution_kind?: string | null;
+            /** Response Taken */
+            response_taken: boolean;
+            /** Severity */
+            severity: string;
+            /** Status */
+            status: string;
+        };
         /** DriftEventResponse */
         DriftEventResponse: {
             /** Actor Id */
@@ -23253,36 +26435,34 @@ export interface components {
             /** System Alert Id */
             system_alert_id?: string | null;
         };
-        /**
-         * DriftListResponse
-         * @description Drift findings; the counts are over every finding matching.
-         */
+        /** DriftListResponse */
         DriftListResponse: {
             /** Events */
             events: components["schemas"]["DriftEventResponse"][];
             /**
              * Limit
-             * @description The page size; absent when the answer is every finding.
+             * @description The largest number of items this page holds
              */
-            limit?: number | null;
+            limit: number;
             /**
              * Offset
-             * @default 0
+             * @description How many matching items come before this page
              */
-            offset?: number;
+            offset: number;
             /**
              * Open Count
+             * @description Open findings (active or acknowledged) among every match, over all pages
              * @default 0
              */
             open_count?: number;
             /**
              * Total
-             * @description Every finding the filters match, not only this page's.
+             * @description Every item that matches, over all pages
              */
             total: number;
             /**
              * Unexplained Count
-             * @description Open findings the cause ladder could not explain. A high proportion here is a signal about the *detector*, not the systems — it means alerts are arriving without the context that makes them actionable.
+             * @description Open findings among every match, over all pages, that the cause ladder could not explain. A high proportion here is a signal about the *detector*, not the systems — it means alerts are arriving without the context that makes them actionable.
              * @default 0
              */
             unexplained_count?: number;
@@ -23390,6 +26570,17 @@ export interface components {
             /** Window Hours */
             window_hours: number;
         };
+        /** EdgeSeparability */
+        EdgeSeparability: {
+            /** Rationale */
+            rationale?: string | null;
+            /** Record Id */
+            record_id?: string | null;
+            /** Sealed */
+            sealed: boolean;
+            /** Sealed At */
+            sealed_at?: string | null;
+        };
         /**
          * EffectiveAgentSkillsResponse
          * @description Response for effective agent skills (with inheritance)
@@ -23486,6 +26677,27 @@ export interface components {
             system_name?: string | null;
             /** Tier */
             tier?: string | null;
+        };
+        /**
+         * EmbeddingGovernance
+         * @description Embeddings: the dimensions allowed and the inputs per request.
+         */
+        EmbeddingGovernance: {
+            /**
+             * Dim Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            dim_whitelist?: number[] | null;
+            /**
+             * Max Batch Size
+             * @description Inputs per request
+             */
+            max_batch_size?: number | null;
+            /**
+             * Max Input Tokens Per Item
+             * @description Not available in this release (refused): the gateway does not count the tokens of an embedding input
+             */
+            max_input_tokens_per_item?: null;
         };
         /**
          * EndUserGroupBindResourceGroupsRequest
@@ -23686,6 +26898,25 @@ export interface components {
             /** Value */
             value: number;
         };
+        /** EnvelopeEvaluation */
+        EnvelopeEvaluation: {
+            /** Breached */
+            breached: number;
+            /** Evaluated Runs */
+            evaluated_runs: number;
+            /** Excluded Runs */
+            excluded_runs: number;
+            /** Insufficient */
+            insufficient: number;
+            /** Partial */
+            partial: number;
+            /** Period Hours */
+            period_hours: number;
+            /** Terms */
+            terms: components["schemas"]["EnvelopeTermResult"][];
+            /** Withheld */
+            withheld: number;
+        };
         /** EnvelopeRationale */
         EnvelopeRationale: {
             /** Margin */
@@ -23814,6 +27045,67 @@ export interface components {
              */
             whole_number: boolean;
         };
+        /**
+         * EnvelopeTermResult
+         * @description One declared envelope term graded against the run ledger.
+         */
+        EnvelopeTermResult: {
+            /** Claim Status */
+            claim_status?: ("within" | "within_partial" | "withheld" | "breached") | null;
+            /** Declared */
+            declared: boolean | number | {
+                [key: string]: number;
+            };
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "max" | "min";
+            /** Enforced */
+            enforced: boolean;
+            /** Epoch Starts At */
+            epoch_starts_at?: string | null;
+            /** Label */
+            label: string;
+            /** Observed */
+            observed?: number | null;
+            /** Reason */
+            reason?: "unpriced_under_requirement" | null;
+            /** Requirements */
+            requirements?: string[] | null;
+            /** Runs */
+            runs?: number | null;
+            /** Runs Within */
+            runs_within?: number | null;
+            /** Severity */
+            severity?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "met" | "met_partial" | "breached" | "insufficient_evidence" | "not_graded";
+            /** Status Label */
+            status_label?: string | null;
+            /** Term */
+            term: string;
+            /**
+             * Unit
+             * @enum {string}
+             */
+            unit: "usd" | "count" | "seconds" | "rate" | "flag" | "map";
+            /** Unpriced By Kind */
+            unpriced_by_kind?: {
+                [key: string]: number;
+            } | null;
+            /** Unpriced Calls */
+            unpriced_calls?: number | null;
+            /** Unpriced Row Ids */
+            unpriced_row_ids?: string[] | null;
+            /** Unpriced Under Requirement */
+            unpriced_under_requirement?: number | null;
+        };
         /** EnvelopeUpdateRequest */
         EnvelopeUpdateRequest: {
             /**
@@ -23879,6 +27171,45 @@ export interface components {
             /** To */
             to: string;
         };
+        /**
+         * EvidenceBundleDocument
+         * @description `ai.brutor/evidence-bundle/v1`: everything a relying party needs to
+         *     check a set of records offline. `bundle_digest = hex(SHA-256(JCS(bundle
+         *     minus countersignatures)))`.
+         */
+        EvidenceBundleDocument: {
+            /** Consistency */
+            consistency: components["schemas"]["BundleConsistency"][];
+            /**
+             * Countersignatures
+             * @description Auditor countersignatures appended after sealing; outside the digest
+             */
+            countersignatures: {
+                [key: string]: string;
+            }[];
+            /**
+             * Disclosures
+             * @description Disclosed record ids by audience digest; empty in a bundle as built
+             */
+            disclosures: {
+                [key: string]: string[];
+            };
+            extensions: components["schemas"]["BundleExtensions"];
+            manifest: components["schemas"]["BundleManifest"];
+            /** Proofs */
+            proofs: components["schemas"]["BundleProof"][];
+            /**
+             * Prunes
+             * @description Declared prunes; none today (the member is part of the sealed format)
+             */
+            prunes: {
+                [key: string]: string;
+            }[];
+            /** Records */
+            records: components["schemas"]["BundleRecordEntry"][];
+            /** Tree Heads */
+            tree_heads: components["schemas"]["BundleHead"][];
+        };
         /** EvidenceCaptureBlock */
         EvidenceCaptureBlock: {
             /**
@@ -23924,26 +27255,27 @@ export interface components {
             /** Valid Until */
             valid_until?: string | null;
         };
-        /**
-         * EvidenceList
-         * @description One page of a version's scan evidence, newest first.
-         */
+        /** EvidenceList */
         EvidenceList: {
             /** Content Hash */
             content_hash: string | null;
             /** Evidence */
-            evidence: {
-                [key: string]: unknown;
-            }[];
-            /** Limit */
+            evidence: components["schemas"]["ScanEvidence"][];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Skill Id */
             skill_id: string;
             /**
              * Total
-             * @description Every scan matching, not only this page's.
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -23953,6 +27285,40 @@ export interface components {
             evidence: components["schemas"]["EvidenceResponse"][];
             /** Total */
             total: number;
+        };
+        /** EvidenceMismatch */
+        EvidenceMismatch: {
+            /** Run Ids */
+            run_ids: string[];
+            /** Runs */
+            runs: number;
+            /** Violations */
+            violations: string[];
+        };
+        /**
+         * EvidenceReportExtension
+         * @description `extensions["ai.brutor/evidence-report/v1"]` of a monthly bundle.
+         */
+        EvidenceReportExtension: {
+            /** Ai System Id */
+            ai_system_id?: string | null;
+            /** Cadence */
+            cadence: string;
+            /** Catalog Version */
+            catalog_version?: string | null;
+            /** Framework Id */
+            framework_id: string;
+            /** Period End */
+            period_end: string;
+            /** Period Start */
+            period_start: string;
+            /** Report Id */
+            report_id: string;
+            /** Report Record Id */
+            report_record_id?: string | null;
+            /** Rows */
+            rows: components["schemas"]["ReportRowOut"][];
+            summary: components["schemas"]["ReportSummaryDoc"];
         };
         /** EvidenceResponse */
         EvidenceResponse: {
@@ -24197,6 +27563,19 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** ExcludedPeriod */
+        ExcludedPeriod: {
+            /** Excluded Approval Requests */
+            excluded_approval_requests: number;
+            /** Excluded Hours */
+            excluded_hours: number;
+            /** Excluded Runs */
+            excluded_runs: number;
+            /** Incident Windows */
+            incident_windows: number;
+            /** Statement */
+            statement: string;
+        };
         /**
          * ExecutionSummary
          * @description Nested execution summary in responses
@@ -24256,6 +27635,58 @@ export interface components {
             name: string;
         };
         /**
+         * ExtensionSection
+         * @description A section an extension added, as its hook returned it (plain JSON).
+         */
+        ExtensionSection: {
+            /**
+             * Body
+             * @description The section's own content, described by `body_schema`
+             */
+            body: {
+                [key: string]: unknown;
+            };
+            /** Body Schema */
+            body_schema?: string | null;
+            /** Facts */
+            facts?: components["schemas"]["SectionFact"][] | null;
+            /** Feature */
+            feature: string;
+            /** Key */
+            key: string;
+            level_cap?: components["schemas"]["SectionLevelCap"] | null;
+            /** Not Covered */
+            not_covered?: string[] | null;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * ExternalEvidence
+         * @description A pointer to evidence produced outside the platform (uri + sha256).
+         */
+        ExternalEvidence: {
+            /** Assessor */
+            assessor?: string | null;
+            /** Independent */
+            independent?: boolean | null;
+            /** Is Expired */
+            is_expired: boolean;
+            /** Kind */
+            kind: string;
+            /** Produced At */
+            produced_at?: string | null;
+            /** Sha256 */
+            sha256?: string | null;
+            /** Title */
+            title: string;
+            /** Uri */
+            uri?: string | null;
+            /** Valid Until */
+            valid_until?: string | null;
+        };
+        /**
          * ExternalFindingAccepted
          * @description The answer to an accepted finding: 201 when it is new, 200 for a repost.
          */
@@ -24296,6 +27727,28 @@ export interface components {
              * @description This post's severity was lowered to the source's highest
              */
             severity_capped: boolean;
+        };
+        /** ExternalFindings */
+        ExternalFindings: {
+            /** By Source */
+            by_source: {
+                [key: string]: components["schemas"]["ExternalSourceFindings"];
+            };
+            /** Statement */
+            statement: string;
+        };
+        /** ExternalSourceFindings */
+        ExternalSourceFindings: {
+            /** Affects Health */
+            affects_health: boolean;
+            /** Capped */
+            capped: number;
+            /** Max Severity */
+            max_severity?: ("info" | "warning" | "critical") | null;
+            /** Open */
+            open: number;
+            /** Raised */
+            raised: number;
         };
         /**
          * FacetValue
@@ -24610,6 +28063,11 @@ export interface components {
              */
             facts?: unknown;
             /**
+             * Name
+             * @description The extractor's name, unique per AI System: a slug, ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$. Omitted, a create derives it from the action and the phase (`mcp-crm-get-order-response`) and a replace keeps the stored one; a name another extractor has is 409 `fact_extractor_name_exists`.
+             */
+            name?: unknown;
+            /**
              * Phase
              * @description response or error
              */
@@ -24643,6 +28101,11 @@ export interface components {
             facts: components["schemas"]["FactDeclaration"][];
             /** Id */
             id: string;
+            /**
+             * Name
+             * @description The extractor's name, unique per AI System
+             */
+            name: string;
             /** Phase */
             phase: string;
             /** Updated At */
@@ -24746,6 +28209,22 @@ export interface components {
             unanswered_calls?: number;
         };
         /**
+         * FeatureCapability
+         * @description One Enterprise feature of the edition boundary.
+         */
+        FeatureCapability: {
+            /**
+             * Available
+             * @description The application is composed of the feature: its routes are served.
+             */
+            available: boolean;
+            /**
+             * Licensed
+             * @description The licence in force grants the feature; null where there is no licence (the Community Edition).
+             */
+            licensed: boolean | null;
+        };
+        /**
          * FederationLink
          * @description An identity provider subject linked to a person: an MCP client's
          *     access token from the gateway's OAuth facade for that subject is that
@@ -24781,6 +28260,20 @@ export interface components {
         FederationLinkList: {
             /** Links */
             links: components["schemas"]["FederationLink"][];
+        };
+        /** FindingFigures */
+        FindingFigures: {
+            /** Open */
+            open: number;
+            /** Raised */
+            raised: number;
+            /**
+             * Resolved
+             * @description Resolved findings by disposition
+             */
+            resolved: {
+                [key: string]: number;
+            };
         };
         /** FormVerdictView */
         FormVerdictView: {
@@ -24843,6 +28336,41 @@ export interface components {
             /** Verified On */
             verified_on?: string | null;
         };
+        /**
+         * FunctionDefinition
+         * @description A function the model may call.
+         */
+        FunctionDefinition: {
+            /**
+             * Description
+             * @description What the function does
+             */
+            description?: string | null;
+            /**
+             * Name
+             * @description The function's name (letters, digits, '_' and '-', at most 64)
+             */
+            name: string;
+            /** Parameters */
+            parameters?: Record<string, never> | null;
+            /**
+             * Strict
+             * @description Calls follow the parameters' schema exactly
+             */
+            strict?: boolean | null;
+        };
+        /**
+         * FunctionTool
+         * @description A tool the model is offered: a function.
+         */
+        FunctionTool: {
+            function: components["schemas"]["FunctionDefinition"];
+            /**
+             * Type
+             * @constant
+             */
+            type: "function";
+        };
         /** GateException */
         GateException: {
             /** Active */
@@ -24904,7 +28432,20 @@ export interface components {
         GateExceptionList: {
             /** Items */
             items: components["schemas"]["GateException"][];
-            /** Total */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /** GatewayLimit */
@@ -24961,7 +28502,7 @@ export interface components {
         };
         /**
          * GroupAPIKeysResponse
-         * @description Response for keys scoped to a specific group
+         * @description One page of the keys scoped to a specific group (revoked ones are not listed)
          */
         GroupAPIKeysResponse: {
             /** Group Id */
@@ -24972,7 +28513,20 @@ export interface components {
             group_type: string | null;
             /** Keys */
             keys: components["schemas"]["APIKeySummary"][];
-            /** Total */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /**
@@ -25305,6 +28859,34 @@ export interface components {
             siblings: components["schemas"]["GroupHierarchyInfo"][];
             /** Total Siblings */
             total_siblings: number;
+        };
+        /**
+         * GroupStats
+         * @description What `include_stats` adds: counts of a group's members and bindings
+         */
+        GroupStats: {
+            /** Agent Skill Count */
+            agent_skill_count: number;
+            /** Agent Skill Count With Inherited */
+            agent_skill_count_with_inherited: number;
+            /** Api Key Count */
+            api_key_count: number;
+            /** Direct Children Count */
+            direct_children_count: number;
+            /** Llm Model Count */
+            llm_model_count: number;
+            /** Llm Model Count With Inherited */
+            llm_model_count_with_inherited: number;
+            /** Member Count */
+            member_count: number;
+            /** Member Count With Descendants */
+            member_count_with_descendants: number;
+            /** Server Config Count */
+            server_config_count: number;
+            /** Server Config Count With Inherited */
+            server_config_count_with_inherited: number;
+            /** Total Descendants Count */
+            total_descendants_count: number;
         };
         /**
          * GroupType
@@ -26196,10 +29778,88 @@ export interface components {
             api_key?: string | null;
             /**
              * Config
-             * @description Provider-specific configuration (e.g. language, score_threshold)
+             * @description Brutor's settings for the provider, closed per provider (the members the gateway reads): lakera and openai_moderation take timeout_ms; presidio language, score_threshold, entities and timeout_ms; bedrock guardrail_id, guardrail_version, region, aws_access_key_id, timeout_ms and its secrets aws_secret_access_key and aws_session_token; custom auth_header and timeout_ms. A member the provider does not read, or a value of another type, is refused (422 guardrail_provider_config_invalid, one issue per member, never the value). The API key is the entry's api_key, never a member of config.
              */
             config?: {
-                [key: string]: unknown;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Entities
+                 * @description The entity types Presidio looks for (EMAIL_ADDRESS, US_SSN, ...); omitted: every type it knows
+                 */
+                entities?: string[];
+                /**
+                 * Language
+                 * @description The language of the text Presidio analyses (default en)
+                 */
+                language?: string;
+                /**
+                 * Score Threshold
+                 * @description The lowest score Presidio reports, 0 to 1 (default 0.5); the PII check's own threshold, when stated, is used instead
+                 */
+                score_threshold?: number;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Aws Access Key Id
+                 * @description The access key ID of the guardrail's own AWS credential (required when enabled)
+                 */
+                aws_access_key_id?: string;
+                /**
+                 * Aws Secret Access Key
+                 * @description The credential's secret access key (required when enabled; never answered)
+                 */
+                aws_secret_access_key?: string | null;
+                /**
+                 * Aws Session Token
+                 * @description The credential's session token (optional; never answered)
+                 */
+                aws_session_token?: string | null;
+                /**
+                 * Guardrail Id
+                 * @description The guardrail's identifier or ARN (required when enabled)
+                 */
+                guardrail_id?: string;
+                /**
+                 * Guardrail Version
+                 * @description The guardrail's version: DRAFT (the default) or a number
+                 */
+                guardrail_version?: string;
+                /**
+                 * Region
+                 * @description The guardrail's AWS region, such as eu-west-1 (required when enabled)
+                 */
+                region?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 4000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Auth Header
+                 * @description The header the entry's `api_key` is sent in (default Authorization: Bearer <api_key>)
+                 */
+                auth_header?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
             } | null;
             /**
              * Enabled
@@ -26274,7 +29934,75 @@ export interface components {
              * @description The provider's settings, without its secrets (see `config_secrets_stored`).
              */
             config?: {
-                [key: string]: unknown;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Entities
+                 * @description The entity types Presidio looks for (EMAIL_ADDRESS, US_SSN, ...); omitted: every type it knows
+                 */
+                entities?: string[];
+                /**
+                 * Language
+                 * @description The language of the text Presidio analyses (default en)
+                 */
+                language?: string;
+                /**
+                 * Score Threshold
+                 * @description The lowest score Presidio reports, 0 to 1 (default 0.5); the PII check's own threshold, when stated, is used instead
+                 */
+                score_threshold?: number;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Aws Access Key Id
+                 * @description The access key ID of the guardrail's own AWS credential (required when enabled)
+                 */
+                aws_access_key_id?: string;
+                /**
+                 * Guardrail Id
+                 * @description The guardrail's identifier or ARN (required when enabled)
+                 */
+                guardrail_id?: string;
+                /**
+                 * Guardrail Version
+                 * @description The guardrail's version: DRAFT (the default) or a number
+                 */
+                guardrail_version?: string;
+                /**
+                 * Region
+                 * @description The guardrail's AWS region, such as eu-west-1 (required when enabled)
+                 */
+                region?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 4000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Auth Header
+                 * @description The header the entry's `api_key` is sent in (default Authorization: Bearer <api_key>)
+                 */
+                auth_header?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
             } | null;
             /**
              * Config Secrets Stored
@@ -26312,10 +30040,88 @@ export interface components {
             api_key?: string | null;
             /**
              * Config
-             * @description Provider-specific config (region, guardrail_id, auth_header, timeout_ms, …)
+             * @description Brutor's settings for the provider, closed per provider (the members the gateway reads): lakera and openai_moderation take timeout_ms; presidio language, score_threshold, entities and timeout_ms; bedrock guardrail_id, guardrail_version, region, aws_access_key_id, timeout_ms and its secrets aws_secret_access_key and aws_session_token; custom auth_header and timeout_ms. A member the provider does not read, or a value of another type, is refused (422 guardrail_provider_config_invalid, one issue per member, never the value). The API key is the entry's api_key, never a member of config.
              */
             config?: {
-                [key: string]: unknown;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 2000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Entities
+                 * @description The entity types Presidio looks for (EMAIL_ADDRESS, US_SSN, ...); omitted: every type it knows
+                 */
+                entities?: string[];
+                /**
+                 * Language
+                 * @description The language of the text Presidio analyses (default en)
+                 */
+                language?: string;
+                /**
+                 * Score Threshold
+                 * @description The lowest score Presidio reports, 0 to 1 (default 0.5); the PII check's own threshold, when stated, is used instead
+                 */
+                score_threshold?: number;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Aws Access Key Id
+                 * @description The access key ID of the guardrail's own AWS credential (required when enabled)
+                 */
+                aws_access_key_id?: string;
+                /**
+                 * Aws Secret Access Key
+                 * @description The credential's secret access key (required when enabled; never answered)
+                 */
+                aws_secret_access_key?: string | null;
+                /**
+                 * Aws Session Token
+                 * @description The credential's session token (optional; never answered)
+                 */
+                aws_session_token?: string | null;
+                /**
+                 * Guardrail Id
+                 * @description The guardrail's identifier or ARN (required when enabled)
+                 */
+                guardrail_id?: string;
+                /**
+                 * Guardrail Version
+                 * @description The guardrail's version: DRAFT (the default) or a number
+                 */
+                guardrail_version?: string;
+                /**
+                 * Region
+                 * @description The guardrail's AWS region, such as eu-west-1 (required when enabled)
+                 */
+                region?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 4000)
+                 */
+                timeout_ms?: number;
+            } | {
+                /**
+                 * Auth Header
+                 * @description The header the entry's `api_key` is sent in (default Authorization: Bearer <api_key>)
+                 */
+                auth_header?: string;
+                /**
+                 * Timeout Ms
+                 * @description The call's timeout in milliseconds (default 3000)
+                 */
+                timeout_ms?: number;
             } | null;
             /**
              * Config Id
@@ -27183,6 +30989,36 @@ export interface components {
             recent_runs: number;
         };
         /**
+         * HumanAgreement
+         * @description A judged check's agreement with human graders, over the trailing window
+         *     (`app/services/compliance/agreement.py::summarize`). A check with no
+         *     human grade yet states only what it has.
+         */
+        HumanAgreement: {
+            /** Agreements */
+            agreements?: number | null;
+            /** Below Threshold */
+            below_threshold?: boolean | null;
+            /** Blind */
+            blind?: boolean | null;
+            /** Ci95 */
+            ci95?: (number | null)[] | null;
+            /** Insufficient Sample */
+            insufficient_sample?: boolean | null;
+            /** Kappa */
+            kappa?: number | null;
+            /** Mae */
+            mae?: number | null;
+            /** N */
+            n?: number | null;
+            /** Numeric N */
+            numeric_n?: number | null;
+            /** Observed Agreement */
+            observed_agreement?: number | null;
+            /** Threshold */
+            threshold?: number | null;
+        };
+        /**
          * HumanApproval
          * @description Where the system is declared to wait for a person, from the closure.
          *     What actually happened is on the connection lines (`held`, `held_lapsed`).
@@ -27941,6 +31777,43 @@ export interface components {
             /** Required */
             required?: string | null;
         };
+        /**
+         * IdentityAssurance
+         * @description What the system's callers proved about who they are. `available` is
+         *     false (and only `statement` follows) when the section could not be read.
+         */
+        IdentityAssurance: {
+            /** Available */
+            available: boolean;
+            /** Calls By Level */
+            calls_by_level?: {
+                [key: string]: number;
+            } | null;
+            effective?: components["schemas"]["IdentityPolicyModel"] | null;
+            /** Exceptions */
+            exceptions?: components["schemas"]["GateException"][] | null;
+            external_findings?: components["schemas"]["ExternalFindings"] | null;
+            findings?: components["schemas"]["IdentityFindings"] | null;
+            /** Lowered By */
+            lowered_by?: ("gate_exception" | "tenant_setting")[] | null;
+            /** Network Attributed Share */
+            network_attributed_share?: number | null;
+            network_bound_keys_in_production?: components["schemas"]["NetworkBoundSetting"] | null;
+            /** Network Bound Keys In Production Changes */
+            network_bound_keys_in_production_changes?: components["schemas"]["NetworkBoundChange"][] | null;
+            network_findings_guardrail?: components["schemas"]["NetworkFindingsGuardrail"] | null;
+            networks?: components["schemas"]["IdentityNetworks"] | null;
+            /** Outcomes */
+            outcomes?: {
+                [key: string]: number;
+            } | null;
+            /** Sources */
+            sources?: {
+                [key: string]: components["schemas"]["PolicySource"];
+            } | null;
+            /** Statement */
+            statement: string;
+        };
         /** IdentityCallsByLevel */
         IdentityCallsByLevel: {
             /**
@@ -28024,6 +31897,15 @@ export interface components {
             items: components["schemas"]["IdentityCredentialItem"][];
             /** Total */
             total: number;
+        };
+        /** IdentityFindings */
+        IdentityFindings: {
+            /** By Finding */
+            by_finding: {
+                [key: string]: components["schemas"]["FindingFigures"];
+            };
+            /** Open */
+            open: components["schemas"]["OpenFinding"][];
         };
         /**
          * IdentityFloorChange
@@ -28139,6 +32021,18 @@ export interface components {
             network_label?: string | null;
             /** Source Network */
             source_network: string;
+        };
+        /** IdentityNetworks */
+        IdentityNetworks: {
+            calls_by_class: components["schemas"]["NetworkCallsByClass"];
+            classification?: components["schemas"]["NetworkClassification"] | null;
+            /** Classification Error */
+            classification_error?: string | null;
+            /** Distinct Source Networks */
+            distinct_source_networks: number;
+            runs_source_network_count: components["schemas"]["SourceNetworkCount"];
+            /** Top Cloud Labels */
+            top_cloud_labels: components["schemas"]["CloudLabelCalls"][];
         };
         /** IdentityNetworksResponse */
         IdentityNetworksResponse: {
@@ -28389,6 +32283,146 @@ export interface components {
             runs_by_min_level: components["schemas"]["IdentityRunsByMinLevel"];
             /** Window Days */
             window_days: number;
+        };
+        /**
+         * ImageGenerationGovernance
+         * @description Image generation: the sizes, qualities and styles allowed, images per request and the prompt's length.
+         */
+        ImageGenerationGovernance: {
+            /**
+             * Max N
+             * @description Images per request
+             */
+            max_n?: number | null;
+            /**
+             * Max Prompt Characters
+             * @description The longest prompt, in characters
+             */
+            max_prompt_characters?: number | null;
+            /**
+             * Quality Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            quality_whitelist?: string[] | null;
+            /**
+             * Size Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            size_whitelist?: string[] | null;
+            /**
+             * Style Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            style_whitelist?: string[] | null;
+        };
+        /**
+         * ImageGenerationLimits
+         * @description Image generation: the images generated, besides requests and dollars.
+         */
+        ImageGenerationLimits: {
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Images
+             * @description Images generated a day
+             */
+            daily_images?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Images
+             * @description Images generated a month
+             */
+            monthly_images?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+        };
+        /**
+         * ImageGenerationModelLimits
+         * @description A image_generation model's tenant-wide limits: the LLM limits document's sections and, beside them, the mode's media limits.
+         */
+        ImageGenerationModelLimits: {
+            budget?: components["schemas"]["LlmBudgetLimits"] | null;
+            concurrency?: components["schemas"]["LlmConcurrencyLimits"] | null;
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Images
+             * @description Images generated a day
+             */
+            daily_images?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Images
+             * @description Images generated a month
+             */
+            monthly_images?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+            requests?: components["schemas"]["LlmRequestLimits"] | null;
+            throughput?: components["schemas"]["LlmThroughputLimits"] | null;
+            tokens?: components["schemas"]["LlmTokenLimits"] | null;
         };
         /** InUse */
         InUse: {
@@ -28875,6 +32909,48 @@ export interface components {
             severity?: string | null;
             /** Title */
             title?: string | null;
+        };
+        /** IncidentWindow */
+        IncidentWindow: {
+            /** Ai System Id */
+            ai_system_id?: string | null;
+            /**
+             * Cause Category
+             * @enum {string}
+             */
+            cause_category: "provider_outage" | "platform_incident" | "maintenance" | "other";
+            /** Declared At */
+            declared_at?: string | null;
+            /** Declared By */
+            declared_by?: string | null;
+            /** Drift Event Id */
+            drift_event_id?: string | null;
+            /** Drift Event Ids */
+            drift_event_ids: string[];
+            /** Ends At */
+            ends_at: string;
+            /** Id */
+            id: string;
+            /** Reason */
+            reason: string;
+            /** Record Id */
+            record_id?: string | null;
+            /** Resource Id */
+            resource_id?: string | null;
+            /** Resource Type */
+            resource_type?: string | null;
+            /** Runs Excluded */
+            runs_excluded: number;
+            /** Sealed At */
+            sealed_at?: string | null;
+            /** Starts At */
+            starts_at: string;
+            /** Tenant Wide */
+            tenant_wide: boolean;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
         };
         /** IncidentWindowCreate */
         IncidentWindowCreate: {
@@ -29676,6 +33752,50 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /**
+         * JsonSchemaFormat
+         * @description The schema a structured answer follows.
+         */
+        JsonSchemaFormat: {
+            /**
+             * Description
+             * @description What the format is for
+             */
+            description?: string | null;
+            /**
+             * Name
+             * @description The format's name (letters, digits, '_' and '-', at most 64)
+             */
+            name: string;
+            /**
+             * Schema
+             * @description The schema the answer must follow: a JSON Schema document (draft 2020-12), kept as written; at most 64 keywords at its root, 32 levels deep and 64 KiB serialized
+             */
+            schema: Record<string, never>;
+            /**
+             * Strict
+             * @description The answer follows the schema exactly
+             */
+            strict?: boolean | null;
+        };
+        /**
+         * JudgementExclusions
+         * @description Every incident window and baseline epoch: recorded and sealed, never judged.
+         */
+        JudgementExclusions: {
+            /** Baseline Epochs */
+            baseline_epochs: components["schemas"]["BaselineEpoch"][];
+            /** Excluded Approval Requests */
+            excluded_approval_requests: number;
+            /** Excluded Hours */
+            excluded_hours: number;
+            /** Excluded Runs */
+            excluded_runs: number;
+            /** Incident Windows */
+            incident_windows: components["schemas"]["IncidentWindow"][];
+            /** Measurement Changes */
+            measurement_changes: components["schemas"]["MeasurementChange"][];
+        };
         /** JwkSet */
         JwkSet: {
             /** Keys */
@@ -30217,11 +34337,9 @@ export interface components {
             batch_cost_per_output_token?: number | null;
             /**
              * Capabilities
-             * @description Additional capabilities
+             * @description What the model is and supports, as the catalogue describes it
              */
-            capabilities?: {
-                [key: string]: unknown;
-            } | null;
+            capabilities?: components["schemas"]["ModelCapabilitiesDocument"] | null;
             /**
              * Cooldown Time
              * @description Seconds the model's circuit breaker stays open once `allowed_fails` consecutive calls have failed, and the Retry-After of a call refused meanwhile. 1 to 3600. Set together with `allowed_fails`, or neither.
@@ -30346,10 +34464,7 @@ export interface components {
              * @description (chat, completion, embedding, routing, responses)
              */
             mode: string;
-            /**
-             * Model Metadata
-             * @description Custom metadata for logging
-             */
+            /** Model Metadata */
             model_metadata?: {
                 [key: string]: unknown;
             } | null;
@@ -30412,11 +34527,9 @@ export interface components {
             rate_limit_tpm?: number | null;
             /**
              * Response Format
-             * @description e.g. {"type": "json_object"}
+             * @description The response format of a request that sets none, e.g. {"type": "json_object"}
              */
-            response_format?: {
-                [key: string]: unknown;
-            } | null;
+            response_format?: (components["schemas"]["ResponseFormatText"] | components["schemas"]["ResponseFormatJsonObject"] | components["schemas"]["ResponseFormatJsonSchema"]) | null;
             /**
              * Retire Date
              * @description The date the model retires (YYYY-MM-DD, UTC). From that date on the gateway does not serve the model: a call that names it is answered as a call to a disabled model is, and it is never a routing-group member or a fallback. A model that is retired, or whose provider is disabled, cannot be saved as a member of a routing group or in a fallback list.
@@ -30470,10 +34583,19 @@ export interface components {
             stop_sequences?: string[] | null;
             /**
              * Stream Options
-             * @description e.g. {"include_usage": true}
+             * @description The stream options of a request that sets none, e.g. {"include_usage": true}
              */
             stream_options?: {
-                [key: string]: unknown;
+                /**
+                 * Include Obfuscation
+                 * @description Random padding on each chunk, against side-channel length analysis
+                 */
+                include_obfuscation?: boolean | null;
+                /**
+                 * Include Usage
+                 * @description A last chunk with the token usage
+                 */
+                include_usage?: boolean | null;
             } | null;
             /**
              * Supported Audio Formats
@@ -30558,11 +34680,9 @@ export interface components {
             } | null;
             /**
              * Tenant Limits
-             * @description Tenant-wide default LLM usage limits (throughput/concurrency/budget/tokens/requests).
+             * @description The model's limits across the tenant: every group's limits on the model are folded with them, the most restrictive applying. An LLM limits document (budget, tokens, requests, throughput, concurrency); a media model's (audio_speech, audio_transcription, image_generation, video_generation) also holds its mode's media limits beside those sections, at the top level: requests, the mode's units and dollars a day and a month, and the warning percentages. A key the gateway does not read, a media limit of another mode and hard_stop false are refused.
              */
-            tenant_limits?: {
-                [key: string]: unknown;
-            } | null;
+            tenant_limits?: components["schemas"]["ModelLlmLimits"] | components["schemas"]["AudioSpeechModelLimits"] | components["schemas"]["AudioTranscriptionModelLimits"] | components["schemas"]["ImageGenerationModelLimits"] | components["schemas"]["VideoGenerationModelLimits"] | null;
             /**
              * Thinking Enabled
              * @description Enable extended-thinking / reasoning mode. The proxy adapter translates this into the provider's specific parameter — Anthropic `thinking: {type: enabled}` (with temperature forced to 1.0), OpenAI o-series `reasoning_effort` (with temperature stripped), Gemini 2.5 `thinking_config`. Only meaningful for reasoning-capable models; a no-op on plain chat models.
@@ -30582,11 +34702,9 @@ export interface components {
             tool_choice?: string | null;
             /**
              * Tools
-             * @description Predefined tools/functions
+             * @description The functions offered to a request that offers none
              */
-            tools?: {
-                [key: string]: unknown;
-            }[] | null;
+            tools?: components["schemas"]["FunctionTool"][] | null;
             /**
              * Top Logprobs
              * @description Number of top logprobs (0-5)
@@ -30626,6 +34744,11 @@ export interface components {
          * @description Nested LLM model information
          */
         LLModelInfo: {
+            /**
+             * Bound Via Routing Group
+             * @description The routing group (its id) the model is bound through: the group (or the ancestor that binds it) binds that routing group and the model is its member. Null: bound directly or by a feature. Such a binding follows the routing group and is not removed on its own.
+             */
+            bound_via_routing_group?: string | null;
             /** Description */
             description?: string | null;
             /**
@@ -30657,19 +34780,29 @@ export interface components {
         };
         /**
          * LLModelListResponse
-         * @description Response model for listing LLM models
+         * @description One page of the tenant's LLM models (`total`, `limit` and `offset` from `OffsetPage`)
          */
         LLModelListResponse: {
             /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
              * Models
-             * @description Dictionary of models by ID
+             * @description The page's models by ID, in the page's order (newest first)
              */
             models: {
                 [key: string]: components["schemas"]["LLModelResponse"];
             };
             /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
              * Total
-             * @description Total number of models
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -30752,9 +34885,7 @@ export interface components {
             /** Batch Cost Per Output Token */
             batch_cost_per_output_token?: number | null;
             /** Capabilities */
-            capabilities?: {
-                [key: string]: unknown;
-            } | null;
+            capabilities?: components["schemas"]["ModelCapabilitiesDocument"] | null;
             /** Catalog Id */
             catalog_id?: string | null;
             /**
@@ -30840,6 +34971,11 @@ export interface components {
              */
             gcp_project_id?: string | null;
             /**
+             * Gcs Staging Bucket
+             * @description The Cloud Storage bucket long audio is staged in (Google Cloud Speech-to-Text); null when none is
+             */
+            gcs_staging_bucket?: string | null;
+            /**
              * Group Ids
              * @default []
              */
@@ -30884,7 +35020,10 @@ export interface components {
             max_video_duration_seconds?: number | null;
             /** Mode */
             mode: string;
-            /** Model Metadata */
+            /**
+             * Model Metadata
+             * @description Metadata the operator keeps on the model; never read by the product
+             */
             model_metadata?: {
                 [key: string]: unknown;
             } | null;
@@ -30924,9 +35063,7 @@ export interface components {
             /** Rate Limit Tpm */
             rate_limit_tpm?: number | null;
             /** Response Format */
-            response_format?: {
-                [key: string]: unknown;
-            } | null;
+            response_format?: (components["schemas"]["ResponseFormatText"] | components["schemas"]["ResponseFormatJsonObject"] | components["schemas"]["ResponseFormatJsonSchema"]) | null;
             /** Retire Date */
             retire_date?: string | null;
             /** Retirement Announced At */
@@ -30954,7 +35091,16 @@ export interface components {
             stop_sequences?: string[] | null;
             /** Stream Options */
             stream_options?: {
-                [key: string]: unknown;
+                /**
+                 * Include Obfuscation
+                 * @description Random padding on each chunk, against side-channel length analysis
+                 */
+                include_obfuscation?: boolean | null;
+                /**
+                 * Include Usage
+                 * @description A last chunk with the token usage
+                 */
+                include_usage?: boolean | null;
             } | null;
             /**
              * Supported Audio Formats
@@ -31034,9 +35180,7 @@ export interface components {
             /** Tool Choice */
             tool_choice?: string | null;
             /** Tools */
-            tools?: {
-                [key: string]: unknown;
-            }[] | null;
+            tools?: components["schemas"]["FunctionTool"][] | null;
             /** Top Logprobs */
             top_logprobs?: number | null;
             /** Top P */
@@ -31316,9 +35460,7 @@ export interface components {
              */
             batch_cost_per_output_token?: number | null;
             /** Capabilities */
-            capabilities?: {
-                [key: string]: unknown;
-            } | null;
+            capabilities?: components["schemas"]["ModelCapabilitiesDocument"] | null;
             /**
              * Cooldown Time
              * @description Seconds the model's circuit breaker stays open once `allowed_fails` consecutive calls have failed, and the Retry-After of a call refused meanwhile. 1 to 3600. Set together with `allowed_fails`, or neither.
@@ -31419,9 +35561,7 @@ export interface components {
              */
             rate_limit_tpm?: number | null;
             /** Response Format */
-            response_format?: {
-                [key: string]: unknown;
-            } | null;
+            response_format?: (components["schemas"]["ResponseFormatText"] | components["schemas"]["ResponseFormatJsonObject"] | components["schemas"]["ResponseFormatJsonSchema"]) | null;
             /**
              * Retire Date
              * @description The date the model retires (YYYY-MM-DD, UTC). From that date on the gateway does not serve the model: a call that names it is answered as a call to a disabled model is, and it is never a routing-group member or a fallback. A model that is retired, or whose provider is disabled, cannot be saved as a member of a routing group or in a fallback list.
@@ -31447,7 +35587,16 @@ export interface components {
             stop_sequences?: string[] | null;
             /** Stream Options */
             stream_options?: {
-                [key: string]: unknown;
+                /**
+                 * Include Obfuscation
+                 * @description Random padding on each chunk, against side-channel length analysis
+                 */
+                include_obfuscation?: boolean | null;
+                /**
+                 * Include Usage
+                 * @description A last chunk with the token usage
+                 */
+                include_usage?: boolean | null;
             } | null;
             /** Supported Audio Formats */
             supported_audio_formats?: string[] | null;
@@ -31487,10 +35636,11 @@ export interface components {
             tenant_governance?: {
                 [key: string]: unknown;
             } | null;
-            /** Tenant Limits */
-            tenant_limits?: {
-                [key: string]: unknown;
-            } | null;
+            /**
+             * Tenant Limits
+             * @description The model's limits across the tenant: every group's limits on the model are folded with them, the most restrictive applying. An LLM limits document (budget, tokens, requests, throughput, concurrency); a media model's (audio_speech, audio_transcription, image_generation, video_generation) also holds its mode's media limits beside those sections, at the top level: requests, the mode's units and dollars a day and a month, and the warning percentages. A key the gateway does not read, a media limit of another mode and hard_stop false are refused.
+             */
+            tenant_limits?: components["schemas"]["ModelLlmLimits"] | components["schemas"]["AudioSpeechModelLimits"] | components["schemas"]["AudioTranscriptionModelLimits"] | components["schemas"]["ImageGenerationModelLimits"] | components["schemas"]["VideoGenerationModelLimits"] | null;
             /**
              * Thinking Enabled
              * @description Toggle extended-thinking / reasoning mode for this model. When enabled, the proxy injects the provider-specific reasoning parameter and (for Anthropic) coerces temperature to 1.0.
@@ -31501,9 +35651,7 @@ export interface components {
             /** Tool Choice */
             tool_choice?: string | null;
             /** Tools */
-            tools?: {
-                [key: string]: unknown;
-            }[] | null;
+            tools?: components["schemas"]["FunctionTool"][] | null;
             /** Top Logprobs */
             top_logprobs?: number | null;
             /** Top P */
@@ -31656,7 +35804,10 @@ export interface components {
             is_system: boolean;
             /** Key */
             key: string;
-            /** Metadata */
+            /**
+             * Metadata
+             * @description Metadata the operator keeps on the provider; never read by the product
+             */
             metadata?: {
                 [key: string]: unknown;
             } | null;
@@ -31743,6 +35894,98 @@ export interface components {
              * @description Operator-authored version label (defaults to '1.0'). A handle for humans — change history lives in the audit log, not here.
              */
             version?: string | null;
+        };
+        /** LadderEntry */
+        LadderEntry: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Level */
+            level: number;
+            /** Means */
+            means: string;
+        };
+        /** LadderRung */
+        LadderRung: {
+            blocked_by?: components["schemas"]["LevelBlocker"] | null;
+            /** Dimension */
+            dimension: string;
+            /** Held */
+            held: boolean;
+            /** Label */
+            label: string;
+            /** Level */
+            level: number;
+            /** Requires */
+            requires: string;
+            /** Status */
+            status?: string | null;
+        };
+        /**
+         * LevelBlocker
+         * @description The report section whose cap blocks a rung.
+         */
+        LevelBlocker: {
+            /** Reason */
+            reason: string;
+            /** Rule */
+            rule: string;
+            /** Section */
+            section: string;
+        };
+        /** LevelCap */
+        LevelCap: {
+            /** Applied */
+            applied: boolean;
+            /** Max Level */
+            max_level: number;
+            /** Reason */
+            reason: string;
+            /** Rule */
+            rule: string;
+            /** Section */
+            section: string;
+            /** Title */
+            title: string;
+        };
+        /** LevelCappedBy */
+        LevelCappedBy: {
+            /** Max Level */
+            max_level: number;
+            /** Reason */
+            reason: string;
+            /** Rule */
+            rule: string;
+            /** Section */
+            section: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * LevelNextStep
+         * @description How to earn the next rung: what it requires, what blocks it, what to do.
+         */
+        LevelNextStep: {
+            /** Action */
+            action?: string | null;
+            blocked_by?: components["schemas"]["LevelBlocker"] | null;
+            /** Blocker */
+            blocker?: string | null;
+            /** Dimension */
+            dimension?: string | null;
+            /** Label */
+            label: string;
+            /** Level */
+            level: number;
+            /** Means */
+            means: string;
+            /** Requires */
+            requires?: string | null;
+            /** Status */
+            status?: string | null;
+            /** Surface */
+            surface?: string | null;
         };
         /** LifecycleResponse */
         LifecycleResponse: {
@@ -32016,6 +36259,15 @@ export interface components {
             /** Window Seconds */
             window_seconds: number;
         };
+        /** LivenessExpectationSummary */
+        LivenessExpectationSummary: {
+            /** Enabled */
+            enabled: boolean;
+            /** Mode */
+            mode: string;
+            /** Window Seconds */
+            window_seconds?: number | null;
+        };
         /**
          * LivenessExpectationUpdate
          * @description PATCH-style update — omitted fields are left unchanged.
@@ -32108,6 +36360,38 @@ export interface components {
             work_quiet?: boolean;
             /** Work Quiet Reason */
             work_quiet_reason?: string | null;
+        };
+        /**
+         * LlmBudgetLimits
+         * @description Dollars per day and per month.
+         */
+        LlmBudgetLimits: {
+            /**
+             * Daily Limit Usd
+             * @description Dollars a day
+             */
+            daily_limit_usd?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of the daily budget
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a budget blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Limit Usd
+             * @description Dollars a month
+             */
+            monthly_limit_usd?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of the monthly budget
+             */
+            monthly_warning_percent?: number | null;
         };
         /**
          * LlmCatalogCreateRequest
@@ -32424,6 +36708,17 @@ export interface components {
             /** Thinking Enabled */
             thinking_enabled?: boolean | null;
         };
+        /**
+         * LlmConcurrencyLimits
+         * @description Requests in flight at once.
+         */
+        LlmConcurrencyLimits: {
+            /**
+             * Max Concurrent
+             * @description Requests in flight at once
+             */
+            max_concurrent?: number | null;
+        };
         /** LlmContextWindowGovernance */
         LlmContextWindowGovernance: {
             /**
@@ -32520,6 +36815,32 @@ export interface components {
             /** Total */
             total: number;
         };
+        /**
+         * LlmRequestLimits
+         * @description Requests per day and per month.
+         */
+        LlmRequestLimits: {
+            /**
+             * Daily Limit
+             * @description Requests a day
+             */
+            daily_limit?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of the daily limit
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Monthly Limit
+             * @description Requests a month
+             */
+            monthly_limit?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of the monthly limit
+             */
+            monthly_warning_percent?: number | null;
+        };
         /** LlmSystemPromptGovernance */
         LlmSystemPromptGovernance: {
             /**
@@ -32545,6 +36866,111 @@ export interface components {
              * @description The highest temperature a request may ask for.
              */
             max?: number | null;
+        };
+        /**
+         * LlmThroughputLimits
+         * @description The rate limits of LLM calls: rates per minute with their bursts, the
+         *     requests an hour and a day, and a cooldown after a refusal. The gateway
+         *     applies them at each scope that states them (a group, a model binding,
+         *     a model's tenant-wide limits; `usage::llm_rate_dims`).
+         */
+        LlmThroughputLimits: {
+            /**
+             * Cooldown Seconds
+             * @description Seconds refused after a per-minute rate is exceeded
+             */
+            cooldown_seconds?: number | null;
+            /**
+             * Max Input Tokens Per Minute
+             * @description Input tokens a minute
+             */
+            max_input_tokens_per_minute?: number | null;
+            /**
+             * Max Output Tokens Per Minute
+             * @description Output tokens a minute
+             */
+            max_output_tokens_per_minute?: number | null;
+            /**
+             * Max Requests Per Day
+             * @description Requests a day (a fixed UTC day: refused until the next one starts)
+             */
+            max_requests_per_day?: number | null;
+            /**
+             * Max Requests Per Hour
+             * @description Requests an hour (a fixed clock hour: refused until the next one starts)
+             */
+            max_requests_per_hour?: number | null;
+            /**
+             * Max Requests Per Minute
+             * @description Requests a minute
+             */
+            max_requests_per_minute?: number | null;
+            /**
+             * Max Usd Per Minute
+             * @description Dollars a minute
+             */
+            max_usd_per_minute?: number | null;
+            /**
+             * Request Burst
+             * @description Requests above the rate taken at once
+             */
+            request_burst?: number | null;
+            /**
+             * Tokens Burst
+             * @description Tokens above the rate taken at once
+             */
+            tokens_burst?: number | null;
+            /**
+             * Usd Burst
+             * @description Dollars above the rate taken at once
+             */
+            usd_burst?: number | null;
+        };
+        /**
+         * LlmTokenLimits
+         * @description Tokens per day and per month: in total, and the input and the output side each.
+         */
+        LlmTokenLimits: {
+            /**
+             * Daily Input Limit
+             * @description Input tokens a day
+             */
+            daily_input_limit?: number | null;
+            /**
+             * Daily Limit
+             * @description Input and output tokens a day, together
+             */
+            daily_limit?: number | null;
+            /**
+             * Daily Output Limit
+             * @description Output tokens a day
+             */
+            daily_output_limit?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of the daily total
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Monthly Input Limit
+             * @description Input tokens a month
+             */
+            monthly_input_limit?: number | null;
+            /**
+             * Monthly Limit
+             * @description Input and output tokens a month, together
+             */
+            monthly_limit?: number | null;
+            /**
+             * Monthly Output Limit
+             * @description Output tokens a month
+             */
+            monthly_output_limit?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of the monthly total
+             */
+            monthly_warning_percent?: number | null;
         };
         /**
          * LlmToolUseGovernance
@@ -33566,16 +37992,36 @@ export interface components {
          */
         McpDataLimitsDocument: {
             /**
+             * Max Context Window Percent
+             * @description Not available in this release: leave it unset
+             */
+            max_context_window_percent?: null;
+            /**
+             * Max Items Per Response
+             * @description Not available in this release: leave it unset
+             */
+            max_items_per_response?: null;
+            /**
              * Max Payload Size Mb
              * @description Megabytes (MiB) the request and the answer of one MCP call may each carry. The request is never allowed above 10 MiB, whatever is set; answers are not capped while this is unset. A positive number. Null leaves it unset.
              */
             max_payload_size_mb?: number | null;
+            /**
+             * Max Rows Per Query
+             * @description Not available in this release: leave it unset
+             */
+            max_rows_per_query?: null;
         };
         /**
          * McpExecutionLimitsDocument
          * @description How long a call may take and how many may be in flight at once.
          */
         McpExecutionLimitsDocument: {
+            /**
+             * Cpu Limit Percent
+             * @description Not available in this release: leave it unset
+             */
+            cpu_limit_percent?: null;
             /**
              * Max Concurrency Per Group
              * @description Calls of the group in flight at once, across every gateway instance. Only `tools/call` counts: protocol traffic (initialize, tools/list, ...) and the listener stream do not. Stated on an ancestor group, the value applies to each descendant group separately: every group gets the whole allowance, not a share of it. A positive whole number. Null leaves it unset.
@@ -33587,10 +38033,52 @@ export interface components {
              */
             max_concurrency_per_user?: number | null;
             /**
+             * Memory Limit Mb
+             * @description Not available in this release: leave it unset
+             */
+            memory_limit_mb?: null;
+            /**
              * Timeout Seconds
              * @description Seconds one MCP call may take in total, a streamed call included (retries and the whole answer count). It also caps the wait for the answer to start, together with the server's own timeout (the lower applies). A positive number. Null leaves it unset.
              */
             timeout_seconds?: number | null;
+        };
+        /**
+         * McpFrequencyLimitsDocument
+         * @description Rate limits of tool calls: a token bucket (a rate a minute and its
+         *     burst), quotas an hour and a day, a cooldown after a refusal.
+         */
+        McpFrequencyLimitsDocument: {
+            /**
+             * Burst Limit
+             * @description Calls above the rate taken at once
+             */
+            burst_limit?: number | null;
+            /**
+             * Cooldown Seconds
+             * @description Seconds refused after a rate is exceeded
+             */
+            cooldown_seconds?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of the daily quota
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Max Calls Per Day
+             * @description Calls a day
+             */
+            max_calls_per_day?: number | null;
+            /**
+             * Max Calls Per Hour
+             * @description Calls an hour
+             */
+            max_calls_per_hour?: number | null;
+            /**
+             * Max Calls Per Minute
+             * @description Calls a minute (the bucket's refill)
+             */
+            max_calls_per_minute?: number | null;
         };
         /**
          * McpGovernanceDocument
@@ -33600,7 +38088,7 @@ export interface components {
         McpGovernanceDocument: {
             /**
              * Approval Timeout Seconds
-             * @description Seconds a call held for approval waits for a decision: 1 to 604800 (7 days). Across a group and its ancestors the shortest applies.
+             * @description A ceiling on the approval window, in seconds (1 to 604800, 7 days): the shortest of it and the group and capability filter windows applies (min-wins).
              */
             approval_timeout_seconds?: number | null;
             /**
@@ -33644,21 +38132,14 @@ export interface components {
         McpLimitsDocument: {
             data?: components["schemas"]["McpDataLimitsDocument"] | null;
             execution?: components["schemas"]["McpExecutionLimitsDocument"] | null;
-            /**
-             * Frequency
-             * @description Rate limits of the server's tool calls: max_calls_per_minute, burst_limit, max_calls_per_hour, max_calls_per_day, cooldown_seconds, daily_warning_percent.
-             */
-            frequency?: {
-                [key: string]: unknown;
-            } | null;
+            /** @description Rate limits of the server's tool calls */
+            frequency?: components["schemas"]["McpFrequencyLimitsDocument"] | null;
             /**
              * Per Tool
-             * @description Rate limits of one tool, keyed by tool name: the keys of `frequency`.
+             * @description Rate limits of one tool, keyed by tool name
              */
             per_tool?: {
-                [key: string]: {
-                    [key: string]: unknown;
-                };
+                [key: string]: components["schemas"]["McpFrequencyLimitsDocument"];
             } | null;
         };
         /**
@@ -33723,6 +38204,21 @@ export interface components {
              */
             tools: components["schemas"]["McpToolChoice"][];
         };
+        /** MeasurementChange */
+        MeasurementChange: {
+            /** Bases */
+            bases: ("runs" | "segments")[];
+            /** Id */
+            id: string;
+            /** Introduced In Version */
+            introduced_in_version?: string | null;
+            /** Metric Keys */
+            metric_keys: string[];
+            /** Reason */
+            reason: string;
+            /** Starts At */
+            starts_at: string;
+        };
         /** MediaGlobalGovernanceResponse */
         MediaGlobalGovernanceResponse: {
             /**
@@ -33752,11 +38248,22 @@ export interface components {
         MediaGlobalGovernanceUpdate: {
             /**
              * Media Global Governance
-             * @description Per-mode behavioral governance keyed by LLModelMode value. Not available in this release, and refused: `embedding.max_input_tokens_per_item`, and `audio_transcription.require_prompt_guardrail: false` (the guardrails always check the prompt of a transcription).
+             * @description Per-mode behavioral governance keyed by the media mode (audio_speech, audio_transcription, image_generation, video_generation, embedding); each mode's members are the ones the gateway enforces, any other mode or member is refused. Not available in this release, and refused: `embedding.max_input_tokens_per_item`, and `audio_transcription.require_prompt_guardrail: false` (the guardrails always check the prompt of a transcription).
              */
-            media_global_governance: {
-                [key: string]: unknown;
-            };
+            media_global_governance: components["schemas"]["MediaGovernanceDocument"];
+        };
+        /**
+         * MediaGlobalLimitsDocument
+         * @description A resource group's media limits: each media mode's limits, keyed by
+         *     the mode (`usage::collect_effective_media_limits` reads
+         *     `media_global_limits[mode]` for the mode of the call and holds it with
+         *     the mode's quota, `usage::enforce_media_quota`).
+         */
+        MediaGlobalLimitsDocument: {
+            audio_speech?: components["schemas"]["AudioSpeechLimits"] | null;
+            audio_transcription?: components["schemas"]["AudioTranscriptionLimits"] | null;
+            image_generation?: components["schemas"]["ImageGenerationLimits"] | null;
+            video_generation?: components["schemas"]["VideoGenerationLimits"] | null;
         };
         /** MediaGlobalLimitsResponse */
         MediaGlobalLimitsResponse: {
@@ -33788,11 +38295,20 @@ export interface components {
         MediaGlobalLimitsUpdate: {
             /**
              * Media Global Limits
-             * @description Per-mode media usage limits keyed by LLModelMode value: requests, billing units and dollars per day (`daily_*`) and per month (`monthly_*`), and the percentages at which an alert warns (`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). Refused: `hard_stop: false` (every media limit blocks when reached) and every key of the `embedding` mode (embeddings are counted against the group's LLM limits).
+             * @description Each media mode's limits, keyed by the mode (audio_speech, audio_transcription, image_generation, video_generation): requests, the mode's billing units and dollars per day (`daily_*`) and per month (`monthly_*`), and the percentages at which an alert warns (`daily_warning_percent`, `monthly_warning_percent`; 0 is no warning). Closed: a key the gateway does not read is refused, as are `hard_stop: false` (every media limit blocks when reached) and the other modes (embeddings are counted against the group's LLM limits).
              */
-            media_global_limits: {
-                [key: string]: unknown;
-            };
+            media_global_limits: components["schemas"]["MediaGlobalLimitsDocument"];
+        };
+        /**
+         * MediaGovernanceDocument
+         * @description A resource group's media governance: each media mode's, keyed by the mode.
+         */
+        MediaGovernanceDocument: {
+            audio_speech?: components["schemas"]["AudioSpeechGovernance"] | null;
+            audio_transcription?: components["schemas"]["AudioTranscriptionGovernance"] | null;
+            embedding?: components["schemas"]["EmbeddingGovernance"] | null;
+            image_generation?: components["schemas"]["ImageGenerationGovernance"] | null;
+            video_generation?: components["schemas"]["VideoGenerationGovernance"] | null;
         };
         /**
          * MediaModeMetrics
@@ -34003,6 +38519,262 @@ export interface components {
             created: boolean;
         };
         /**
+         * ModelCapabilitiesDocument
+         * @description A model's capabilities, as the catalogue describes them.
+         */
+        ModelCapabilitiesDocument: {
+            /**
+             * Async Queue
+             * @description Requests are queued and answered later
+             */
+            async_queue?: boolean | null;
+            /**
+             * Audio Event Tagging
+             * @description Audio events tagged in a transcript
+             */
+            audio_event_tagging?: boolean | null;
+            /**
+             * Audio Tags
+             * @description Audio tags in synthesized speech
+             */
+            audio_tags?: boolean | null;
+            /**
+             * Context Window
+             * @description The largest input, in tokens
+             */
+            context_window?: number | null;
+            /**
+             * Cost Per Image Input Token
+             * @description Dollars per million image input tokens
+             */
+            cost_per_image_input_token?: number | null;
+            /**
+             * Cost Per Image Output Token
+             * @description Dollars per million image output tokens
+             */
+            cost_per_image_output_token?: number | null;
+            /**
+             * Dimensions
+             * @description An embedding's dimensions
+             */
+            dimensions?: number | null;
+            /**
+             * Entity Detection
+             * @description Entities found in a transcript
+             */
+            entity_detection?: boolean | null;
+            /**
+             * Guidance Scale
+             * @description A guidance scale
+             */
+            guidance_scale?: boolean | null;
+            /**
+             * Keyterm Prompting
+             * @description Key terms given to a transcription
+             */
+            keyterm_prompting?: boolean | null;
+            /**
+             * Languages
+             * @description Languages it speaks or transcribes
+             */
+            languages?: number | null;
+            /**
+             * Latency Ms
+             * @description Its typical latency, in milliseconds
+             */
+            latency_ms?: number | null;
+            /**
+             * License
+             * @description The licence of an open model
+             */
+            license?: string | null;
+            /**
+             * Max Characters
+             * @description The longest text synthesized, in characters
+             */
+            max_characters?: number | null;
+            /**
+             * Max Documents
+             * @description Documents per rerank request
+             */
+            max_documents?: number | null;
+            /**
+             * Max File Size Mb
+             * @description The largest file it takes, in megabytes
+             */
+            max_file_size_mb?: number | null;
+            /**
+             * Max Output Tokens
+             * @description The largest output, in tokens
+             */
+            max_output_tokens?: number | null;
+            /**
+             * Max Reference Images
+             * @description Reference images per request
+             */
+            max_reference_images?: number | null;
+            /**
+             * Max Resolution
+             * @description The highest resolution it generates
+             */
+            max_resolution?: string | null;
+            /**
+             * Min Dimensions
+             * @description The fewest dimensions an embedding may ask for
+             */
+            min_dimensions?: number | null;
+            /**
+             * Modalities
+             * @description What it takes and gives (text, vision, audio, ...)
+             */
+            modalities?: string[] | null;
+            /**
+             * Multi Reference
+             * @description Several reference images
+             */
+            multi_reference?: boolean | null;
+            /**
+             * Multi Vector
+             * @description It answers several vectors per input
+             */
+            multi_vector?: boolean | null;
+            /**
+             * Negative Prompt
+             * @description A negative prompt
+             */
+            negative_prompt?: boolean | null;
+            /**
+             * Output Formats
+             * @description The formats it answers in
+             */
+            output_formats?: string[] | null;
+            /**
+             * Required Tier
+             * @description The provider's tier the model needs
+             */
+            required_tier?: string | null;
+            /**
+             * Requires Responses Api
+             * @description The gateway calls it through the Responses API only
+             */
+            requires_responses_api?: boolean | null;
+            /**
+             * Restricted Tier
+             * @description The provider serves it to some tiers only
+             */
+            restricted_tier?: boolean | null;
+            /**
+             * Seed Control
+             * @description A seed makes a generation repeatable
+             */
+            seed_control?: boolean | null;
+            /**
+             * Smart Formatting
+             * @description Formatted transcripts
+             */
+            smart_formatting?: boolean | null;
+            /**
+             * Speaker Diarization
+             * @description Speakers told apart in a transcript
+             */
+            speaker_diarization?: boolean | null;
+            /**
+             * Streaming
+             * @description Streamed answers
+             */
+            streaming?: boolean | null;
+            /**
+             * Style Presets
+             * @description Style presets
+             */
+            style_presets?: boolean | null;
+            /**
+             * Supported Aspect Ratios
+             * @description The aspect ratios it generates
+             */
+            supported_aspect_ratios?: string[] | null;
+            /**
+             * Supports Batch
+             * @description Batch requests
+             */
+            supports_batch?: boolean | null;
+            /**
+             * Supports Computer Use
+             * @description Computer use
+             */
+            supports_computer_use?: boolean | null;
+            /**
+             * Supports Function Calling
+             * @description Tools: the gateway forwards a caller's tools
+             */
+            supports_function_calling?: boolean | null;
+            /**
+             * Supports Pdf Input
+             * @description PDF input
+             */
+            supports_pdf_input?: boolean | null;
+            /**
+             * Supports Prompt Caching
+             * @description Prompt caching
+             */
+            supports_prompt_caching?: boolean | null;
+            /**
+             * Supports Reasoning
+             * @description It reasons (the gateway forwards a reasoning effort)
+             */
+            supports_reasoning?: boolean | null;
+            /**
+             * Supports Response Schema
+             * @description A structured output schema
+             */
+            supports_response_schema?: boolean | null;
+            /**
+             * Supports Responses
+             * @description The Responses API
+             */
+            supports_responses?: boolean | null;
+            /**
+             * Supports Streaming
+             * @description Streamed answers
+             */
+            supports_streaming?: boolean | null;
+            /**
+             * Supports System Messages
+             * @description System messages
+             */
+            supports_system_messages?: boolean | null;
+            /**
+             * Supports Vision
+             * @description Image input
+             */
+            supports_vision?: boolean | null;
+            /**
+             * Temperature Locked
+             * @description Its temperature is fixed (the gateway drops one)
+             */
+            temperature_locked?: boolean | null;
+            /**
+             * Text Rendering
+             * @description How well it renders text in images
+             */
+            text_rendering?: string | null;
+            /**
+             * Token Priced
+             * @description Images are priced by their tokens
+             */
+            token_priced?: boolean | null;
+            /**
+             * Tools Require Reasoning Effort None
+             * @description Tools only with reasoning effort none (the gateway sets it)
+             */
+            tools_require_reasoning_effort_none?: boolean | null;
+            /**
+             * Word Timestamps
+             * @description A time per word in a transcript
+             */
+            word_timestamps?: boolean | null;
+        };
+        /**
          * ModelDeployment
          * @description Information about a deployed model in the router
          *     Represents a model that can be routed to
@@ -34116,6 +38888,18 @@ export interface components {
             llm_model_name: string;
         };
         /**
+         * ModelLlmLimits
+         * @description A model's tenant-wide limits, for a model that is not a media model:
+         *     an LLM limits document.
+         */
+        ModelLlmLimits: {
+            budget?: components["schemas"]["LlmBudgetLimits"] | null;
+            concurrency?: components["schemas"]["LlmConcurrencyLimits"] | null;
+            requests?: components["schemas"]["LlmRequestLimits"] | null;
+            throughput?: components["schemas"]["LlmThroughputLimits"] | null;
+            tokens?: components["schemas"]["LlmTokenLimits"] | null;
+        };
+        /**
          * ModelUsageInfo
          * @description Per-model usage breakdown
          */
@@ -34146,6 +38930,53 @@ export interface components {
             named_at?: string | null;
             /** Pattern */
             pattern: string;
+        };
+        /** NetworkBoundChange */
+        NetworkBoundChange: {
+            after?: components["schemas"]["NetworkBoundSetting"] | null;
+            /** At */
+            at?: string | null;
+            before?: components["schemas"]["NetworkBoundSetting"] | null;
+        };
+        /**
+         * NetworkBoundSetting
+         * @description The tenant setting "network-bound keys accepted in production".
+         */
+        NetworkBoundSetting: {
+            /** Enabled At */
+            enabled_at?: string | null;
+            /** Enabled By */
+            enabled_by?: string | null;
+            /** Min Ipv4 Prefix Length */
+            min_ipv4_prefix_length?: number | null;
+            /** Min Ipv6 Prefix Length */
+            min_ipv6_prefix_length?: number | null;
+        };
+        /** NetworkCallsByClass */
+        NetworkCallsByClass: {
+            /** Cgnat */
+            cgnat: number;
+            /** Cloud */
+            cloud: number;
+            /** Link Local */
+            link_local: number;
+            /** Loopback */
+            loopback: number;
+            /** Other */
+            other: number;
+            /** Private */
+            private: number;
+            /** Unknown */
+            unknown: number;
+        };
+        /** NetworkClassification */
+        NetworkClassification: {
+            /** Cloud Ranges */
+            cloud_ranges: components["schemas"]["CloudRangeStatus"][];
+            /** Mmdb Configured */
+            mmdb_configured: boolean;
+            /** Stale */
+            stale: boolean;
         };
         /** NetworkClassificationDatabase */
         NetworkClassificationDatabase: {
@@ -34221,6 +39052,13 @@ export interface components {
             /** Loaded At */
             loaded_at?: string | null;
             mmdb: components["schemas"]["NetworkClassificationMmdb"];
+        };
+        /** NetworkFindingsGuardrail */
+        NetworkFindingsGuardrail: {
+            /** Applies */
+            applies: boolean;
+            /** Statement */
+            statement: string;
         };
         /**
          * NoCurrentTenant
@@ -35086,6 +39924,21 @@ export interface components {
             /** Reason */
             reason?: string | null;
         };
+        /** OpenFinding */
+        OpenFinding: {
+            /** Credential Ref */
+            credential_ref?: string | null;
+            /** Finding */
+            finding: string;
+            /** Guarded Key */
+            guarded_key: boolean;
+            /** Inbox Item Id */
+            inbox_item_id: string;
+            /** Last Seen At */
+            last_seen_at?: string | null;
+            /** Severity */
+            severity?: ("info" | "warning" | "critical") | null;
+        };
         /** OptionItem */
         OptionItem: {
             /** Detail */
@@ -35255,6 +40108,27 @@ export interface components {
              */
             share?: number;
         };
+        /** OutcomeRunRow */
+        OutcomeRunRow: {
+            /** Conformance */
+            conformance?: string | null;
+            /** Counts Toward Baseline */
+            counts_toward_baseline?: boolean | null;
+            /** Deviation */
+            deviation: number;
+            /** Failed */
+            failed: number;
+            /** No Work */
+            no_work: number;
+            /** Not Decisive */
+            not_decisive: number;
+            /** Outcome Id */
+            outcome_id: string;
+            /** Runs */
+            runs: number;
+            /** Success */
+            success: number;
+        };
         /**
          * OutcomeSignal
          * @description How runs ended: by declared outcome, conformance and THE
@@ -35326,6 +40200,21 @@ export interface components {
             outcomes?: {
                 [key: string]: unknown;
             }[] | null;
+        };
+        /** OversightCounts */
+        OversightCounts: {
+            /** Approved */
+            approved: number;
+            /** Decided */
+            decided: number;
+            /** Expired */
+            expired: number;
+            /** Pending */
+            pending: number;
+            /** Rejected */
+            rejected: number;
+            /** Requested */
+            requested: number;
         };
         /** OversightSummary */
         OversightSummary: {
@@ -35908,6 +40797,29 @@ export interface components {
             /** Updated At */
             updated_at?: string | null;
         };
+        /**
+         * PolicySource
+         * @description Where one value of the effective identity policy comes from.
+         */
+        PolicySource: {
+            /** Group Id */
+            group_id?: string | null;
+            /** Group Name */
+            group_name?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "default" | "tenant_default" | "explicit" | "lifecycle" | "risk_floor" | "intersection";
+            /** Lowered By Exception */
+            lowered_by_exception?: boolean | null;
+            /** Lowered By Tenant Setting */
+            lowered_by_tenant_setting?: boolean | null;
+            /** Risk Tier */
+            risk_tier?: string | null;
+            /** Stage */
+            stage?: string | null;
+        };
         /** PolicyWriteRequest */
         PolicyWriteRequest: {
             /** Actions */
@@ -36192,6 +41104,15 @@ export interface components {
             frameworks?: {
                 [key: string]: unknown;
             };
+        };
+        /** ProfileRelaxation */
+        ProfileRelaxation: {
+            /** Level */
+            level: string;
+            /** Reason */
+            reason: string;
+            /** Signal */
+            signal: string;
         };
         /**
          * ProofOfWork
@@ -36530,16 +41451,37 @@ export interface components {
              */
             window_success_rate?: number | null;
         };
+        /** RecommendedControl */
+        RecommendedControl: {
+            /** Control */
+            control: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "high" | "medium" | "low";
+            /** Subject */
+            subject?: string | null;
+        };
+        /** RecordChainRef */
+        RecordChainRef: {
+            /** Parent Record Id */
+            parent_record_id: string;
+            /**
+             * Relation
+             * @description confirms | supersedes | epoch_opens | assesses | adjudicates
+             */
+            relation: string;
+        };
         /** RecordDetail */
         RecordDetail: {
             /** Action Id */
             action_id?: string | null;
             /** Ai System Id */
             ai_system_id?: string | null;
-            /** Chain */
-            chain?: {
-                [key: string]: unknown;
-            } | null;
+            chain?: components["schemas"]["RecordChainRef"] | null;
             /** Created At */
             created_at?: string | null;
             /**
@@ -36578,8 +41520,11 @@ export interface components {
             statement_b64?: string | null;
             /** Surface */
             surface: string;
-            /** Tags */
-            tags?: unknown | null;
+            /**
+             * Tags
+             * @description Compliance tags of the row (prunable)
+             */
+            tags?: string[] | null;
             /** Timestamp */
             timestamp?: string | null;
             /** Verdict */
@@ -36589,11 +41534,20 @@ export interface components {
         RecordListResponse: {
             /** Items */
             items: components["schemas"]["RecordSummary"][];
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
-            /** Total */
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /** RecordLogRef */
@@ -36611,10 +41565,7 @@ export interface components {
             action_id?: string | null;
             /** Ai System Id */
             ai_system_id?: string | null;
-            /** Chain */
-            chain?: {
-                [key: string]: unknown;
-            } | null;
+            chain?: components["schemas"]["RecordChainRef"] | null;
             /**
              * Effect Mode
              * @description Derived effect mode (not_applicable | confirmed | dispatched_unconfirmed); null when the body was pruned
@@ -36642,8 +41593,11 @@ export interface components {
             seq: number;
             /** Surface */
             surface: string;
-            /** Tags */
-            tags?: unknown | null;
+            /**
+             * Tags
+             * @description Compliance tags of the row (prunable)
+             */
+            tags?: string[] | null;
             /** Timestamp */
             timestamp?: string | null;
             /** Verdict */
@@ -36908,6 +41862,17 @@ export interface components {
              */
             criticality: "normal" | "critical";
         };
+        /** ReplayRunSummary */
+        ReplayRunSummary: {
+            /** Critical Outcome Changed */
+            critical_outcome_changed?: number | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Pass Rate */
+            pass_rate?: number | null;
+            /** Status */
+            status: string;
+        };
         /** ReplayStatus */
         ReplayStatus: {
             /**
@@ -36982,6 +41947,16 @@ export interface components {
             suite_id?: string | null;
             /** Suite Name */
             suite_name?: string | null;
+        };
+        /** ReplaySummary */
+        ReplaySummary: {
+            last_run?: components["schemas"]["ReplayRunSummary"] | null;
+            /** Pass Threshold */
+            pass_threshold?: number | null;
+            /** Replayable */
+            replayable: boolean;
+            /** Suite */
+            suite: string;
         };
         /**
          * ReplicaAcknowledgement
@@ -37060,6 +42035,264 @@ export interface components {
             recycle?: components["schemas"]["RecycledConnection"] | null;
             shared?: components["schemas"]["SharedCountersOutcome"] | null;
         };
+        /**
+         * ReportAlive
+         * @description G4: liveness, the same verdict the panel and the scorer read.
+         */
+        ReportAlive: {
+            expectation?: components["schemas"]["LivenessExpectationSummary"] | null;
+            /** Inbound Calls */
+            inbound_calls: number;
+            /** Last Activity At */
+            last_activity_at?: string | null;
+            /** Last Run At */
+            last_run_at?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /** State */
+            state: string;
+        };
+        /**
+         * ReportBaselines
+         * @description The yardstick the drift section is measured against.
+         */
+        ReportBaselines: {
+            /** Learning */
+            learning: number;
+            /** Metrics */
+            metrics: components["schemas"]["BaselineMetric"][];
+            /** Note */
+            note: string;
+            /** Ready */
+            ready: number;
+            sub_baselines: components["schemas"]["SubBaselines"];
+        };
+        /**
+         * ReportBounded
+         * @description G1: the contract the system is bound by.
+         */
+        ReportBounded: {
+            active_contract?: components["schemas"]["ContractVersionRef"] | null;
+            /** Config Drifted */
+            config_drifted: boolean;
+            /** Contract History */
+            contract_history: components["schemas"]["ContractHistoryEntry"][];
+        };
+        /** ReportChanges */
+        ReportChanges: {
+            /** Attributed Dependency Changes */
+            attributed_dependency_changes: number;
+            /** Attributed Model Changes */
+            attributed_model_changes: number;
+            /** Config Drifted Now */
+            config_drifted_now: boolean;
+            /** Contract Versions Minted */
+            contract_versions_minted: number[];
+            /** Contracts Promoted */
+            contracts_promoted: number[];
+        };
+        /**
+         * ReportComposition
+         * @description Composition and dependencies.
+         */
+        ReportComposition: {
+            /** Agent Findings */
+            agent_findings: components["schemas"]["AgentFinding"][];
+            /** Agents */
+            agents: components["schemas"]["AgentRef"][];
+            /** Callers */
+            callers: components["schemas"]["CompositionCaller"][];
+            /** Edges */
+            edges: components["schemas"]["CompositionEdge"][];
+            /** Effective Tier Sources */
+            effective_tier_sources: components["schemas"]["TierSource"][];
+            /** Enforce Accepted Callers */
+            enforce_accepted_callers: boolean;
+            /** Findings */
+            findings: components["schemas"]["CompositionFinding"][];
+            /** Risk Tier Declared */
+            risk_tier_declared?: string | null;
+            /** Risk Tier Effective */
+            risk_tier_effective?: string | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "root" | "shared_service" | "root_and_service";
+            /** Separability Declarations */
+            separability_declarations: components["schemas"]["SeparabilityDeclaration"][];
+            /** Title */
+            title: string;
+            /** Window Hours */
+            window_hours: number;
+        };
+        /**
+         * ReportConformance
+         * @description Declared against observed: clients, resources, outcomes.
+         */
+        ReportConformance: {
+            /** Declared Client Systems */
+            declared_client_systems: string[];
+            /** Declared Clients */
+            declared_clients: string[];
+            /** Declared Outcomes */
+            declared_outcomes: string[];
+            /** Evidence Mismatches */
+            evidence_mismatches: {
+                [key: string]: components["schemas"]["EvidenceMismatch"];
+            };
+            /** Findings */
+            findings: components["schemas"]["ConformanceFinding"][];
+            /** Granted Resources */
+            granted_resources: string[];
+            /** Member Agent Runs */
+            member_agent_runs: number;
+            /** Models Used Via Dependencies */
+            models_used_via_dependencies: {
+                [key: string]: string[];
+            };
+            /** Observed Call Count */
+            observed_call_count: number;
+            /** Observed Client Systems */
+            observed_client_systems: {
+                [key: string]: number;
+            };
+            /** Observed Clients */
+            observed_clients: string[];
+            /** Observed Outcomes */
+            observed_outcomes: {
+                [key: string]: number;
+            };
+            /** Scope Note */
+            scope_note: string;
+            /** Score */
+            score?: number | null;
+            /** Undeclared Client Systems */
+            undeclared_client_systems: string[];
+            /** Undeclared Clients */
+            undeclared_clients: string[];
+            /** Undeclared Outcomes */
+            undeclared_outcomes: {
+                [key: string]: number;
+            };
+            /** Unexpected Delegate Outcomes */
+            unexpected_delegate_outcomes: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            };
+            /** Unreported Runs */
+            unreported_runs: number;
+            /** Unused Declared Clients */
+            unused_declared_clients: string[];
+            /** Unused Outcomes */
+            unused_outcomes: string[];
+            /** Unused Resources */
+            unused_resources: string[];
+            /** Used Resources */
+            used_resources: string[];
+        };
+        /**
+         * ReportCoverage
+         * @description The population proof: did we see the traffic?
+         */
+        ReportCoverage: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "unmeasured" | "stale" | "measured";
+            /** Collectors Active */
+            collectors_active: number;
+            /** Collectors Registered */
+            collectors_registered: number;
+            /** Coverage Pct */
+            coverage_pct?: number | null;
+            /** Dismissed */
+            dismissed: number;
+            /** Endpoint Plane Observed */
+            endpoint_plane_observed: boolean;
+            excluded_period: components["schemas"]["ExcludedPeriod"];
+            /** Gaps */
+            gaps: string[];
+            /** Governed */
+            governed: number;
+            /** Last Report At */
+            last_report_at?: string | null;
+            /** Planes Observed */
+            planes_observed: string[];
+            /** Registered Not Observed */
+            registered_not_observed: number;
+            /** Statement */
+            statement: string;
+            /** Total Discovered */
+            total_discovered: number;
+            /** Ungoverned */
+            ungoverned: number;
+            /** Unknown */
+            unknown: number;
+        };
+        /** ReportDeclaredPrune */
+        ReportDeclaredPrune: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Detail */
+            detail?: string | null;
+            /** Status */
+            status: string;
+        };
+        /**
+         * ReportDelegateBasisSignal
+         * @description The opt-in delegate_basis signal.
+         */
+        ReportDelegateBasisSignal: {
+            /** Deviation Share */
+            deviation_share?: number | null;
+            /** Deviations */
+            deviations?: number | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Measured Segments */
+            measured_segments?: number | null;
+            /** Score */
+            score?: number | null;
+        };
+        /**
+         * ReportDoingItsJob
+         * @description G3: runs and replay evidence.
+         */
+        ReportDoingItsJob: {
+            replay?: components["schemas"]["ReplaySummary"] | null;
+            runs: components["schemas"]["RunFacts"];
+        };
+        /** ReportExceptions */
+        ReportExceptions: {
+            /** Approval Requests */
+            approval_requests: number;
+            /** Automatic Responses */
+            automatic_responses: number;
+            /** Guardrail Blocks */
+            guardrail_blocks: number;
+            /** Guardrail Trips */
+            guardrail_trips: number;
+            /** Policy Denials */
+            policy_denials: number;
+            /** Total */
+            total: number;
+        };
+        /** ReportFramework */
+        ReportFramework: {
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Reference */
+            reference?: string | null;
+            /** Title */
+            title: string;
+            /** Verified Against Instrument */
+            verified_against_instrument?: boolean | null;
+        };
         /** ReportGenerateRequest */
         ReportGenerateRequest: {
             /** Ai System Id */
@@ -37095,22 +42328,186 @@ export interface components {
             report: components["schemas"]["ReportOut"];
             seal: components["schemas"]["SealStatus"];
         };
+        /** ReportHead */
+        ReportHead: {
+            /** Grade */
+            grade: string;
+            /** Id */
+            id: string;
+            /** Root */
+            root?: string | null;
+            /** Tree Size */
+            tree_size: number;
+        };
         /**
-         * ReportListResponse
-         * @description One page of the generated reports, newest period first.
+         * ReportHealth
+         * @description The health verdict and its components, as computed for this report.
          */
+        ReportHealth: {
+            /**
+             * Baseline State
+             * @enum {string}
+             */
+            baseline_state: "ready" | "learning";
+            /** Behaviour Score */
+            behaviour_score?: number | null;
+            capped_by?: components["schemas"]["DependencyCap"] | null;
+            /** Chain Integrity Pct */
+            chain_integrity_pct?: number | null;
+            /** Conformance Score */
+            conformance_score?: number | null;
+            /** Cost Score */
+            cost_score?: number | null;
+            delegate_basis: components["schemas"]["ReportDelegateBasisSignal"];
+            /**
+             * Delegate Basis Score
+             * @description 0.0, 0.5 or 1.0
+             */
+            delegate_basis_score?: number | null;
+            dependency_cap?: components["schemas"]["DependencyCap"] | null;
+            /** Dependency Health */
+            dependency_health: components["schemas"]["DependencyHealthEntry"][];
+            envelope?: components["schemas"]["EnvelopeEvaluation"] | null;
+            /** Health Score */
+            health_score?: number | null;
+            /** Health State */
+            health_state: string;
+            /** Liveness Score */
+            liveness_score?: number | null;
+            /** Open Drift Events */
+            open_drift_events: number;
+            oversight: components["schemas"]["ReportOversight"];
+            /** Oversight Score */
+            oversight_score?: number | null;
+            /** Profile Relaxations */
+            profile_relaxations: components["schemas"]["ProfileRelaxation"][];
+            /** Reasons */
+            reasons: string[];
+            recent_runs?: components["schemas"]["ReportRecentRuns"] | null;
+            /** Reliability Score */
+            reliability_score?: number | null;
+            /** Review Score */
+            review_score?: number | null;
+            /** Runs 24H */
+            runs_24h: number;
+            service?: components["schemas"]["ServiceFacts"] | null;
+            /**
+             * Signal Basis
+             * @enum {string}
+             */
+            signal_basis: "runs" | "segments";
+            signal_context: components["schemas"]["SignalContext"];
+            /** Signal Levels */
+            signal_levels: {
+                [key: string]: components["schemas"]["SignalLevel"];
+            };
+            /** Signal Profile */
+            signal_profile: {
+                [key: string]: "enforced" | "advisory" | "not_applicable";
+            };
+            verdict: components["schemas"]["ReportVerdict"];
+        };
+        /**
+         * ReportHumanReview
+         * @description The human-review loop as evidence. `available` is false (and nothing
+         *     else follows) when the inbox could not be read.
+         */
+        ReportHumanReview: {
+            /** Available */
+            available: boolean;
+            /** Dispositions */
+            dispositions?: {
+                [key: string]: number;
+            } | null;
+            /** Median Hours To Disposition */
+            median_hours_to_disposition?: number | null;
+            /** Open */
+            open?: number | null;
+            /** Open By Severity */
+            open_by_severity?: {
+                [key: string]: number;
+            } | null;
+            /** Overdue Critical */
+            overdue_critical?: number | null;
+            /** Raised */
+            raised?: number | null;
+            /** Resolved */
+            resolved?: number | null;
+            /** Review Sla Days */
+            review_sla_days?: number | null;
+            /** Sla Met */
+            sla_met?: boolean | null;
+        };
+        /** ReportIdentity */
+        ReportIdentity: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Autonomy Level */
+            autonomy_level?: string | null;
+            /** Eu Ai Act Risk Tier */
+            eu_ai_act_risk_tier?: string | null;
+            /** Intended Client Labels */
+            intended_client_labels?: string[] | null;
+            /** Intended Client Systems */
+            intended_client_systems?: string[] | null;
+            /** Intended Use */
+            intended_use?: string | null;
+            /** Lifecycle Stage */
+            lifecycle_stage?: string | null;
+            /** Name */
+            name: string;
+            /** Owner */
+            owner?: string | null;
+            /** System Kind */
+            system_kind?: string | null;
+        };
+        /** ReportListResponse */
         ReportListResponse: {
             /** Items */
             items: components["schemas"]["ReportSummaryOut"][];
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /**
              * Total
-             * @description Every report matching the filters, not only this page's.
+             * @description Every item that matches, over all pages
              */
             total: number;
+        };
+        /**
+         * ReportNonDrifting
+         * @description G2: drift findings of the period.
+         */
+        ReportNonDrifting: {
+            /** Events */
+            events: components["schemas"]["DriftEventEntry"][];
+            /** Open Count */
+            open_count: number;
+            /** Unexplained Open */
+            unexplained_open: number;
+        };
+        /** ReportNotCovered */
+        ReportNotCovered: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Obligation Key */
+            obligation_key: string;
+        };
+        /** ReportObligationEvidence */
+        ReportObligationEvidence: {
+            /** Available */
+            available: boolean;
+            /** Note */
+            note?: string | null;
+            /** Reports */
+            reports: components["schemas"]["CitedReport"][];
         };
         /** ReportOut */
         ReportOut: {
@@ -37128,7 +42525,9 @@ export interface components {
              */
             countersignature_status?: string;
             /** Countersignatures */
-            countersignatures?: unknown[];
+            countersignatures?: {
+                [key: string]: string;
+            }[];
             /** Created At */
             created_at?: string | null;
             /** Error */
@@ -37148,17 +42547,230 @@ export interface components {
             /** Record Id */
             record_id?: string | null;
             /** Rows */
-            rows?: {
-                [key: string]: unknown;
-            }[];
+            rows?: components["schemas"]["ReportRowOut"][];
             /** Status */
             status: string;
-            /** Summary */
-            summary?: {
-                [key: string]: unknown;
-            };
+            summary?: components["schemas"]["ReportSummaryDoc"];
             /** Tenant Id */
             tenant_id: string;
+        };
+        /**
+         * ReportOversight
+         * @description The human control loop: the record, the judged rates, what is not scored.
+         */
+        ReportOversight: {
+            /** Applicable */
+            applicable: boolean;
+            /** Approved */
+            approved: number;
+            /** Denial Rate */
+            denial_rate?: number | null;
+            /** Distinct Approvers */
+            distinct_approvers: number;
+            /** Excluded In Incident Windows */
+            excluded_in_incident_windows: number;
+            /** Excluded Statement */
+            excluded_statement?: string | null;
+            /** Expired */
+            expired: number;
+            judged: components["schemas"]["OversightCounts"];
+            /** Lapse Rate */
+            lapse_rate?: number | null;
+            /** Latency P50 Seconds */
+            latency_p50_seconds?: number | null;
+            /** Means */
+            means: string;
+            /** Not Scored */
+            not_scored: string[];
+            /** Not Scored Note */
+            not_scored_note: string;
+            /** Pending */
+            pending: number;
+            /** Rejected */
+            rejected: number;
+            /** Requested */
+            requested: number;
+        };
+        /** ReportRecentRuns */
+        ReportRecentRuns: {
+            /**
+             * Considered
+             * @default 0
+             */
+            considered?: number;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed?: number;
+            /**
+             * Failure Causes
+             * @description The failed runs read, by cause
+             */
+            failure_causes: {
+                [key: string]: number;
+            };
+            /**
+             * Latest
+             * @description Newest first.
+             */
+            latest?: components["schemas"]["RecentRun"][];
+            /**
+             * Rule Runs
+             * @description How many latest finished runs the rule reads.
+             * @default 3
+             */
+            rule_runs?: number;
+            /**
+             * Verdict
+             * @description `down` (every run read failed) makes the state `failing`; `degraded` caps reliability at 50%. None: no finished runs yet.
+             */
+            verdict?: ("ok" | "degraded" | "down") | null;
+            /** Window Hours */
+            window_hours?: number | null;
+            /**
+             * Window Success Rate
+             * @description Completed / finished runs over the health window, for contrast.
+             */
+            window_success_rate?: number | null;
+        };
+        /**
+         * ReportRowOut
+         * @description One statement of one obligation for one AI System.
+         */
+        ReportRowOut: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Ai System Name */
+            ai_system_name: string;
+            /** Applicability */
+            applicability: string;
+            /** Applicability Reason */
+            applicability_reason: string;
+            /** Applies From */
+            applies_from: string;
+            /**
+             * Basis
+             * @description recomputed | judged | indicator | declared; null: not covered
+             */
+            basis?: string | null;
+            /** Catalog Version */
+            catalog_version?: string | null;
+            /** Citations */
+            citations?: string[] | null;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Human Agreement
+             * @description Judged rows only: the agreement of each check's evaluator, by check id
+             */
+            human_agreement?: {
+                [key: string]: components["schemas"]["HumanAgreement"];
+            } | null;
+            /** Limit */
+            limit?: string | null;
+            /** M */
+            m?: number | null;
+            /** N */
+            n?: number | null;
+            /** Obligation Key */
+            obligation_key: string;
+            /** Obligation Limit */
+            obligation_limit?: string | null;
+            /** Obligation Title */
+            obligation_title: string;
+            /** Params */
+            params?: {
+                [key: string]: string | number | boolean | string[] | null;
+            } | null;
+            /** Provision Note */
+            provision_note: string;
+            /** Reference */
+            reference?: string | null;
+            /** Resolver */
+            resolver?: string | null;
+            /** Statement */
+            statement?: string | null;
+            /** Statement Key */
+            statement_key?: string | null;
+            /** Status */
+            status: string;
+        };
+        /** ReportScopeCensus */
+        ReportScopeCensus: {
+            /** Human Signed */
+            human_signed: boolean;
+            /** Note */
+            note: string;
+            /** Signed At */
+            signed_at?: string | null;
+            /** Signed By */
+            signed_by?: string | null;
+        };
+        /**
+         * ReportSummaryDoc
+         * @description What an Evidence Report concluded, by basis (never summed). A report
+         *     that failed carries no members at all, and one whose bundle could not be
+         *     built says why in `bundle_error`.
+         */
+        ReportSummaryDoc: {
+            /** Bundle Error */
+            bundle_error?: string | null;
+            /** Catalog Version */
+            catalog_version?: string | null;
+            /**
+             * Declared
+             * @description Statements by status
+             */
+            declared?: {
+                [key: string]: number;
+            } | null;
+            /** Declared Prunes */
+            declared_prunes?: components["schemas"]["ReportDeclaredPrune"][] | null;
+            framework?: components["schemas"]["ReportFramework"] | null;
+            /**
+             * Indicator
+             * @description Statements by status
+             */
+            indicator?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Judged
+             * @description Statements by status
+             */
+            judged?: {
+                [key: string]: number;
+            } | null;
+            /** Not Covered */
+            not_covered?: components["schemas"]["ReportNotCovered"][] | null;
+            /** Obligations In Scope */
+            obligations_in_scope?: number | null;
+            /** Provision Note */
+            provision_note?: string | null;
+            /**
+             * Recomputed
+             * @description Statements by status
+             */
+            recomputed?: {
+                [key: string]: number;
+            } | null;
+            /** Runs Sealed */
+            runs_sealed?: number | null;
+            /** Schema Version */
+            schema_version?: number | null;
+            scope_census?: components["schemas"]["ReportScopeCensus"] | null;
+            /** Stated Limits */
+            stated_limits?: string[] | null;
+            /** Statements */
+            statements?: number | null;
+            /** Systems */
+            systems?: components["schemas"]["ReportSystemRef"][] | null;
+            /** Window End */
+            window_end?: string | null;
+            /** Window Start */
+            window_start?: string | null;
+            witness?: components["schemas"]["ReportWitness"] | null;
         };
         /** ReportSummaryOut */
         ReportSummaryOut: {
@@ -37176,7 +42788,9 @@ export interface components {
              */
             countersignature_status?: string;
             /** Countersignatures */
-            countersignatures?: unknown[];
+            countersignatures?: {
+                [key: string]: string;
+            }[];
             /** Created At */
             created_at?: string | null;
             /** Error */
@@ -37197,12 +42811,69 @@ export interface components {
             record_id?: string | null;
             /** Status */
             status: string;
-            /** Summary */
-            summary?: {
-                [key: string]: unknown;
-            };
+            summary?: components["schemas"]["ReportSummaryDoc"];
             /** Tenant Id */
             tenant_id: string;
+        };
+        /** ReportSystemRef */
+        ReportSystemRef: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /**
+         * ReportVerdict
+         * @description The period verdict, worst-first: violations > insufficient evidence >
+         *     assured with exceptions > assured, with the basis it rests on.
+         */
+        ReportVerdict: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "signed_envelope" | "observed_history" | "reported_telemetry";
+            /** Conclusion */
+            conclusion: string;
+            /** Cost Requirements */
+            cost_requirements: string[];
+            /**
+             * Cost Terms Partial
+             * @description Cost terms met on measured spend only (unpriced calls)
+             */
+            cost_terms_partial: number;
+            /**
+             * Cost Terms Withheld
+             * @description Cost claims withheld under a price requirement
+             */
+            cost_terms_withheld: number;
+            /** Envelope Terms Breached */
+            envelope_terms_breached: number;
+            /** Envelope Terms Insufficient */
+            envelope_terms_insufficient: number;
+            /** Exceptions Total */
+            exceptions_total: number;
+            /** Failing Dependencies */
+            failing_dependencies: string[];
+            /** Open Drift Findings */
+            open_drift_findings: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "assured" | "assured_with_exceptions" | "violations" | "insufficient_evidence";
+            /** Unpriced Calls On Cost Terms */
+            unpriced_calls_on_cost_terms: number;
+            /** Withheld Unpriced Row Ids */
+            withheld_unpriced_row_ids: string[];
+        };
+        /** ReportWitness */
+        ReportWitness: {
+            /** Heads By Grade */
+            heads_by_grade: {
+                [key: string]: number;
+            };
+            latest_head?: components["schemas"]["ReportHead"] | null;
         };
         /** RequestRunResponse */
         RequestRunResponse: {
@@ -37243,7 +42914,7 @@ export interface components {
             idp_server_id?: string | null;
             /**
              * Required Claims
-             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. null = no claim constraint.
+             * @description Claims a workload token must carry at its top level, each exactly equal (same JSON value and type), to authenticate as this agent: an object of 1 to 20 members whose values are strings (at most 1024 characters), integers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. A decimal number is refused, 1.0 too (a token's 1 never equals a pinned 1.0): write the integer. null = no claim constraint.
              */
             required_claims?: {
                 [key: string]: unknown;
@@ -37464,13 +43135,26 @@ export interface components {
             parent_group_id?: string | null;
         };
         /**
-         * ResourceGroupListResponse
-         * @description Schema for list of resource groups
+         * ResourceGroupPage
+         * @description One page of the tenant's resource groups
          */
-        ResourceGroupListResponse: {
+        ResourceGroupPage: {
             /** Groups */
             groups: components["schemas"]["ResourceGroupResponse"][];
-            /** Total */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /**
@@ -37620,10 +43304,7 @@ export interface components {
             source?: string | null;
             /** Source External Id */
             source_external_id?: string | null;
-            /** Stats */
-            stats?: {
-                [key: string]: number;
-            } | null;
+            stats?: components["schemas"]["GroupStats"] | null;
             system_kind?: components["schemas"]["SystemKind"] | null;
             /** Updated At */
             updated_at: string;
@@ -37816,6 +43497,40 @@ export interface components {
             inherited_from?: components["schemas"]["InheritedFromRef"] | null;
             /** Name */
             name?: string | null;
+        };
+        /**
+         * ResponseFormatJsonObject
+         * @description A JSON object answer, of any shape.
+         */
+        ResponseFormatJsonObject: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "json_object";
+        };
+        /**
+         * ResponseFormatJsonSchema
+         * @description A JSON answer that follows a schema.
+         */
+        ResponseFormatJsonSchema: {
+            json_schema: components["schemas"]["JsonSchemaFormat"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "json_schema";
+        };
+        /**
+         * ResponseFormatText
+         * @description Plain text answers.
+         */
+        ResponseFormatText: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "text";
         };
         /**
          * ResponseHistory
@@ -38217,6 +43932,75 @@ export interface components {
              * @enum {string}
              */
             reason: "retired" | "deprecated" | "no_evidence_acknowledged" | "scheduled_offline";
+        };
+        /**
+         * RootConfiguration
+         * @description What is configured, in the caller's scope.
+         */
+        RootConfiguration: {
+            /** Enabled Servers */
+            enabled_servers: number;
+            /** Registered Servers */
+            registered_servers: number;
+            /** Virtual Servers */
+            virtual_servers: number;
+        };
+        /**
+         * RootResponse
+         * @description The control plane at a glance, for a signed-in administrator.
+         */
+        RootResponse: {
+            authenticated_user: components["schemas"]["RootUser"];
+            configuration: components["schemas"]["RootConfiguration"];
+            /**
+             * Data Scope
+             * @description `tenant: <id>` or `platform-wide`.
+             */
+            data_scope: string;
+            /** Gateway Base Url */
+            gateway_base_url: string;
+            /** Rbac Enabled */
+            rbac_enabled: boolean;
+            /** Service */
+            service: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "running";
+            /** Version */
+            version: string;
+        };
+        /**
+         * RootUser
+         * @description The administrator the signed-in `/` answers to.
+         */
+        RootUser: {
+            /**
+             * Admin Type
+             * @description `tenant` or `system`
+             */
+            admin_type: string;
+            /** Email */
+            email: string;
+            /** Full Name */
+            full_name: string | null;
+            /** Id */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Last Login
+             * @description ISO 8601, UTC.
+             */
+            last_login: string | null;
+            /**
+             * Tenant Id
+             * @description The tenant of a tenant administrator; null otherwise.
+             */
+            tenant_id: string | null;
+            /** Username */
+            username: string;
         };
         /** RotateIntegrationCredential */
         RotateIntegrationCredential: {
@@ -38664,21 +44448,19 @@ export interface components {
             alerting_webhook_url?: string | null;
             /**
              * Complexity Config
-             * @description Optional scorer overrides (weights, tier boundaries, keyword lists). Omit for the shipped defaults.
+             * @description Optional scorer overrides (boundaries, weights, keyword lists). Omit for the shipped defaults.
              */
-            complexity_config?: {
-                [key: string]: unknown;
-            } | null;
+            complexity_config?: components["schemas"]["ComplexityConfigDocument"] | null;
             /** @description Never route below this tier, whatever the prompt scores. */
             complexity_floor_tier?: components["schemas"]["ComplexityTier"] | null;
             /**
              * Content Policy Fallbacks
-             * @description Fallback routing group IDs for content policy violations
+             * @description Fallbacks (routing groups and models, as fallback_models) for content policy violations
              */
             content_policy_fallbacks?: string[] | null;
             /**
              * Context Window Fallbacks
-             * @description Fallback routing group IDs for context window exceeded
+             * @description Fallbacks (routing groups and models, as fallback_models) for context window exceeded
              */
             context_window_fallbacks?: string[] | null;
             /**
@@ -38687,16 +44469,13 @@ export interface components {
              * @default 60
              */
             cooldown_time?: number;
-            /**
-             * Custom Metadata
-             * @description Custom metadata
-             */
+            /** Custom Metadata */
             custom_metadata?: {
                 [key: string]: unknown;
             } | null;
             /**
              * Default Fallbacks
-             * @description Default fallback routing group IDs
+             * @description Default fallbacks (routing groups and models, as fallback_models)
              */
             default_fallbacks?: string[] | null;
             /**
@@ -38712,7 +44491,7 @@ export interface components {
             enabled?: boolean;
             /**
              * Fallback Models
-             * @description List of fallback routing group IDs
+             * @description Fallbacks tried in order when every member fails: routing groups (id or name) and models (id or model name); stored as ids
              */
             fallback_models?: string[] | null;
             /**
@@ -38956,8 +44735,11 @@ export interface components {
              * @description Admin who created this resource. System-set; read-only.
              */
             created_by?: string | null;
-            /** Custom Metadata */
-            custom_metadata: {
+            /**
+             * Custom Metadata
+             * @description Metadata the operator keeps on the routing group; never read by the product
+             */
+            custom_metadata?: {
                 [key: string]: unknown;
             } | null;
             /** Default Fallbacks */
@@ -39169,9 +44951,7 @@ export interface components {
              */
             alerting_webhook_url?: string | null;
             /** Complexity Config */
-            complexity_config?: {
-                [key: string]: unknown;
-            } | null;
+            complexity_config?: components["schemas"]["ComplexityConfigDocument"] | null;
             complexity_floor_tier?: components["schemas"]["ComplexityTier"] | null;
             /** Content Policy Fallbacks */
             content_policy_fallbacks?: string[] | null;
@@ -39474,6 +45254,22 @@ export interface components {
             turn_id?: string | null;
             /** Turn Seq */
             turn_seq?: number | null;
+        };
+        /**
+         * RunClassCounts
+         * @description Runs by THE classification; every class is present, zeros included.
+         */
+        RunClassCounts: {
+            /** Deviation */
+            deviation: number;
+            /** Failed */
+            failed: number;
+            /** No Work */
+            no_work: number;
+            /** Not Decisive */
+            not_decisive: number;
+            /** Success */
+            success: number;
         };
         /**
          * RunContinuityCounts
@@ -40065,6 +45861,61 @@ export interface components {
             run_id?: string | null;
         };
         /**
+         * RunFacts
+         * @description The run facts every rate component and the report read.
+         */
+        RunFacts: {
+            /** Approval Requests */
+            approval_requests: number;
+            /** Asserted Pct */
+            asserted_pct?: number | null;
+            /** Chain Integrity Pct */
+            chain_integrity_pct?: number | null;
+            /** Cost Per Processed Outcome */
+            cost_per_processed_outcome?: number | null;
+            /** Deviating Runs */
+            deviating_runs: number;
+            /** Error Causes */
+            error_causes: {
+                [key: string]: number;
+            };
+            /** Excluded Runs */
+            excluded_runs: number;
+            /** External Pct */
+            external_pct?: number | null;
+            /** Failed Runs */
+            failed_runs: number;
+            /** Guardrail Blocks */
+            guardrail_blocks: number;
+            /** Guardrail Trips */
+            guardrail_trips: number;
+            /** No Work Cost Usd */
+            no_work_cost_usd: number;
+            /** No Work Runs */
+            no_work_runs: number;
+            /** Observed Pct */
+            observed_pct?: number | null;
+            /** Outcomes */
+            outcomes: components["schemas"]["OutcomeRunRow"][];
+            /** Policy Denials */
+            policy_denials: number;
+            run_classes: components["schemas"]["RunClassCounts"];
+            /** Success Rate */
+            success_rate?: number | null;
+            /** Successful Runs */
+            successful_runs: number;
+            /** Terminal State Mix */
+            terminal_state_mix: {
+                [key: string]: number;
+            };
+            /** Total Cost Usd */
+            total_cost_usd: number;
+            /** Total Runs */
+            total_runs: number;
+            /** Wasted Cost Usd */
+            wasted_cost_usd: number;
+        };
+        /**
          * RunHistoryState
          * @description The run's history against its published limits.
          */
@@ -40101,14 +45952,38 @@ export interface components {
         };
         /** RunListResponse */
         RunListResponse: {
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Runs */
             runs: components["schemas"]["RunSummary"][];
-            /** Total */
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
+        };
+        /** RunPoliciesSection */
+        RunPoliciesSection: {
+            /** History Limit Events */
+            history_limit_events: number;
+            /** Period Hours */
+            period_hours: number;
+            /** Policies */
+            policies: components["schemas"]["RunPolicyFigures"][];
+            /** Runs At History Limit */
+            runs_at_history_limit: number;
+            /** Runs At History Warning */
+            runs_at_history_warning: number;
+            /** Runs History Incomplete */
+            runs_history_incomplete: number;
         };
         /**
          * RunPolicyBody
@@ -40340,10 +46215,48 @@ export interface components {
         RunPolicyDecisionsResponse: {
             /** Decisions */
             decisions: components["schemas"]["RunPolicyDecisionItem"][];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
             /** Root Task Id */
             root_task_id: string;
             /** Run Id */
             run_id?: string | null;
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
+            total: number;
+        };
+        /** RunPolicyFigures */
+        RunPolicyFigures: {
+            /** Audit Hits */
+            audit_hits: number;
+            /** Deleted */
+            deleted: boolean;
+            /** Denials */
+            denials: number;
+            /** Effect */
+            effect?: ("deny" | "approval_required" | "warn") | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Holds */
+            holds: number;
+            /** Kind */
+            kind?: string | null;
+            /** Mode */
+            mode?: ("audit" | "enforce") | null;
+            /** Policy Id */
+            policy_id: string;
+            /** Warns */
+            warns: number;
         };
         /** RunPolicyHits */
         RunPolicyHits: {
@@ -41065,6 +46978,89 @@ export interface components {
             /** Name */
             name?: string | null;
         };
+        /**
+         * ScanEvidence
+         * @description The settled result of one scan request (`agent_skill_scan_evidence`).
+         */
+        ScanEvidence: {
+            /** Analyzers */
+            analyzers: string[];
+            /** Completed At */
+            completed_at?: string | null;
+            /**
+             * Content Hash
+             * @description The content hash of the exact bytes scanned
+             */
+            content_hash: string;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /**
+             * Error Code
+             * @description Why there is no analysis: a code, never text
+             */
+            error_code?: string | null;
+            /** Findings */
+            findings: components["schemas"]["ScanFinding"][];
+            /** Findings Count */
+            findings_count: number;
+            /** Findings Truncated */
+            findings_truncated: boolean;
+            /**
+             * Id
+             * @description scan-<ULID>
+             */
+            id: string;
+            /** Incomplete Reasons */
+            incomplete_reasons: string[];
+            max_severity?: components["schemas"]["Severity"] | null;
+            /** Policy Fingerprint */
+            policy_fingerprint?: string | null;
+            /** Requested By */
+            requested_by?: string | null;
+            /** Rules Digest */
+            rules_digest?: string | null;
+            /** Scan Request Id */
+            scan_request_id: string;
+            /** Scanner Id */
+            scanner_id: string;
+            /**
+             * Scanner Version
+             * @description Null when no analysis ran
+             */
+            scanner_version?: string | null;
+            /** Skill Id */
+            skill_id: string;
+            /** Started At */
+            started_at?: string | null;
+            status: components["schemas"]["ScanStatus"];
+            trigger: components["schemas"]["ScanTrigger"];
+        };
+        /**
+         * ScanFinding
+         * @description One normalised finding: what and where, never the content.
+         */
+        ScanFinding: {
+            /** Analyzer */
+            analyzer: string;
+            /** Category */
+            category: string;
+            /**
+             * File Path
+             * @description The bundle path it is in, when it is about a file
+             */
+            file_path?: string | null;
+            /**
+             * Line
+             * @description The line, when it is about one
+             */
+            line?: number | null;
+            /**
+             * Rule Id
+             * @description The scanner's rule
+             */
+            rule_id: string;
+            severity: components["schemas"]["Severity"];
+        };
         /** ScanRequest */
         ScanRequest: {
             /**
@@ -41107,6 +47103,23 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /**
+         * ScanStatus
+         * @description A scan's result, as evidence records it.
+         *
+         *     CLEAN and FINDINGS are a complete analysis. ERROR, TIMEOUT and NOT_RUN
+         *     are none: never clean. INCOMPLETE is a partial analysis (a scanner that
+         *     says it could not analyse everything): never clean either.
+         * @enum {string}
+         */
+        ScanStatus: "clean" | "findings" | "error" | "timeout" | "not_run" | "incomplete";
+        /**
+         * ScanTrigger
+         * @description Why a scan ran: asked for (`manual`, a rescan included) or by a
+         *     skill source's automatic publication (`sync`).
+         * @enum {string}
+         */
+        ScanTrigger: "manual" | "sync";
         /**
          * SchedulerActionRequest
          * @description Body of `POST /v1/admin/system/tasks/pause`, `/tasks/resume` and
@@ -41250,6 +47263,145 @@ export interface components {
              */
             sealed?: boolean;
         };
+        /** SealedAttestation */
+        SealedAttestation: {
+            /** Digest Salt */
+            digest_salt?: string | null;
+            /** Input Digest */
+            input_digest?: string | null;
+            /** Numbers Canonicalized */
+            numbers_canonicalized: boolean;
+            /** Observation */
+            observation: string;
+            /** Output Digest */
+            output_digest?: string | null;
+            /** Runtime */
+            runtime: string;
+        };
+        /** SealedChain */
+        SealedChain: {
+            /** Parent Record Id */
+            parent_record_id: string;
+            /** Relation */
+            relation: string;
+        };
+        /** SealedControl */
+        SealedControl: {
+            /** Blocking */
+            blocking: boolean;
+            /** Evidence Digest */
+            evidence_digest?: string | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind?: string | null;
+            /** Result */
+            result: string;
+            /** Severity */
+            severity?: string | null;
+        };
+        /** SealedDisposition */
+        SealedDisposition: {
+            /** Approver */
+            approver: string;
+            /** Authority */
+            authority?: string | null;
+            /** Decision */
+            decision: string;
+            /** Human Disposed */
+            human_disposed: boolean;
+            /** Reason Digest */
+            reason_digest?: string | null;
+        };
+        /** SealedEffect */
+        SealedEffect: {
+            /** Attestation */
+            attestation: string;
+            /** Irreversibility */
+            irreversibility?: string | null;
+            /** Request Digest */
+            request_digest?: string | null;
+            /** Response Digest */
+            response_digest?: string | null;
+            /** Status */
+            status: string;
+            /** Type */
+            type: string;
+        };
+        /** SealedModel */
+        SealedModel: {
+            /** Deciding Model */
+            deciding_model?: string | null;
+            /** Model Id */
+            model_id?: string | null;
+            /** Provider */
+            provider?: string | null;
+        };
+        /**
+         * SealedRecord
+         * @description The body of one sealed action record (`ai.brutor/action-record`).
+         */
+        SealedRecord: {
+            /** Action Id */
+            action_id: string;
+            attestation?: components["schemas"]["SealedAttestation"] | null;
+            chain?: components["schemas"]["SealedChain"] | null;
+            /**
+             * Context
+             * @description The record type's own facts: a set of short opaque members, by name
+             */
+            context?: {
+                [key: string]: string | number | boolean | string[] | {
+                    [key: string]: unknown;
+                };
+            } | null;
+            /** Controls */
+            controls?: components["schemas"]["SealedControl"][] | null;
+            disposition?: components["schemas"]["SealedDisposition"] | null;
+            effect?: components["schemas"]["SealedEffect"] | null;
+            /** Epoch */
+            epoch?: string | null;
+            /**
+             * Kind
+             * @description decide | fyi
+             */
+            kind: string;
+            model?: components["schemas"]["SealedModel"] | null;
+            /** Operator */
+            operator: string;
+            /** Record Id */
+            record_id: string;
+            /** References */
+            references?: components["schemas"]["SealedReference"][] | null;
+            /** Schema */
+            schema: string;
+            /** System */
+            system: components["schemas"]["SealedSystem"] | "ungoverned";
+            /** Timestamp */
+            timestamp: string;
+            /** Verdict */
+            verdict: string;
+        };
+        /** SealedReference */
+        SealedReference: {
+            /** Digest */
+            digest: string;
+            /** Digest Alg */
+            digest_alg: string;
+            /** Purpose */
+            purpose?: string | null;
+            /** Type */
+            type: string;
+        };
+        /** SealedSystem */
+        SealedSystem: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Contract Hash */
+            contract_hash?: string | null;
+            /** Contract Version */
+            contract_version?: number | null;
+        };
         /**
          * SearchProviderConfig
          * @description Search provider configuration response.
@@ -41304,6 +47456,24 @@ export interface components {
             /** Tenant Id */
             tenant_id?: string | null;
         };
+        /** SectionFact */
+        SectionFact: {
+            /** Label */
+            label: string;
+            /** Unit */
+            unit?: string | null;
+            /** Value */
+            value: string | number | boolean | null;
+        };
+        /** SectionLevelCap */
+        SectionLevelCap: {
+            /** Max Level */
+            max_level: number;
+            /** Reason */
+            reason: string;
+            /** Rule */
+            rule: string;
+        };
         /** SelectionResponse */
         SelectionResponse: {
             /** Active */
@@ -41327,6 +47497,11 @@ export interface components {
             constraint_text: string;
             /** Description */
             description?: string | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled?: boolean;
             /** Judge Model Id */
             judge_model_id?: string | null;
             /**
@@ -42049,19 +48224,29 @@ export interface components {
         };
         /**
          * ServerListResponse
-         * @description Response for listing multiple servers
+         * @description One page of MCP servers (`total`, `limit` and `offset` from `OffsetPage`)
          */
         ServerListResponse: {
             /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
+            /**
              * Servers
-             * @description Dictionary of server IDs to server information
+             * @description The page's servers by ID, in the page's order (newest first)
              */
             servers: {
                 [key: string]: components["schemas"]["ServerResponse"];
             };
             /**
              * Total
-             * @description Total number of servers
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -42423,22 +48608,80 @@ export interface components {
          * @description One page of the tenant's service accounts, by name.
          */
         ServiceAccountList: {
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
             /**
              * Not Grantable
              * @description Permissions no service account can hold
              */
             not_grantable: string[];
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Service Accounts */
             service_accounts: components["schemas"]["ServiceAccountInfo"][];
             /**
              * Total
-             * @description Every service account of the tenant, not only this page's
+             * @description Every item that matches, over all pages
              */
             total: number;
+        };
+        /**
+         * ServiceFacts
+         * @description What a shared service did for its callers in the period.
+         */
+        ServiceFacts: {
+            /** Answered Calls */
+            answered_calls: number;
+            /** Approval Requests */
+            approval_requests: number;
+            /** Basis Deviated Answered */
+            basis_deviated_answered: number;
+            /** Basis Deviations */
+            basis_deviations: number;
+            /** Basis Measured */
+            basis_measured: number;
+            /** Blocked Calls */
+            blocked_calls: number;
+            /** Cost Per Answered Call */
+            cost_per_answered_call?: number | null;
+            /** Deviated Calls */
+            deviated_calls: number;
+            /** Error Causes */
+            error_causes: {
+                [key: string]: number;
+            };
+            /** Excluded Calls */
+            excluded_calls: number;
+            /** Guardrail Blocks */
+            guardrail_blocks: number;
+            /** Outcome Mix */
+            outcome_mix: {
+                [key: string]: number;
+            };
+            /** Policy Denials */
+            policy_denials: number;
+            /** Rejected Calls */
+            rejected_calls: number;
+            /** Reliability Calls */
+            reliability_calls: number;
+            /** Served Calls */
+            served_calls: number;
+            /** Success Rate */
+            success_rate?: number | null;
+            /** Tool Calls */
+            tool_calls: number;
+            /** Tool Error Rate */
+            tool_error_rate?: number | null;
+            /** Tool Errors */
+            tool_errors: number;
+            /** Total Cost Usd */
+            total_cost_usd: number;
         };
         /**
          * ServiceTokenStatus
@@ -42774,22 +49017,275 @@ export interface components {
             } | null;
         };
         /**
+         * SignInAdmin
+         * @description The administrator a sign-in step answers about: the account's own
+         *     members (`to_dict()` of the administrator row) once a session is issued;
+         *     only `username` and `email` in a second-step challenge.
+         */
+        SignInAdmin: {
+            /**
+             * Admin Type
+             * @description `tenant` or `system`
+             */
+            admin_type?: string | null;
+            /** Avatar Url */
+            avatar_url?: string | null;
+            /**
+             * Created At
+             * @description ISO 8601
+             */
+            created_at?: string | null;
+            /** Email */
+            email: string;
+            /**
+             * Failed Sign Ins
+             * @description Wrong answers since the last good sign-in
+             */
+            failed_sign_ins?: number | null;
+            /** Full Name */
+            full_name?: string | null;
+            /**
+             * Id
+             * @description Administrator ID (absent in a second-step challenge)
+             */
+            id?: string | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /**
+             * Last Login
+             * @description ISO 8601
+             */
+            last_login?: string | null;
+            /** Password Change Required */
+            password_change_required?: boolean | null;
+            /** Permissions */
+            permissions?: string[] | null;
+            /** Role Id */
+            role_id?: string | null;
+            /** Role Name */
+            role_name?: string | null;
+            /** Roles */
+            roles?: string[] | null;
+            /**
+             * Tenant Id
+             * @description Tenant ID (tenant administrators)
+             */
+            tenant_id?: string | null;
+            /** Totp Enabled */
+            totp_enabled?: boolean | null;
+            /** Username */
+            username: string;
+        };
+        /**
+         * SignInMethod
+         * @description One way to sign in that this process serves.
+         */
+        SignInMethod: {
+            /**
+             * Admin Type
+             * @description The administrator the sign-in is for; null for the device sign-in, which signs in whoever approves it.
+             */
+            admin_type: ("tenant" | "system") | null;
+            /**
+             * Client Kinds
+             * @description The kinds of session (`client_kind`) this sign-in issues. A password sign-in always issues `console`, and `cli` only for an administrator whose CLI session may come from a password (a tenant administrator's; a system administrator's comes from the device sign-in only). The device sign-in issues `cli`.
+             */
+            client_kinds: ("console" | "cli")[];
+            /**
+             * Endpoint
+             * @description The path the sign-in starts at.
+             */
+            endpoint: string;
+            /**
+             * Method
+             * @description `password`: the user name and password (then the second factor, when enrolled) are posted to `endpoint`. `device`: a client posts to `endpoint` for a user code that the person approves in the Admin Console, and polls for the session.
+             * @enum {string}
+             */
+            method: "password" | "device";
+        };
+        /**
+         * SignInResponse
+         * @description What a sign-in step answers, for every administrator principal (the
+         *     tenant administrator's `POST /tenant/login`, the system administrator's
+         *     `POST /system/login`, `POST /login/2fa` and the enrolment's
+         *     `POST /login/2fa/enroll/verify`). Members present depend on the step; a
+         *     member the step does not carry is absent, not null.
+         *
+         *     * Session issued by a password step: `access_token`, `token_type`,
+         *       `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant
+         *       administrator's also the tenant members and `password_change_required`.
+         *     * Session issued by the second step: `token` (a Console session) or
+         *       `access_token` (a CLI session), `admin`, `session_kind` and the tenant
+         *       members.
+         *     * Session issued by the enrolment at sign-in: the password step's members
+         *       and `recovery_codes`, shown this once.
+         *     * A CLI session (`client_kind: cli`), at any of those steps: `access_token`
+         *       is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,
+         *       `session_expires_at` (its absolute end), `idle_timeout_seconds` and
+         *       `scope` (null: every permission the person holds).
+         *     * Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,
+         *       `admin` (user name and email) and, for a tenant administrator,
+         *       `tenant_id` and `tenant_display_name`.
+         *     * Enrolment owed (the tenant requires 2FA of administrators and this one
+         *       has none): `requires_2fa_enrollment` and `temp_token`, with the same
+         *       members as a challenge.
+         *
+         *     A browser (a request with a listed `Origin`) gets no token member: the
+         *     session is an HttpOnly cookie, and `csrf_token` and `session_expires_at`
+         *     are carried instead (a second step's `temp_token` is a cookie too). A
+         *     browser is never issued a CLI session.
+         */
+        SignInResponse: {
+            /**
+             * Access Token
+             * @description The session token: the session JWT of a password step, or a CLI session's opaque `bcs_` token at any step (not sent to a browser)
+             */
+            access_token?: string | null;
+            admin: components["schemas"]["SignInAdmin"];
+            /**
+             * Admin Type
+             * @description `tenant`, `system`, or a contributed principal's name
+             */
+            admin_type?: string | null;
+            /**
+             * Csrf Token
+             * @description Browsers only: the token to send as the CSRF header
+             */
+            csrf_token?: string | null;
+            /**
+             * Expires In
+             * @description Seconds the session lasts at the most
+             */
+            expires_in?: number | null;
+            /**
+             * Idle Timeout Seconds
+             * @description A CLI session: how long it lives without a request
+             */
+            idle_timeout_seconds?: number | null;
+            /** Is Trial */
+            is_trial?: boolean | null;
+            /**
+             * Password Change Required
+             * @description A generated password: change it before anything else
+             */
+            password_change_required?: boolean | null;
+            /**
+             * Recovery Codes
+             * @description The enrolment at sign-in: the new recovery codes, shown this once
+             */
+            recovery_codes?: string[] | null;
+            /**
+             * Requires 2Fa
+             * @description A code of the second factor is owed: send it to `POST /login/2fa`
+             */
+            requires_2fa?: boolean | null;
+            /**
+             * Requires 2Fa Enrollment
+             * @description The administrator has to enrol a second factor first
+             */
+            requires_2fa_enrollment?: boolean | null;
+            /**
+             * Scope
+             * @description A CLI session: the permissions it may use; null for every permission the person holds
+             */
+            scope?: string[] | null;
+            /**
+             * Session Expires At
+             * @description When the session ends at the latest (ISO 8601): a CLI session's absolute end, or a browser's cookie session
+             */
+            session_expires_at?: string | null;
+            /**
+             * Session Id
+             * @description A CLI session: its identifier, as the session lists show it
+             */
+            session_id?: string | null;
+            /** @description The kind of the session issued (`console`, `cli`) */
+            session_kind?: components["schemas"]["ClientKind"] | null;
+            /** Suspended */
+            suspended?: boolean | null;
+            /** Suspension Reason */
+            suspension_reason?: string | null;
+            /**
+             * Temp Token
+             * @description The second step's token (not sent to a browser)
+             */
+            temp_token?: string | null;
+            /** Tenant Display Name */
+            tenant_display_name?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
+            /**
+             * Token
+             * @description The session JWT of a Console session issued by the second step (not sent to a browser)
+             */
+            token?: string | null;
+            /**
+             * Token Type
+             * @description `bearer`
+             */
+            token_type?: string | null;
+            /**
+             * Trial Ends At
+             * @description ISO 8601
+             */
+            trial_ends_at?: string | null;
+        };
+        /** SignalContext */
+        SignalContext: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "runs" | "segments";
+            /** Holds */
+            holds: number;
+            /** Own Runs */
+            own_runs: number;
+            /** Served Calls */
+            served_calls: number;
+        };
+        /** SignalLevel */
+        SignalLevel: {
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "enforced" | "advisory" | "not_applicable";
+            /** Score */
+            score?: number | null;
+        };
+        /**
          * SigningKeyListResponse
-         * @description Public key metadata only — the seed never leaves the core. The
-         *     deployment key configured in the core's environment has no row; the
-         *     tenant log's `kid` names the key its records are signed under now.
+         * @description Public key material only: every key a verifier of this tenant's
+         *     evidence trusts (the deployment's, stored and from the core's
+         *     environment, and the tenant's own), each with its window. The seed and
+         *     the key reference never leave the core. The tenant log's `kid` names the
+         *     key its records are signed under now.
          */
         SigningKeyListResponse: {
             /** Items */
             items: components["schemas"]["SigningKeyOut"][];
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
             /** Log Kid */
             log_kid?: string | null;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
             /**
              * Per Tenant Key
              * @default false
              */
             per_tenant_key?: boolean;
-            /** Total */
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /** SigningKeyOut */
@@ -42808,7 +49304,10 @@ export interface components {
             custody?: string | null;
             /** Disabled At */
             disabled_at?: string | null;
-            /** Kid */
+            /**
+             * Kid
+             * @description The public key in its normal form, hex (the only key material listed)
+             */
             kid: string;
             /** Retired At */
             retired_at?: string | null;
@@ -42820,10 +49319,21 @@ export interface components {
              */
             scope: string;
             /**
+             * Source
+             * @description stored: a key the core made or was given (a row of its own); environment: the deployment key the core's environment configures (BRUTOR_EVIDENCE_SIGNING_KEY[_REF]) or one it lists as retired (BRUTOR_EVIDENCE_RETIRED_KEYS)
+             * @enum {string}
+             */
+            source: "stored" | "environment";
+            /**
              * Status
              * @description active | retired
              */
             status: string;
+            /**
+             * Valid Until
+             * @description RFC 3339: the instant from which the key signs nothing. A verifier accepts a signature under a retired key only for what is dated before it; null on an active key
+             */
+            valid_until?: string | null;
         };
         /** SkillActivationResponse */
         SkillActivationResponse: {
@@ -43083,6 +49593,32 @@ export interface components {
             skill_id: string;
         };
         /**
+         * SkillExecutionLimits
+         * @description Skill executions per day and per month.
+         */
+        SkillExecutionLimits: {
+            /**
+             * Daily Limit
+             * @description Executions a day
+             */
+            daily_limit?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of the daily limit
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Monthly Limit
+             * @description Executions a month
+             */
+            monthly_limit?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of the monthly limit
+             */
+            monthly_warning_percent?: number | null;
+        };
+        /**
          * SkillGlobalGovernanceResponse
          * @description Response for skill global governance with inheritance
          */
@@ -43251,6 +49787,116 @@ export interface components {
             group_ids: string[];
         };
         /**
+         * SkillImportArchive
+         * @description What an import found of one zip as a whole.
+         */
+        SkillImportArchive: {
+            /** Diagnostics */
+            diagnostics: components["schemas"]["SkillConformanceDiagnostic"][];
+            /** Error */
+            error?: string | null;
+            /**
+             * Ignored Files
+             * @description The archiver's own files (__MACOSX/, .DS_Store)
+             */
+            ignored_files: string[];
+            /**
+             * Unassigned Files
+             * @description Files that belong to no skill folder (never attached)
+             */
+            unassigned_files: string[];
+            /** Zip Filename */
+            zip_filename: string;
+        };
+        /**
+         * SkillImportResponse
+         * @description The outcome of an import: one result per skill, one archive per zip.
+         */
+        SkillImportResponse: {
+            /** Archives */
+            archives: components["schemas"]["SkillImportArchive"][];
+            /**
+             * Error Count
+             * @description refused_count + skipped_count
+             */
+            error_count: number;
+            limits: components["schemas"]["AgentSkillLimits"];
+            /** Message */
+            message: string;
+            /** Refused Count */
+            refused_count: number;
+            /** Results */
+            results: components["schemas"]["SkillImportResult"][];
+            /** Skipped Count */
+            skipped_count: number;
+            /**
+             * Success
+             * @description At least one skill was imported
+             */
+            success: boolean;
+            /** Success Count */
+            success_count: number;
+            /**
+             * Total Files
+             * @description Zips uploaded
+             */
+            total_files: number;
+        };
+        /**
+         * SkillImportResult
+         * @description One skill of an import (or one upload refused whole).
+         */
+        SkillImportResult: {
+            /** Diagnostics */
+            diagnostics?: components["schemas"]["SkillConformanceDiagnostic"][];
+            /** Error */
+            error?: string | null;
+            /**
+             * Folder
+             * @description The skill's top-level folder in the zip ('' for a root SKILL.md); null when the whole archive is refused
+             */
+            folder?: string | null;
+            /**
+             * Reason
+             * @description Why it was refused or skipped: the first rule broken, already_exists, quota_exceeded, ...
+             */
+            reason?: string | null;
+            /**
+             * Resources Count
+             * @default 0
+             */
+            resources_count?: number;
+            /**
+             * Scripts Count
+             * @default 0
+             */
+            scripts_count?: number;
+            /**
+             * Skill Id
+             * @description The new version's id, when imported
+             */
+            skill_id?: string | null;
+            /** Skill Name */
+            skill_name: string;
+            /**
+             * Skipped Files
+             * @description Always empty: a file that cannot be stored refuses its skill
+             */
+            skipped_files?: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "imported" | "refused" | "skipped";
+            /**
+             * Success
+             * @description status is imported
+             */
+            success: boolean;
+            /** Zip Filename */
+            zip_filename: string;
+        };
+        /**
          * SkillItemLimitsResponse
          * @description Response for per-skill limits with effective computation
          */
@@ -43301,6 +49947,13 @@ export interface components {
             skill_name: string;
         };
         /**
+         * SkillLimitsDocument
+         * @description Skill limits: executions per day and per month (cost and tokens are the LLM limits').
+         */
+        SkillLimitsDocument: {
+            execution?: components["schemas"]["SkillExecutionLimits"] | null;
+        };
+        /**
          * SkillNewVersionRequest
          * @description Create a new draft version of a skill, copied from the version addressed.
          */
@@ -43327,6 +49980,46 @@ export interface components {
          * @enum {string}
          */
         SkillOrigin: "manual" | "zip" | "git" | "new_version" | "mcp";
+        /**
+         * SkillRunnerStatusResponse
+         * @description GET /v1/admin/agent-skills/runner-status: the skill runner's state, as
+         *     the Core Gateway sees it (the only service that reaches the runner).
+         */
+        SkillRunnerStatusResponse: {
+            /**
+             * Backend
+             * @description The sandbox backend: native or gvisor.
+             */
+            backend?: string | null;
+            /**
+             * Checked At
+             * @description When the runner's self-test last ran (RFC 3339).
+             */
+            checked_at?: string | null;
+            /**
+             * Detail
+             * @description Why, in one line: each failing sandbox check's reason once, after the checks that failed with it; each reason names its remedy (Landlock: Linux 6.2 or later with landlock in lsm=, or the gvisor backend).
+             */
+            detail: string;
+            /**
+             * Effect
+             * @description What the state means for Agent Skill scripts.
+             */
+            effect: string;
+            /**
+             * Failed Checks
+             * @description Each sandbox check that did not pass, with the runner's verdict.
+             */
+            failed_checks?: {
+                [key: string]: string;
+            };
+            /**
+             * State
+             * @description ready: Agent Skill scripts run. unavailable: the runner's sandbox self-test fails, so every script is refused (sandbox_unavailable) while LLM, MCP and A2A traffic is governed as usual. unreachable: the gateway cannot reach the runner. not_configured: no runner is configured. unknown: the gateway did not answer.
+             * @enum {string}
+             */
+            state: "ready" | "unavailable" | "unreachable" | "not_configured" | "unknown";
+        };
         /**
          * SkillSourceCreate
          * @description Admin POST body to register a new skill source.
@@ -43651,6 +50344,13 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** SourceNetworkCount */
+        SourceNetworkCount: {
+            /** Max */
+            max?: number | null;
+            /** P50 */
+            p50?: number | null;
+        };
         /** StageIn */
         StageIn: {
             /**
@@ -43805,6 +50505,15 @@ export interface components {
              * @description Present it as `?ticket=` when opening `/v1/admin/system/logs/tail`. It opens that stream once, for the administrator who asked, and nothing else.
              */
             ticket: string;
+        };
+        /** SubBaselines */
+        SubBaselines: {
+            /** Per Actor */
+            per_actor: number;
+            /** Per Caller */
+            per_caller: number;
+            /** Seasonal */
+            seasonal: number;
         };
         /** SubscriptionCreateRequest */
         SubscriptionCreateRequest: {
@@ -44238,6 +50947,30 @@ export interface components {
              */
             well_known_url?: string | null;
         };
+        /** SupplierEvidenceRef */
+        SupplierEvidenceRef: {
+            /** Expired */
+            expired: boolean;
+            /** Id */
+            id: string;
+            /** Sha256 */
+            sha256?: string | null;
+            /** Title */
+            title: string;
+            /** Valid Until */
+            valid_until?: string | null;
+        };
+        /** SupplierInformation */
+        SupplierInformation: {
+            /** Evidence */
+            evidence: components["schemas"]["SupplierEvidenceRef"][];
+            /** On File */
+            on_file: number;
+            /** Required */
+            required: boolean;
+            /** Unexpired */
+            unexpired: number;
+        };
         /** SuspendIntegrationCredential */
         SuspendIntegrationCredential: {
             /**
@@ -44506,6 +51239,13 @@ export interface components {
          *     }
          */
         TenantAdminLoginRequest: {
+            /** @description The kind of session to issue. Omitted or `console`: the session token as today (the Admin Console's cookie for a browser, a bearer token for anyone else). `cli`: a CLI session (an opaque `bcs_` bearer token, 8 hours idle and 30 days at most, listed and revocable with the person's sessions); a browser is refused it. The set is extensible. */
+            client_kind?: components["schemas"]["ClientKind"] | null;
+            /**
+             * Host Label
+             * @description `cli` only: a name for the machine the CLI runs on, shown with the session. Self-reported.
+             */
+            host_label?: string | null;
             /**
              * Password
              * @description Tenant admin password
@@ -44513,6 +51253,17 @@ export interface components {
             password: string;
             /** @description Required after a `428 proof_of_work_required`: the answer to its challenge */
             proof_of_work?: components["schemas"]["ProofOfWork"] | null;
+            /**
+             * Read Only
+             * @description `cli` only: keep only the read-only permissions of the ones granted.
+             * @default false
+             */
+            read_only?: boolean;
+            /**
+             * Scope
+             * @description `cli` only: the permissions the session may use, of the ones the person holds. A permission the person does not hold is never granted. Omitted: all they hold.
+             */
+            scope?: string[] | null;
             /**
              * Tenant Id
              * @description Tenant ID (optional: resolved from the user name when omitted)
@@ -44534,15 +51285,21 @@ export interface components {
              * @description The caller's own session, whichever page it is on (or none in scope).
              */
             current_session_id?: string | null;
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Sessions */
             sessions: components["schemas"]["TenantAdminSessionOut"][];
             /**
              * Total
-             * @description Every session matching the scope and filter, not only this page's.
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -44557,14 +51314,29 @@ export interface components {
             admin_id: string;
             /** Admin Username */
             admin_username?: string | null;
+            /**
+             * Client
+             * @description Self-reported: the client's label at sign-in
+             */
+            client?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Deactivation Reason */
             deactivation_reason?: string | null;
             /** Expires At */
             expires_at?: string | null;
+            /**
+             * Host Label
+             * @description A CLI session: the machine it was issued to. Self-reported.
+             */
+            host_label?: string | null;
             /** Id */
             id: string;
+            /**
+             * Idle Expires At
+             * @description A CLI session: when it ends unless a request comes first (ISO 8601)
+             */
+            idle_expires_at?: string | null;
             /** Ip Address */
             ip_address?: string | null;
             /** Is Active */
@@ -44576,10 +51348,17 @@ export interface components {
             is_current: boolean;
             /** Is Expired */
             is_expired: boolean;
+            /** @description The session's kind, chosen at sign-in (`console`, `cli`) */
+            kind: components["schemas"]["ClientKind"];
             /** Last Activity */
             last_activity?: string | null;
             /** Risk Score */
             risk_score: number;
+            /**
+             * Scope
+             * @description A CLI session: the permissions it may use; null for every permission the person holds
+             */
+            scope?: string[] | null;
             /** Tenant Id */
             tenant_id: string;
             /** User Agent */
@@ -44616,29 +51395,6 @@ export interface components {
             /**
              * Total
              * @description Every alert the filters match, not only this page's.
-             */
-            total: number;
-        };
-        /**
-         * TenantAuditLogPage
-         * @description One page of the tenant admin audit log, newest first.
-         */
-        TenantAuditLogPage: {
-            /** Filters Applied */
-            filters_applied: {
-                [key: string]: unknown;
-            };
-            /** Limit */
-            limit: number;
-            /** Logs */
-            logs: {
-                [key: string]: unknown;
-            }[];
-            /** Offset */
-            offset: number;
-            /**
-             * Total
-             * @description Every entry the filters match, not only this page's.
              */
             total: number;
         };
@@ -45161,15 +51917,21 @@ export interface components {
          * @description One page of an account's tokens, newest first.
          */
         TokenPage: {
-            /** Limit */
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
             limit: number;
-            /** Offset */
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
             offset: number;
             /** Tokens */
             tokens: components["schemas"]["TokenInfo"][];
             /**
              * Total
-             * @description Every token of the account, not only this page's
+             * @description Every item that matches, over all pages
              */
             total: number;
         };
@@ -45269,13 +52031,22 @@ export interface components {
         ToolApprovalListResponse: {
             /** Items */
             items: components["schemas"]["ToolApprovalSummary"][];
-            /** Page */
-            page: number;
-            /** Page Size */
-            page_size: number;
+            /**
+             * Limit
+             * @description The largest number of items this page holds
+             */
+            limit: number;
+            /**
+             * Offset
+             * @description How many matching items come before this page
+             */
+            offset: number;
             /** Status Filter */
             status_filter?: string | null;
-            /** Total */
+            /**
+             * Total
+             * @description Every item that matches, over all pages
+             */
             total: number;
         };
         /**
@@ -45490,6 +52261,34 @@ export interface components {
              */
             usd_per_unit?: string | null;
         };
+        /** ToolSpend */
+        ToolSpend: {
+            ceiling_claim?: components["schemas"]["CeilingClaim"] | null;
+            /** Model Cost Usd */
+            model_cost_usd: number;
+            /** Period Hours */
+            period_hours: number;
+            /** Priced By Kind */
+            priced_by_kind: {
+                [key: string]: number;
+            };
+            /** Priced Tool Calls */
+            priced_tool_calls: number;
+            /** Require Resource Prices */
+            require_resource_prices: boolean;
+            /** Require Tool Prices */
+            require_tool_prices: boolean;
+            /** Tool Cost Usd */
+            tool_cost_usd: number;
+            /** Unpriced By Item */
+            unpriced_by_item: components["schemas"]["UnpricedItem"][];
+            /** Unpriced By Kind */
+            unpriced_by_kind: {
+                [key: string]: number;
+            };
+            /** Unpriced Tool Calls */
+            unpriced_tool_calls: number;
+        };
         /**
          * ToolUsageInfo
          * @description Per-tool usage breakdown
@@ -45561,14 +52360,14 @@ export interface components {
             action_count?: number;
             /**
              * Limit
-             * @default 0
+             * @description The largest number of items this page holds
              */
-            limit?: number;
+            limit: number;
             /**
              * Offset
-             * @default 0
+             * @description How many matching items come before this page
              */
-            offset?: number;
+            offset: number;
             /** Root Task Id */
             root_task_id?: string | null;
             /** Run Id */
@@ -45582,10 +52381,9 @@ export interface components {
             steps?: components["schemas"]["TrajectoryStep"][];
             /**
              * Total
-             * @description Every turn matching (the step filter applied), not only this page's
-             * @default 0
+             * @description Every item that matches, over all pages
              */
-            total?: number;
+            total: number;
             /**
              * Turn Attribution
              * @description client_asserted | inferred — never blend the two
@@ -45685,6 +52483,23 @@ export interface components {
             /** Turn Seq */
             turn_seq?: number | null;
         };
+        /**
+         * TransitionDecision
+         * @description The gate's evaluation of a transition: every requirement, and the
+         *     ones not met (a full list, never the first failure).
+         */
+        TransitionDecision: {
+            /** Allowed */
+            allowed: boolean;
+            /** From Stage */
+            from_stage?: string | null;
+            /** Requirements */
+            requirements: components["schemas"]["RequirementResponse"][];
+            /** To Stage */
+            to_stage: string;
+            /** Unmet */
+            unmet: components["schemas"]["RequirementResponse"][];
+        };
         /** TransitionOption */
         TransitionOption: {
             /** Allowed */
@@ -45707,6 +52522,34 @@ export interface components {
             no_successor?: boolean;
             /** Successor Id */
             successor_id?: string | null;
+            /** To Stage */
+            to_stage: string;
+        };
+        /**
+         * TransitionResult
+         * @description A lifecycle transition that was made. A transition the gate refuses is
+         *     not this answer: it is the 409 `lifecycle_gate_refused`, whose `decision`
+         *     has the shape of `decision` here, with the missing evidence in `unmet`.
+         *
+         *     With `?dry_run=true` it is the gate's answer about the move, allowed or
+         *     not, and nothing was changed or recorded.
+         */
+        TransitionResult: {
+            /** Ai System Id */
+            ai_system_id: string;
+            /** Approved By */
+            approved_by: string;
+            decision: components["schemas"]["TransitionDecision"];
+            /**
+             * Dry Run
+             * @description The gate was asked about the move and the stage was not changed: `decision.allowed` is whether the move would be made now.
+             * @default false
+             */
+            dry_run?: boolean;
+            /** From Stage */
+            from_stage?: string | null;
+            /** Recorded By */
+            recorded_by: string;
             /** To Stage */
             to_stage: string;
         };
@@ -46276,6 +53119,22 @@ export interface components {
             op: "unbind_server_config";
             /** Server Config Id */
             server_config_id: string;
+        };
+        /** UnpricedItem */
+        UnpricedItem: {
+            /** Calls */
+            calls: number;
+            /** Item */
+            item?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "tool" | "resource" | "prompt" | "skill" | "a2a_task";
+            /** Target Id */
+            target_id?: string | null;
+            /** Target Name */
+            target_name?: string | null;
         };
         /**
          * UpdateAuditExportDestinationRequest
@@ -46937,6 +53796,30 @@ export interface components {
              */
             statement_b64?: string | null;
         };
+        /**
+         * VersionResponse
+         * @description What the control plane is: its version, its edition, its API and its
+         *     capabilities.
+         */
+        VersionResponse: {
+            api: components["schemas"]["ApiDocument"];
+            /**
+             * Edition
+             * @enum {string}
+             */
+            edition: "community" | "enterprise";
+            /**
+             * Features
+             * @description Every Enterprise feature of the edition boundary, by id, whether or not this application is composed of it.
+             */
+            features: {
+                [key: string]: components["schemas"]["FeatureCapability"];
+            };
+            /** Service */
+            service: string;
+            /** Version */
+            version: string;
+        };
         /** VersionsResponse */
         VersionsResponse: {
             /** Active */
@@ -46949,6 +53832,141 @@ export interface components {
             pins: unknown[];
             /** Versions */
             versions: unknown[];
+        };
+        /**
+         * VideoGenerationGovernance
+         * @description Video generation: the longest video, the resolutions allowed, an image input required, the prompt's length.
+         */
+        VideoGenerationGovernance: {
+            /**
+             * Max Duration Seconds
+             * @description The longest video, in seconds
+             */
+            max_duration_seconds?: number | null;
+            /**
+             * Max Prompt Characters
+             * @description The longest prompt, in characters
+             */
+            max_prompt_characters?: number | null;
+            /**
+             * Require Image Input
+             * @description A request must carry an image input
+             */
+            require_image_input?: boolean | null;
+            /**
+             * Resolution Whitelist
+             * @description Allowed values (empty: any); across the levels the lists intersect
+             */
+            resolution_whitelist?: string[] | null;
+        };
+        /**
+         * VideoGenerationLimits
+         * @description Video generation: the seconds of video generated, besides requests and dollars.
+         */
+        VideoGenerationLimits: {
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Video Seconds
+             * @description Seconds of video generated a day
+             */
+            daily_video_seconds?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Video Seconds
+             * @description Seconds of video generated a month
+             */
+            monthly_video_seconds?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+        };
+        /**
+         * VideoGenerationModelLimits
+         * @description A video_generation model's tenant-wide limits: the LLM limits document's sections and, beside them, the mode's media limits.
+         */
+        VideoGenerationModelLimits: {
+            budget?: components["schemas"]["LlmBudgetLimits"] | null;
+            concurrency?: components["schemas"]["LlmConcurrencyLimits"] | null;
+            /**
+             * Daily Budget Usd
+             * @description Dollars a day
+             */
+            daily_budget_usd?: number | null;
+            /**
+             * Daily Requests
+             * @description Requests a day
+             */
+            daily_requests?: number | null;
+            /**
+             * Daily Video Seconds
+             * @description Seconds of video generated a day
+             */
+            daily_video_seconds?: number | null;
+            /**
+             * Daily Warning Percent
+             * @description Warn at this percentage of a daily limit (unset: 80; 0: no warning)
+             */
+            daily_warning_percent?: number | null;
+            /**
+             * Hard Stop
+             * @description Always true: a media limit blocks when it is reached (false is refused)
+             * @constant
+             */
+            hard_stop?: true;
+            /**
+             * Monthly Budget Usd
+             * @description Dollars a month
+             */
+            monthly_budget_usd?: number | null;
+            /**
+             * Monthly Requests
+             * @description Requests a month
+             */
+            monthly_requests?: number | null;
+            /**
+             * Monthly Video Seconds
+             * @description Seconds of video generated a month
+             */
+            monthly_video_seconds?: number | null;
+            /**
+             * Monthly Warning Percent
+             * @description Warn at this percentage of a monthly limit (unset: 90; 0: no warning)
+             */
+            monthly_warning_percent?: number | null;
+            requests?: components["schemas"]["LlmRequestLimits"] | null;
+            throughput?: components["schemas"]["LlmThroughputLimits"] | null;
+            tokens?: components["schemas"]["LlmTokenLimits"] | null;
         };
         /** VideoJobCancelResponse */
         VideoJobCancelResponse: {
@@ -47776,21 +54794,6 @@ export interface components {
              */
             zoom?: number;
         };
-        /** _ImportResult */
-        _ImportResult: {
-            /** Created */
-            created?: string[];
-            /** Errors */
-            errors?: {
-                [key: string]: unknown;
-            }[];
-            /** Unchanged */
-            unchanged?: string[];
-            /** Unresolved Groups */
-            unresolved_groups?: string[];
-            /** Updated */
-            updated?: string[];
-        };
     };
     responses: never;
     parameters: never;
@@ -47815,7 +54818,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RootResponse"];
                 };
             };
         };
@@ -47835,7 +54838,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AuthInfoResponse"];
                 };
             };
         };
@@ -47855,7 +54858,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ControlPlaneHealthResponse"];
                 };
             };
         };
@@ -49431,6 +56434,10 @@ export interface operations {
                 include_groups?: boolean;
                 /** @description Include SKILL.md body */
                 include_content?: boolean;
+                /** @description Page size */
+                limit?: number;
+                /** @description Matching skills to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -49641,7 +56648,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillImportResponse"];
                 };
             };
             /** @description Validation Error */
@@ -49651,6 +56658,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_runner_status_v1_admin_agent_skills_runner_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillRunnerStatusResponse"];
                 };
             };
         };
@@ -50365,7 +57392,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
                     "application/zip": unknown;
                 };
             };
@@ -51526,15 +58552,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description The Assurance Report, unaltered */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["AssuranceReportDocument"];
                 };
             };
             /** @description Validation Error */
@@ -51572,6 +58596,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AssuranceSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assurance_gate_v1_admin_ai_systems__ai_system_id__assurance_gate_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ai_system_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssuranceGateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssuranceGateResult"];
                 };
             };
             /** @description Validation Error */
@@ -51634,15 +58695,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description The Assurance Certificate, unaltered */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["AssuranceCertificate"];
                 };
             };
             /** @description Validation Error */
@@ -51999,6 +59058,8 @@ export interface operations {
         parameters: {
             query?: {
                 tenant_id?: string | null;
+                limit?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -52150,9 +59211,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ContractDiffResponse"];
                 };
             };
             /** @description Validation Error */
@@ -52180,15 +59239,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description The portable contract document */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ContractDocument"];
                 };
             };
             /** @description Validation Error */
@@ -52527,6 +59584,8 @@ export interface operations {
                 status?: string | null;
                 drift_class?: string | null;
                 period_hours?: number;
+                limit?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -52985,7 +60044,10 @@ export interface operations {
     };
     list_gate_exceptions_v1_admin_ai_systems__ai_system_id__gate_exceptions_get: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path: {
                 ai_system_id: string;
@@ -53360,6 +60422,8 @@ export interface operations {
         parameters: {
             query?: {
                 tenant_id?: string | null;
+                /** @description Decide the move without making it: the answer's `decision` is the gate's, and the stage, the history and the audit log are unchanged. */
+                dry_run?: boolean;
             };
             header?: never;
             path: {
@@ -53379,9 +60443,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["TransitionResult"];
                 };
             };
             /** @description Validation Error */
@@ -55018,8 +62080,10 @@ export interface operations {
                 group_id?: string;
                 /** @description Only the holds raised by one call: those whose `originating_trace_root_id` is this value. Applied with the other filters. */
                 trace_root_id?: string;
-                page?: number;
-                page_size?: number;
+                /** @description Requests per page */
+                limit?: number;
+                /** @description Matching requests to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -55122,6 +62186,20 @@ export interface operations {
                     "application/json": components["schemas"]["ToolApprovalResolveResponse"];
                 };
             };
+            /** @description `step_up_failed`: the code is wrong or was used already; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `self_approval_refused` (approve): you raised the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -55130,6 +62208,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -55157,6 +62242,20 @@ export interface operations {
                     "application/json": components["schemas"]["ToolApprovalResolveResponse"];
                 };
             };
+            /** @description `step_up_failed`: the code is wrong or was used already; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `self_approval_refused` (approve): you raised the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -55165,6 +62264,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -55231,44 +62337,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    export_yaml_v1_admin_argument_policies_export_yaml_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    import_yaml_v1_admin_argument_policies_import_yaml_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["_ImportResult"];
                 };
             };
         };
@@ -56855,6 +63923,247 @@ export interface operations {
             };
         };
     };
+    start_v1_admin_auth_device_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DeviceAuthorizationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthorizationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `console_url_unset` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    token_v1_admin_auth_device_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceTokenResponse"];
+                };
+            };
+            /** @description The RFC 8628 vocabulary, as `code` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    look_up_v1_admin_auth_device__user_code__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceAuthorizationView"];
+                };
+            };
+            /** @description `device_code_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    approve_v1_admin_auth_device__user_code__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceDecisionResponse"];
+                };
+            };
+            /** @description `device_code_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `device_code_decided` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `scope_empty` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deny_v1_admin_auth_device__user_code__deny_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceDecisionResponse"];
+                };
+            };
+            /** @description `device_code_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `device_code_decided` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many requests: the coded refusal `rate_limited`, with `retry_after_seconds` and the `Retry-After` header */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_profile_v1_admin_compliance_ai_systems__ai_system_id__profile_get: {
         parameters: {
             query?: {
@@ -57972,13 +65281,16 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description The evidence bundle, unaltered */
             200: {
                 headers: {
+                    "Content-Disposition"?: string;
+                    /** @description hex SHA-256 of the bundle without its countersignatures */
+                    "X-Brutor-Bundle-Digest"?: string;
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["EvidenceBundleDocument"];
                 };
             };
             /** @description Validation Error */
@@ -58124,6 +65436,1239 @@ export interface operations {
             };
         };
     };
+    apply_v1_admin_config_apply_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Adopt
+                     * @description Take ownership of resources of the same name that no stack owns (otherwise 409 `unowned_exists`).
+                     * @default false
+                     */
+                    adopt?: boolean;
+                    /**
+                     * Documents
+                     * @description The `ai.brutor/config/v1` documents, one resource each, as the files hold them (camelCase fields, references by name, secrets as `{secretRef: {env: NAME}}` or `{secretRef: {file: PATH}}`). At most one `Stack` document names the stack and whether it prunes.
+                     */
+                    documents: {
+                        [key: string]: unknown;
+                    }[];
+                    /**
+                     * Mint Contracts
+                     * @description After the commit, mint a draft contract for each AI System whose resolved configuration the apply changed (follow-up `contract_mint`). Approval and promotion stay with people, through the contract endpoints.
+                     * @default false
+                     */
+                    mint_contracts?: boolean;
+                    /** @description A saved plan (`POST /config/plan`'s answer). The apply re-plans under lock and refuses with 409 `stale_plan` unless every action, live digest and secret fingerprint is the saved plan's, and with 409 `plan_expired` after `expires_at`. */
+                    plan?: {
+                        /** Adopt */
+                        adopt: boolean;
+                        /**
+                         * Api Version
+                         * @default ai.brutor/config-plan/v1
+                         * @constant
+                         */
+                        api_version?: "ai.brutor/config-plan/v1";
+                        /** Expires At */
+                        expires_at: string;
+                        /**
+                         * Fingerprint Kid
+                         * @description The key version of the plan's secret fingerprints
+                         */
+                        fingerprint_kid?: string | null;
+                        /** Followups */
+                        followups?: {
+                            /**
+                             * Code
+                             * @description The refusal code of a failed follow-up
+                             */
+                            code?: string | null;
+                            /**
+                             * Detail
+                             * @description Why it was skipped or failed; never a secret
+                             */
+                            detail?: string | null;
+                            /**
+                             * Kind
+                             * @description `proxy_cache_invalidation`: the core reloads what changed (published at the commit); `mcp_capability_discovery`: the control plane discovers the MCP server's tools, resources and prompts (run after the commit); `contract_mint`: a draft contract of the AI System is minted from its resolved configuration when that changed (run after the commit, asked for with `mint_contracts`); `skill_scan`: admission's scanners scan the version the apply validated (queued after the commit, run by the Core Gateway); `skill_publication`: a version the documents publish waits on admission (state pending until an apply after it clears)
+                             * @enum {string}
+                             */
+                            kind: "proxy_cache_invalidation" | "mcp_capability_discovery" | "contract_mint" | "skill_scan" | "skill_publication";
+                            /** ConfigResourceRef */
+                            resource: {
+                                /** Kind */
+                                kind: string;
+                                /** Name */
+                                name: string;
+                                /** Resource Id */
+                                resource_id?: string | null;
+                            };
+                            /**
+                             * State
+                             * @description planned (in a plan), queued (published at the commit), pending (waits on something outside the apply: admission; apply again when it clears), done, skipped (nothing to do, `detail` says why) or failed (`detail` and `code` say why; the commit stands)
+                             * @enum {string}
+                             */
+                            state: "planned" | "queued" | "pending" | "done" | "skipped" | "failed";
+                        }[];
+                        /**
+                         * Forgotten
+                         * @description Ownership of resources deleted another way: the apply removes it
+                         */
+                        forgotten?: {
+                            /** Kind */
+                            kind: string;
+                            /** Name */
+                            name: string;
+                            /** Resource Id */
+                            resource_id?: string | null;
+                        }[];
+                        /** Generated At */
+                        generated_at: string;
+                        /**
+                         * Kind
+                         * @default Plan
+                         * @constant
+                         */
+                        kind?: "Plan";
+                        /**
+                         * Mint Contracts
+                         * @description Whether the apply mints draft contracts after the commit
+                         * @default false
+                         */
+                        mint_contracts?: boolean;
+                        /**
+                         * Missing Permissions
+                         * @description What of that the caller lacks: an apply refuses with 403 `permissions_missing`
+                         */
+                        missing_permissions?: string[];
+                        /**
+                         * Plan Digest
+                         * @description Digest of everything the plan decides (not its times or signature)
+                         */
+                        plan_digest: string;
+                        /** Prune */
+                        prune: boolean;
+                        /**
+                         * Prune Only
+                         * @description The only owned resources the plan may prune (null: every one the documents no longer name)
+                         */
+                        prune_only?: {
+                            /** Kind */
+                            kind: string;
+                            /** Name */
+                            name: string;
+                        }[] | null;
+                        /**
+                         * Required Permissions
+                         * @description What an apply of this plan needs
+                         */
+                        required_permissions?: string[];
+                        /** Resources */
+                        resources: {
+                            /**
+                             * Action
+                             * @description pending: the documents differ from the live resource only in what waits on something outside the apply (`deferred`: a skill version admission has not cleared); the apply writes nothing for it
+                             * @enum {string}
+                             */
+                            action: "create" | "update" | "delete" | "adopt" | "noop" | "pending" | "conflict";
+                            /**
+                             * Additional Permissions
+                             * @description The other permissions the write needs: of a part of the resource another permission guards, of another resource the write changes (a policy a group attaches, a skill version it pins)
+                             */
+                            additional_permissions?: string[];
+                            /**
+                             * Changed Outside
+                             * @description The live resource differs from what the stack last applied: someone changed it another way. Null when unknown (not owned, or the fingerprints' key version has been retired).
+                             */
+                            changed_outside?: boolean | null;
+                            /** Changes */
+                            changes?: {
+                                /**
+                                 * After
+                                 * @description The value the documents state (absent for a delete); a secret as its fingerprint
+                                 */
+                                after?: unknown;
+                                /**
+                                 * Before
+                                 * @description The live value (absent for a create); a secret as its fingerprint
+                                 */
+                                before?: unknown;
+                                /**
+                                 * Path
+                                 * @description The field, as a path into the document (`spec.builtin.pii.action`)
+                                 */
+                                path: string;
+                                /**
+                                 * Secret
+                                 * @description The field is a secret: `before` and `after` are fingerprints, never values
+                                 * @default false
+                                 */
+                                secret?: boolean;
+                            }[];
+                            /**
+                             * Conflict
+                             * @description For a conflict: `owned_by_other_stack`
+                             */
+                            conflict?: string | null;
+                            /**
+                             * Deferred
+                             * @description The fields of `changes` the apply leaves for later, and why (`spec.publish: pending_admission`): a version admission has not cleared is never published, selected or pinned
+                             */
+                            deferred?: string[];
+                            /**
+                             * Dependents
+                             * @description For a delete: what refers to the resource (bindings that go with it)
+                             */
+                            dependents?: {
+                                /** Kind */
+                                kind: string;
+                                /** Name */
+                                name: string;
+                                /** Resource Id */
+                                resource_id?: string | null;
+                            }[];
+                            /**
+                             * Desired Digest
+                             * @description Digest of the document's normalized form
+                             */
+                            desired_digest?: string | null;
+                            /**
+                             * Effects
+                             * @description What else the write changes (another resource stops being the default)
+                             */
+                            effects?: string[];
+                            /**
+                             * Generated By
+                             * @description The `ai.brutor/generated-by` label of the document
+                             */
+                            generated_by?: string | null;
+                            /** Kind */
+                            kind: string;
+                            /**
+                             * Live Digest
+                             * @description Digest of the live resource's normalized document
+                             */
+                            live_digest?: string | null;
+                            /** Name */
+                            name: string;
+                            /**
+                             * Owner Stack
+                             * @description The stack that owns the live resource, if any
+                             */
+                            owner_stack?: string | null;
+                            /**
+                             * Required Permission
+                             * @description The permission the write needs
+                             */
+                            required_permission?: string | null;
+                            /**
+                             * Resource Id
+                             * @description The live resource's id (absent for a create)
+                             */
+                            resource_id?: string | null;
+                            /** @description For a `Skill`: the version, its bundle and admission */
+                            skill?: {
+                                /**
+                                 * ConfigSkillAdmission
+                                 * @description Admission's decision on the version the document delivers, as the
+                                 *     product's publish would take it (`POST /agent-skills/{id}/publish`).
+                                 */
+                                admission: {
+                                    /** Policy Version */
+                                    policy_version?: number | null;
+                                    /**
+                                     * Requirements
+                                     * @description Each requirement of the admission policy: requirement, satisfied, state, detail
+                                     */
+                                    requirements?: {
+                                        [key: string]: unknown;
+                                    }[];
+                                    /**
+                                     * State
+                                     * @description published (the version is already), admitted (the apply publishes it), pending (a requirement waits on a scan that has not run or finished, or on the version's first validation: the apply leaves the publication, and what rests on it, for an apply after admission clears it), refused (a requirement is not met: findings, an untrusted origin, a publisher who is an author; the apply leaves the publication for later too), not_requested (`publish: false`)
+                                     * @enum {string}
+                                     */
+                                    state: "published" | "admitted" | "pending" | "refused" | "not_requested";
+                                };
+                                /**
+                                 * ConfigBundle
+                                 * @description A bundle as the server received it (the digest covers its bytes).
+                                 */
+                                bundle: {
+                                    /**
+                                     * Bytes
+                                     * @description The archive's size
+                                     */
+                                    bytes: number;
+                                    /**
+                                     * Filename
+                                     * @description `<name>.zip`
+                                     */
+                                    filename: string;
+                                    /**
+                                     * Sha256
+                                     * @description `sha256:<hex>` of the archive's bytes
+                                     */
+                                    sha256: string;
+                                };
+                                /**
+                                 * Bundle Digest
+                                 * @description The portable bundle digest of the content the version holds
+                                 */
+                                bundle_digest: string;
+                                /**
+                                 * Content Hash
+                                 * @description The version's content hash, as the database computes it when the version leaves draft
+                                 */
+                                content_hash?: string | null;
+                                /**
+                                 * New Version
+                                 * @description The apply imports it (no version of that number exists)
+                                 */
+                                new_version: boolean;
+                                /**
+                                 * Settings Digest
+                                 * @description The digest of the version's `brutor.skill.yaml` settings
+                                 */
+                                settings_digest: string;
+                                /**
+                                 * Version
+                                 * @description The version, from the bundle's `brutor.skill.yaml`
+                                 */
+                                version: string;
+                            } | null;
+                            /**
+                             * Unmanaged
+                             * @description Fields of the live resource the kind does not manage, with their live values: not managed by files, never changed by an apply. Part of `live_digest`, so a change to one since the last apply makes `changed_outside` true.
+                             */
+                            unmanaged?: {
+                                /**
+                                 * Path
+                                 * @description The field, as a path into the document (`spec.routingGroup`)
+                                 */
+                                path: string;
+                                /**
+                                 * Reason
+                                 * @description Why files do not manage it: the writer that does
+                                 */
+                                reason: string;
+                                /**
+                                 * Value
+                                 * @description Its live value
+                                 */
+                                value?: unknown;
+                            }[];
+                        }[];
+                        /**
+                         * Retained
+                         * @description Owned resources the documents no longer name, kept (no prune)
+                         */
+                        retained?: {
+                            /** Kind */
+                            kind: string;
+                            /** Name */
+                            name: string;
+                            /** Resource Id */
+                            resource_id?: string | null;
+                        }[];
+                        /**
+                         * Signature
+                         * @description The server's signature of the digest, tenant and expiry
+                         */
+                        signature: string;
+                        /** Stack */
+                        stack: string;
+                        /** ConfigPlanSummary */
+                        summary: {
+                            /**
+                             * Adopt
+                             * @default 0
+                             */
+                            adopt?: number;
+                            /**
+                             * Conflict
+                             * @default 0
+                             */
+                            conflict?: number;
+                            /**
+                             * Create
+                             * @default 0
+                             */
+                            create?: number;
+                            /**
+                             * Delete
+                             * @default 0
+                             */
+                            delete?: number;
+                            /**
+                             * Noop
+                             * @default 0
+                             */
+                            noop?: number;
+                            /**
+                             * Pending
+                             * @default 0
+                             */
+                            pending?: number;
+                            /**
+                             * Retained
+                             * @description Resources the stack owns that the documents no longer name, kept (no prune)
+                             * @default 0
+                             */
+                            retained?: number;
+                            /**
+                             * Update
+                             * @default 0
+                             */
+                            update?: number;
+                        };
+                        /** Tenant Id */
+                        tenant_id: string;
+                        /** Warnings */
+                        warnings?: string[];
+                    } | null;
+                    /**
+                     * Prune
+                     * @description Delete the resources the stack owns that the documents no longer name. Without it (or a `Stack` document's `spec.prune`), they are reported and kept.
+                     */
+                    prune?: boolean | null;
+                    /**
+                     * Prune Only
+                     * @description Prune only these resources the stack owns (by kind and name); the others the documents do not name are kept. Implies `prune`. `brutor delete KIND NAME` sends no documents and the one resource.
+                     */
+                    prune_only?: {
+                        /** Kind */
+                        kind: string;
+                        /** Name */
+                        name: string;
+                    }[] | null;
+                    /**
+                     * Secrets
+                     * @description The values of the secrets the documents reference, resolved by the client, keyed `env:<NAME>` or `file:<PATH>` as the reference names them. Never stored in a plan, never returned: a plan carries each secret's fingerprint.
+                     */
+                    secrets?: {
+                        [key: string]: string;
+                    };
+                    /**
+                     * Stack
+                     * @description The stack the documents belong to, when neither a document's `metadata.stack` nor a `Stack` document names it.
+                     */
+                    stack?: string | null;
+                };
+                "multipart/form-data": {
+                    /** @description A bundle per document that carries one (a Skill's `spec.source`, packed): a zip named `<metadata.name>.zip` */
+                    bundle?: string[];
+                    /**
+                     * ConfigApplyRequest
+                     * @description The request document (JSON)
+                     */
+                    request: {
+                        /**
+                         * Adopt
+                         * @description Take ownership of resources of the same name that no stack owns (otherwise 409 `unowned_exists`).
+                         * @default false
+                         */
+                        adopt?: boolean;
+                        /**
+                         * Documents
+                         * @description The `ai.brutor/config/v1` documents, one resource each, as the files hold them (camelCase fields, references by name, secrets as `{secretRef: {env: NAME}}` or `{secretRef: {file: PATH}}`). At most one `Stack` document names the stack and whether it prunes.
+                         */
+                        documents: {
+                            [key: string]: unknown;
+                        }[];
+                        /**
+                         * Mint Contracts
+                         * @description After the commit, mint a draft contract for each AI System whose resolved configuration the apply changed (follow-up `contract_mint`). Approval and promotion stay with people, through the contract endpoints.
+                         * @default false
+                         */
+                        mint_contracts?: boolean;
+                        /** @description A saved plan (`POST /config/plan`'s answer). The apply re-plans under lock and refuses with 409 `stale_plan` unless every action, live digest and secret fingerprint is the saved plan's, and with 409 `plan_expired` after `expires_at`. */
+                        plan?: {
+                            /** Adopt */
+                            adopt: boolean;
+                            /**
+                             * Api Version
+                             * @default ai.brutor/config-plan/v1
+                             * @constant
+                             */
+                            api_version?: "ai.brutor/config-plan/v1";
+                            /** Expires At */
+                            expires_at: string;
+                            /**
+                             * Fingerprint Kid
+                             * @description The key version of the plan's secret fingerprints
+                             */
+                            fingerprint_kid?: string | null;
+                            /** Followups */
+                            followups?: {
+                                /**
+                                 * Code
+                                 * @description The refusal code of a failed follow-up
+                                 */
+                                code?: string | null;
+                                /**
+                                 * Detail
+                                 * @description Why it was skipped or failed; never a secret
+                                 */
+                                detail?: string | null;
+                                /**
+                                 * Kind
+                                 * @description `proxy_cache_invalidation`: the core reloads what changed (published at the commit); `mcp_capability_discovery`: the control plane discovers the MCP server's tools, resources and prompts (run after the commit); `contract_mint`: a draft contract of the AI System is minted from its resolved configuration when that changed (run after the commit, asked for with `mint_contracts`); `skill_scan`: admission's scanners scan the version the apply validated (queued after the commit, run by the Core Gateway); `skill_publication`: a version the documents publish waits on admission (state pending until an apply after it clears)
+                                 * @enum {string}
+                                 */
+                                kind: "proxy_cache_invalidation" | "mcp_capability_discovery" | "contract_mint" | "skill_scan" | "skill_publication";
+                                /** ConfigResourceRef */
+                                resource: {
+                                    /** Kind */
+                                    kind: string;
+                                    /** Name */
+                                    name: string;
+                                    /** Resource Id */
+                                    resource_id?: string | null;
+                                };
+                                /**
+                                 * State
+                                 * @description planned (in a plan), queued (published at the commit), pending (waits on something outside the apply: admission; apply again when it clears), done, skipped (nothing to do, `detail` says why) or failed (`detail` and `code` say why; the commit stands)
+                                 * @enum {string}
+                                 */
+                                state: "planned" | "queued" | "pending" | "done" | "skipped" | "failed";
+                            }[];
+                            /**
+                             * Forgotten
+                             * @description Ownership of resources deleted another way: the apply removes it
+                             */
+                            forgotten?: {
+                                /** Kind */
+                                kind: string;
+                                /** Name */
+                                name: string;
+                                /** Resource Id */
+                                resource_id?: string | null;
+                            }[];
+                            /** Generated At */
+                            generated_at: string;
+                            /**
+                             * Kind
+                             * @default Plan
+                             * @constant
+                             */
+                            kind?: "Plan";
+                            /**
+                             * Mint Contracts
+                             * @description Whether the apply mints draft contracts after the commit
+                             * @default false
+                             */
+                            mint_contracts?: boolean;
+                            /**
+                             * Missing Permissions
+                             * @description What of that the caller lacks: an apply refuses with 403 `permissions_missing`
+                             */
+                            missing_permissions?: string[];
+                            /**
+                             * Plan Digest
+                             * @description Digest of everything the plan decides (not its times or signature)
+                             */
+                            plan_digest: string;
+                            /** Prune */
+                            prune: boolean;
+                            /**
+                             * Prune Only
+                             * @description The only owned resources the plan may prune (null: every one the documents no longer name)
+                             */
+                            prune_only?: {
+                                /** Kind */
+                                kind: string;
+                                /** Name */
+                                name: string;
+                            }[] | null;
+                            /**
+                             * Required Permissions
+                             * @description What an apply of this plan needs
+                             */
+                            required_permissions?: string[];
+                            /** Resources */
+                            resources: {
+                                /**
+                                 * Action
+                                 * @description pending: the documents differ from the live resource only in what waits on something outside the apply (`deferred`: a skill version admission has not cleared); the apply writes nothing for it
+                                 * @enum {string}
+                                 */
+                                action: "create" | "update" | "delete" | "adopt" | "noop" | "pending" | "conflict";
+                                /**
+                                 * Additional Permissions
+                                 * @description The other permissions the write needs: of a part of the resource another permission guards, of another resource the write changes (a policy a group attaches, a skill version it pins)
+                                 */
+                                additional_permissions?: string[];
+                                /**
+                                 * Changed Outside
+                                 * @description The live resource differs from what the stack last applied: someone changed it another way. Null when unknown (not owned, or the fingerprints' key version has been retired).
+                                 */
+                                changed_outside?: boolean | null;
+                                /** Changes */
+                                changes?: {
+                                    /**
+                                     * After
+                                     * @description The value the documents state (absent for a delete); a secret as its fingerprint
+                                     */
+                                    after?: unknown;
+                                    /**
+                                     * Before
+                                     * @description The live value (absent for a create); a secret as its fingerprint
+                                     */
+                                    before?: unknown;
+                                    /**
+                                     * Path
+                                     * @description The field, as a path into the document (`spec.builtin.pii.action`)
+                                     */
+                                    path: string;
+                                    /**
+                                     * Secret
+                                     * @description The field is a secret: `before` and `after` are fingerprints, never values
+                                     * @default false
+                                     */
+                                    secret?: boolean;
+                                }[];
+                                /**
+                                 * Conflict
+                                 * @description For a conflict: `owned_by_other_stack`
+                                 */
+                                conflict?: string | null;
+                                /**
+                                 * Deferred
+                                 * @description The fields of `changes` the apply leaves for later, and why (`spec.publish: pending_admission`): a version admission has not cleared is never published, selected or pinned
+                                 */
+                                deferred?: string[];
+                                /**
+                                 * Dependents
+                                 * @description For a delete: what refers to the resource (bindings that go with it)
+                                 */
+                                dependents?: {
+                                    /** Kind */
+                                    kind: string;
+                                    /** Name */
+                                    name: string;
+                                    /** Resource Id */
+                                    resource_id?: string | null;
+                                }[];
+                                /**
+                                 * Desired Digest
+                                 * @description Digest of the document's normalized form
+                                 */
+                                desired_digest?: string | null;
+                                /**
+                                 * Effects
+                                 * @description What else the write changes (another resource stops being the default)
+                                 */
+                                effects?: string[];
+                                /**
+                                 * Generated By
+                                 * @description The `ai.brutor/generated-by` label of the document
+                                 */
+                                generated_by?: string | null;
+                                /** Kind */
+                                kind: string;
+                                /**
+                                 * Live Digest
+                                 * @description Digest of the live resource's normalized document
+                                 */
+                                live_digest?: string | null;
+                                /** Name */
+                                name: string;
+                                /**
+                                 * Owner Stack
+                                 * @description The stack that owns the live resource, if any
+                                 */
+                                owner_stack?: string | null;
+                                /**
+                                 * Required Permission
+                                 * @description The permission the write needs
+                                 */
+                                required_permission?: string | null;
+                                /**
+                                 * Resource Id
+                                 * @description The live resource's id (absent for a create)
+                                 */
+                                resource_id?: string | null;
+                                /** @description For a `Skill`: the version, its bundle and admission */
+                                skill?: {
+                                    /**
+                                     * ConfigSkillAdmission
+                                     * @description Admission's decision on the version the document delivers, as the
+                                     *     product's publish would take it (`POST /agent-skills/{id}/publish`).
+                                     */
+                                    admission: {
+                                        /** Policy Version */
+                                        policy_version?: number | null;
+                                        /**
+                                         * Requirements
+                                         * @description Each requirement of the admission policy: requirement, satisfied, state, detail
+                                         */
+                                        requirements?: {
+                                            [key: string]: unknown;
+                                        }[];
+                                        /**
+                                         * State
+                                         * @description published (the version is already), admitted (the apply publishes it), pending (a requirement waits on a scan that has not run or finished, or on the version's first validation: the apply leaves the publication, and what rests on it, for an apply after admission clears it), refused (a requirement is not met: findings, an untrusted origin, a publisher who is an author; the apply leaves the publication for later too), not_requested (`publish: false`)
+                                         * @enum {string}
+                                         */
+                                        state: "published" | "admitted" | "pending" | "refused" | "not_requested";
+                                    };
+                                    /**
+                                     * ConfigBundle
+                                     * @description A bundle as the server received it (the digest covers its bytes).
+                                     */
+                                    bundle: {
+                                        /**
+                                         * Bytes
+                                         * @description The archive's size
+                                         */
+                                        bytes: number;
+                                        /**
+                                         * Filename
+                                         * @description `<name>.zip`
+                                         */
+                                        filename: string;
+                                        /**
+                                         * Sha256
+                                         * @description `sha256:<hex>` of the archive's bytes
+                                         */
+                                        sha256: string;
+                                    };
+                                    /**
+                                     * Bundle Digest
+                                     * @description The portable bundle digest of the content the version holds
+                                     */
+                                    bundle_digest: string;
+                                    /**
+                                     * Content Hash
+                                     * @description The version's content hash, as the database computes it when the version leaves draft
+                                     */
+                                    content_hash?: string | null;
+                                    /**
+                                     * New Version
+                                     * @description The apply imports it (no version of that number exists)
+                                     */
+                                    new_version: boolean;
+                                    /**
+                                     * Settings Digest
+                                     * @description The digest of the version's `brutor.skill.yaml` settings
+                                     */
+                                    settings_digest: string;
+                                    /**
+                                     * Version
+                                     * @description The version, from the bundle's `brutor.skill.yaml`
+                                     */
+                                    version: string;
+                                } | null;
+                                /**
+                                 * Unmanaged
+                                 * @description Fields of the live resource the kind does not manage, with their live values: not managed by files, never changed by an apply. Part of `live_digest`, so a change to one since the last apply makes `changed_outside` true.
+                                 */
+                                unmanaged?: {
+                                    /**
+                                     * Path
+                                     * @description The field, as a path into the document (`spec.routingGroup`)
+                                     */
+                                    path: string;
+                                    /**
+                                     * Reason
+                                     * @description Why files do not manage it: the writer that does
+                                     */
+                                    reason: string;
+                                    /**
+                                     * Value
+                                     * @description Its live value
+                                     */
+                                    value?: unknown;
+                                }[];
+                            }[];
+                            /**
+                             * Retained
+                             * @description Owned resources the documents no longer name, kept (no prune)
+                             */
+                            retained?: {
+                                /** Kind */
+                                kind: string;
+                                /** Name */
+                                name: string;
+                                /** Resource Id */
+                                resource_id?: string | null;
+                            }[];
+                            /**
+                             * Signature
+                             * @description The server's signature of the digest, tenant and expiry
+                             */
+                            signature: string;
+                            /** Stack */
+                            stack: string;
+                            /** ConfigPlanSummary */
+                            summary: {
+                                /**
+                                 * Adopt
+                                 * @default 0
+                                 */
+                                adopt?: number;
+                                /**
+                                 * Conflict
+                                 * @default 0
+                                 */
+                                conflict?: number;
+                                /**
+                                 * Create
+                                 * @default 0
+                                 */
+                                create?: number;
+                                /**
+                                 * Delete
+                                 * @default 0
+                                 */
+                                delete?: number;
+                                /**
+                                 * Noop
+                                 * @default 0
+                                 */
+                                noop?: number;
+                                /**
+                                 * Pending
+                                 * @default 0
+                                 */
+                                pending?: number;
+                                /**
+                                 * Retained
+                                 * @description Resources the stack owns that the documents no longer name, kept (no prune)
+                                 * @default 0
+                                 */
+                                retained?: number;
+                                /**
+                                 * Update
+                                 * @default 0
+                                 */
+                                update?: number;
+                            };
+                            /** Tenant Id */
+                            tenant_id: string;
+                            /** Warnings */
+                            warnings?: string[];
+                        } | null;
+                        /**
+                         * Prune
+                         * @description Delete the resources the stack owns that the documents no longer name. Without it (or a `Stack` document's `spec.prune`), they are reported and kept.
+                         */
+                        prune?: boolean | null;
+                        /**
+                         * Prune Only
+                         * @description Prune only these resources the stack owns (by kind and name); the others the documents do not name are kept. Implies `prune`. `brutor delete KIND NAME` sends no documents and the one resource.
+                         */
+                        prune_only?: {
+                            /** Kind */
+                            kind: string;
+                            /** Name */
+                            name: string;
+                        }[] | null;
+                        /**
+                         * Secrets
+                         * @description The values of the secrets the documents reference, resolved by the client, keyed `env:<NAME>` or `file:<PATH>` as the reference names them. Never stored in a plan, never returned: a plan carries each secret's fingerprint.
+                         */
+                        secrets?: {
+                            [key: string]: string;
+                        };
+                        /**
+                         * Stack
+                         * @description The stack the documents belong to, when neither a document's `metadata.stack` nor a `Stack` document names it.
+                         */
+                        stack?: string | null;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigApplyResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_v1_admin_config_export_get: {
+        parameters: {
+            query?: {
+                /** @description The kinds to export (repeat); all readable ones by default */
+                kind?: string[] | null;
+                /** @description Only the resources this stack owns */
+                stack?: string | null;
+                /** @description Every field, defaults included */
+                full?: boolean;
+                /** @description Documents a tool generated (`ai.brutor/generated-by`): all, only them, or none of them */
+                generated?: "all" | "only" | "exclude";
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigExport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_kinds_v1_admin_config_kinds_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigKindList"];
+                };
+            };
+        };
+    };
+    ownership_v1_admin_config_ownership_get: {
+        parameters: {
+            query?: {
+                /** @description One kind only (the caller needs its read permission) */
+                kind?: string | null;
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigOwnershipList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    plan_v1_admin_config_plan_post: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Adopt
+                     * @description Take ownership of resources of the same name that no stack owns (otherwise 409 `unowned_exists`).
+                     * @default false
+                     */
+                    adopt?: boolean;
+                    /**
+                     * Documents
+                     * @description The `ai.brutor/config/v1` documents, one resource each, as the files hold them (camelCase fields, references by name, secrets as `{secretRef: {env: NAME}}` or `{secretRef: {file: PATH}}`). At most one `Stack` document names the stack and whether it prunes.
+                     */
+                    documents: {
+                        [key: string]: unknown;
+                    }[];
+                    /**
+                     * Mint Contracts
+                     * @description After the commit, mint a draft contract for each AI System whose resolved configuration the apply changed (follow-up `contract_mint`). Approval and promotion stay with people, through the contract endpoints.
+                     * @default false
+                     */
+                    mint_contracts?: boolean;
+                    /**
+                     * Prune
+                     * @description Delete the resources the stack owns that the documents no longer name. Without it (or a `Stack` document's `spec.prune`), they are reported and kept.
+                     */
+                    prune?: boolean | null;
+                    /**
+                     * Prune Only
+                     * @description Prune only these resources the stack owns (by kind and name); the others the documents do not name are kept. Implies `prune`. `brutor delete KIND NAME` sends no documents and the one resource.
+                     */
+                    prune_only?: {
+                        /** Kind */
+                        kind: string;
+                        /** Name */
+                        name: string;
+                    }[] | null;
+                    /**
+                     * Secrets
+                     * @description The values of the secrets the documents reference, resolved by the client, keyed `env:<NAME>` or `file:<PATH>` as the reference names them. Never stored in a plan, never returned: a plan carries each secret's fingerprint.
+                     */
+                    secrets?: {
+                        [key: string]: string;
+                    };
+                    /**
+                     * Stack
+                     * @description The stack the documents belong to, when neither a document's `metadata.stack` nor a `Stack` document names it.
+                     */
+                    stack?: string | null;
+                };
+                "multipart/form-data": {
+                    /** @description A bundle per document that carries one (a Skill's `spec.source`, packed): a zip named `<metadata.name>.zip` */
+                    bundle?: string[];
+                    /**
+                     * ConfigPlanRequest
+                     * @description The request document (JSON)
+                     */
+                    request: {
+                        /**
+                         * Adopt
+                         * @description Take ownership of resources of the same name that no stack owns (otherwise 409 `unowned_exists`).
+                         * @default false
+                         */
+                        adopt?: boolean;
+                        /**
+                         * Documents
+                         * @description The `ai.brutor/config/v1` documents, one resource each, as the files hold them (camelCase fields, references by name, secrets as `{secretRef: {env: NAME}}` or `{secretRef: {file: PATH}}`). At most one `Stack` document names the stack and whether it prunes.
+                         */
+                        documents: {
+                            [key: string]: unknown;
+                        }[];
+                        /**
+                         * Mint Contracts
+                         * @description After the commit, mint a draft contract for each AI System whose resolved configuration the apply changed (follow-up `contract_mint`). Approval and promotion stay with people, through the contract endpoints.
+                         * @default false
+                         */
+                        mint_contracts?: boolean;
+                        /**
+                         * Prune
+                         * @description Delete the resources the stack owns that the documents no longer name. Without it (or a `Stack` document's `spec.prune`), they are reported and kept.
+                         */
+                        prune?: boolean | null;
+                        /**
+                         * Prune Only
+                         * @description Prune only these resources the stack owns (by kind and name); the others the documents do not name are kept. Implies `prune`. `brutor delete KIND NAME` sends no documents and the one resource.
+                         */
+                        prune_only?: {
+                            /** Kind */
+                            kind: string;
+                            /** Name */
+                            name: string;
+                        }[] | null;
+                        /**
+                         * Secrets
+                         * @description The values of the secrets the documents reference, resolved by the client, keyed `env:<NAME>` or `file:<PATH>` as the reference names them. Never stored in a plan, never returned: a plan carries each secret's fingerprint.
+                         */
+                        secrets?: {
+                            [key: string]: string;
+                        };
+                        /**
+                         * Stack
+                         * @description The stack the documents belong to, when neither a document's `metadata.stack` nor a `Stack` document names it.
+                         */
+                        stack?: string | null;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigPlan"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_schema_v1_admin_config_schema_get: {
+        parameters: {
+            query?: {
+                /** @description One kind only */
+                kind?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigSchema"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_stacks_v1_admin_config_stacks_get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigStackList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_stack_v1_admin_config_stacks__name__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigStackDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    release_stack_v1_admin_config_stacks__name__delete: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigStackReleased"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     approve_contract_v1_admin_contracts__contract_id__approve_post: {
         parameters: {
             query?: {
@@ -58150,6 +66695,20 @@ export interface operations {
                     "application/json": components["schemas"]["ContractResponse"];
                 };
             };
+            /** @description `step_up_failed`: the code is wrong or was used already; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `self_approval_refused`: you minted the draft and this installation does not allow self-approval */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -58158,6 +66717,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -58183,6 +66749,20 @@ export interface operations {
                     "application/json": components["schemas"]["ContractResponse"];
                 };
             };
+            /** @description `step_up_failed`: the code is wrong or was used already; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `self_approval_refused`: you minted the draft and this installation does not allow self-approval */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -58191,6 +66771,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -58220,6 +66807,13 @@ export interface operations {
                     "application/json": components["schemas"]["ContractResponse"];
                 };
             };
+            /** @description `step_up_failed`: the code is wrong or was used already; or no session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -58228,6 +66822,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description `step_up_required`: the decision is made with a CLI session and the person has a second factor: send `X-Brutor-Step-Up: totp=<code>` with a code not used before */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -58431,6 +67032,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriftListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_drift_event_v1_admin_drift__event_id__get: {
+        parameters: {
+            query?: {
+                tenant_id?: string | null;
+            };
+            header?: never;
+            path: {
+                event_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriftEventResponse"];
                 };
             };
             /** @description Validation Error */
@@ -59425,15 +68059,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description The bundle with its identity and digest */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["BuiltBundle"];
                 };
             };
             /** @description Validation Error */
@@ -59466,9 +68098,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["BundleVerificationResult"];
                 };
             };
             /** @description Validation Error */
@@ -59518,6 +68148,8 @@ export interface operations {
     list_keys_v1_admin_evidence_keys_get: {
         parameters: {
             query?: {
+                limit?: number;
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -62774,6 +71406,10 @@ export interface operations {
                 mode?: string | null;
                 /** @description Filter by enabled status */
                 enabled?: boolean | null;
+                /** @description Page size */
+                limit?: number;
+                /** @description Matching models to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -63675,6 +72311,10 @@ export interface operations {
             query?: {
                 /** @description Filter by tenant (system admins only) */
                 tenant_id?: string | null;
+                /** @description Page size */
+                limit?: number;
+                /** @description Matching servers to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -66573,10 +75213,10 @@ export interface operations {
                 parent_group_id?: string | null;
                 /** @description A case-insensitive part of the group's name, display name or ID (a search, not a pattern) */
                 q?: string | null;
-                /** @description Page number */
-                page?: number;
-                /** @description Page size */
-                page_size?: number;
+                /** @description Groups per page */
+                limit?: number;
+                /** @description Matching groups to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -66590,7 +75230,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ResourceGroupListResponse"];
+                    "application/json": components["schemas"]["ResourceGroupPage"];
                 };
             };
             /** @description Validation Error */
@@ -66689,7 +75329,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["APIKeyActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -66720,7 +75360,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["APIKeyActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -66755,7 +75395,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["APIKeyActionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -66808,6 +75448,10 @@ export interface operations {
         parameters: {
             query?: {
                 include_stats?: boolean;
+                /** @description Groups per page */
+                limit?: number;
+                /** @description Matching groups to skip */
+                offset?: number;
             };
             header?: never;
             path: {
@@ -66823,7 +75467,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ResourceGroupListResponse"];
+                    "application/json": components["schemas"]["ResourceGroupPage"];
                 };
             };
             /** @description Validation Error */
@@ -66861,6 +75505,10 @@ export interface operations {
         parameters: {
             query?: {
                 include_stats?: boolean;
+                /** @description Groups per page */
+                limit?: number;
+                /** @description Matching groups to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -66874,7 +75522,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ResourceGroupListResponse"];
+                    "application/json": components["schemas"]["ResourceGroupPage"];
                 };
             };
             /** @description Validation Error */
@@ -66899,6 +75547,10 @@ export interface operations {
                 has_members?: boolean | null;
                 /** @description Filter groups with configured limits */
                 has_limits?: boolean | null;
+                /** @description Groups per page */
+                limit?: number;
+                /** @description Matching groups to skip */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -66912,7 +75564,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ResourceGroupListResponse"];
+                    "application/json": components["schemas"]["ResourceGroupPage"];
                 };
             };
             /** @description Validation Error */
@@ -67488,7 +76140,12 @@ export interface operations {
     };
     get_group_api_keys_v1_admin_resource_groups__group_id__api_keys_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Keys per page */
+                limit?: number;
+                /** @description Matching keys to skip */
+                offset?: number;
+            };
             header?: never;
             path: {
                 group_id: string;
@@ -69748,6 +78405,8 @@ export interface operations {
     run_policy_decisions_v1_admin_runs__run_id__policy_decisions_get: {
         parameters: {
             query?: {
+                limit?: number;
+                offset?: number;
                 tenant_id?: string | null;
             };
             header?: never;
@@ -70444,9 +79103,9 @@ export interface operations {
     list_accounts_v1_admin_service_accounts_get: {
         parameters: {
             query?: {
-                /** @description Accounts per page */
+                /** @description Service accounts per page */
                 limit?: number;
-                /** @description Accounts to skip */
+                /** @description Matching service accounts to skip */
                 offset?: number;
             };
             header?: never;
@@ -72490,9 +81149,9 @@ export interface operations {
     get_tenant_audit_logs_v1_admin_users_audit_logs_get: {
         parameters: {
             query?: {
-                /** @description Entries per page */
+                /** @description Maximum number of logs to return */
                 limit?: number;
-                /** @description Entries to skip */
+                /** @description How many matching logs to skip */
                 offset?: number;
                 /** @description Filter by admin ID */
                 user_filter?: string | null;
@@ -72500,6 +81159,30 @@ export interface operations {
                 action_filter?: string | null;
                 /** @description Filter by success status */
                 success_only?: boolean | null;
+                /** @description Administrators (repeat the parameter) */
+                admin_ids?: string[] | null;
+                /** @description Actions, exact (repeat the parameter) */
+                actions?: string[] | null;
+                /** @description Resource types (repeat the parameter) */
+                resource_types?: string[] | null;
+                /** @description IP addresses (repeat the parameter) */
+                ip_addresses?: string[] | null;
+                /** @description HTTP methods (repeat the parameter) */
+                request_methods?: string[] | null;
+                /** @description Channels (repeat the parameter); verified, decided by the server */
+                channels?: components["schemas"]["Channel"][] | null;
+                /** @description Client labels, exact (repeat the parameter); self-reported */
+                clients?: string[] | null;
+                /** @description Outcome */
+                success?: boolean | null;
+                /** @description Only rows of the last N hours */
+                hours_ago?: number | null;
+                /** @description Only rows at or after (ISO 8601) */
+                start_time?: string | null;
+                /** @description Only rows at or before (ISO 8601) */
+                end_time?: string | null;
+                /** @description Free text: action, resource, IP address, path, client */
+                q?: string | null;
             };
             header?: never;
             path?: never;
@@ -72513,7 +81196,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TenantAuditLogPage"];
+                    "application/json": components["schemas"]["AdminAuditLogPage"];
                 };
             };
             /** @description Validation Error */
@@ -72546,11 +81229,15 @@ export interface operations {
                 ip_addresses?: string[] | null;
                 /** @description HTTP methods (repeat the parameter) */
                 request_methods?: string[] | null;
+                /** @description Channels (repeat the parameter); verified, decided by the server */
+                channels?: components["schemas"]["Channel"][] | null;
+                /** @description Client labels, exact (repeat the parameter); self-reported */
+                clients?: string[] | null;
                 /** @description Outcome */
                 success?: boolean | null;
                 /** @description Only rows of the last N hours */
                 hours_ago?: number | null;
-                /** @description Free text: action, resource, IP address, path */
+                /** @description Free text: action, resource, IP address, path, client */
                 q?: string | null;
             };
             header?: never;
@@ -72559,13 +81246,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description The file: `text/csv` for `format=csv`, `application/x-ndjson` for `format=jsonl`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/x-ndjson": unknown;
+                    "text/csv": unknown;
                 };
             };
             /** @description Validation Error */
@@ -72598,7 +81286,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AuditLogFacets"];
                 };
             };
             /** @description Validation Error */
@@ -72697,7 +81385,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SignInResponse"];
                 };
             };
             /** @description Validation Error */
@@ -72795,7 +81483,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SignInResponse"];
                 };
             };
             /** @description Validation Error */
@@ -73339,7 +82027,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SignInResponse"];
                 };
             };
             /** @description Validation Error */
@@ -75083,7 +83771,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["VersionResponse"];
                 };
             };
         };

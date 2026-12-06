@@ -150,6 +150,7 @@ export function useMetricsGateway(ctx: Pick<GatewayCore, 'addError' | 'gatewayCl
      */
     const fetchTenantAuditLogs = useCallback(async (params?: {
         limit?: number;
+        offset?: number;
         user_filter?: string;
         action_filter?: string;
         success_only?: boolean;

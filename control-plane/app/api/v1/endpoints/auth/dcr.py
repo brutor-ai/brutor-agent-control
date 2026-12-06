@@ -65,6 +65,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.core.operation_permissions import credential
 from app.api.v1.models.auth.dcr import (
     DCRErrorResponse,
     DCRRegistrationRequest,
@@ -305,7 +306,7 @@ def create_dcr_router(
             "for `registration_client_uri` (RFC 7592); the secret and the token are shown this once. "
             "Rate limited per address and per tenant."
         ),
-        openapi_extra=_schema(),
+        openapi_extra={**_schema(), **credential("the identity provider's initial access token, when it requires one")},
     )
     def register_client(
         request: Request,
@@ -441,6 +442,7 @@ def create_dcr_router(
         responses=MANAGE_ERRORS,
         summary="RFC 7592: read a client registration",
         description="Takes `Authorization: Bearer <registration access token>`. Answers the registered metadata, without the secret.",
+        openapi_extra=credential("the client's registration access token (RFC 7592)"),
     )
     def read_registration(
         request: Request, tenant_id: str, idp_id: str, client_id: str, db: Session = Depends(get_db)
@@ -459,7 +461,7 @@ def create_dcr_router(
             "Takes `Authorization: Bearer <registration access token>` and the whole metadata, as at "
             "registration, with `client_id`. Checked as a registration is."
         ),
-        openapi_extra=_schema(),
+        openapi_extra={**_schema(), **credential("the client's registration access token (RFC 7592)")},
     )
     def update_registration(
         request: Request, tenant_id: str, idp_id: str, client_id: str,
@@ -494,6 +496,7 @@ def create_dcr_router(
             "Takes `Authorization: Bearer <registration access token>`. The client stops working at "
             "once and its registration access token with it; the row stays, deactivated, for the audit trail."
         ),
+        openapi_extra=credential("the client's registration access token (RFC 7592)"),
     )
     def delete_registration(
         request: Request, tenant_id: str, idp_id: str, client_id: str,

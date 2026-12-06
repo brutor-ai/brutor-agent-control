@@ -23,6 +23,7 @@ import type {
 } from '../groupTypes';
 import { GatewayApiBase } from './base';
 import type { ApiBodyExactly, ApiRequestBody } from '../api/controlPlaneTypes';
+import { fetchEveryPage, pageQuery } from '../paging';
 
 export class GroupResourcesApi extends GatewayApiBase {
 
@@ -180,8 +181,13 @@ export class GroupResourcesApi extends GatewayApiBase {
     async fetchGroupAPIKeys(
         groupId: string
     ): Promise<GroupAPIKeyListResponse> {
-        return this.request<GroupAPIKeyListResponse>(
-            `/v1/admin/resource-groups/${groupId}/api-keys`
+        // Every page: a group may hold more keys than one page serves.
+        return fetchEveryPage(
+            (page) =>
+                this.request<GroupAPIKeyListResponse>(
+                    `/v1/admin/resource-groups/${groupId}/api-keys${pageQuery(page)}`
+                ),
+            'keys',
         );
     }
 

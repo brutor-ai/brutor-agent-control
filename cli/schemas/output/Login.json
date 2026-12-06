@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Login",
+  "description": "The result of a sign-in.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "Login"
+    },
+    "profile": {
+      "type": "string",
+      "description": "The profile signed in."
+    },
+    "method": {
+      "type": "string",
+      "description": "`device`, `password`, `token` or `runtime_key`."
+    },
+    "control_plane": {
+      "type": "string",
+      "description": "The control plane."
+    },
+    "gateway": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The gateway, when known."
+    },
+    "principal": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The person or account signed in, when the server said."
+    },
+    "session_kind": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The session's kind (`cli`; `service_account` for a token)."
+    },
+    "scope": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "description": "The permissions the session may use (`null`: all the person holds)."
+    },
+    "read_only": {
+      "type": "boolean",
+      "description": "Whether the profile is read-only."
+    },
+    "expires_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "When the session ends at the latest."
+    },
+    "stored": {
+      "type": "string",
+      "description": "Which credential was stored: `admin` or `runtime`."
+    },
+    "storage": {
+      "type": "string",
+      "description": "Where: `keychain` or `file`."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "profile",
+    "method",
+    "control_plane",
+    "read_only",
+    "stored",
+    "storage"
+  ]
+}

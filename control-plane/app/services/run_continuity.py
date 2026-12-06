@@ -61,6 +61,9 @@ from app.services.ai_system_envelope import (
     TERM_MAX_OPEN_RUNS_PER_PRINCIPAL,
     TERM_NEW_RUNS_WINDOW_SECONDS,
 )
+from app.core.sync_bridge import block_on
+from app.services import admin_audit
+from app.services.cache_invalidation import invalidate_proxy_cache
 
 #: The values, loosest first: a stricter value wins wherever two meet.
 LEVELS: Tuple[str, ...] = RUN_CONTINUITY_LEVELS
@@ -422,7 +425,104 @@ def settings(db: Session, system: ResourceGroup) -> Dict[str, Any]:
     }
 
 
+# --- the writes (the REST endpoints' and configuration as code's) -------------
+
+
+def check_run_continuity(value: Any, skill_activation: Optional[str]) -> None:
+    """The save-time checks of a run continuity against the system's skill
+    activation (as it is, or as it will be): 422 refusals."""
+    from app.core.refusal import Refusal
+    from app.database.models.resource_group import (
+        RUN_CONTINUITY_LEVELS,
+        RUN_CONTINUITY_REQUIRED,
+        SKILL_ACTIVATION_REQUIRED,
+    )
+
+    if value not in RUN_CONTINUITY_LEVELS:
+        raise Refusal(
+            422,
+            "run_continuity_invalid",
+            f"{value!r} is not a run continuity; use one of {', '.join(RUN_CONTINUITY_LEVELS)}",
+            allowed=list(RUN_CONTINUITY_LEVELS),
+        )
+    if skill_activation == SKILL_ACTIVATION_REQUIRED and value != RUN_CONTINUITY_REQUIRED:
+        raise Refusal(
+            422,
+            "run_continuity_needed_by_skill_activation",
+            "The AI System requires skill activation handles, which needs run_continuity "
+            "'required'; set skill_activation to 'optional' first",
+        )
+
+
+def check_skill_activation(skill_activation: Any, run_continuity: Optional[str]) -> None:
+    """The save-time check of a skill activation against the system's run
+    continuity (as it is, or as it will be)."""
+    from app.core.refusal import Refusal
+    from app.database.models.resource_group import RUN_CONTINUITY_REQUIRED, SKILL_ACTIVATION_REQUIRED
+
+    if skill_activation == SKILL_ACTIVATION_REQUIRED and run_continuity != RUN_CONTINUITY_REQUIRED:
+        raise Refusal(
+            422,
+            "skill_activation_needs_run_continuity",
+            "skill_activation 'required' needs run_continuity 'required': a handle is bound to its run",
+            run_continuity=run_continuity,
+        )
+
+
+def put_run_continuity(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str,
+                       system: ResourceGroup, run_continuity: str, logger: Any) -> str:
+    """Declare the AI System's run continuity (full replace), audited, the
+    gateway told at the commit. The caller commits."""
+
+    check_run_continuity(run_continuity, system.skill_activation)
+    before = {"run_continuity": system.run_continuity}
+    system.run_continuity = run_continuity
+    admin_audit.record(request, db, admin, admin_type, action="ai_system_run_continuity_update",
+                       resource_type="ai_system", resource_id=system.id, tenant_id=tenant_id,
+                       before=before, after={"run_continuity": run_continuity})
+    db.flush()
+    # The gateway reads the value with the cached group chain; a
+    # resource_group message drops the tenant's groups, so every group
+    # below this system (which inherits the value) is read again too.
+    block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, system.id, "update"))
+    logger.info(
+        "AI System run continuity updated",
+        extra={"tenant_id": tenant_id, "ai_system_id": system.id, "run_continuity": run_continuity,
+               "actor": getattr(admin, "username", None)},
+    )
+    return run_continuity
+
+
+def put_skill_activation(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str,
+                         system: ResourceGroup, skill_activation: str, ttl_secs: Optional[int],
+                         logger: Any) -> Dict[str, Any]:
+    """Declare whether the AI System's calls must present their skill
+    activation handle, and its TTL (full replace), audited, the gateway told
+    at the commit. The caller commits. Answers `{skill_activation, ttl_secs}`."""
+
+    check_skill_activation(skill_activation, system.run_continuity)
+    before = {"skill_activation": system.skill_activation, "ttl_secs": system.skill_activation_ttl_secs}
+    system.skill_activation = skill_activation
+    system.skill_activation_ttl_secs = ttl_secs
+    after = {"skill_activation": skill_activation, "ttl_secs": ttl_secs}
+    admin_audit.record(request, db, admin, admin_type, action="ai_system_skill_activation_update",
+                       resource_type="ai_system", resource_id=system.id, tenant_id=tenant_id,
+                       before=before, after=after)
+    db.flush()
+    # The gateway reads the settings with the cached group chain.
+    block_on(invalidate_proxy_cache(request, "resource_group", tenant_id, system.id, "update"))
+    logger.info(
+        "AI System skill activation updated",
+        extra={"tenant_id": tenant_id, "ai_system_id": system.id, **after,
+               "actor": getattr(admin, "username", None)},
+    )
+    return after
+
 __all__ = [
+    "check_run_continuity",
+    "check_skill_activation",
+    "put_run_continuity",
+    "put_skill_activation",
     "LEVELS",
     "PRODUCTION_STAGES",
     "ChainNode",

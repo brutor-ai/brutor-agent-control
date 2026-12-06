@@ -5,10 +5,11 @@
 Pydantic models for the Agent Identity admin API.
 """
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import Field, ConfigDict
+from pydantic import Field, ConfigDict, WithJsonSchema
 from app.core.model_base import BrutorModel
+from app.services.workload_presets import REQUIRED_CLAIMS_SCHEMA
 from app.api.v1.models.admin.resource_fields import ResourceAuthorshipFields
 
 
@@ -56,13 +57,24 @@ _APPROVED_DESC = (
     "the identity is a member of."
 )
 _REQUIRE_DESC = "A run that carries no implementation name/version is a finding."
+_BUILDS_DESC = (
+    "The builds an approver accepts, beside the versions: content digests of the agent's prompts, context and "
+    "procedure, each 'sha256:' and 64 lower-case hex digits, at most 64. Stored sorted and de-duplicated. "
+    "Empty = builds not pinned (only versions are checked). Part of the contract closure of every AI System "
+    "the identity is a member of."
+)
 _CLAIMS_DESC = (
     "Claims a workload token must carry at its top level, each exactly equal "
     "(same JSON value and type), to authenticate as this agent: an object of "
     "1 to 20 members whose values are strings (at most 1024 characters), "
-    "numbers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. "
-    "null = no claim constraint."
+    "integers or booleans; iss, aud, exp, iat, nbf and jti cannot be pinned. "
+    "A decimal number is refused, 1.0 too (a token's 1 never equals a pinned "
+    "1.0): write the integer. null = no claim constraint."
 )
+#: Pinned claims as a create, an update and a response hold them; checked by
+#: `workload_presets.check_required_claims` (422 required_claims_invalid).
+RequiredClaims = Annotated[Optional[Dict[str, Any]], WithJsonSchema(
+    {"anyOf": [REQUIRED_CLAIMS_SCHEMA, {"type": "null"}]})]
 
 
 # ── Agent identities ────────────────────────────────────────────────────
@@ -81,8 +93,9 @@ class AgentIdentityCreateRequest(BrutorModel):
     enforcement_mode: AgentEnforcementMode = "enforce"
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: List[str] = Field(default_factory=list, description=_APPROVED_DESC)
+    approved_builds: List[str] = Field(default_factory=list, description=_BUILDS_DESC)
     require_release: bool = Field(False, description=_REQUIRE_DESC)
-    required_claims: Optional[Dict[str, Any]] = Field(None, description=_CLAIMS_DESC)
+    required_claims: RequiredClaims = Field(None, description=_CLAIMS_DESC)
     credential_binding: CredentialBinding = Field("any", description=_BINDING_DESC)
 
 
@@ -102,8 +115,9 @@ class AgentIdentityUpdateRequest(BrutorModel):
     enforcement_mode: Optional[AgentEnforcementMode] = None
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: Optional[List[str]] = Field(None, description=_APPROVED_DESC)
+    approved_builds: Optional[List[str]] = Field(None, description=_BUILDS_DESC + " null = not sent; [] clears.")
     require_release: Optional[bool] = Field(None, description=_REQUIRE_DESC)
-    required_claims: Optional[Dict[str, Any]] = Field(
+    required_claims: RequiredClaims = Field(
         None, description=_CLAIMS_DESC + " An explicit null clears it."
     )
     credential_binding: Optional[CredentialBinding] = Field(None, description=_BINDING_DESC)
@@ -129,8 +143,9 @@ class AgentIdentityResponse(ResourceAuthorshipFields):
     enforcement_mode: AgentEnforcementMode = "enforce"
     implementation_name: Optional[str] = Field(None, description=_IMPL_NAME_DESC)
     approved_versions: List[str] = Field(default_factory=list, description=_APPROVED_DESC)
+    approved_builds: List[str] = Field(default_factory=list, description=_BUILDS_DESC)
     require_release: bool = Field(False, description=_REQUIRE_DESC)
-    required_claims: Optional[Dict[str, Any]] = Field(None, description=_CLAIMS_DESC)
+    required_claims: RequiredClaims = Field(None, description=_CLAIMS_DESC)
     credential_binding: CredentialBinding = Field("any", description=_BINDING_DESC)
     certificate_denial_count: int = Field(
         0, description="The identity's live certificate denials (those whose certificate has not expired)"

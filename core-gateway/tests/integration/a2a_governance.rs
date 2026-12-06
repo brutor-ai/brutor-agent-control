@@ -1058,14 +1058,12 @@ async fn a_dry_run_agent_proceeds_and_leaves_a_shadow_row_on_every_route(pool: P
 async fn a_suspended_system_refuses_a_non_agent_caller_on_every_route(pool: PgPool) {
     let upstream = completed_remote().await;
     let key = topology(&pool, &upstream.uri()).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-         autonomy_level = 'suspended' WHERE id = $1",
-    )
-    .bind(RG)
-    .execute(&pool)
-    .await
-    .expect("suspend the system");
+    common::make_ai_system(&pool, RG, Some("agent")).await;
+    sqlx::query("UPDATE resource_groups SET autonomy_level = 'suspended' WHERE id = $1")
+        .bind(RG)
+        .execute(&pool)
+        .await
+        .expect("suspend the system");
     let state = common::build_test_state(pool.clone());
     for route in ROUTES {
         let (status, body) = call(&state, route, &key, None).await;
@@ -1188,14 +1186,12 @@ async fn an_agent_denial_is_recorded_as_one_on_every_route(pool: PgPool) {
 async fn an_autonomy_denial_is_recorded_as_one_on_every_route(pool: PgPool) {
     let upstream = completed_remote().await;
     let key = topology(&pool, &upstream.uri()).await;
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-         autonomy_level = 'suspended' WHERE id = $1",
-    )
-    .bind(RG)
-    .execute(&pool)
-    .await
-    .expect("suspend the system");
+    common::make_ai_system(&pool, RG, Some("agent")).await;
+    sqlx::query("UPDATE resource_groups SET autonomy_level = 'suspended' WHERE id = $1")
+        .bind(RG)
+        .execute(&pool)
+        .await
+        .expect("suspend the system");
     for route in ROUTES {
         let state = common::build_test_state(pool.clone());
         let (status, body) = call(&state, route, &key, None).await;

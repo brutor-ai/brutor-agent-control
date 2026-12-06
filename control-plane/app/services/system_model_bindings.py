@@ -37,7 +37,9 @@ Rules, in order of precedence:
      it should not clutter the end-user model picker.
   3. **Only reclaim what we created.** On teardown we delete rows with
      `auto_bound = True` only, and only when no remaining feature needs
-     that (group, model) pair.
+     that (group, model) pair. A pair a routing group the group binds
+     still needs becomes that binding's derived row instead
+     (`app/services/routing_group_bindings.py`).
 
 `sync_tenant` recomputes the whole tenant rather than diffing one config.
 That makes it idempotent and immune to refcount bugs when two policies
@@ -167,6 +169,7 @@ def sync_tenant(db: Session, tenant_id: str, actor: str = "system") -> Dict[str,
 
     added = removed = kept = 0
     now = datetime.now(timezone.utc)
+    routing = None
 
     # ── Add what's missing ─────────────────────────────────────────────
     for rg_id, model_id in sorted(required):
@@ -198,6 +201,24 @@ def sync_tenant(db: Session, tenant_id: str, actor: str = "system") -> Dict[str,
         # is not required by this tenant may still be required by another,
         # so scope the delete by the tenant's own policy/cache groups.
         if not _group_belongs_to_tenant(db, rg_id, tenant_id):
+            continue
+        if routing is None:
+            from app.services.routing_group_bindings import required as routing_required
+
+            routing = routing_required(db, tenant_id)
+        if (rg_id, model_id) in routing:
+            # A routing group the group binds still needs the member: the
+            # row becomes that binding's derived row
+            # (`app/services/routing_group_bindings.py`).
+            db.execute(
+                resource_group_llm_models.update().where(
+                    resource_group_llm_models.c.resource_group_id == rg_id,
+                    resource_group_llm_models.c.llm_model_id == model_id,
+                    resource_group_llm_models.c.auto_bound.is_(True),
+                ).values(auto_bound=False, portal_visible=False,
+                         bound_via_routing_group_id=routing[(rg_id, model_id)])
+            )
+            removed += 1
             continue
         db.execute(
             resource_group_llm_models.delete().where(

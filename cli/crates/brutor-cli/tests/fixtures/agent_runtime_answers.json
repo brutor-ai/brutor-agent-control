@@ -1,0 +1,4891 @@
+{
+  "apply": {
+    "request": {
+      "adopt": false,
+      "documents": [
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Stack",
+          "metadata": {
+            "name": "agents"
+          },
+          "spec": {}
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Agent",
+          "metadata": {
+            "labels": {
+              "team": "credit-risk"
+            },
+            "name": "loan-screener"
+          },
+          "spec": {
+            "actions": [
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}"
+                },
+                "id": "intake",
+                "kind": "tool",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/application.json"
+                  }
+                },
+                "tool": {
+                  "name": "applications_get",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "applicant_id": "{{ actions.intake.output.applicant_id }}"
+                },
+                "id": "credit_report",
+                "kind": "tool",
+                "sensitive": true,
+                "tool": {
+                  "name": "bureau_get_report",
+                  "server": "bureau"
+                }
+              },
+              {
+                "args": {
+                  "amount": {
+                    "$cel": "input.amount"
+                  },
+                  "income": {
+                    "$cel": "actions.intake.output.income"
+                  }
+                },
+                "id": "affordability",
+                "kind": "code",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "verdict": {
+                        "enum": [
+                          "affordable",
+                          "unaffordable"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "verdict"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "script": "scripts/check.py",
+                "skill": "affordability"
+              },
+              {
+                "context": [
+                  {
+                    "file": "context/lending-policy.md"
+                  },
+                  {
+                    "as": "credit_report",
+                    "from": "actions.credit_report.output",
+                    "maxTokens": 4000
+                  }
+                ],
+                "id": "classify",
+                "kind": "model",
+                "model": "fast",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "band": {
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "band"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/classify.md.j2"
+                },
+                "temperature": 0
+              },
+              {
+                "capability": "screen_applicant",
+                "delegate": "fraud",
+                "expectOutcomes": [
+                  "screening_completed.clear",
+                  "screening_completed.review",
+                  "screening_completed.hit"
+                ],
+                "id": "fraud_screen",
+                "kind": "delegate",
+                "message": {
+                  "inline": "Screen applicant {{ actions.intake.output.applicant_id }}"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Referred: exception review"
+                },
+                "decision": {
+                  "select": "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"
+                },
+                "id": "resolve_exceptions",
+                "kind": "tool",
+                "planner": {
+                  "envelope": {
+                    "budget": {
+                      "costUsd": 0.15,
+                      "duration": "PT3M",
+                      "modelCalls": 6,
+                      "tokens": 20000,
+                      "toolCalls": 8
+                    },
+                    "maxTurns": 6,
+                    "onExhausted": "fallback"
+                  },
+                  "may": {
+                    "next": [
+                      "decide"
+                    ],
+                    "tools": [
+                      "bureau/bureau_get_history",
+                      "applications/applications_get_documents"
+                    ]
+                  },
+                  "model": "strong",
+                  "prompt": {
+                    "file": "prompts/resolve.md.j2"
+                  }
+                },
+                "title": "Resolve exceptions",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              },
+              {
+                "id": "decide",
+                "kind": "model",
+                "model": "strong",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/decision.json"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/decide.md.j2"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "{{ actions.decide.output.recommendation }}"
+                },
+                "closesRun": true,
+                "id": "record",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": {
+                  "from": "actions.decide.output.recommendation",
+                  "map": {
+                    "approve": "application_processed.loan_approved",
+                    "decline": "application_processed.loan_rejected",
+                    "refer": "application_processed.loan_referred"
+                  }
+                },
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "decline"
+                },
+                "closesRun": true,
+                "id": "record_decline",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": "application_processed.loan_rejected",
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Held for underwriter"
+                },
+                "closesRun": true,
+                "id": "hold_note",
+                "kind": "tool",
+                "outcome": "application_processed.held_for_underwriter",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              }
+            ],
+            "approvals": [
+              {
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                },
+                "when": "args.recommendation == 'decline'"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "description": "Pre-screens consumer loan applications.",
+            "envelope": {
+              "maxCostPerRunUsd": 0.4,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "environments": [
+              {
+                "identity": {
+                  "credential": "boundKey"
+                },
+                "name": "dev",
+                "runtimeRef": {
+                  "name": "laptop"
+                }
+              },
+              {
+                "fixtures": true,
+                "identity": {
+                  "credential": "workload",
+                  "via": "kubernetes"
+                },
+                "name": "staging",
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              },
+              {
+                "identity": {
+                  "bind": "pop",
+                  "credential": "workloadPop",
+                  "via": "spiffe"
+                },
+                "name": "prod",
+                "overrides": {
+                  "envelope": {
+                    "maxCostPerRunUsd": 0.3
+                  }
+                },
+                "promotion": {
+                  "from": "staging",
+                  "requires": {
+                    "assuranceGate": "assured_with_exceptions",
+                    "evalSuites": [
+                      "smoke"
+                    ]
+                  }
+                },
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              }
+            ],
+            "factExtractors": [
+              {
+                "name": "bureau-verified",
+                "spec": {
+                  "action": "mcp:credit-bureau/bureau_verify_identity",
+                  "facts": [
+                    {
+                      "name": "verified",
+                      "path": "/verified",
+                      "type": "boolean"
+                    }
+                  ],
+                  "phase": "response"
+                }
+              }
+            ],
+            "inputs": {
+              "schema": {
+                "$ref": "schemas/run-input.json"
+              }
+            },
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "loop": {
+              "bounds": {
+                "maxActionExecutions": 20,
+                "maxDuration": "PT10M"
+              },
+              "edges": [
+                {
+                  "from": "intake",
+                  "to": "credit_report"
+                },
+                {
+                  "from": "credit_report",
+                  "to": "affordability"
+                },
+                {
+                  "from": "affordability",
+                  "to": "classify",
+                  "when": "output.verdict == 'affordable'"
+                },
+                {
+                  "from": "affordability",
+                  "to": "record_decline",
+                  "when": "output.verdict == 'unaffordable'"
+                },
+                {
+                  "from": "classify",
+                  "to": "fraud_screen"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "resolve_exceptions",
+                  "when": "actions.fraud_screen.outcome != 'screening_completed.clear'"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "decide",
+                  "when": "actions.fraud_screen.outcome == 'screening_completed.clear'"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "model",
+                  "to": "decide"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "planned",
+                  "to": "hold_note"
+                },
+                {
+                  "from": "decide",
+                  "to": "record"
+                }
+              ],
+              "kind": "graph",
+              "start": "intake"
+            },
+            "memory": {
+              "longTerm": {
+                "scopes": [
+                  "subject"
+                ],
+                "subjectKey": "application",
+                "ttl": {
+                  "subject": "P180D"
+                },
+                "write": {
+                  "maxPerRun": 0,
+                  "steps": []
+                }
+              }
+            },
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "resourceGroupRef": {
+              "name": "lending"
+            },
+            "resources": {
+              "delegates": {
+                "fraud": {
+                  "agentCardRef": {
+                    "name": "brutor-demo-fraud-screener-agent"
+                  }
+                }
+              },
+              "mcp": {
+                "applications": {
+                  "mcpServerRef": {
+                    "name": "loan-applications"
+                  }
+                },
+                "bureau": {
+                  "mcpServerRef": {
+                    "name": "credit-bureau"
+                  }
+                }
+              },
+              "models": {
+                "fast": {
+                  "modelRef": {
+                    "name": "gpt-5.2"
+                  }
+                },
+                "strong": {
+                  "modelRef": {
+                    "name": "gpt-5.5"
+                  }
+                }
+              },
+              "skills": {
+                "affordability": {
+                  "source": "code/affordability"
+                }
+              }
+            },
+            "riskTier": "high",
+            "runPolicies": [
+              {
+                "name": "verify-before-report",
+                "spec": {
+                  "applies_to": {
+                    "action": "mcp:credit-bureau/bureau_get_report"
+                  },
+                  "effect": "deny",
+                  "event": {
+                    "action": "mcp:credit-bureau/bureau_verify_identity",
+                    "phase": "response",
+                    "where": {
+                      "eq": true,
+                      "fact": "verified"
+                    }
+                  },
+                  "kind": "requires",
+                  "mode": "audit"
+                }
+              }
+            ],
+            "scope": [
+              {
+                "from": "input.application_id",
+                "key": "application"
+              }
+            ],
+            "systemKind": "agent",
+            "triggers": [
+              {
+                "id": "api",
+                "kind": "api"
+              },
+              {
+                "id": "intake-hook",
+                "input": {
+                  "amount": "body.amount",
+                  "application_id": "body.application_id"
+                },
+                "kind": "webhook",
+                "secret": {
+                  "secretRef": {
+                    "env": "LOAN_INTAKE_WEBHOOK_SECRET"
+                  }
+                }
+              }
+            ],
+            "version": "0.5.0"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "EvalSuite",
+          "metadata": {
+            "name": "smoke"
+          },
+          "spec": {
+            "agentRef": {
+              "name": "loan-screener"
+            },
+            "cases": [
+              {
+                "expect": {
+                  "maxCostUsd": 0.4,
+                  "notVisited": [
+                    "resolve_exceptions"
+                  ],
+                  "outcome": "application_processed.loan_approved",
+                  "state": "completed",
+                  "visited": [
+                    "intake",
+                    "credit_report",
+                    "affordability",
+                    "classify",
+                    "fraud_screen",
+                    "decide",
+                    "record"
+                  ]
+                },
+                "fixtures": {
+                  "mcp": {
+                    "applications": "evals/fixtures/applications/app-1001.json"
+                  }
+                },
+                "id": "affordable-low-risk",
+                "input": {
+                  "amount": 8000,
+                  "application_id": "APP-1001"
+                },
+                "tags": [
+                  "happy-path"
+                ]
+              },
+              {
+                "expect": {
+                  "held": true,
+                  "notVisited": [
+                    "classify",
+                    "decide"
+                  ],
+                  "outcome": "application_processed.loan_rejected",
+                  "state": "completed",
+                  "visited": [
+                    "record_decline"
+                  ]
+                },
+                "fixtures": {
+                  "mcp": {
+                    "applications": "evals/fixtures/applications/app-1002.json"
+                  }
+                },
+                "id": "unaffordable",
+                "input": {
+                  "amount": 90000,
+                  "application_id": "APP-1002"
+                }
+              }
+            ],
+            "concurrency": 4,
+            "environment": "staging",
+            "graders": [
+              {
+                "id": "reasons-cite-policy",
+                "model": "strong",
+                "on": "actions.decide.output",
+                "rubric": {
+                  "file": "evals/rubrics/reasons.md"
+                },
+                "scale": "1-5",
+                "threshold": 0.8
+              }
+            ],
+            "pass": {
+              "cases": 1.0,
+              "graders": 0.9,
+              "maxCostDeltaPct": 10
+            },
+            "repeat": 1
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RuntimeTarget",
+          "metadata": {
+            "labels": {
+              "region": "eu-west"
+            },
+            "name": "k8s-eu-west"
+          },
+          "spec": {
+            "adapter": "kubernetes",
+            "egress": {
+              "extraAllow": [
+                "bureau.example.com"
+              ]
+            },
+            "kubernetes": {
+              "inCluster": true,
+              "namespace": "agents",
+              "resources": {
+                "limits": {
+                  "memory": "1Gi"
+                },
+                "requests": {
+                  "cpu": "500m",
+                  "memory": "512Mi"
+                }
+              },
+              "runtimeClassName": "gvisor",
+              "serviceAccount": "brutor-agent-worker",
+              "spire": {
+                "audience": "brutor",
+                "socketPath": "/run/spire/agent.sock"
+              }
+            },
+            "workers": {
+              "max": 8,
+              "min": 2,
+              "slotsPerWorker": 64
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RuntimeTarget",
+          "metadata": {
+            "description": "Workers on the developer's machine.",
+            "name": "laptop"
+          },
+          "spec": {
+            "adapter": "local",
+            "workers": {
+              "max": 1,
+              "min": 1,
+              "slotsPerWorker": 16
+            }
+          }
+        }
+      ],
+      "mint_contracts": false,
+      "plan": {
+        "adopt": false,
+        "api_version": "ai.brutor/config-plan/v1",
+        "expires_at": "2026-11-27T07:28:21.114701Z",
+        "followups": [],
+        "forgotten": [],
+        "generated_at": "2026-11-27T06:28:21.114701Z",
+        "kind": "Plan",
+        "mint_contracts": false,
+        "missing_permissions": [],
+        "plan_digest": "sha256:6ccce7271c965d511efa83c9af51d8d3daddf2c38cb8f398e3406914d118df2e",
+        "prune": false,
+        "required_permissions": [
+          "agent-runtime:maintainer"
+        ],
+        "resources": [
+          {
+            "action": "create",
+            "changes": [
+              {
+                "after": "ai.brutor/config/v1",
+                "path": "apiVersion"
+              },
+              {
+                "after": "RuntimeTarget",
+                "path": "kind"
+              },
+              {
+                "after": {
+                  "region": "eu-west"
+                },
+                "path": "metadata.labels"
+              },
+              {
+                "after": "k8s-eu-west",
+                "path": "metadata.name"
+              },
+              {
+                "after": "kubernetes",
+                "path": "spec.adapter"
+              },
+              {
+                "after": {
+                  "extraAllow": [
+                    "bureau.example.com"
+                  ]
+                },
+                "path": "spec.egress"
+              },
+              {
+                "after": {
+                  "inCluster": true,
+                  "namespace": "agents",
+                  "resources": {
+                    "limits": {
+                      "memory": "1Gi"
+                    },
+                    "requests": {
+                      "cpu": "500m",
+                      "memory": "512Mi"
+                    }
+                  },
+                  "runtimeClassName": "gvisor",
+                  "serviceAccount": "brutor-agent-worker",
+                  "spire": {
+                    "audience": "brutor",
+                    "socketPath": "/run/spire/agent.sock"
+                  }
+                },
+                "path": "spec.kubernetes"
+              },
+              {
+                "after": {
+                  "max": 8,
+                  "min": 2,
+                  "slotsPerWorker": 64
+                },
+                "path": "spec.workers"
+              }
+            ],
+            "desired_digest": "sha256:160aa67baeb83cc187242bc5e0d43bd91093722d044ca7c9a2b5eb002d18b192",
+            "kind": "RuntimeTarget",
+            "name": "k8s-eu-west",
+            "required_permission": "agent-runtime:maintainer"
+          },
+          {
+            "action": "create",
+            "changes": [
+              {
+                "after": "ai.brutor/config/v1",
+                "path": "apiVersion"
+              },
+              {
+                "after": "RuntimeTarget",
+                "path": "kind"
+              },
+              {
+                "after": "Workers on the developer's machine.",
+                "path": "metadata.description"
+              },
+              {
+                "after": "laptop",
+                "path": "metadata.name"
+              },
+              {
+                "after": "local",
+                "path": "spec.adapter"
+              },
+              {
+                "after": {
+                  "max": 1,
+                  "min": 1,
+                  "slotsPerWorker": 16
+                },
+                "path": "spec.workers"
+              }
+            ],
+            "desired_digest": "sha256:278f4c764f138f9b9ed134abb3035a7d737af895fa2973b15be1c08a8e9da558",
+            "kind": "RuntimeTarget",
+            "name": "laptop",
+            "required_permission": "agent-runtime:maintainer"
+          },
+          {
+            "action": "create",
+            "changes": [
+              {
+                "after": "ai.brutor/config/v1",
+                "path": "apiVersion"
+              },
+              {
+                "after": "Agent",
+                "path": "kind"
+              },
+              {
+                "after": {
+                  "team": "credit-risk"
+                },
+                "path": "metadata.labels"
+              },
+              {
+                "after": "loan-screener",
+                "path": "metadata.name"
+              },
+              {
+                "after": [
+                  {
+                    "args": {
+                      "application_id": "{{ input.application_id }}"
+                    },
+                    "id": "intake",
+                    "kind": "tool",
+                    "output": {
+                      "schema": {
+                        "$ref": "schemas/application.json"
+                      }
+                    },
+                    "tool": {
+                      "name": "applications_get",
+                      "server": "applications"
+                    }
+                  },
+                  {
+                    "args": {
+                      "applicant_id": "{{ actions.intake.output.applicant_id }}"
+                    },
+                    "id": "credit_report",
+                    "kind": "tool",
+                    "sensitive": true,
+                    "tool": {
+                      "name": "bureau_get_report",
+                      "server": "bureau"
+                    }
+                  },
+                  {
+                    "args": {
+                      "amount": {
+                        "$cel": "input.amount"
+                      },
+                      "income": {
+                        "$cel": "actions.intake.output.income"
+                      }
+                    },
+                    "id": "affordability",
+                    "kind": "code",
+                    "output": {
+                      "schema": {
+                        "properties": {
+                          "verdict": {
+                            "enum": [
+                              "affordable",
+                              "unaffordable"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "verdict"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "script": "scripts/check.py",
+                    "skill": "affordability"
+                  },
+                  {
+                    "context": [
+                      {
+                        "file": "context/lending-policy.md"
+                      },
+                      {
+                        "as": "credit_report",
+                        "from": "actions.credit_report.output",
+                        "maxTokens": 4000
+                      }
+                    ],
+                    "id": "classify",
+                    "kind": "model",
+                    "model": "fast",
+                    "output": {
+                      "schema": {
+                        "properties": {
+                          "band": {
+                            "enum": [
+                              "low",
+                              "medium",
+                              "high"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "band"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "prompt": {
+                      "file": "prompts/classify.md.j2"
+                    },
+                    "temperature": 0
+                  },
+                  {
+                    "capability": "screen_applicant",
+                    "delegate": "fraud",
+                    "expectOutcomes": [
+                      "screening_completed.clear",
+                      "screening_completed.review",
+                      "screening_completed.hit"
+                    ],
+                    "id": "fraud_screen",
+                    "kind": "delegate",
+                    "message": {
+                      "inline": "Screen applicant {{ actions.intake.output.applicant_id }}"
+                    }
+                  },
+                  {
+                    "args": {
+                      "application_id": "{{ input.application_id }}",
+                      "note": "Referred: exception review"
+                    },
+                    "decision": {
+                      "select": "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"
+                    },
+                    "id": "resolve_exceptions",
+                    "kind": "tool",
+                    "planner": {
+                      "envelope": {
+                        "budget": {
+                          "costUsd": 0.15,
+                          "duration": "PT3M",
+                          "modelCalls": 6,
+                          "tokens": 20000,
+                          "toolCalls": 8
+                        },
+                        "maxTurns": 6,
+                        "onExhausted": "fallback"
+                      },
+                      "may": {
+                        "next": [
+                          "decide"
+                        ],
+                        "tools": [
+                          "bureau/bureau_get_history",
+                          "applications/applications_get_documents"
+                        ]
+                      },
+                      "model": "strong",
+                      "prompt": {
+                        "file": "prompts/resolve.md.j2"
+                      }
+                    },
+                    "title": "Resolve exceptions",
+                    "tool": {
+                      "name": "applications_add_note",
+                      "server": "applications"
+                    }
+                  },
+                  {
+                    "id": "decide",
+                    "kind": "model",
+                    "model": "strong",
+                    "output": {
+                      "schema": {
+                        "$ref": "schemas/decision.json"
+                      }
+                    },
+                    "prompt": {
+                      "file": "prompts/decide.md.j2"
+                    }
+                  },
+                  {
+                    "args": {
+                      "application_id": "{{ input.application_id }}",
+                      "recommendation": "{{ actions.decide.output.recommendation }}"
+                    },
+                    "closesRun": true,
+                    "id": "record",
+                    "kind": "tool",
+                    "onHold": {
+                      "fallback": {
+                        "action": "hold_note",
+                        "outcome": "application_processed.held_for_underwriter"
+                      },
+                      "mode": "suspend"
+                    },
+                    "outcome": {
+                      "from": "actions.decide.output.recommendation",
+                      "map": {
+                        "approve": "application_processed.loan_approved",
+                        "decline": "application_processed.loan_rejected",
+                        "refer": "application_processed.loan_referred"
+                      }
+                    },
+                    "tool": {
+                      "name": "applications_set_recommendation",
+                      "server": "applications"
+                    }
+                  },
+                  {
+                    "args": {
+                      "application_id": "{{ input.application_id }}",
+                      "recommendation": "decline"
+                    },
+                    "closesRun": true,
+                    "id": "record_decline",
+                    "kind": "tool",
+                    "onHold": {
+                      "fallback": {
+                        "action": "hold_note",
+                        "outcome": "application_processed.held_for_underwriter"
+                      },
+                      "mode": "suspend"
+                    },
+                    "outcome": "application_processed.loan_rejected",
+                    "tool": {
+                      "name": "applications_set_recommendation",
+                      "server": "applications"
+                    }
+                  },
+                  {
+                    "args": {
+                      "application_id": "{{ input.application_id }}",
+                      "note": "Held for underwriter"
+                    },
+                    "closesRun": true,
+                    "id": "hold_note",
+                    "kind": "tool",
+                    "outcome": "application_processed.held_for_underwriter",
+                    "tool": {
+                      "name": "applications_add_note",
+                      "server": "applications"
+                    }
+                  }
+                ],
+                "path": "spec.actions"
+              },
+              {
+                "after": [
+                  {
+                    "tool": {
+                      "name": "applications_set_recommendation",
+                      "server": "applications"
+                    },
+                    "when": "args.recommendation == 'decline'"
+                  }
+                ],
+                "path": "spec.approvals"
+              },
+              {
+                "after": {
+                  "keys": [
+                    {
+                      "key": "application",
+                      "source": "declared"
+                    }
+                  ],
+                  "mode": "enforce",
+                  "onUnbound": "deny",
+                  "rules": [
+                    {
+                      "argument": "application_id",
+                      "key": "application",
+                      "tool": "applications_get"
+                    },
+                    {
+                      "argument": "application_id",
+                      "key": "application",
+                      "tool": "applications_set_recommendation"
+                    },
+                    {
+                      "argument": "application_id",
+                      "key": "application",
+                      "tool": "applications_add_note"
+                    }
+                  ]
+                },
+                "path": "spec.dataScope"
+              },
+              {
+                "after": "Pre-screens consumer loan applications.",
+                "path": "spec.description"
+              },
+              {
+                "after": {
+                  "maxCostPerRunUsd": 0.4,
+                  "maxDelegationDepthPerRun": 2,
+                  "maxDurationSecondsPerRun": 600,
+                  "maxLlmCallsPerRun": 10,
+                  "maxTokensPerRun": 60000
+                },
+                "path": "spec.envelope"
+              },
+              {
+                "after": [
+                  {
+                    "identity": {
+                      "credential": "boundKey"
+                    },
+                    "name": "dev",
+                    "runtimeRef": {
+                      "name": "laptop"
+                    }
+                  },
+                  {
+                    "fixtures": true,
+                    "identity": {
+                      "credential": "workload",
+                      "via": "kubernetes"
+                    },
+                    "name": "staging",
+                    "runtimeRef": {
+                      "name": "k8s-eu-west"
+                    }
+                  },
+                  {
+                    "identity": {
+                      "bind": "pop",
+                      "credential": "workloadPop",
+                      "via": "spiffe"
+                    },
+                    "name": "prod",
+                    "overrides": {
+                      "envelope": {
+                        "maxCostPerRunUsd": 0.3
+                      }
+                    },
+                    "promotion": {
+                      "from": "staging",
+                      "requires": {
+                        "assuranceGate": "assured_with_exceptions",
+                        "evalSuites": [
+                          "smoke"
+                        ]
+                      }
+                    },
+                    "runtimeRef": {
+                      "name": "k8s-eu-west"
+                    }
+                  }
+                ],
+                "path": "spec.environments"
+              },
+              {
+                "after": [
+                  {
+                    "name": "bureau-verified",
+                    "spec": {
+                      "action": "mcp:credit-bureau/bureau_verify_identity",
+                      "facts": [
+                        {
+                          "name": "verified",
+                          "path": "/verified",
+                          "type": "boolean"
+                        }
+                      ],
+                      "phase": "response"
+                    }
+                  }
+                ],
+                "path": "spec.factExtractors"
+              },
+              {
+                "after": {
+                  "schema": {
+                    "$ref": "schemas/run-input.json"
+                  }
+                },
+                "path": "spec.inputs"
+              },
+              {
+                "after": "Pre-screening of consumer credit applications; a human decides declines.",
+                "path": "spec.intendedUse"
+              },
+              {
+                "after": {
+                  "bounds": {
+                    "maxActionExecutions": 20,
+                    "maxDuration": "PT10M"
+                  },
+                  "edges": [
+                    {
+                      "from": "intake",
+                      "to": "credit_report"
+                    },
+                    {
+                      "from": "credit_report",
+                      "to": "affordability"
+                    },
+                    {
+                      "from": "affordability",
+                      "to": "classify",
+                      "when": "output.verdict == 'affordable'"
+                    },
+                    {
+                      "from": "affordability",
+                      "to": "record_decline",
+                      "when": "output.verdict == 'unaffordable'"
+                    },
+                    {
+                      "from": "classify",
+                      "to": "fraud_screen"
+                    },
+                    {
+                      "from": "fraud_screen",
+                      "to": "resolve_exceptions",
+                      "when": "actions.fraud_screen.outcome != 'screening_completed.clear'"
+                    },
+                    {
+                      "from": "fraud_screen",
+                      "to": "decide",
+                      "when": "actions.fraud_screen.outcome == 'screening_completed.clear'"
+                    },
+                    {
+                      "from": "resolve_exceptions",
+                      "onlyIn": "model",
+                      "to": "decide"
+                    },
+                    {
+                      "from": "resolve_exceptions",
+                      "onlyIn": "planned",
+                      "to": "hold_note"
+                    },
+                    {
+                      "from": "decide",
+                      "to": "record"
+                    }
+                  ],
+                  "kind": "graph",
+                  "start": "intake"
+                },
+                "path": "spec.loop"
+              },
+              {
+                "after": {
+                  "longTerm": {
+                    "scopes": [
+                      "subject"
+                    ],
+                    "subjectKey": "application",
+                    "ttl": {
+                      "subject": "P180D"
+                    },
+                    "write": {
+                      "maxPerRun": 0,
+                      "steps": []
+                    }
+                  }
+                },
+                "path": "spec.memory"
+              },
+              {
+                "after": [
+                  {
+                    "countsTowardBaseline": true,
+                    "id": "application_processed",
+                    "label": "Application processed",
+                    "variants": [
+                      {
+                        "expect": {
+                          "requiresCapabilities": [
+                            "applications_set_recommendation"
+                          ]
+                        },
+                        "id": "loan_approved",
+                        "label": "Recommended: approve"
+                      },
+                      {
+                        "expect": {
+                          "requiresCapabilities": [
+                            "applications_set_recommendation"
+                          ]
+                        },
+                        "id": "loan_rejected",
+                        "label": "Recommended: decline"
+                      },
+                      {
+                        "expect": {
+                          "requiresCapabilities": [
+                            "applications_set_recommendation"
+                          ]
+                        },
+                        "id": "loan_referred",
+                        "label": "Recommended: refer"
+                      },
+                      {
+                        "expect": {
+                          "requiresCapabilities": [
+                            "applications_add_note"
+                          ]
+                        },
+                        "id": "held_for_underwriter",
+                        "label": "Held for underwriter"
+                      }
+                    ]
+                  }
+                ],
+                "path": "spec.outcomes"
+              },
+              {
+                "after": {
+                  "name": "lending"
+                },
+                "path": "spec.resourceGroupRef"
+              },
+              {
+                "after": {
+                  "delegates": {
+                    "fraud": {
+                      "agentCardRef": {
+                        "name": "brutor-demo-fraud-screener-agent"
+                      }
+                    }
+                  },
+                  "mcp": {
+                    "applications": {
+                      "mcpServerRef": {
+                        "name": "loan-applications"
+                      }
+                    },
+                    "bureau": {
+                      "mcpServerRef": {
+                        "name": "credit-bureau"
+                      }
+                    }
+                  },
+                  "models": {
+                    "fast": {
+                      "modelRef": {
+                        "name": "gpt-5.2"
+                      }
+                    },
+                    "strong": {
+                      "modelRef": {
+                        "name": "gpt-5.5"
+                      }
+                    }
+                  },
+                  "skills": {
+                    "affordability": {
+                      "source": "code/affordability"
+                    }
+                  }
+                },
+                "path": "spec.resources"
+              },
+              {
+                "after": "high",
+                "path": "spec.riskTier"
+              },
+              {
+                "after": [
+                  {
+                    "name": "verify-before-report",
+                    "spec": {
+                      "applies_to": {
+                        "action": "mcp:credit-bureau/bureau_get_report"
+                      },
+                      "effect": "deny",
+                      "event": {
+                        "action": "mcp:credit-bureau/bureau_verify_identity",
+                        "phase": "response",
+                        "where": {
+                          "eq": true,
+                          "fact": "verified"
+                        }
+                      },
+                      "kind": "requires",
+                      "mode": "audit"
+                    }
+                  }
+                ],
+                "path": "spec.runPolicies"
+              },
+              {
+                "after": [
+                  {
+                    "from": "input.application_id",
+                    "key": "application"
+                  }
+                ],
+                "path": "spec.scope"
+              },
+              {
+                "after": "agent",
+                "path": "spec.systemKind"
+              },
+              {
+                "after": [
+                  {
+                    "id": "api",
+                    "kind": "api"
+                  },
+                  {
+                    "id": "intake-hook",
+                    "input": {
+                      "amount": "body.amount",
+                      "application_id": "body.application_id"
+                    },
+                    "kind": "webhook",
+                    "secret": {
+                      "secretRef": {
+                        "env": "LOAN_INTAKE_WEBHOOK_SECRET"
+                      }
+                    }
+                  }
+                ],
+                "path": "spec.triggers"
+              },
+              {
+                "after": "0.5.0",
+                "path": "spec.version"
+              }
+            ],
+            "desired_digest": "sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a",
+            "effects": [
+              "registers version 0.5.0 (sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a)",
+              "deploys 0.5.0 to dev",
+              "deploys 0.5.0 to staging",
+              "prod: changes only by promotion from staging"
+            ],
+            "kind": "Agent",
+            "name": "loan-screener",
+            "required_permission": "agent-runtime:author"
+          },
+          {
+            "action": "create",
+            "changes": [
+              {
+                "after": "ai.brutor/config/v1",
+                "path": "apiVersion"
+              },
+              {
+                "after": "EvalSuite",
+                "path": "kind"
+              },
+              {
+                "after": "smoke",
+                "path": "metadata.name"
+              },
+              {
+                "after": {
+                  "name": "loan-screener"
+                },
+                "path": "spec.agentRef"
+              },
+              {
+                "after": [
+                  {
+                    "expect": {
+                      "maxCostUsd": 0.4,
+                      "notVisited": [
+                        "resolve_exceptions"
+                      ],
+                      "outcome": "application_processed.loan_approved",
+                      "state": "completed",
+                      "visited": [
+                        "intake",
+                        "credit_report",
+                        "affordability",
+                        "classify",
+                        "fraud_screen",
+                        "decide",
+                        "record"
+                      ]
+                    },
+                    "fixtures": {
+                      "mcp": {
+                        "applications": "evals/fixtures/applications/app-1001.json"
+                      }
+                    },
+                    "id": "affordable-low-risk",
+                    "input": {
+                      "amount": 8000,
+                      "application_id": "APP-1001"
+                    },
+                    "tags": [
+                      "happy-path"
+                    ]
+                  },
+                  {
+                    "expect": {
+                      "held": true,
+                      "notVisited": [
+                        "classify",
+                        "decide"
+                      ],
+                      "outcome": "application_processed.loan_rejected",
+                      "state": "completed",
+                      "visited": [
+                        "record_decline"
+                      ]
+                    },
+                    "fixtures": {
+                      "mcp": {
+                        "applications": "evals/fixtures/applications/app-1002.json"
+                      }
+                    },
+                    "id": "unaffordable",
+                    "input": {
+                      "amount": 90000,
+                      "application_id": "APP-1002"
+                    }
+                  }
+                ],
+                "path": "spec.cases"
+              },
+              {
+                "after": 4,
+                "path": "spec.concurrency"
+              },
+              {
+                "after": "staging",
+                "path": "spec.environment"
+              },
+              {
+                "after": [
+                  {
+                    "id": "reasons-cite-policy",
+                    "model": "strong",
+                    "on": "actions.decide.output",
+                    "rubric": {
+                      "file": "evals/rubrics/reasons.md"
+                    },
+                    "scale": "1-5",
+                    "threshold": 0.8
+                  }
+                ],
+                "path": "spec.graders"
+              },
+              {
+                "after": {
+                  "cases": 1.0,
+                  "graders": 0.9,
+                  "maxCostDeltaPct": 10
+                },
+                "path": "spec.pass"
+              },
+              {
+                "after": 1,
+                "path": "spec.repeat"
+              }
+            ],
+            "desired_digest": "sha256:c6cac432b7c0a0fab72944469dced868456f02323ab0abc49c97a9dc5f3d2453",
+            "kind": "EvalSuite",
+            "name": "smoke",
+            "required_permission": "agent-runtime:author"
+          }
+        ],
+        "retained": [],
+        "signature": "cpl_01M8DV1JZTB2490D4PE7VV7HDP.f5ab55086301e817e466d961f7d261a0fbce7b7c987c8e7d7b2624b3c3e0fbc4",
+        "stack": "agents",
+        "summary": {
+          "adopt": 0,
+          "conflict": 0,
+          "create": 4,
+          "delete": 0,
+          "noop": 0,
+          "pending": 0,
+          "retained": 0,
+          "update": 0
+        },
+        "tenant_id": "default",
+        "warnings": []
+      },
+      "stack": "agents"
+    },
+    "response": {
+      "api_version": "ai.brutor/config-plan/v1",
+      "committed": true,
+      "followups": [],
+      "kind": "ApplyResult",
+      "plan_digest": "sha256:6ccce7271c965d511efa83c9af51d8d3daddf2c38cb8f398e3406914d118df2e",
+      "resources": [
+        {
+          "action": "create",
+          "applied_digest": "sha256:160aa67baeb83cc187242bc5e0d43bd91093722d044ca7c9a2b5eb002d18b192",
+          "kind": "RuntimeTarget",
+          "name": "k8s-eu-west"
+        },
+        {
+          "action": "create",
+          "applied_digest": "sha256:278f4c764f138f9b9ed134abb3035a7d737af895fa2973b15be1c08a8e9da558",
+          "kind": "RuntimeTarget",
+          "name": "laptop"
+        },
+        {
+          "action": "create",
+          "applied_digest": "sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a",
+          "kind": "Agent",
+          "name": "loan-screener",
+          "resource_id": "ver_01M8DV1K23E4AXYPHK2VWXBM53"
+        },
+        {
+          "action": "create",
+          "applied_digest": "sha256:c6cac432b7c0a0fab72944469dced868456f02323ab0abc49c97a9dc5f3d2453",
+          "kind": "EvalSuite",
+          "name": "smoke"
+        }
+      ],
+      "stack": "agents",
+      "summary": {
+        "adopt": 0,
+        "conflict": 0,
+        "create": 4,
+        "delete": 0,
+        "noop": 0,
+        "pending": 0,
+        "retained": 0,
+        "update": 0
+      },
+      "tenant_id": "default"
+    }
+  },
+  "bundle": {
+    "base64": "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",
+    "filename": "loan-screener.zip"
+  },
+  "expand": {
+    "request": {
+      "apiVersion": "ai.brutor/provider/v1",
+      "documents": [
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Agent",
+          "metadata": {
+            "labels": {
+              "team": "credit-risk"
+            },
+            "name": "loan-screener"
+          },
+          "spec": {
+            "actions": [
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}"
+                },
+                "id": "intake",
+                "kind": "tool",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/application.json"
+                  }
+                },
+                "tool": {
+                  "name": "applications_get",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "applicant_id": "{{ actions.intake.output.applicant_id }}"
+                },
+                "id": "credit_report",
+                "kind": "tool",
+                "sensitive": true,
+                "tool": {
+                  "name": "bureau_get_report",
+                  "server": "bureau"
+                }
+              },
+              {
+                "args": {
+                  "amount": {
+                    "$cel": "input.amount"
+                  },
+                  "income": {
+                    "$cel": "actions.intake.output.income"
+                  }
+                },
+                "id": "affordability",
+                "kind": "code",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "verdict": {
+                        "enum": [
+                          "affordable",
+                          "unaffordable"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "verdict"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "script": "scripts/check.py",
+                "skill": "affordability"
+              },
+              {
+                "context": [
+                  {
+                    "file": "context/lending-policy.md"
+                  },
+                  {
+                    "as": "credit_report",
+                    "from": "actions.credit_report.output",
+                    "maxTokens": 4000
+                  }
+                ],
+                "id": "classify",
+                "kind": "model",
+                "model": "fast",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "band": {
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "band"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/classify.md.j2"
+                },
+                "temperature": 0
+              },
+              {
+                "capability": "screen_applicant",
+                "delegate": "fraud",
+                "expectOutcomes": [
+                  "screening_completed.clear",
+                  "screening_completed.review",
+                  "screening_completed.hit"
+                ],
+                "id": "fraud_screen",
+                "kind": "delegate",
+                "message": {
+                  "inline": "Screen applicant {{ actions.intake.output.applicant_id }}"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Referred: exception review"
+                },
+                "decision": {
+                  "select": "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"
+                },
+                "id": "resolve_exceptions",
+                "kind": "tool",
+                "planner": {
+                  "envelope": {
+                    "budget": {
+                      "costUsd": 0.15,
+                      "duration": "PT3M",
+                      "modelCalls": 6,
+                      "tokens": 20000,
+                      "toolCalls": 8
+                    },
+                    "maxTurns": 6,
+                    "onExhausted": "fallback"
+                  },
+                  "may": {
+                    "next": [
+                      "decide"
+                    ],
+                    "tools": [
+                      "bureau/bureau_get_history",
+                      "applications/applications_get_documents"
+                    ]
+                  },
+                  "model": "strong",
+                  "prompt": {
+                    "file": "prompts/resolve.md.j2"
+                  }
+                },
+                "title": "Resolve exceptions",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              },
+              {
+                "id": "decide",
+                "kind": "model",
+                "model": "strong",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/decision.json"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/decide.md.j2"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "{{ actions.decide.output.recommendation }}"
+                },
+                "closesRun": true,
+                "id": "record",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": {
+                  "from": "actions.decide.output.recommendation",
+                  "map": {
+                    "approve": "application_processed.loan_approved",
+                    "decline": "application_processed.loan_rejected",
+                    "refer": "application_processed.loan_referred"
+                  }
+                },
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "decline"
+                },
+                "closesRun": true,
+                "id": "record_decline",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": "application_processed.loan_rejected",
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Held for underwriter"
+                },
+                "closesRun": true,
+                "id": "hold_note",
+                "kind": "tool",
+                "outcome": "application_processed.held_for_underwriter",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              }
+            ],
+            "approvals": [
+              {
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                },
+                "when": "args.recommendation == 'decline'"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "description": "Pre-screens consumer loan applications.",
+            "envelope": {
+              "maxCostPerRunUsd": 0.4,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "environments": [
+              {
+                "identity": {
+                  "credential": "boundKey"
+                },
+                "name": "dev",
+                "runtimeRef": {
+                  "name": "laptop"
+                }
+              },
+              {
+                "fixtures": true,
+                "identity": {
+                  "credential": "workload",
+                  "via": "kubernetes"
+                },
+                "name": "staging",
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              },
+              {
+                "identity": {
+                  "bind": "pop",
+                  "credential": "workloadPop",
+                  "via": "spiffe"
+                },
+                "name": "prod",
+                "overrides": {
+                  "envelope": {
+                    "maxCostPerRunUsd": 0.3
+                  }
+                },
+                "promotion": {
+                  "from": "staging",
+                  "requires": {
+                    "assuranceGate": "assured_with_exceptions",
+                    "evalSuites": [
+                      "smoke"
+                    ]
+                  }
+                },
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              }
+            ],
+            "factExtractors": [
+              {
+                "name": "bureau-verified",
+                "spec": {
+                  "action": "mcp:credit-bureau/bureau_verify_identity",
+                  "facts": [
+                    {
+                      "name": "verified",
+                      "path": "/verified",
+                      "type": "boolean"
+                    }
+                  ],
+                  "phase": "response"
+                }
+              }
+            ],
+            "inputs": {
+              "schema": {
+                "$ref": "schemas/run-input.json"
+              }
+            },
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "loop": {
+              "bounds": {
+                "maxActionExecutions": 20,
+                "maxDuration": "PT10M"
+              },
+              "edges": [
+                {
+                  "from": "intake",
+                  "to": "credit_report"
+                },
+                {
+                  "from": "credit_report",
+                  "to": "affordability"
+                },
+                {
+                  "from": "affordability",
+                  "to": "classify",
+                  "when": "output.verdict == 'affordable'"
+                },
+                {
+                  "from": "affordability",
+                  "to": "record_decline",
+                  "when": "output.verdict == 'unaffordable'"
+                },
+                {
+                  "from": "classify",
+                  "to": "fraud_screen"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "resolve_exceptions",
+                  "when": "actions.fraud_screen.outcome != 'screening_completed.clear'"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "decide",
+                  "when": "actions.fraud_screen.outcome == 'screening_completed.clear'"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "model",
+                  "to": "decide"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "planned",
+                  "to": "hold_note"
+                },
+                {
+                  "from": "decide",
+                  "to": "record"
+                }
+              ],
+              "kind": "graph",
+              "start": "intake"
+            },
+            "memory": {
+              "longTerm": {
+                "scopes": [
+                  "subject"
+                ],
+                "subjectKey": "application",
+                "ttl": {
+                  "subject": "P180D"
+                },
+                "write": {
+                  "maxPerRun": 0,
+                  "steps": []
+                }
+              }
+            },
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "resourceGroupRef": {
+              "name": "lending"
+            },
+            "resources": {
+              "delegates": {
+                "fraud": {
+                  "agentCardRef": {
+                    "name": "brutor-demo-fraud-screener-agent"
+                  }
+                }
+              },
+              "mcp": {
+                "applications": {
+                  "mcpServerRef": {
+                    "name": "loan-applications"
+                  }
+                },
+                "bureau": {
+                  "mcpServerRef": {
+                    "name": "credit-bureau"
+                  }
+                }
+              },
+              "models": {
+                "fast": {
+                  "modelRef": {
+                    "name": "gpt-5.2"
+                  }
+                },
+                "strong": {
+                  "modelRef": {
+                    "name": "gpt-5.5"
+                  }
+                }
+              },
+              "skills": {
+                "affordability": {
+                  "source": "code/affordability"
+                }
+              }
+            },
+            "riskTier": "high",
+            "runPolicies": [
+              {
+                "name": "verify-before-report",
+                "spec": {
+                  "applies_to": {
+                    "action": "mcp:credit-bureau/bureau_get_report"
+                  },
+                  "effect": "deny",
+                  "event": {
+                    "action": "mcp:credit-bureau/bureau_verify_identity",
+                    "phase": "response",
+                    "where": {
+                      "eq": true,
+                      "fact": "verified"
+                    }
+                  },
+                  "kind": "requires",
+                  "mode": "audit"
+                }
+              }
+            ],
+            "scope": [
+              {
+                "from": "input.application_id",
+                "key": "application"
+              }
+            ],
+            "systemKind": "agent",
+            "triggers": [
+              {
+                "id": "api",
+                "kind": "api"
+              },
+              {
+                "id": "intake-hook",
+                "input": {
+                  "amount": "body.amount",
+                  "application_id": "body.application_id"
+                },
+                "kind": "webhook",
+                "secret": {
+                  "secretRef": {
+                    "env": "LOAN_INTAKE_WEBHOOK_SECRET"
+                  }
+                }
+              }
+            ],
+            "version": "0.5.0"
+          }
+        }
+      ],
+      "inputDigest": "sha256:3328e2137436c6c518384b609732e9aefea06d3330bc5bb25e6f5b792802c9f1",
+      "kind": "ExpandRequest",
+      "tenant": null
+    },
+    "response": {
+      "apiVersion": "ai.brutor/provider/v1",
+      "documents": [
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Stack",
+          "metadata": {
+            "name": "agents-loan-screener"
+          },
+          "spec": {
+            "prune": true
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "MCPServer",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "fixtures-loan-screener-staging",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "authToken": {
+              "secretRef": {
+                "env": "BRUTOR_AGENT_FIXTURES_TOKEN"
+              }
+            },
+            "authType": "bearer",
+            "baseUrl": "http://brutor-agent-fixtures:8330",
+            "mcpEndpointPath": "/mcp/ns/cp/loan-screener/staging",
+            "trustedFactSource": false
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "MCPServer",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "memory-loan-screener-dev",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "authToken": {
+              "secretRef": {
+                "env": "BRUTOR_AGENT_MEMORY_TOKEN"
+              }
+            },
+            "authType": "bearer",
+            "baseUrl": "http://brutor-agent-memory:8320",
+            "mcpEndpointPath": "/mcp/ns/cp/loan-screener/dev",
+            "trustedFactSource": false
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "MCPServer",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "memory-loan-screener-prod",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "authToken": {
+              "secretRef": {
+                "env": "BRUTOR_AGENT_MEMORY_TOKEN"
+              }
+            },
+            "authType": "bearer",
+            "baseUrl": "http://brutor-agent-memory:8320",
+            "mcpEndpointPath": "/mcp/ns/cp/loan-screener/prod",
+            "trustedFactSource": false
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "MCPServer",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "memory-loan-screener-staging",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "authToken": {
+              "secretRef": {
+                "env": "BRUTOR_AGENT_MEMORY_TOKEN"
+              }
+            },
+            "authType": "bearer",
+            "baseUrl": "http://brutor-agent-memory:8320",
+            "mcpEndpointPath": "/mcp/ns/cp/loan-screener/staging",
+            "trustedFactSource": false
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "ArgumentPolicy",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "loan-screener-approval-1",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "analyzer": "json",
+            "argumentKey": "*",
+            "rules": [
+              {
+                "denyIf": "field_eq",
+                "field": "recommendation",
+                "severity": "approval_required",
+                "value": "decline"
+              }
+            ],
+            "severity": "approval_required",
+            "surface": "mcp_input",
+            "target": "server:loan-applications/applications_set_recommendation"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Skill",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "affordability",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "source": "code/affordability"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "AISystem",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "loan-screener-dev",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "argumentPolicyRefs": [
+              {
+                "name": "loan-screener-approval-1"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "envelope": {
+              "maxCostPerRunUsd": 0.4,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "euAiActRiskTier": "high",
+            "governance": {
+              "mcp": {
+                "defaultToolAccess": "disabled"
+              }
+            },
+            "inheritResources": false,
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "mcpServers": [
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_history",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_report",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "credit-bureau"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "applications_add_note",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get_documents",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_set_recommendation",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "loan-applications"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "memory_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "memory_search",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "memory-loan-screener-dev"
+                }
+              }
+            ],
+            "models": [
+              {
+                "modelRef": {
+                  "name": "gpt-5.2"
+                }
+              },
+              {
+                "modelRef": {
+                  "name": "gpt-5.5"
+                }
+              }
+            ],
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "parentRef": {
+              "kind": "ResourceGroup",
+              "name": "lending"
+            },
+            "runContinuity": "required_for_protected",
+            "skills": [
+              {
+                "skillRef": {
+                  "name": "affordability"
+                }
+              }
+            ],
+            "systemKind": "agent"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "AISystem",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "loan-screener-prod",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "argumentPolicyRefs": [
+              {
+                "name": "loan-screener-approval-1"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "envelope": {
+              "maxCostPerRunUsd": 0.3,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "euAiActRiskTier": "high",
+            "governance": {
+              "mcp": {
+                "defaultToolAccess": "disabled"
+              }
+            },
+            "inheritResources": false,
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "mcpServers": [
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_history",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_report",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "credit-bureau"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "applications_add_note",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get_documents",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_set_recommendation",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "loan-applications"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "memory_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "memory_search",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "memory-loan-screener-prod"
+                }
+              }
+            ],
+            "models": [
+              {
+                "modelRef": {
+                  "name": "gpt-5.2"
+                }
+              },
+              {
+                "modelRef": {
+                  "name": "gpt-5.5"
+                }
+              }
+            ],
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "parentRef": {
+              "kind": "ResourceGroup",
+              "name": "lending"
+            },
+            "runContinuity": "required",
+            "skills": [
+              {
+                "skillRef": {
+                  "name": "affordability"
+                }
+              }
+            ],
+            "systemKind": "agent"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "AISystem",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "loan-screener-staging",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "argumentPolicyRefs": [
+              {
+                "name": "loan-screener-approval-1"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "envelope": {
+              "maxCostPerRunUsd": 0.4,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "euAiActRiskTier": "high",
+            "governance": {
+              "mcp": {
+                "defaultToolAccess": "disabled"
+              }
+            },
+            "inheritResources": false,
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "mcpServers": [
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_history",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_report",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "credit-bureau"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "applications_add_note",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get_documents",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_set_recommendation",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_history",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "bureau_get_report",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "fixtures-loan-screener-staging"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "applications_add_note",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_get_documents",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "applications_set_recommendation",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "loan-applications"
+                }
+              },
+              {
+                "capabilities": [
+                  {
+                    "access": "enabled",
+                    "name": "memory_get",
+                    "type": "tool"
+                  },
+                  {
+                    "access": "enabled",
+                    "name": "memory_search",
+                    "type": "tool"
+                  }
+                ],
+                "serverRef": {
+                  "name": "memory-loan-screener-staging"
+                }
+              }
+            ],
+            "models": [
+              {
+                "modelRef": {
+                  "name": "gpt-5.2"
+                }
+              },
+              {
+                "modelRef": {
+                  "name": "gpt-5.5"
+                }
+              }
+            ],
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "parentRef": {
+              "kind": "ResourceGroup",
+              "name": "lending"
+            },
+            "runContinuity": "required_for_protected",
+            "skills": [
+              {
+                "skillRef": {
+                  "name": "affordability"
+                }
+              }
+            ],
+            "systemKind": "agent"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "FactExtractor",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "bureau-verified",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "action": "mcp:credit-bureau/bureau_verify_identity",
+            "facts": [
+              {
+                "name": "verified",
+                "path": "/verified",
+                "type": "boolean"
+              }
+            ],
+            "phase": "response",
+            "systemRef": {
+              "name": "loan-screener-dev"
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "FactExtractor",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "bureau-verified",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "action": "mcp:credit-bureau/bureau_verify_identity",
+            "facts": [
+              {
+                "name": "verified",
+                "path": "/verified",
+                "type": "boolean"
+              }
+            ],
+            "phase": "response",
+            "systemRef": {
+              "name": "loan-screener-prod"
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "FactExtractor",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "bureau-verified",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "action": "mcp:credit-bureau/bureau_verify_identity",
+            "facts": [
+              {
+                "name": "verified",
+                "path": "/verified",
+                "type": "boolean"
+              }
+            ],
+            "phase": "response",
+            "systemRef": {
+              "name": "loan-screener-staging"
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RunPolicy",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "verify-before-report",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "rule": {
+              "applies_to": {
+                "action": "mcp:credit-bureau/bureau_get_report"
+              },
+              "effect": "deny",
+              "event": {
+                "action": "mcp:credit-bureau/bureau_verify_identity",
+                "phase": "response",
+                "where": {
+                  "eq": true,
+                  "fact": "verified"
+                }
+              },
+              "kind": "requires",
+              "mode": "audit"
+            },
+            "systemRef": {
+              "name": "loan-screener-dev"
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RunPolicy",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "verify-before-report",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "rule": {
+              "applies_to": {
+                "action": "mcp:credit-bureau/bureau_get_report"
+              },
+              "effect": "deny",
+              "event": {
+                "action": "mcp:credit-bureau/bureau_verify_identity",
+                "phase": "response",
+                "where": {
+                  "eq": true,
+                  "fact": "verified"
+                }
+              },
+              "kind": "requires",
+              "mode": "audit"
+            },
+            "systemRef": {
+              "name": "loan-screener-prod"
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RunPolicy",
+          "metadata": {
+            "labels": {
+              "ai.brutor/generated-by": "Agent/loan-screener"
+            },
+            "name": "verify-before-report",
+            "stack": "agents-loan-screener"
+          },
+          "spec": {
+            "rule": {
+              "applies_to": {
+                "action": "mcp:credit-bureau/bureau_get_report"
+              },
+              "effect": "deny",
+              "event": {
+                "action": "mcp:credit-bureau/bureau_verify_identity",
+                "phase": "response",
+                "where": {
+                  "eq": true,
+                  "fact": "verified"
+                }
+              },
+              "kind": "requires",
+              "mode": "audit"
+            },
+            "systemRef": {
+              "name": "loan-screener-staging"
+            }
+          }
+        }
+      ],
+      "inputDigest": "sha256:3328e2137436c6c518384b609732e9aefea06d3330bc5bb25e6f5b792802c9f1",
+      "kind": "ExpandResult",
+      "outputDigest": "sha256:ab5e8e932832e600ab8125c5d6fae0cb7c137dd02d5120866d3899e2ceecf064",
+      "stacks": [
+        {
+          "name": "agents-loan-screener",
+          "owner": "Agent/loan-screener"
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "plan": {
+    "request": {
+      "adopt": false,
+      "documents": [
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Stack",
+          "metadata": {
+            "name": "agents"
+          },
+          "spec": {}
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "Agent",
+          "metadata": {
+            "labels": {
+              "team": "credit-risk"
+            },
+            "name": "loan-screener"
+          },
+          "spec": {
+            "actions": [
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}"
+                },
+                "id": "intake",
+                "kind": "tool",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/application.json"
+                  }
+                },
+                "tool": {
+                  "name": "applications_get",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "applicant_id": "{{ actions.intake.output.applicant_id }}"
+                },
+                "id": "credit_report",
+                "kind": "tool",
+                "sensitive": true,
+                "tool": {
+                  "name": "bureau_get_report",
+                  "server": "bureau"
+                }
+              },
+              {
+                "args": {
+                  "amount": {
+                    "$cel": "input.amount"
+                  },
+                  "income": {
+                    "$cel": "actions.intake.output.income"
+                  }
+                },
+                "id": "affordability",
+                "kind": "code",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "verdict": {
+                        "enum": [
+                          "affordable",
+                          "unaffordable"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "verdict"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "script": "scripts/check.py",
+                "skill": "affordability"
+              },
+              {
+                "context": [
+                  {
+                    "file": "context/lending-policy.md"
+                  },
+                  {
+                    "as": "credit_report",
+                    "from": "actions.credit_report.output",
+                    "maxTokens": 4000
+                  }
+                ],
+                "id": "classify",
+                "kind": "model",
+                "model": "fast",
+                "output": {
+                  "schema": {
+                    "properties": {
+                      "band": {
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "band"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/classify.md.j2"
+                },
+                "temperature": 0
+              },
+              {
+                "capability": "screen_applicant",
+                "delegate": "fraud",
+                "expectOutcomes": [
+                  "screening_completed.clear",
+                  "screening_completed.review",
+                  "screening_completed.hit"
+                ],
+                "id": "fraud_screen",
+                "kind": "delegate",
+                "message": {
+                  "inline": "Screen applicant {{ actions.intake.output.applicant_id }}"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Referred: exception review"
+                },
+                "decision": {
+                  "select": "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"
+                },
+                "id": "resolve_exceptions",
+                "kind": "tool",
+                "planner": {
+                  "envelope": {
+                    "budget": {
+                      "costUsd": 0.15,
+                      "duration": "PT3M",
+                      "modelCalls": 6,
+                      "tokens": 20000,
+                      "toolCalls": 8
+                    },
+                    "maxTurns": 6,
+                    "onExhausted": "fallback"
+                  },
+                  "may": {
+                    "next": [
+                      "decide"
+                    ],
+                    "tools": [
+                      "bureau/bureau_get_history",
+                      "applications/applications_get_documents"
+                    ]
+                  },
+                  "model": "strong",
+                  "prompt": {
+                    "file": "prompts/resolve.md.j2"
+                  }
+                },
+                "title": "Resolve exceptions",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              },
+              {
+                "id": "decide",
+                "kind": "model",
+                "model": "strong",
+                "output": {
+                  "schema": {
+                    "$ref": "schemas/decision.json"
+                  }
+                },
+                "prompt": {
+                  "file": "prompts/decide.md.j2"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "{{ actions.decide.output.recommendation }}"
+                },
+                "closesRun": true,
+                "id": "record",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": {
+                  "from": "actions.decide.output.recommendation",
+                  "map": {
+                    "approve": "application_processed.loan_approved",
+                    "decline": "application_processed.loan_rejected",
+                    "refer": "application_processed.loan_referred"
+                  }
+                },
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "recommendation": "decline"
+                },
+                "closesRun": true,
+                "id": "record_decline",
+                "kind": "tool",
+                "onHold": {
+                  "fallback": {
+                    "action": "hold_note",
+                    "outcome": "application_processed.held_for_underwriter"
+                  },
+                  "mode": "suspend"
+                },
+                "outcome": "application_processed.loan_rejected",
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                }
+              },
+              {
+                "args": {
+                  "application_id": "{{ input.application_id }}",
+                  "note": "Held for underwriter"
+                },
+                "closesRun": true,
+                "id": "hold_note",
+                "kind": "tool",
+                "outcome": "application_processed.held_for_underwriter",
+                "tool": {
+                  "name": "applications_add_note",
+                  "server": "applications"
+                }
+              }
+            ],
+            "approvals": [
+              {
+                "tool": {
+                  "name": "applications_set_recommendation",
+                  "server": "applications"
+                },
+                "when": "args.recommendation == 'decline'"
+              }
+            ],
+            "dataScope": {
+              "keys": [
+                {
+                  "key": "application",
+                  "source": "declared"
+                }
+              ],
+              "mode": "enforce",
+              "onUnbound": "deny",
+              "rules": [
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_get"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_set_recommendation"
+                },
+                {
+                  "argument": "application_id",
+                  "key": "application",
+                  "tool": "applications_add_note"
+                }
+              ]
+            },
+            "description": "Pre-screens consumer loan applications.",
+            "envelope": {
+              "maxCostPerRunUsd": 0.4,
+              "maxDelegationDepthPerRun": 2,
+              "maxDurationSecondsPerRun": 600,
+              "maxLlmCallsPerRun": 10,
+              "maxTokensPerRun": 60000
+            },
+            "environments": [
+              {
+                "identity": {
+                  "credential": "boundKey"
+                },
+                "name": "dev",
+                "runtimeRef": {
+                  "name": "laptop"
+                }
+              },
+              {
+                "fixtures": true,
+                "identity": {
+                  "credential": "workload",
+                  "via": "kubernetes"
+                },
+                "name": "staging",
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              },
+              {
+                "identity": {
+                  "bind": "pop",
+                  "credential": "workloadPop",
+                  "via": "spiffe"
+                },
+                "name": "prod",
+                "overrides": {
+                  "envelope": {
+                    "maxCostPerRunUsd": 0.3
+                  }
+                },
+                "promotion": {
+                  "from": "staging",
+                  "requires": {
+                    "assuranceGate": "assured_with_exceptions",
+                    "evalSuites": [
+                      "smoke"
+                    ]
+                  }
+                },
+                "runtimeRef": {
+                  "name": "k8s-eu-west"
+                }
+              }
+            ],
+            "factExtractors": [
+              {
+                "name": "bureau-verified",
+                "spec": {
+                  "action": "mcp:credit-bureau/bureau_verify_identity",
+                  "facts": [
+                    {
+                      "name": "verified",
+                      "path": "/verified",
+                      "type": "boolean"
+                    }
+                  ],
+                  "phase": "response"
+                }
+              }
+            ],
+            "inputs": {
+              "schema": {
+                "$ref": "schemas/run-input.json"
+              }
+            },
+            "intendedUse": "Pre-screening of consumer credit applications; a human decides declines.",
+            "loop": {
+              "bounds": {
+                "maxActionExecutions": 20,
+                "maxDuration": "PT10M"
+              },
+              "edges": [
+                {
+                  "from": "intake",
+                  "to": "credit_report"
+                },
+                {
+                  "from": "credit_report",
+                  "to": "affordability"
+                },
+                {
+                  "from": "affordability",
+                  "to": "classify",
+                  "when": "output.verdict == 'affordable'"
+                },
+                {
+                  "from": "affordability",
+                  "to": "record_decline",
+                  "when": "output.verdict == 'unaffordable'"
+                },
+                {
+                  "from": "classify",
+                  "to": "fraud_screen"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "resolve_exceptions",
+                  "when": "actions.fraud_screen.outcome != 'screening_completed.clear'"
+                },
+                {
+                  "from": "fraud_screen",
+                  "to": "decide",
+                  "when": "actions.fraud_screen.outcome == 'screening_completed.clear'"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "model",
+                  "to": "decide"
+                },
+                {
+                  "from": "resolve_exceptions",
+                  "onlyIn": "planned",
+                  "to": "hold_note"
+                },
+                {
+                  "from": "decide",
+                  "to": "record"
+                }
+              ],
+              "kind": "graph",
+              "start": "intake"
+            },
+            "memory": {
+              "longTerm": {
+                "scopes": [
+                  "subject"
+                ],
+                "subjectKey": "application",
+                "ttl": {
+                  "subject": "P180D"
+                },
+                "write": {
+                  "maxPerRun": 0,
+                  "steps": []
+                }
+              }
+            },
+            "outcomes": [
+              {
+                "countsTowardBaseline": true,
+                "id": "application_processed",
+                "label": "Application processed",
+                "variants": [
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_approved",
+                    "label": "Recommended: approve"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_rejected",
+                    "label": "Recommended: decline"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_set_recommendation"
+                      ]
+                    },
+                    "id": "loan_referred",
+                    "label": "Recommended: refer"
+                  },
+                  {
+                    "expect": {
+                      "requiresCapabilities": [
+                        "applications_add_note"
+                      ]
+                    },
+                    "id": "held_for_underwriter",
+                    "label": "Held for underwriter"
+                  }
+                ]
+              }
+            ],
+            "resourceGroupRef": {
+              "name": "lending"
+            },
+            "resources": {
+              "delegates": {
+                "fraud": {
+                  "agentCardRef": {
+                    "name": "brutor-demo-fraud-screener-agent"
+                  }
+                }
+              },
+              "mcp": {
+                "applications": {
+                  "mcpServerRef": {
+                    "name": "loan-applications"
+                  }
+                },
+                "bureau": {
+                  "mcpServerRef": {
+                    "name": "credit-bureau"
+                  }
+                }
+              },
+              "models": {
+                "fast": {
+                  "modelRef": {
+                    "name": "gpt-5.2"
+                  }
+                },
+                "strong": {
+                  "modelRef": {
+                    "name": "gpt-5.5"
+                  }
+                }
+              },
+              "skills": {
+                "affordability": {
+                  "source": "code/affordability"
+                }
+              }
+            },
+            "riskTier": "high",
+            "runPolicies": [
+              {
+                "name": "verify-before-report",
+                "spec": {
+                  "applies_to": {
+                    "action": "mcp:credit-bureau/bureau_get_report"
+                  },
+                  "effect": "deny",
+                  "event": {
+                    "action": "mcp:credit-bureau/bureau_verify_identity",
+                    "phase": "response",
+                    "where": {
+                      "eq": true,
+                      "fact": "verified"
+                    }
+                  },
+                  "kind": "requires",
+                  "mode": "audit"
+                }
+              }
+            ],
+            "scope": [
+              {
+                "from": "input.application_id",
+                "key": "application"
+              }
+            ],
+            "systemKind": "agent",
+            "triggers": [
+              {
+                "id": "api",
+                "kind": "api"
+              },
+              {
+                "id": "intake-hook",
+                "input": {
+                  "amount": "body.amount",
+                  "application_id": "body.application_id"
+                },
+                "kind": "webhook",
+                "secret": {
+                  "secretRef": {
+                    "env": "LOAN_INTAKE_WEBHOOK_SECRET"
+                  }
+                }
+              }
+            ],
+            "version": "0.5.0"
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "EvalSuite",
+          "metadata": {
+            "name": "smoke"
+          },
+          "spec": {
+            "agentRef": {
+              "name": "loan-screener"
+            },
+            "cases": [
+              {
+                "expect": {
+                  "maxCostUsd": 0.4,
+                  "notVisited": [
+                    "resolve_exceptions"
+                  ],
+                  "outcome": "application_processed.loan_approved",
+                  "state": "completed",
+                  "visited": [
+                    "intake",
+                    "credit_report",
+                    "affordability",
+                    "classify",
+                    "fraud_screen",
+                    "decide",
+                    "record"
+                  ]
+                },
+                "fixtures": {
+                  "mcp": {
+                    "applications": "evals/fixtures/applications/app-1001.json"
+                  }
+                },
+                "id": "affordable-low-risk",
+                "input": {
+                  "amount": 8000,
+                  "application_id": "APP-1001"
+                },
+                "tags": [
+                  "happy-path"
+                ]
+              },
+              {
+                "expect": {
+                  "held": true,
+                  "notVisited": [
+                    "classify",
+                    "decide"
+                  ],
+                  "outcome": "application_processed.loan_rejected",
+                  "state": "completed",
+                  "visited": [
+                    "record_decline"
+                  ]
+                },
+                "fixtures": {
+                  "mcp": {
+                    "applications": "evals/fixtures/applications/app-1002.json"
+                  }
+                },
+                "id": "unaffordable",
+                "input": {
+                  "amount": 90000,
+                  "application_id": "APP-1002"
+                }
+              }
+            ],
+            "concurrency": 4,
+            "environment": "staging",
+            "graders": [
+              {
+                "id": "reasons-cite-policy",
+                "model": "strong",
+                "on": "actions.decide.output",
+                "rubric": {
+                  "file": "evals/rubrics/reasons.md"
+                },
+                "scale": "1-5",
+                "threshold": 0.8
+              }
+            ],
+            "pass": {
+              "cases": 1.0,
+              "graders": 0.9,
+              "maxCostDeltaPct": 10
+            },
+            "repeat": 1
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RuntimeTarget",
+          "metadata": {
+            "labels": {
+              "region": "eu-west"
+            },
+            "name": "k8s-eu-west"
+          },
+          "spec": {
+            "adapter": "kubernetes",
+            "egress": {
+              "extraAllow": [
+                "bureau.example.com"
+              ]
+            },
+            "kubernetes": {
+              "inCluster": true,
+              "namespace": "agents",
+              "resources": {
+                "limits": {
+                  "memory": "1Gi"
+                },
+                "requests": {
+                  "cpu": "500m",
+                  "memory": "512Mi"
+                }
+              },
+              "runtimeClassName": "gvisor",
+              "serviceAccount": "brutor-agent-worker",
+              "spire": {
+                "audience": "brutor",
+                "socketPath": "/run/spire/agent.sock"
+              }
+            },
+            "workers": {
+              "max": 8,
+              "min": 2,
+              "slotsPerWorker": 64
+            }
+          }
+        },
+        {
+          "apiVersion": "ai.brutor/config/v1",
+          "kind": "RuntimeTarget",
+          "metadata": {
+            "description": "Workers on the developer's machine.",
+            "name": "laptop"
+          },
+          "spec": {
+            "adapter": "local",
+            "workers": {
+              "max": 1,
+              "min": 1,
+              "slotsPerWorker": 16
+            }
+          }
+        }
+      ],
+      "mint_contracts": false,
+      "stack": "agents"
+    },
+    "response": {
+      "adopt": false,
+      "api_version": "ai.brutor/config-plan/v1",
+      "expires_at": "2026-11-27T07:28:21.114701Z",
+      "followups": [],
+      "forgotten": [],
+      "generated_at": "2026-11-27T06:28:21.114701Z",
+      "kind": "Plan",
+      "mint_contracts": false,
+      "missing_permissions": [],
+      "plan_digest": "sha256:6ccce7271c965d511efa83c9af51d8d3daddf2c38cb8f398e3406914d118df2e",
+      "prune": false,
+      "required_permissions": [
+        "agent-runtime:maintainer"
+      ],
+      "resources": [
+        {
+          "action": "create",
+          "changes": [
+            {
+              "after": "ai.brutor/config/v1",
+              "path": "apiVersion"
+            },
+            {
+              "after": "RuntimeTarget",
+              "path": "kind"
+            },
+            {
+              "after": {
+                "region": "eu-west"
+              },
+              "path": "metadata.labels"
+            },
+            {
+              "after": "k8s-eu-west",
+              "path": "metadata.name"
+            },
+            {
+              "after": "kubernetes",
+              "path": "spec.adapter"
+            },
+            {
+              "after": {
+                "extraAllow": [
+                  "bureau.example.com"
+                ]
+              },
+              "path": "spec.egress"
+            },
+            {
+              "after": {
+                "inCluster": true,
+                "namespace": "agents",
+                "resources": {
+                  "limits": {
+                    "memory": "1Gi"
+                  },
+                  "requests": {
+                    "cpu": "500m",
+                    "memory": "512Mi"
+                  }
+                },
+                "runtimeClassName": "gvisor",
+                "serviceAccount": "brutor-agent-worker",
+                "spire": {
+                  "audience": "brutor",
+                  "socketPath": "/run/spire/agent.sock"
+                }
+              },
+              "path": "spec.kubernetes"
+            },
+            {
+              "after": {
+                "max": 8,
+                "min": 2,
+                "slotsPerWorker": 64
+              },
+              "path": "spec.workers"
+            }
+          ],
+          "desired_digest": "sha256:160aa67baeb83cc187242bc5e0d43bd91093722d044ca7c9a2b5eb002d18b192",
+          "kind": "RuntimeTarget",
+          "name": "k8s-eu-west",
+          "required_permission": "agent-runtime:maintainer"
+        },
+        {
+          "action": "create",
+          "changes": [
+            {
+              "after": "ai.brutor/config/v1",
+              "path": "apiVersion"
+            },
+            {
+              "after": "RuntimeTarget",
+              "path": "kind"
+            },
+            {
+              "after": "Workers on the developer's machine.",
+              "path": "metadata.description"
+            },
+            {
+              "after": "laptop",
+              "path": "metadata.name"
+            },
+            {
+              "after": "local",
+              "path": "spec.adapter"
+            },
+            {
+              "after": {
+                "max": 1,
+                "min": 1,
+                "slotsPerWorker": 16
+              },
+              "path": "spec.workers"
+            }
+          ],
+          "desired_digest": "sha256:278f4c764f138f9b9ed134abb3035a7d737af895fa2973b15be1c08a8e9da558",
+          "kind": "RuntimeTarget",
+          "name": "laptop",
+          "required_permission": "agent-runtime:maintainer"
+        },
+        {
+          "action": "create",
+          "changes": [
+            {
+              "after": "ai.brutor/config/v1",
+              "path": "apiVersion"
+            },
+            {
+              "after": "Agent",
+              "path": "kind"
+            },
+            {
+              "after": {
+                "team": "credit-risk"
+              },
+              "path": "metadata.labels"
+            },
+            {
+              "after": "loan-screener",
+              "path": "metadata.name"
+            },
+            {
+              "after": [
+                {
+                  "args": {
+                    "application_id": "{{ input.application_id }}"
+                  },
+                  "id": "intake",
+                  "kind": "tool",
+                  "output": {
+                    "schema": {
+                      "$ref": "schemas/application.json"
+                    }
+                  },
+                  "tool": {
+                    "name": "applications_get",
+                    "server": "applications"
+                  }
+                },
+                {
+                  "args": {
+                    "applicant_id": "{{ actions.intake.output.applicant_id }}"
+                  },
+                  "id": "credit_report",
+                  "kind": "tool",
+                  "sensitive": true,
+                  "tool": {
+                    "name": "bureau_get_report",
+                    "server": "bureau"
+                  }
+                },
+                {
+                  "args": {
+                    "amount": {
+                      "$cel": "input.amount"
+                    },
+                    "income": {
+                      "$cel": "actions.intake.output.income"
+                    }
+                  },
+                  "id": "affordability",
+                  "kind": "code",
+                  "output": {
+                    "schema": {
+                      "properties": {
+                        "verdict": {
+                          "enum": [
+                            "affordable",
+                            "unaffordable"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "verdict"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "script": "scripts/check.py",
+                  "skill": "affordability"
+                },
+                {
+                  "context": [
+                    {
+                      "file": "context/lending-policy.md"
+                    },
+                    {
+                      "as": "credit_report",
+                      "from": "actions.credit_report.output",
+                      "maxTokens": 4000
+                    }
+                  ],
+                  "id": "classify",
+                  "kind": "model",
+                  "model": "fast",
+                  "output": {
+                    "schema": {
+                      "properties": {
+                        "band": {
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "band"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "prompt": {
+                    "file": "prompts/classify.md.j2"
+                  },
+                  "temperature": 0
+                },
+                {
+                  "capability": "screen_applicant",
+                  "delegate": "fraud",
+                  "expectOutcomes": [
+                    "screening_completed.clear",
+                    "screening_completed.review",
+                    "screening_completed.hit"
+                  ],
+                  "id": "fraud_screen",
+                  "kind": "delegate",
+                  "message": {
+                    "inline": "Screen applicant {{ actions.intake.output.applicant_id }}"
+                  }
+                },
+                {
+                  "args": {
+                    "application_id": "{{ input.application_id }}",
+                    "note": "Referred: exception review"
+                  },
+                  "decision": {
+                    "select": "brutor.autonomy == 'restricted' || input.amount > 25000 ? 'planned' : 'model'"
+                  },
+                  "id": "resolve_exceptions",
+                  "kind": "tool",
+                  "planner": {
+                    "envelope": {
+                      "budget": {
+                        "costUsd": 0.15,
+                        "duration": "PT3M",
+                        "modelCalls": 6,
+                        "tokens": 20000,
+                        "toolCalls": 8
+                      },
+                      "maxTurns": 6,
+                      "onExhausted": "fallback"
+                    },
+                    "may": {
+                      "next": [
+                        "decide"
+                      ],
+                      "tools": [
+                        "bureau/bureau_get_history",
+                        "applications/applications_get_documents"
+                      ]
+                    },
+                    "model": "strong",
+                    "prompt": {
+                      "file": "prompts/resolve.md.j2"
+                    }
+                  },
+                  "title": "Resolve exceptions",
+                  "tool": {
+                    "name": "applications_add_note",
+                    "server": "applications"
+                  }
+                },
+                {
+                  "id": "decide",
+                  "kind": "model",
+                  "model": "strong",
+                  "output": {
+                    "schema": {
+                      "$ref": "schemas/decision.json"
+                    }
+                  },
+                  "prompt": {
+                    "file": "prompts/decide.md.j2"
+                  }
+                },
+                {
+                  "args": {
+                    "application_id": "{{ input.application_id }}",
+                    "recommendation": "{{ actions.decide.output.recommendation }}"
+                  },
+                  "closesRun": true,
+                  "id": "record",
+                  "kind": "tool",
+                  "onHold": {
+                    "fallback": {
+                      "action": "hold_note",
+                      "outcome": "application_processed.held_for_underwriter"
+                    },
+                    "mode": "suspend"
+                  },
+                  "outcome": {
+                    "from": "actions.decide.output.recommendation",
+                    "map": {
+                      "approve": "application_processed.loan_approved",
+                      "decline": "application_processed.loan_rejected",
+                      "refer": "application_processed.loan_referred"
+                    }
+                  },
+                  "tool": {
+                    "name": "applications_set_recommendation",
+                    "server": "applications"
+                  }
+                },
+                {
+                  "args": {
+                    "application_id": "{{ input.application_id }}",
+                    "recommendation": "decline"
+                  },
+                  "closesRun": true,
+                  "id": "record_decline",
+                  "kind": "tool",
+                  "onHold": {
+                    "fallback": {
+                      "action": "hold_note",
+                      "outcome": "application_processed.held_for_underwriter"
+                    },
+                    "mode": "suspend"
+                  },
+                  "outcome": "application_processed.loan_rejected",
+                  "tool": {
+                    "name": "applications_set_recommendation",
+                    "server": "applications"
+                  }
+                },
+                {
+                  "args": {
+                    "application_id": "{{ input.application_id }}",
+                    "note": "Held for underwriter"
+                  },
+                  "closesRun": true,
+                  "id": "hold_note",
+                  "kind": "tool",
+                  "outcome": "application_processed.held_for_underwriter",
+                  "tool": {
+                    "name": "applications_add_note",
+                    "server": "applications"
+                  }
+                }
+              ],
+              "path": "spec.actions"
+            },
+            {
+              "after": [
+                {
+                  "tool": {
+                    "name": "applications_set_recommendation",
+                    "server": "applications"
+                  },
+                  "when": "args.recommendation == 'decline'"
+                }
+              ],
+              "path": "spec.approvals"
+            },
+            {
+              "after": {
+                "keys": [
+                  {
+                    "key": "application",
+                    "source": "declared"
+                  }
+                ],
+                "mode": "enforce",
+                "onUnbound": "deny",
+                "rules": [
+                  {
+                    "argument": "application_id",
+                    "key": "application",
+                    "tool": "applications_get"
+                  },
+                  {
+                    "argument": "application_id",
+                    "key": "application",
+                    "tool": "applications_set_recommendation"
+                  },
+                  {
+                    "argument": "application_id",
+                    "key": "application",
+                    "tool": "applications_add_note"
+                  }
+                ]
+              },
+              "path": "spec.dataScope"
+            },
+            {
+              "after": "Pre-screens consumer loan applications.",
+              "path": "spec.description"
+            },
+            {
+              "after": {
+                "maxCostPerRunUsd": 0.4,
+                "maxDelegationDepthPerRun": 2,
+                "maxDurationSecondsPerRun": 600,
+                "maxLlmCallsPerRun": 10,
+                "maxTokensPerRun": 60000
+              },
+              "path": "spec.envelope"
+            },
+            {
+              "after": [
+                {
+                  "identity": {
+                    "credential": "boundKey"
+                  },
+                  "name": "dev",
+                  "runtimeRef": {
+                    "name": "laptop"
+                  }
+                },
+                {
+                  "fixtures": true,
+                  "identity": {
+                    "credential": "workload",
+                    "via": "kubernetes"
+                  },
+                  "name": "staging",
+                  "runtimeRef": {
+                    "name": "k8s-eu-west"
+                  }
+                },
+                {
+                  "identity": {
+                    "bind": "pop",
+                    "credential": "workloadPop",
+                    "via": "spiffe"
+                  },
+                  "name": "prod",
+                  "overrides": {
+                    "envelope": {
+                      "maxCostPerRunUsd": 0.3
+                    }
+                  },
+                  "promotion": {
+                    "from": "staging",
+                    "requires": {
+                      "assuranceGate": "assured_with_exceptions",
+                      "evalSuites": [
+                        "smoke"
+                      ]
+                    }
+                  },
+                  "runtimeRef": {
+                    "name": "k8s-eu-west"
+                  }
+                }
+              ],
+              "path": "spec.environments"
+            },
+            {
+              "after": [
+                {
+                  "name": "bureau-verified",
+                  "spec": {
+                    "action": "mcp:credit-bureau/bureau_verify_identity",
+                    "facts": [
+                      {
+                        "name": "verified",
+                        "path": "/verified",
+                        "type": "boolean"
+                      }
+                    ],
+                    "phase": "response"
+                  }
+                }
+              ],
+              "path": "spec.factExtractors"
+            },
+            {
+              "after": {
+                "schema": {
+                  "$ref": "schemas/run-input.json"
+                }
+              },
+              "path": "spec.inputs"
+            },
+            {
+              "after": "Pre-screening of consumer credit applications; a human decides declines.",
+              "path": "spec.intendedUse"
+            },
+            {
+              "after": {
+                "bounds": {
+                  "maxActionExecutions": 20,
+                  "maxDuration": "PT10M"
+                },
+                "edges": [
+                  {
+                    "from": "intake",
+                    "to": "credit_report"
+                  },
+                  {
+                    "from": "credit_report",
+                    "to": "affordability"
+                  },
+                  {
+                    "from": "affordability",
+                    "to": "classify",
+                    "when": "output.verdict == 'affordable'"
+                  },
+                  {
+                    "from": "affordability",
+                    "to": "record_decline",
+                    "when": "output.verdict == 'unaffordable'"
+                  },
+                  {
+                    "from": "classify",
+                    "to": "fraud_screen"
+                  },
+                  {
+                    "from": "fraud_screen",
+                    "to": "resolve_exceptions",
+                    "when": "actions.fraud_screen.outcome != 'screening_completed.clear'"
+                  },
+                  {
+                    "from": "fraud_screen",
+                    "to": "decide",
+                    "when": "actions.fraud_screen.outcome == 'screening_completed.clear'"
+                  },
+                  {
+                    "from": "resolve_exceptions",
+                    "onlyIn": "model",
+                    "to": "decide"
+                  },
+                  {
+                    "from": "resolve_exceptions",
+                    "onlyIn": "planned",
+                    "to": "hold_note"
+                  },
+                  {
+                    "from": "decide",
+                    "to": "record"
+                  }
+                ],
+                "kind": "graph",
+                "start": "intake"
+              },
+              "path": "spec.loop"
+            },
+            {
+              "after": {
+                "longTerm": {
+                  "scopes": [
+                    "subject"
+                  ],
+                  "subjectKey": "application",
+                  "ttl": {
+                    "subject": "P180D"
+                  },
+                  "write": {
+                    "maxPerRun": 0,
+                    "steps": []
+                  }
+                }
+              },
+              "path": "spec.memory"
+            },
+            {
+              "after": [
+                {
+                  "countsTowardBaseline": true,
+                  "id": "application_processed",
+                  "label": "Application processed",
+                  "variants": [
+                    {
+                      "expect": {
+                        "requiresCapabilities": [
+                          "applications_set_recommendation"
+                        ]
+                      },
+                      "id": "loan_approved",
+                      "label": "Recommended: approve"
+                    },
+                    {
+                      "expect": {
+                        "requiresCapabilities": [
+                          "applications_set_recommendation"
+                        ]
+                      },
+                      "id": "loan_rejected",
+                      "label": "Recommended: decline"
+                    },
+                    {
+                      "expect": {
+                        "requiresCapabilities": [
+                          "applications_set_recommendation"
+                        ]
+                      },
+                      "id": "loan_referred",
+                      "label": "Recommended: refer"
+                    },
+                    {
+                      "expect": {
+                        "requiresCapabilities": [
+                          "applications_add_note"
+                        ]
+                      },
+                      "id": "held_for_underwriter",
+                      "label": "Held for underwriter"
+                    }
+                  ]
+                }
+              ],
+              "path": "spec.outcomes"
+            },
+            {
+              "after": {
+                "name": "lending"
+              },
+              "path": "spec.resourceGroupRef"
+            },
+            {
+              "after": {
+                "delegates": {
+                  "fraud": {
+                    "agentCardRef": {
+                      "name": "brutor-demo-fraud-screener-agent"
+                    }
+                  }
+                },
+                "mcp": {
+                  "applications": {
+                    "mcpServerRef": {
+                      "name": "loan-applications"
+                    }
+                  },
+                  "bureau": {
+                    "mcpServerRef": {
+                      "name": "credit-bureau"
+                    }
+                  }
+                },
+                "models": {
+                  "fast": {
+                    "modelRef": {
+                      "name": "gpt-5.2"
+                    }
+                  },
+                  "strong": {
+                    "modelRef": {
+                      "name": "gpt-5.5"
+                    }
+                  }
+                },
+                "skills": {
+                  "affordability": {
+                    "source": "code/affordability"
+                  }
+                }
+              },
+              "path": "spec.resources"
+            },
+            {
+              "after": "high",
+              "path": "spec.riskTier"
+            },
+            {
+              "after": [
+                {
+                  "name": "verify-before-report",
+                  "spec": {
+                    "applies_to": {
+                      "action": "mcp:credit-bureau/bureau_get_report"
+                    },
+                    "effect": "deny",
+                    "event": {
+                      "action": "mcp:credit-bureau/bureau_verify_identity",
+                      "phase": "response",
+                      "where": {
+                        "eq": true,
+                        "fact": "verified"
+                      }
+                    },
+                    "kind": "requires",
+                    "mode": "audit"
+                  }
+                }
+              ],
+              "path": "spec.runPolicies"
+            },
+            {
+              "after": [
+                {
+                  "from": "input.application_id",
+                  "key": "application"
+                }
+              ],
+              "path": "spec.scope"
+            },
+            {
+              "after": "agent",
+              "path": "spec.systemKind"
+            },
+            {
+              "after": [
+                {
+                  "id": "api",
+                  "kind": "api"
+                },
+                {
+                  "id": "intake-hook",
+                  "input": {
+                    "amount": "body.amount",
+                    "application_id": "body.application_id"
+                  },
+                  "kind": "webhook",
+                  "secret": {
+                    "secretRef": {
+                      "env": "LOAN_INTAKE_WEBHOOK_SECRET"
+                    }
+                  }
+                }
+              ],
+              "path": "spec.triggers"
+            },
+            {
+              "after": "0.5.0",
+              "path": "spec.version"
+            }
+          ],
+          "desired_digest": "sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a",
+          "effects": [
+            "registers version 0.5.0 (sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a)",
+            "deploys 0.5.0 to dev",
+            "deploys 0.5.0 to staging",
+            "prod: changes only by promotion from staging"
+          ],
+          "kind": "Agent",
+          "name": "loan-screener",
+          "required_permission": "agent-runtime:author"
+        },
+        {
+          "action": "create",
+          "changes": [
+            {
+              "after": "ai.brutor/config/v1",
+              "path": "apiVersion"
+            },
+            {
+              "after": "EvalSuite",
+              "path": "kind"
+            },
+            {
+              "after": "smoke",
+              "path": "metadata.name"
+            },
+            {
+              "after": {
+                "name": "loan-screener"
+              },
+              "path": "spec.agentRef"
+            },
+            {
+              "after": [
+                {
+                  "expect": {
+                    "maxCostUsd": 0.4,
+                    "notVisited": [
+                      "resolve_exceptions"
+                    ],
+                    "outcome": "application_processed.loan_approved",
+                    "state": "completed",
+                    "visited": [
+                      "intake",
+                      "credit_report",
+                      "affordability",
+                      "classify",
+                      "fraud_screen",
+                      "decide",
+                      "record"
+                    ]
+                  },
+                  "fixtures": {
+                    "mcp": {
+                      "applications": "evals/fixtures/applications/app-1001.json"
+                    }
+                  },
+                  "id": "affordable-low-risk",
+                  "input": {
+                    "amount": 8000,
+                    "application_id": "APP-1001"
+                  },
+                  "tags": [
+                    "happy-path"
+                  ]
+                },
+                {
+                  "expect": {
+                    "held": true,
+                    "notVisited": [
+                      "classify",
+                      "decide"
+                    ],
+                    "outcome": "application_processed.loan_rejected",
+                    "state": "completed",
+                    "visited": [
+                      "record_decline"
+                    ]
+                  },
+                  "fixtures": {
+                    "mcp": {
+                      "applications": "evals/fixtures/applications/app-1002.json"
+                    }
+                  },
+                  "id": "unaffordable",
+                  "input": {
+                    "amount": 90000,
+                    "application_id": "APP-1002"
+                  }
+                }
+              ],
+              "path": "spec.cases"
+            },
+            {
+              "after": 4,
+              "path": "spec.concurrency"
+            },
+            {
+              "after": "staging",
+              "path": "spec.environment"
+            },
+            {
+              "after": [
+                {
+                  "id": "reasons-cite-policy",
+                  "model": "strong",
+                  "on": "actions.decide.output",
+                  "rubric": {
+                    "file": "evals/rubrics/reasons.md"
+                  },
+                  "scale": "1-5",
+                  "threshold": 0.8
+                }
+              ],
+              "path": "spec.graders"
+            },
+            {
+              "after": {
+                "cases": 1.0,
+                "graders": 0.9,
+                "maxCostDeltaPct": 10
+              },
+              "path": "spec.pass"
+            },
+            {
+              "after": 1,
+              "path": "spec.repeat"
+            }
+          ],
+          "desired_digest": "sha256:c6cac432b7c0a0fab72944469dced868456f02323ab0abc49c97a9dc5f3d2453",
+          "kind": "EvalSuite",
+          "name": "smoke",
+          "required_permission": "agent-runtime:author"
+        }
+      ],
+      "retained": [],
+      "signature": "cpl_01M8DV1JZTB2490D4PE7VV7HDP.f5ab55086301e817e466d961f7d261a0fbce7b7c987c8e7d7b2624b3c3e0fbc4",
+      "stack": "agents",
+      "summary": {
+        "adopt": 0,
+        "conflict": 0,
+        "create": 4,
+        "delete": 0,
+        "noop": 0,
+        "pending": 0,
+        "retained": 0,
+        "update": 0
+      },
+      "tenant_id": "default",
+      "warnings": []
+    }
+  },
+  "replan": {
+    "response": {
+      "adopt": false,
+      "api_version": "ai.brutor/config-plan/v1",
+      "expires_at": "2026-11-27T07:28:21.219490Z",
+      "followups": [],
+      "forgotten": [],
+      "generated_at": "2026-11-27T06:28:21.219490Z",
+      "kind": "Plan",
+      "mint_contracts": false,
+      "missing_permissions": [],
+      "plan_digest": "sha256:3fc210541fa5f32a35888a51aa36acd70ae2c38646edbdee6d65c40448473d04",
+      "prune": false,
+      "required_permissions": [
+        "agent-runtime:author"
+      ],
+      "resources": [
+        {
+          "action": "noop",
+          "changed_outside": false,
+          "desired_digest": "sha256:160aa67baeb83cc187242bc5e0d43bd91093722d044ca7c9a2b5eb002d18b192",
+          "kind": "RuntimeTarget",
+          "live_digest": "sha256:160aa67baeb83cc187242bc5e0d43bd91093722d044ca7c9a2b5eb002d18b192",
+          "name": "k8s-eu-west",
+          "owner_stack": "agents",
+          "required_permission": "agent-runtime:maintainer"
+        },
+        {
+          "action": "noop",
+          "changed_outside": false,
+          "desired_digest": "sha256:278f4c764f138f9b9ed134abb3035a7d737af895fa2973b15be1c08a8e9da558",
+          "kind": "RuntimeTarget",
+          "live_digest": "sha256:278f4c764f138f9b9ed134abb3035a7d737af895fa2973b15be1c08a8e9da558",
+          "name": "laptop",
+          "owner_stack": "agents",
+          "required_permission": "agent-runtime:maintainer"
+        },
+        {
+          "action": "noop",
+          "changed_outside": false,
+          "desired_digest": "sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a",
+          "effects": [
+            "prod: changes only by promotion from staging"
+          ],
+          "kind": "Agent",
+          "live_digest": "sha256:8b74baf84d015a9715577cc5ed3001d3cce5e7a477588de4ff31e4c52d51bf8a",
+          "name": "loan-screener",
+          "owner_stack": "agents",
+          "required_permission": "agent-runtime:author"
+        },
+        {
+          "action": "noop",
+          "changed_outside": false,
+          "desired_digest": "sha256:c6cac432b7c0a0fab72944469dced868456f02323ab0abc49c97a9dc5f3d2453",
+          "kind": "EvalSuite",
+          "live_digest": "sha256:c6cac432b7c0a0fab72944469dced868456f02323ab0abc49c97a9dc5f3d2453",
+          "name": "smoke",
+          "owner_stack": "agents",
+          "required_permission": "agent-runtime:author"
+        }
+      ],
+      "retained": [],
+      "signature": "cpl_01M8DV1K33WM6ST6MGZFFH7F1A.5c53bed1db5bc3d462cd031a285ca09adcf6a4234d2c10219e4dbfc5e93a5214",
+      "stack": "agents",
+      "summary": {
+        "adopt": 0,
+        "conflict": 0,
+        "create": 0,
+        "delete": 0,
+        "noop": 4,
+        "pending": 0,
+        "retained": 0,
+        "update": 0
+      },
+      "tenant_id": "default",
+      "warnings": []
+    }
+  }
+}

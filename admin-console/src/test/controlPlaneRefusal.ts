@@ -95,7 +95,7 @@ export const STORED_WITH_REFUSED: Record<RefusedDocument, Doc> = {
 /** What `STORED_WITH_REFUSED[kind]` keeps once the refused settings are out. */
 export const STORED_KEPT: Record<RefusedDocument, Doc> = {
     mcp_limits: { execution: { timeout_seconds: 30 }, data: { max_payload_size_mb: 4 } },
-    media_limits: { image_generation: { daily_images: 10 } },
+    media_limits: { image_generation: { daily_images: 10, monthly_images: 100, daily_warning_percent: 80, monthly_warning_percent: 90 } },
     media_governance: { image_generation: { max_images_per_request: 2 } },
     llm_limits: { budget: { daily_limit_usd: 10 } },
     llm_governance: { context_window: { max_output_tokens: 1000, enforce: 'clamp' } },

@@ -311,7 +311,7 @@ class TestLoginTenantAdmin:
         payload = read_session(db, result["access_token"])
         assert payload["tenant_id"] == tenant.id
         assert payload["role_name"] == TenantDefaultRole.ADMIN_USER.value
-        assert "tenant:admin" in payload["permissions"]
+        assert "permissions" not in payload  # the database says; the token fits a cookie
 
     def test_login_resolves_tenant_from_username_when_not_provided(
         self, db: Session, svc: UnifiedAuthService

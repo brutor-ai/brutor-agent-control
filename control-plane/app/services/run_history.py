@@ -230,13 +230,20 @@ def history_state(db: Session, tenant_id: str, root_task_id: str, run: Optional[
     }
 
 
-def decisions(db: Session, tenant_id: str, root_task_id: str) -> List[Dict[str, Any]]:
+def decisions(db: Session, tenant_id: str, root_task_id: str, *, limit: int, offset: int = 0) -> Tuple[List[Dict[str, Any]], int]:
+    """One page of the run's policy verdicts in `(seq, policy_id)` order (the
+    table's key, so a total order), and how many the run has in all."""
+    matching = db.query(RunPolicyDecision).filter(
+        RunPolicyDecision.tenant_id == tenant_id, RunPolicyDecision.root_task_id == root_task_id
+    )
+    total = matching.with_entities(func.count()).scalar() or 0
     rows = (
-        db.query(RunPolicyDecision)
-        .filter(RunPolicyDecision.tenant_id == tenant_id, RunPolicyDecision.root_task_id == root_task_id)
+        matching.order_by(RunPolicyDecision.seq, RunPolicyDecision.policy_id)
+        .offset(offset)
+        .limit(limit)
         .all()
     )
-    return [r.to_dict() for r in sorted(rows, key=lambda r: (r.seq, r.policy_id.encode("utf-8")))]
+    return [r.to_dict() for r in rows], int(total)
 
 
 __all__ = [

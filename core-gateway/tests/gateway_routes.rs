@@ -18,17 +18,24 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 /// Helper: build a minimal router containing only the version endpoint.
-/// The handler reads the edition from the gateway's state (the composition);
-/// with no state to give it here, the route answers what the handler
-/// answers for a Community composition (`version_info`). The handler itself
-/// is asked on an assembled gateway in `integration::community_composition`.
+/// The handler reads the composition from the gateway's state; with no state
+/// to give it here, the route answers what the handler answers for a
+/// Community composition that serves the Community document (`version_of`).
+/// The handler itself is asked on an assembled gateway in
+/// `integration::community_composition`.
 fn version_app() -> Router {
     Router::new().route(
         "/v1/version",
         get(|| async {
-            axum::Json(brutor_gateway_core::routes::gateway::version_info(
-                brutor_gateway_core::services::edition::Edition::Community,
-            ))
+            let composition = brutor_gateway_core::services::edition::Composition::community();
+            composition.record_served_document(
+                &brutor_gateway_core::builder::GatewayBuilder::openapi_document(&[])
+                    .expect("the Community document"),
+            );
+            axum::Json(
+                brutor_gateway_core::routes::gateway::version_of(&composition)
+                    .expect("a document is recorded"),
+            )
         }),
     )
 }
@@ -94,8 +101,11 @@ async fn version_returns_correct_runtime() {
     assert_eq!(json["runtime"], "rust/tokio");
 }
 
+/// The features are the Enterprise features of the edition boundary, each
+/// a capability: a Community composition is composed of none and has no
+/// licence. No hard-coded list of Community features is answered.
 #[tokio::test]
-async fn version_contains_all_feature_flags() {
+async fn version_reports_every_enterprise_feature_and_none_as_available() {
     let app = version_app();
 
     let response = app
@@ -111,14 +121,61 @@ async fn version_contains_all_feature_flags() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-    let features = &json["features"];
-    assert!(features["llm_streaming"].as_bool().unwrap());
-    assert!(features["mcp_proxy"].as_bool().unwrap());
-    assert!(features["virtual_mcp"].as_bool().unwrap());
-    assert!(features["oauth_proxy"].as_bool().unwrap());
-    assert!(features["skill_execution"].as_bool().unwrap());
-    assert!(features["guardrails"].as_bool().unwrap());
-    assert!(features["usage_tracking"].as_bool().unwrap());
+    let features = json["features"].as_object().expect("features");
+    let ids: Vec<&str> = features.keys().map(String::as_str).collect();
+    assert_eq!(
+        ids,
+        brutor_gateway_core::services::edition::ENTERPRISE_FEATURES
+    );
+    for (feature, capability) in features {
+        assert_eq!(
+            capability,
+            &serde_json::json!({"available": false, "licensed": null}),
+            "a Community gateway reports {feature} as an Enterprise capability"
+        );
+    }
+    assert!(json.get("entitlements").is_none(), "{json}");
+    assert!(json.get("withheld").is_none(), "{json}");
+}
+
+/// `api` names the Community document and its digest is the digest of the
+/// recorded snapshot (`tests/fixtures/openapi_snapshot.json`, whose masked
+/// `info.version` the digest leaves out): a client generated from the
+/// recording finds the server's API equal to its own.
+#[tokio::test]
+async fn version_names_the_community_document_by_the_digest_of_its_recording() {
+    let app = version_app();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/version")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["api"]["document"], "core-community");
+    let recorded: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/openapi_snapshot.json"),
+        )
+        .expect("the recorded document"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        json["api"]["sha256"],
+        brutor_gateway_core::services::edition::api_digest(&recorded),
+        "the served Community document differs from its recording: re-record the snapshot"
+    );
+    let sha = json["api"]["sha256"].as_str().expect("sha256");
+    assert_eq!(sha.len(), 64);
+    assert!(
+        sha.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
 }
 
 #[tokio::test]
@@ -323,7 +380,7 @@ async fn cors_preflight_returns_200() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn version_has_exactly_five_top_level_keys() {
+async fn version_has_exactly_six_top_level_keys() {
     let app = version_app();
 
     let response = app
@@ -342,8 +399,8 @@ async fn version_has_exactly_five_top_level_keys() {
     let obj = json.as_object().expect("response must be a JSON object");
     assert_eq!(
         obj.len(),
-        5,
-        "expected 5 top-level keys (service, version, runtime, edition, features), got {}: {:?}",
+        6,
+        "expected 6 top-level keys (service, version, runtime, edition, api, features), got {}: {:?}",
         obj.len(),
         obj.keys().collect::<Vec<_>>()
     );
@@ -353,10 +410,15 @@ async fn version_has_exactly_five_top_level_keys() {
     // The edition.
     assert_eq!(obj["edition"], "community");
     assert!(obj.contains_key("features"));
+    let api = obj["api"].as_object().expect("api");
+    assert_eq!(
+        api.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["document", "sha256"]
+    );
 }
 
 #[tokio::test]
-async fn version_features_has_exactly_seven_flags() {
+async fn version_features_are_the_enterprise_features_of_the_boundary_each_with_two_keys() {
     let app = version_app();
 
     let response = app
@@ -377,11 +439,20 @@ async fn version_features_has_exactly_seven_flags() {
         .expect("features must be a JSON object");
     assert_eq!(
         features.len(),
-        7,
-        "expected 7 feature flags, got {}: {:?}",
+        13,
+        "expected the 13 Enterprise features of editions.yaml, got {}: {:?}",
         features.len(),
         features.keys().collect::<Vec<_>>()
     );
+    for (feature, capability) in features {
+        let keys: Vec<&str> = capability
+            .as_object()
+            .expect("a capability is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["available", "licensed"], "{feature}");
+    }
 }
 
 #[tokio::test]

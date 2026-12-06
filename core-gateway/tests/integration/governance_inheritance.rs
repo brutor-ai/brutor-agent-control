@@ -87,6 +87,48 @@ async fn group_row(pool: &PgPool, id: &str) -> brutor_gateway_core::models::db::
     .expect("group row")
 }
 
+// ── MCP capability filters of a group granted through its own configuration ──
+
+/// Two configurations of one server in the tenant; the group is granted the
+/// server through the second (by id), and its filter, stored against that
+/// configuration as the control plane stores it, disables `write`. The call
+/// is refused. The filters were read against the tenant's first
+/// configuration of the server, which holds no row of the group's, so the
+/// group's default applied and the disabled tool was served (fail open).
+#[sqlx::test(migrations = "./tests/migrations")]
+async fn a_filter_of_the_configuration_the_group_is_granted_through_decides(pool: PgPool) {
+    common::seed_tenant(&pool, T).await;
+    common::seed_resource_group(&pool, "rg-cfg-other", T).await;
+    common::seed_resource_group(&pool, "rg-cfg-mine", T).await;
+    common::seed_mcp_server(&pool, "srv-cfg", T, "server-cfg").await;
+    common::seed_server_config(&pool, "cfg-cfg-a", T, "srv-cfg").await;
+    common::seed_server_config(&pool, "cfg-cfg-b", T, "srv-cfg").await;
+    common::bind_server_config_to_rg(&pool, "cfg-cfg-a", "rg-cfg-other").await;
+    common::bind_server_config_to_rg(&pool, "cfg-cfg-b", "rg-cfg-mine").await;
+    for (tool, access) in [("read", "enabled"), ("write", "disabled")] {
+        common::set_mcp_capability_filter(
+            &pool,
+            T,
+            "rg-cfg-mine",
+            "cfg-cfg-b",
+            "tool",
+            tool,
+            access,
+        )
+        .await;
+    }
+    let mine = [group_row(&pool, "rg-cfg-mine").await];
+    for (tool, served) in [("read", true), ("write", false), ("unlisted", false)] {
+        let access =
+            usage::check_mcp_capability_access(&pool, "srv-cfg", "tool", tool, &mine).await;
+        assert_eq!(
+            !matches!(access, CapabilityAccess::Denied),
+            served,
+            "{tool}: the group's own filter decides, got {access:?}"
+        );
+    }
+}
+
 // ── MCP group-wide default access ───────────────────────────────────────
 
 #[sqlx::test(migrations = "./tests/migrations")]

@@ -26,6 +26,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import credential
 from app.core.photo_token import photo_token_ok
 from app.database import get_db
 
@@ -37,6 +38,7 @@ def create_public_assets_router() -> APIRouter:
         "/users/end-user/{user_id}/photo",
         summary="End-user profile photo",
         description="Serve an end-user's profile photo (public, cacheable).",
+        openapi_extra=credential("the photo's capability token (the `h` query parameter)"),
     )
     def get_end_user_photo(
         user_id: int,
@@ -74,6 +76,7 @@ def create_public_assets_router() -> APIRouter:
         "/users/admin/{admin_id}/photo",
         summary="Admin user profile photo",
         description="Serve an admin user's profile photo (public, cacheable).",
+        openapi_extra=credential("the photo's capability token (the `h` query parameter)"),
     )
     def get_admin_user_photo(
         admin_id: str,

@@ -158,6 +158,9 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
                         const { provider } = getModelProvider(model.name, model.provider);
                         const isRemoving = removingId === model.id;
                         const isInherited = model.is_inherited;
+                        // Bound through a routing group this group binds: the
+                        // binding follows the routing group.
+                        const via = model.bound_via_routing_group ?? null;
 
                         // The icon should track the *actual* serving
                         // platform from the model row (e.g. ollama),
@@ -222,7 +225,17 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
 
                                 {/* Inherited Status */}
                                 <td className="px-4 py-4 whitespace-nowrap">
-                                    {isInherited ? (
+                                    {via ? (
+                                        <div
+                                            className="inline-flex items-center space-x-1 px-2 py-1 bg-surface-alt rounded-full"
+                                            title={`Bound because the group binds routing group ${via}; it follows the routing group`}
+                                        >
+                                            <ArrowUpRight className="w-3 h-3 text-muted" />
+                                            <span className="text-xs font-medium text-secondary">
+                                                Via routing group {via}
+                                            </span>
+                                        </div>
+                                    ) : isInherited ? (
                                         <div className="inline-flex items-center space-x-1 px-2 py-1 bg-surface-alt rounded-full">
                                             <ArrowUpRight className="w-3 h-3 text-muted" />
                                             <span className="text-xs font-medium text-secondary">
@@ -256,6 +269,7 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
 
                                 {/* Actions */}
                                 <td className="px-4 py-4 whitespace-nowrap text-right">
+                                    {via ? null : (
                                     <div className="flex items-center justify-end space-x-1">
                                         <button
                                             onClick={() => onConfigureGovernance?.(model)}
@@ -300,6 +314,7 @@ const GroupLLModelsTableView: React.FC<GroupLLModelsTableViewProps> = ({
                                             </button>
                                         )}
                                     </div>
+                                    )}
                                 </td>
                             </tr>
                         );

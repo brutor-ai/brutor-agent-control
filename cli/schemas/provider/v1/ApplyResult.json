@@ -1,0 +1,267 @@
+{
+  "$defs": {
+    "ConfigAppliedResource": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "create",
+            "update",
+            "delete",
+            "adopt",
+            "noop",
+            "pending"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "resource_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resource Id"
+        },
+        "applied_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Applied Digest"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "action"
+      ],
+      "title": "ConfigAppliedResource",
+      "type": "object"
+    },
+    "ConfigFollowup": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "description": "`proxy_cache_invalidation`: the core reloads what changed (published at the commit); `mcp_capability_discovery`: the control plane discovers the MCP server's tools, resources and prompts (run after the commit); `contract_mint`: a draft contract of the AI System is minted from its resolved configuration when that changed (run after the commit, asked for with `mint_contracts`); `skill_scan`: admission's scanners scan the version the apply validated (queued after the commit, run by the Core Gateway); `skill_publication`: a version the documents publish waits on admission (state pending until an apply after it clears)",
+          "enum": [
+            "proxy_cache_invalidation",
+            "mcp_capability_discovery",
+            "contract_mint",
+            "skill_scan",
+            "skill_publication"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "resource": {
+          "$ref": "#/$defs/ConfigResourceRef"
+        },
+        "state": {
+          "description": "planned (in a plan), queued (published at the commit), pending (waits on something outside the apply: admission; apply again when it clears), done, skipped (nothing to do, `detail` says why) or failed (`detail` and `code` say why; the commit stands)",
+          "enum": [
+            "planned",
+            "queued",
+            "pending",
+            "done",
+            "skipped",
+            "failed"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why it was skipped or failed; never a secret",
+          "title": "Detail"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The refusal code of a failed follow-up",
+          "title": "Code"
+        }
+      },
+      "required": [
+        "kind",
+        "resource",
+        "state"
+      ],
+      "title": "ConfigFollowup",
+      "type": "object"
+    },
+    "ConfigPlanSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "default": 0,
+          "title": "Create",
+          "type": "integer"
+        },
+        "update": {
+          "default": 0,
+          "title": "Update",
+          "type": "integer"
+        },
+        "delete": {
+          "default": 0,
+          "title": "Delete",
+          "type": "integer"
+        },
+        "adopt": {
+          "default": 0,
+          "title": "Adopt",
+          "type": "integer"
+        },
+        "noop": {
+          "default": 0,
+          "title": "Noop",
+          "type": "integer"
+        },
+        "pending": {
+          "default": 0,
+          "title": "Pending",
+          "type": "integer"
+        },
+        "conflict": {
+          "default": 0,
+          "title": "Conflict",
+          "type": "integer"
+        },
+        "retained": {
+          "default": 0,
+          "description": "Resources the stack owns that the documents no longer name, kept (no prune)",
+          "title": "Retained",
+          "type": "integer"
+        }
+      },
+      "title": "ConfigPlanSummary",
+      "type": "object"
+    },
+    "ConfigResourceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "resource_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resource Id"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "title": "ConfigResourceRef",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The result of an apply (`ai.brutor/config-plan/v1`, kind `ConfigApplyResult`).",
+  "properties": {
+    "api_version": {
+      "const": "ai.brutor/config-plan/v1",
+      "default": "ai.brutor/config-plan/v1",
+      "title": "Api Version",
+      "type": "string"
+    },
+    "kind": {
+      "const": "ApplyResult",
+      "default": "ApplyResult",
+      "title": "Kind",
+      "type": "string"
+    },
+    "tenant_id": {
+      "title": "Tenant Id",
+      "type": "string"
+    },
+    "stack": {
+      "title": "Stack",
+      "type": "string"
+    },
+    "plan_digest": {
+      "title": "Plan Digest",
+      "type": "string"
+    },
+    "committed": {
+      "description": "Whether anything was written (false: the plan was empty)",
+      "title": "Committed",
+      "type": "boolean"
+    },
+    "resources": {
+      "items": {
+        "$ref": "#/$defs/ConfigAppliedResource"
+      },
+      "title": "Resources",
+      "type": "array"
+    },
+    "summary": {
+      "$ref": "#/$defs/ConfigPlanSummary"
+    },
+    "followups": {
+      "items": {
+        "$ref": "#/$defs/ConfigFollowup"
+      },
+      "title": "Followups",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tenant_id",
+    "stack",
+    "plan_digest",
+    "committed",
+    "resources",
+    "summary"
+  ],
+  "title": "ConfigApplyResult",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/ApplyResult.json"
+}

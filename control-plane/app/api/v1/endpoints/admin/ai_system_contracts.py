@@ -42,10 +42,18 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import Field, ConfigDict, StrictBool
 from app.core.model_base import BrutorModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+
+from app.api.v1.models.admin.ai_system_contract_document import (
+    ContractDiffResponse,
+    ContractDocument,
+)
+from app.api.v1.pagination import OffsetPage, offset_pagination
 
 from app.constants.outcomes import BASIS_FIELDS, MAX_VALIDITY_SECONDS
 from app.core.refusal import Refusal
+from app.core.admin_user import step_up
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
@@ -60,9 +68,8 @@ from app.database.models.ai_system_lifecycle_event import (
 )
 from app.database.models.resource_group import GroupType, ResourceGroup
 from app.database.models.tenant import Tenant
-from app.core.sync_bridge import block_on
 from app.services import admin_audit
-from app.services.cache_invalidation import invalidate_proxy_cache
+from app.services import run_continuity
 from app.services import ai_system_contract_service as contracts
 from app.services import ai_system_envelope as envelope_service
 from app.services import ai_system_outcome_catalogue as outcome_catalogue
@@ -84,9 +91,26 @@ class ContractResponse(BrutorModel):
     lifecycle_stage_at_promotion: Optional[str] = None
     dry_run_summary: Optional[Dict[str, Any]] = None
     created_by: Optional[str] = None
+    created_by_principal: Optional[str] = Field(
+        None,
+        description=(
+            "Who minted the draft: a person (`tenant`, `system`) or automation (`service_account`). "
+            "A person who minted a draft may not approve or promote it."
+        ),
+    )
     created_at: Optional[str] = None
     approved_by: Optional[str] = None
+    approved_by_principal: Optional[str] = None
     approved_at: Optional[str] = None
+    self_approved: bool = Field(
+        False,
+        description=(
+            "The recorded approval is that of the person who minted the draft: no second person "
+            "approved it. Possible only on an installation that allows self-approval "
+            "(BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED); recorded in the contract's document, the "
+            "sealed promotion record and the audit row."
+        ),
+    )
     promoted_at: Optional[str] = None
     rejection_reason: Optional[str] = None
     is_active: bool
@@ -96,9 +120,15 @@ class ContractResponse(BrutorModel):
     resolved_closure: Optional[Dict[str, Any]] = None
 
 
-class ContractListResponse(BrutorModel):
+_EMPTY_DIFF: Dict[str, Any] = {
+    "widened": [], "narrowed": [], "changed": [],
+    "widened_count": 0, "narrowed_count": 0, "changed_count": 0,
+    "has_widened_permissions": False,
+}
+
+
+class ContractListResponse(OffsetPage):
     contracts: List[ContractResponse]
-    total: int
     active_version: Optional[int] = None
     config_drifted: bool = Field(
         False,
@@ -106,6 +136,14 @@ class ContractListResponse(BrutorModel):
             "Live configuration no longer matches the active contract. This "
             "is the conformance question, and it is computable only "
             "because contracts are generated rather than authored."
+        ),
+    )
+    self_approval_allowed: bool = Field(
+        False,
+        description=(
+            "This installation lets the person who minted a draft approve and promote it "
+            "(BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED, set by the operator, never per tenant). Off: "
+            "another person must."
         ),
     )
 
@@ -252,6 +290,40 @@ class TransitionOption(BrutorModel):
     allowed: bool
     requirements: List[RequirementResponse]
     unmet: List[RequirementResponse]
+
+
+class TransitionDecision(BrutorModel):
+    """The gate's evaluation of a transition: every requirement, and the
+    ones not met (a full list, never the first failure)."""
+
+    from_stage: Optional[str] = None
+    to_stage: str
+    allowed: bool
+    requirements: List[RequirementResponse]
+    unmet: List[RequirementResponse]
+
+
+class TransitionResult(BrutorModel):
+    """A lifecycle transition that was made. A transition the gate refuses is
+    not this answer: it is the 409 `lifecycle_gate_refused`, whose `decision`
+    has the shape of `decision` here, with the missing evidence in `unmet`.
+
+    With `?dry_run=true` it is the gate's answer about the move, allowed or
+    not, and nothing was changed or recorded."""
+
+    ai_system_id: str
+    from_stage: Optional[str] = None
+    to_stage: str
+    approved_by: str
+    recorded_by: str
+    decision: TransitionDecision
+    dry_run: bool = Field(
+        False,
+        description=(
+            "The gate was asked about the move and the stage was not changed: "
+            "`decision.allowed` is whether the move would be made now."
+        ),
+    )
 
 
 class SuccessorResponse(BrutorModel):
@@ -661,6 +733,56 @@ class OutcomesUpdateRequest(BrutorModel):
 from app.core.admin_user.dependencies import resolve_tenant_id as _resolve_tenant_id
 
 
+def _actor(admin: Any, admin_type: Any) -> "contracts.Actor":
+    """The caller as separation of duty compares them."""
+    return contracts.actor_of(admin, admin_type)
+
+
+def _refuse(exc: Exception) -> None:
+    """A contract operation refused: 403 `self_approval_refused` for the
+    minter, else 409 with the reason."""
+    if isinstance(exc, contracts.SelfApprovalRefused):
+        raise Refusal(403, "self_approval_refused", str(exc)) from exc
+    raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _dry_run_transition(
+    db: Session,
+    system: ResourceGroup,
+    decision: "gate.GateDecision",
+    *,
+    ai_system_id: str,
+    to_stage: str,
+    approver: str,
+    recorder: str,
+) -> Dict[str, Any]:
+    """The answer of `?dry_run=true`: the gate's decision about the move, as
+    the move itself would meet it. A move the gate allows is also put to the
+    table's guard (a system entering service at a level nobody can present
+    is refused at the flush), then rolled back: nothing is written, recorded
+    or audited either way."""
+    from app.services.production_presentability import ProductionEntryRefused
+
+    previous = system.lifecycle_stage
+    if decision.allowed:
+        system.lifecycle_stage = to_stage
+        try:
+            db.flush()
+        except ProductionEntryRefused as exc:
+            decision = decision.held_by_presentability(exc.presentability)
+        finally:
+            db.rollback()
+    return {
+        "ai_system_id": ai_system_id,
+        "from_stage": previous,
+        "to_stage": to_stage,
+        "approved_by": approver,
+        "recorded_by": recorder,
+        "decision": decision.to_dict(),
+        "dry_run": True,
+    }
+
+
 def _contract_dict(c: AISystemContract, *, include_closure: bool) -> Dict[str, Any]:
     data = c.to_dict()
     if not include_closure:
@@ -842,34 +964,10 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
-
-        try:
-            normalized = envelope_service.validate_envelope(
-                payload.operating_envelope
-            )
-        except envelope_service.EnvelopeValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
-
-        before = {"operating_envelope": system.operating_envelope}
-        system.operating_envelope = normalized
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_envelope_update",
-                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
-                           before=before, after={"operating_envelope": normalized})
-        db.flush()
-        db.commit()
-        # The gateway enforces the live envelope from its cached group: tell
-        # every replica now, not at the cache's expiry.
-        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
-
-        logger.info(
-            "AI System operating envelope updated",
-            extra={
-                "tenant_id": resolved,
-                "ai_system_id": ai_system_id,
-                "terms": sorted(normalized) if normalized else [],
-                "actor": getattr(admin, "username", None),
-            },
+        normalized = envelope_service.put_envelope(
+            request, db, admin, admin_type, resolved, system, payload.operating_envelope, logger,
         )
+        db.commit()
         return EnvelopeResponse(
             ai_system_id=ai_system_id,
             operating_envelope=normalized,
@@ -907,7 +1005,6 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
     ) -> RunContinuityResponse:
-        from app.services import run_continuity
 
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
@@ -934,45 +1031,14 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
     ) -> RunContinuityResponse:
-        from app.database.models.resource_group import RUN_CONTINUITY_LEVELS
-        from app.services import run_continuity
 
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_ai_system(db, resolved, ai_system_id)
-        value = payload.run_continuity
-        if value not in RUN_CONTINUITY_LEVELS:
-            raise Refusal(
-                422,
-                "run_continuity_invalid",
-                f"{value!r} is not a run continuity; use one of {', '.join(RUN_CONTINUITY_LEVELS)}",
-                allowed=list(RUN_CONTINUITY_LEVELS),
-            )
-        from app.database.models.resource_group import RUN_CONTINUITY_REQUIRED, SKILL_ACTIVATION_REQUIRED
-
-        if system.skill_activation == SKILL_ACTIVATION_REQUIRED and value != RUN_CONTINUITY_REQUIRED:
-            raise Refusal(
-                422,
-                "run_continuity_needed_by_skill_activation",
-                "The AI System requires skill activation handles, which needs run_continuity "
-                "'required'; set skill_activation to 'optional' first",
-            )
-        before = {"run_continuity": system.run_continuity}
-        system.run_continuity = value
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_run_continuity_update",
-                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
-                           before=before, after={"run_continuity": value})
-        db.flush()
-        db.commit()
-        # The gateway reads the value with the cached group chain; a
-        # resource_group message drops the tenant's groups, so every group
-        # below this system (which inherits the value) is read again too.
-        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
-        logger.info(
-            "AI System run continuity updated",
-            extra={"tenant_id": resolved, "ai_system_id": ai_system_id, "run_continuity": value,
-                   "actor": getattr(admin, "username", None)},
+        run_continuity.put_run_continuity(
+            request, db, admin, admin_type, resolved, system, payload.run_continuity, logger,
         )
+        db.commit()
         return RunContinuityResponse(**run_continuity.settings(db, system))
 
     # ------------------------------------------------------------------
@@ -1032,37 +1098,14 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
     ) -> SkillActivationResponse:
-        from app.database.models.resource_group import RUN_CONTINUITY_REQUIRED, SKILL_ACTIVATION_REQUIRED
 
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_ai_system(db, resolved, ai_system_id)
-        if (
-            payload.skill_activation == SKILL_ACTIVATION_REQUIRED
-            and system.run_continuity != RUN_CONTINUITY_REQUIRED
-        ):
-            raise Refusal(
-                422,
-                "skill_activation_needs_run_continuity",
-                "skill_activation 'required' needs run_continuity 'required': a handle is bound to its run",
-                run_continuity=system.run_continuity,
-            )
-        before = {"skill_activation": system.skill_activation, "ttl_secs": system.skill_activation_ttl_secs}
-        system.skill_activation = payload.skill_activation
-        system.skill_activation_ttl_secs = payload.ttl_secs
-        after = {"skill_activation": payload.skill_activation, "ttl_secs": payload.ttl_secs}
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_skill_activation_update",
-                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
-                           before=before, after=after)
-        db.flush()
-        db.commit()
-        # The gateway reads the settings with the cached group chain.
-        block_on(invalidate_proxy_cache(request, "resource_group", resolved, ai_system_id, "update"))
-        logger.info(
-            "AI System skill activation updated",
-            extra={"tenant_id": resolved, "ai_system_id": ai_system_id, **after,
-                   "actor": getattr(admin, "username", None)},
+        run_continuity.put_skill_activation(
+            request, db, admin, admin_type, resolved, system, payload.skill_activation, payload.ttl_secs, logger,
         )
+        db.commit()
         return _skill_activation_answer(db, system)
 
     # ------------------------------------------------------------------
@@ -1122,27 +1165,8 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
-        try:
-            normalized = outcome_catalogue.validate_catalogue(payload.outcomes)
-        except outcome_catalogue.CatalogueValidationError as exc:
-            raise HTTPException(status_code=422, detail=exc.errors)
-
-        before = {"declared_outcomes": system.declared_outcomes}
-        system.declared_outcomes = normalized
-        admin_audit.record(request, db, admin, admin_type, action="ai_system_outcomes_update",
-                           resource_type="ai_system", resource_id=ai_system_id, tenant_id=resolved,
-                           before=before, after={"declared_outcomes": normalized})
-        db.flush()
+        outcome_catalogue.put_outcomes(request, db, admin, admin_type, resolved, system, payload.outcomes, logger)
         db.commit()
-        logger.info(
-            "AI System outcome catalogue updated",
-            extra={
-                "tenant_id": resolved,
-                "ai_system_id": ai_system_id,
-                "outcomes": [o["id"] for o in normalized or []],
-                "actor": getattr(admin, "username", None),
-            },
-        )
         return _outcomes_response(db, system)
 
     # ------------------------------------------------------------------
@@ -1152,11 +1176,16 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/ai-systems/{ai_system_id}/contracts",
         response_model=ContractListResponse,
+        # A version is minted by a person's edit and approved by another: a
+        # system's whole history fits one page of 500, newest first.
+        openapi_extra=offset_pagination(items="contracts", limit_max=500),
         summary="Contract version history for an AI System",
     )
     def list_contracts(
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
+        limit: int = Query(500, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
@@ -1165,24 +1194,30 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
 
+        matching = db.query(AISystemContract).filter(
+            AISystemContract.tenant_id == resolved,
+            AISystemContract.ai_system_id == ai_system_id,
+        )
+        total = matching.with_entities(func.count(AISystemContract.id)).scalar() or 0
         rows = (
-            db.query(AISystemContract)
-            .filter(
-                AISystemContract.tenant_id == resolved,
-                AISystemContract.ai_system_id == ai_system_id,
-            )
-            .order_by(AISystemContract.version.desc())
+            matching.order_by(AISystemContract.version.desc(), AISystemContract.id.desc())
+            .offset(offset)
+            .limit(limit)
             .all()
         )
-        active = next((c for c in rows if c.is_active), None)
+        # The active version is a fact of the whole history, not of the page.
+        active = contracts.current_contract(db, resolved, ai_system_id)
         return ContractListResponse(
             contracts=[
                 ContractResponse(**_contract_dict(c, include_closure=False))
                 for c in rows
             ],
-            total=len(rows),
+            total=total,
+            limit=limit,
+            offset=offset,
             active_version=active.version if active else None,
             config_drifted=contracts.is_config_drifted(db, system),
+            self_approval_allowed=contracts.self_approval_allowed(),
         )
 
     @router.get(
@@ -1239,14 +1274,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
 
-        contract, created = contracts.mint(
-            db, system, created_by=getattr(admin, "username", None), force=force
-        )
-        if created:
-            admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_mint",
-                               resource_type="ai_system_contract",
-                               after=_contract_dict(contract, include_closure=False),
-                               resource_id=contract.id, tenant_id=resolved)
+        contract, created = contracts.mint_contract(request, db, admin, admin_type, resolved, system, force=force)
         db.commit()
         db.refresh(contract)
         return MintResponse(
@@ -1301,6 +1329,10 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/admin/ai-systems/{ai_system_id}/contracts/{version}/diff",
+        response_model=ContractDiffResponse,
+        # The stored diff as stored: members a diff item does not carry are
+        # not invented as nulls.
+        response_model_exclude_unset=True,
         summary="What changed in this contract version, split by direction",
     )
     def contract_diff(
@@ -1310,7 +1342,7 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
-    ) -> Dict[str, Any]:
+    ) -> Any:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
@@ -1334,17 +1366,24 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             "ai_system_id": ai_system_id,
             "version": version,
             "diff_from_version": contract.diff_from_version,
-            "summary": contract.diff_summary or {
-                "widened": [], "narrowed": [], "changed": [],
-                "widened_count": 0, "narrowed_count": 0, "changed_count": 0,
-                "has_widened_permissions": False,
-            },
+            "summary": contract.diff_summary or _EMPTY_DIFF,
         }
 
     @router.post(
         "/admin/contracts/{contract_id}/approve",
         response_model=ContractResponse,
         summary="Record approval of a draft contract",
+        description=(
+            "Needs `ai_system_contract:approve` (never a service account's). The person who minted "
+            "the draft may not approve it (`403 self_approval_refused`), unless the installation "
+            "allows self-approval (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED): then the approval is "
+            "recorded with `self_approved: true`, in the answer, the contract's document, the "
+            "sealed promotion record and the audit row. A draft a service account minted may be "
+            "approved by any person holding the permission. Made with a CLI session, it also needs "
+            "a fresh second-factor code (`X-Brutor-Step-Up`)."
+        ),
+        responses={**step_up.RESPONSES, 403: {"description": "`self_approval_refused`: you minted the draft "
+                                                             "and this installation does not allow self-approval"}},
     )
     def approve_contract(
         request: Request,
@@ -1353,22 +1392,23 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         payload: ApproveRequest = Body(default=ApproveRequest()),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
-        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+        _perm=Depends(require_permission(Permission.AI_SYSTEM_CONTRACT_APPROVE)),
+        proved: step_up.StepUp = Depends(step_up.require_step_up("ai_system_contract_approve")),
     ) -> ContractResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         contract = _load_contract(db, resolved, contract_id)
         before = _contract_dict(contract, include_closure=False)
         try:
-            contracts.approve(
-                db, contract, approved_by=getattr(admin, "username", "unknown")
-            )
+            contracts.approve(db, contract, approver=_actor(admin, admin_type))
         except contracts.ContractError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _refuse(exc)
+        # A self-approval is never silent: the audit row names it.
         admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_approve",
                            resource_type="ai_system_contract", before=before,
                            after=_contract_dict(contract, include_closure=False),
-                           resource_id=contract.id, tenant_id=resolved)
+                           resource_id=contract.id, tenant_id=resolved,
+                           details={**proved.record(), "self_approved": bool(contract.self_approved)})
         db.commit()
         db.refresh(contract)
         return ContractResponse(**_contract_dict(contract, include_closure=False))
@@ -1377,6 +1417,12 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         "/admin/contracts/{contract_id}/reject",
         response_model=ContractResponse,
         summary="Refuse a draft contract",
+        description=(
+            "Needs `ai_system_contract:approve` (never a service account's). Open to the person who "
+            "minted the draft. Made with a CLI session, it also needs a fresh second-factor code "
+            "(`X-Brutor-Step-Up`)."
+        ),
+        responses={**step_up.RESPONSES},
     )
     def reject_contract(
         request: Request,
@@ -1385,7 +1431,8 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
-        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+        _perm=Depends(require_permission(Permission.AI_SYSTEM_CONTRACT_APPROVE)),
+        proved: step_up.StepUp = Depends(step_up.require_step_up("ai_system_contract_reject")),
     ) -> ContractResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
@@ -1394,11 +1441,11 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         try:
             contracts.reject(db, contract, reason=payload.reason)
         except contracts.ContractError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _refuse(exc)
         admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_reject",
                            resource_type="ai_system_contract", before=before,
                            after=_contract_dict(contract, include_closure=False),
-                           resource_id=contract.id, tenant_id=resolved)
+                           resource_id=contract.id, tenant_id=resolved, details=proved.record())
         db.commit()
         db.refresh(contract)
         return ContractResponse(**_contract_dict(contract, include_closure=False))
@@ -1407,6 +1454,15 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         "/admin/contracts/{contract_id}/promote",
         response_model=ContractResponse,
         summary="Make this contract the one governing runs",
+        description=(
+            "Needs `ai_system_contract:approve` (never a service account's) and an approved draft. "
+            "The person who minted the draft may not promote it (`403 self_approval_refused`), unless "
+            "the installation allows self-approval (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED): then the "
+            "audit row records `self_promoted: true`. Made with a CLI session, it also needs a fresh "
+            "second-factor code (`X-Brutor-Step-Up`)."
+        ),
+        responses={**step_up.RESPONSES, 403: {"description": "`self_approval_refused`: you minted the draft "
+                                                             "and this installation does not allow self-approval"}},
     )
     def promote_contract(
         request: Request,
@@ -1414,21 +1470,25 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
-        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
+        _perm=Depends(require_permission(Permission.AI_SYSTEM_CONTRACT_APPROVE)),
+        proved: step_up.StepUp = Depends(step_up.require_step_up("ai_system_contract_promote")),
     ) -> ContractResponse:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         contract = _load_contract(db, resolved, contract_id)
         system = _load_system(db, resolved, contract.ai_system_id)
         before = _contract_dict(contract, include_closure=False)
+        promoter = _actor(admin, admin_type)
         try:
-            contracts.promote(db, contract, lifecycle_stage=system.lifecycle_stage)
+            contracts.promote(db, contract, promoter=promoter, lifecycle_stage=system.lifecycle_stage)
         except contracts.ContractError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _refuse(exc)
         admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_promote",
                            resource_type="ai_system_contract", before=before,
                            after=_contract_dict(contract, include_closure=False),
-                           resource_id=contract.id, tenant_id=resolved)
+                           resource_id=contract.id, tenant_id=resolved,
+                           details={**proved.record(), "self_approved": bool(contract.self_approved),
+                                    "self_promoted": contracts.is_self_approval(contract, promoter)})
         db.commit()
         # The promotion is an epoch boundary in the tenant
         # log. Sealed after the commit so the core attributes the record to
@@ -1447,6 +1507,11 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
 
     @router.get(
         "/admin/ai-systems/{ai_system_id}/contracts/{version}/export",
+        # The document is the portable, hash-pinned artifact: served exactly
+        # as `standards.contract_document` builds it, never through a filter.
+        # The model only describes it.
+        response_model=None,
+        responses={200: {"model": ContractDocument, "description": "The portable contract document"}},
         summary="A contract version as a portable AI System Contract document",
         description=(
             "The canonical `ai.brutor/ai-system-contract` document: closure, "
@@ -1573,11 +1638,15 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
 
     @router.post(
         "/admin/ai-systems/{ai_system_id}/lifecycle",
+        response_model=TransitionResult,
         summary="Attempt a lifecycle transition",
         description=(
             "Refuses with the **full** list of missing evidence rather than "
             "the first failure. A gate that reports one problem at a time "
-            "sends an operator round the loop once per requirement."
+            "sends an operator round the loop once per requirement. With "
+            "`dry_run=true` the gate decides the same move, over the same "
+            "inputs and the same checks, and answers 200 with the decision, "
+            "allowed or not: the stage is not changed and nothing is recorded."
         ),
     )
     def transition(
@@ -1585,10 +1654,17 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
         ai_system_id: str,
         payload: TransitionRequest,
         tenant_id: Optional[str] = Query(None),
+        dry_run: bool = Query(
+            False,
+            description=(
+                "Decide the move without making it: the answer's `decision` is the "
+                "gate's, and the stage, the history and the audit log are unchanged."
+            ),
+        ),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
         _perm=Depends(require_permission(Permission.RESOURCE_GROUP_UPDATE)),
-    ) -> Dict[str, Any]:
+    ) -> TransitionResult:
         admin, admin_type = admin_and_type
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         system = _load_system(db, resolved, ai_system_id)
@@ -1641,10 +1717,15 @@ def create_ai_system_contracts_router(logger: BrutorLogger) -> APIRouter:
             successor_id=payload.successor_id,
             no_successor=payload.no_successor,
         )
+        previous = system.lifecycle_stage
+        if dry_run:
+            return _dry_run_transition(
+                db, system, decision, ai_system_id=ai_system_id, to_stage=payload.to_stage,
+                approver=approver, recorder=recorder,
+            )
         if not decision.allowed:
             raise Refusal(409, "lifecycle_gate_refused", decision.refusal_message(), decision=decision.to_dict())
 
-        previous = system.lifecycle_stage
         before = {
             "lifecycle_stage": previous,
             "successor_system_id": system.successor_system_id,

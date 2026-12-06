@@ -36,6 +36,9 @@ import DeleteAgentIdentityDialog from './DeleteAgentIdentityDialog';
 import { useToast } from '../common/Toast';
 import InfoBanner from '../common/InfoBanner';
 import HierarchicalGroupSelector from '../common/HierarchicalGroupSelector';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { GroupHierarchyTree } from '../../lib/groupTypes';
 import { AgentIdentity, AgentImplementationDeclaration, AgentMembership, AgentSource } from '../../lib/agentIdentityTypes';
 import { asyncHandler, runBackground } from '../../lib/asyncSafe';
@@ -94,6 +97,8 @@ export interface AgentIdentitiesResourceTabProps {
 
 const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({ initialAgentId, initialSection }) => {
     const { gatewayClient, fetchGroupHierarchyTree, fetchIdPConfigs } = useGateway();
+    const ownership = useConfigOwnership('AgentIdentity', gatewayClient);
+    const managed = useManagedEditGuard();
     const { hasPermission } = useAuth();
     const canDelete = hasPermission(AGENT_IDENTITY_DELETE);
     const toast = useToast();
@@ -228,8 +233,11 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                             const tombstone = standing.state === 'deleted';
                             return (
                             <div key={a.id} className="flex items-center px-4 py-3 border-b border-default last:border-0 hover:bg-surface-alt">
-                                <button className="flex-1 text-left min-h-0 min-w-0" disabled={tombstone} onClick={() => openFor({ agent: a })}>
-                                    <div className="font-medium text-default">{a.name}</div>
+                                <button className="flex-1 text-left min-h-0 min-w-0" disabled={tombstone} onClick={() => managed.guard(ownership.ownerOf(a.id), 'edit', () => openFor({ agent: a }))}>
+                                    <div className="font-medium text-default flex items-center gap-2">
+                                        {a.name}
+                                        {!tombstone && <ManagedAsCodeBadge owner={ownership.ownerOf(a.id)} />}
+                                    </div>
                                     <div className="text-xs text-muted">{a.description || a.id}</div>
                                     {(getNumber(a, 'certificate_denial_count') ?? 0) > 0 && (
                                         // Counted by the Control Plane on the record: no call per agent.
@@ -283,7 +291,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                         </span>
                                     ) : (
                                         <>
-                                            <button onClick={() => openFor({ agent: a })} className="flex items-center gap-1 px-2 py-1 text-xs border border-strong rounded text-secondary hover:bg-surface-alt">
+                                            <button onClick={() => managed.guard(ownership.ownerOf(a.id), 'edit', () => openFor({ agent: a }))} className="flex items-center gap-1 px-2 py-1 text-xs border border-strong rounded text-secondary hover:bg-surface-alt">
                                                 <Pencil className="w-3.5 h-3.5" /> Edit
                                             </button>
                                             {a.enabled && a.status === 'active' && (
@@ -293,7 +301,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                                             )}
                                             {canDelete && (
                                                 <button
-                                                    onClick={() => setDeleting(a)}
+                                                    onClick={() => managed.guard(ownership.ownerOf(a.id), 'delete', () => setDeleting(a))}
                                                     aria-label={`Delete ${a.name}`}
                                                     title="Delete"
                                                     className="p-1 text-xs border border-strong rounded text-red-600 hover:bg-red-50"
@@ -338,6 +346,7 @@ const AgentIdentitiesResourceTab: React.FC<AgentIdentitiesResourceTabProps> = ({
                     onSaved={asyncHandler(async () => { openFor(null); await load(); }, 'saved')}
                 />
             )}
+            {managed.dialog}
         </div>
     );
 };

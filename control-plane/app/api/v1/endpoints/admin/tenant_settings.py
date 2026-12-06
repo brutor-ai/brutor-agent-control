@@ -167,7 +167,7 @@ def refuse_kept_settings(requested: Any) -> None:
     named = sorted(kept_settings_keys() & set(requested)) if isinstance(requested, dict) else []
     if named:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"settings may not carry {', '.join(named)}: each is set on its own route, "
                 "after the tenant is created"
@@ -208,7 +208,7 @@ def network_bound_setting_update(tenant: Tenant, requested: Any, admin: AdminPri
     try:
         given = ip.validate_network_bound_setting(requested)
     except ip.InvalidNetworkBoundSetting as invalid:
-        raise Refusal(status.HTTP_422_UNPROCESSABLE_ENTITY, ip.InvalidNetworkBoundSetting.code, str(invalid))
+        raise Refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, ip.InvalidNetworkBoundSetting.code, str(invalid))
     before = tenant.network_bound_keys_in_production
     if given is None:
         return before, None
@@ -298,7 +298,7 @@ def update_tenant_record(
         picker = [update_data.get(name, getattr(tenant, name, None)) for name in GOOGLE_DRIVE_PICKER_FIELDS]
         if any(picker) and not all(picker):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "portal_google_drive_client_id and portal_google_drive_api_key are set and "
                     "cleared together"
@@ -345,7 +345,7 @@ def update_tenant_record(
             problems = validate_tenant_policy(updates.ai_system_gate_policy)
             if problems:
                 raise Refusal(
-                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
                     "ai_system_gate_policy_invalid",
                     "The AI System gate policy is not valid: " + "; ".join(str(p) for p in problems),
                     problems=problems,

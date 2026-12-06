@@ -43,6 +43,10 @@ use brutor_gateway_core::builder::GatewayBuilder;
 
 const UPDATE_ENV: &str = "BRUTOR_UPDATE_OPENAPI_SNAPSHOT";
 const EXPORT_ENV: &str = "BRUTOR_EXPORT_OPENAPI";
+/// A file to record the snapshot form into instead of the committed fixture
+/// (cli/scripts/regen-api.sh --scratch): the committed files are not
+/// touched, and the run fails like a regeneration does.
+const SCRATCH_ENV: &str = "BRUTOR_OPENAPI_SNAPSHOT_TO";
 
 fn snapshot_path() -> PathBuf {
     // `CARGO_MANIFEST_DIR` is the crate root at test-run time. Using
@@ -156,6 +160,18 @@ fn the_community_document_states_the_apache_licence() {
 fn openapi_surface_snapshot() {
     let current = canonicalize();
     let snapshot = canonicalize_for_snapshot();
+
+    if let Some(scratch) = env::var_os(SCRATCH_ENV) {
+        let scratch = PathBuf::from(scratch);
+        if let Some(dir) = scratch.parent() {
+            fs::create_dir_all(dir).expect("create the scratch directory");
+        }
+        write_file(&scratch, &snapshot);
+        panic!(
+            "{SCRATCH_ENV} set: the document is recorded at {} (the committed fixture is untouched)",
+            scratch.display()
+        );
+    }
 
     // Sibling artifact the TypeScript codegen consumes. Regenerating
     // the snapshot also refreshes the export — they're the same bits,

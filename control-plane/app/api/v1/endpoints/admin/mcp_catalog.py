@@ -699,6 +699,13 @@ def create_mcp_catalog_router(logger: BrutorLogger, encryption_service: Any = No
             TenantService.check_quota(db, tenant_id, TenantResourceTypes.MCP_SERVERS)
 
         server_name = body.name_override or entry.name
+        # A server's name is its natural key: one per tenant.
+        from app.services import mcp_servers as mcp_server_writes
+        if mcp_server_writes.find_by_name(db, tenant_id, server_name) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"An MCP server named {server_name!r} already exists in this tenant: import with name_override",
+            )
         creds = body.credentials
 
         # The imported server is granted to the tenant's Default group:

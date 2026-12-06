@@ -101,6 +101,9 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // New. The forwarded-certificate self-test, through the operator's proxy
     // (nothing when forwarded certificates are off).
     ("forwarded_self_test", None),
+    // New. The skill runner's state, logged once at the start (the gateway
+    // does not wait for the runner).
+    ("skill_runner_status_log", None),
 ];
 
 fn listed() -> Vec<(&'static str, Option<&'static str>)> {

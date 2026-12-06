@@ -77,6 +77,7 @@ from app.database.models.tenant import Tenant
 from app.database.models.a2a_card_signing_key import A2ACardSigningKey, TenantA2ASettings
 from app.database.models.agent_skill import AgentSkill
 from app.database.models.mcp_catalog_entry import MCPCatalogEntry
+from app.services import named_rules
 from tests.app_factory import harness_extras
 
 
@@ -176,7 +177,7 @@ def harness():
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-    Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES)
+    Base.metadata.create_all(bind=engine, tables=REQUIRED_TABLES + [t for t in named_rules.tables() if t not in REQUIRED_TABLES])
 
     install_issuer_keys(engine)
     Factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)

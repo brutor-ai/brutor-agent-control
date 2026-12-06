@@ -273,16 +273,7 @@ async fn seal_api_seals_validates_and_reports_disabled(pool: PgPool) {
 async fn seal_api_attaches_the_ai_system_contract(pool: PgPool) {
     let env = setup(&pool).await;
     let sys = format!("rg-sys-{}", Ulid::new()).to_lowercase();
-    sqlx::query(
-        "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, name, \
-         is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, $1, true, false, CAST('AI_SYSTEM' AS public.grouptype), 'assistant')",
-    )
-    .bind(&sys)
-    .bind(&env.tenant)
-    .execute(&pool)
-    .await
-    .unwrap();
+    common::seed_ai_system(&pool, &sys, &env.tenant, Some("assistant")).await;
     let hash = "d".repeat(64);
     sqlx::query(
         "INSERT INTO ai_system_contracts \

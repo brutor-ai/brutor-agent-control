@@ -146,9 +146,8 @@ export function bedrockRegionOfApiUrl(apiUrl: string | null | undefined): string
  * empty secret field keeps the stored secret. The rules are the gateway's:
  * the access key id and the secret access key go together, whatever else is
  * true; a model that is enabled must have both, and a region. There is no
- * default region: it is the one typed, the one in the model's metadata
- * (`aws_region`), or the one in the host of a Bedrock Runtime API URL, in
- * that order. A model that is switched off is never sent for and may be
+ * default region: it is the one typed, or the one in the host of a Bedrock
+ * Runtime API URL, in that order (the model's metadata is never read). A model that is switched off is never sent for and may be
  * saved without (a catalog import arrives so).
  */
 export function bedrockCredentialErrors(
@@ -157,8 +156,7 @@ export function bedrockCredentialErrors(
         stored,
         enabled,
         apiUrl = '',
-        metadata,
-    }: { stored: StoredBedrockCredential; enabled: boolean; apiUrl?: string; metadata?: unknown },
+    }: { stored: StoredBedrockCredential; enabled: boolean; apiUrl?: string },
 ): BedrockCredentialErrors {
     const region = input.region.trim();
     const hasId = input.accessKeyId.trim() !== '' || stored.accessKeyId;
@@ -176,7 +174,7 @@ export function bedrockCredentialErrors(
     }
     if (region) {
         if (!isAwsRegionName(region)) errors.region = 'AWS region must be a region name such as eu-west-1.';
-    } else if (enabled && !getString(metadata, 'aws_region') && !bedrockRegionOfApiUrl(apiUrl)) {
+    } else if (enabled && !bedrockRegionOfApiUrl(apiUrl)) {
         errors.region = 'AWS region is required for a model that is enabled: the gateway has no default region. Enter it, or save the model disabled.';
     }
     return errors;
@@ -310,8 +308,8 @@ function serviceAccountKeyConfig(credentialsJson: string): Record<string, string
  *
  * An empty key field keeps the stored key. The rules are the gateway's: a
  * model that is enabled must have its own service account, a project and a
- * location. There is no default for either: each is the one typed, or the
- * one in the model's metadata (`project`, `region`). `addressGiven`: a
+ * location. There is no default for either: each is the one typed (the
+ * model's metadata is never read). `addressGiven`: a
  * Claude model with an API URL is sent to that address, which needs
  * neither. A model that is switched off may be saved without (a catalog
  * import arrives so).
@@ -322,8 +320,7 @@ export function vertexCredentialErrors(
         stored,
         enabled,
         addressGiven = false,
-        metadata,
-    }: { stored: StoredVertexCredential; enabled: boolean; addressGiven?: boolean; metadata?: unknown },
+    }: { stored: StoredVertexCredential; enabled: boolean; addressGiven?: boolean },
 ): VertexCredentialErrors {
     const projectId = input.projectId.trim();
     const location = input.location.trim();
@@ -335,14 +332,14 @@ export function vertexCredentialErrors(
         if (!GCP_PROJECT.test(projectId) || projectId.includes('..')) {
             errors.projectId = 'GCP project ID must be a project ID: lower-case letters, digits and hyphens.';
         }
-    } else if (enabled && !addressGiven && !getString(metadata, 'project')) {
+    } else if (enabled && !addressGiven) {
         errors.projectId = 'GCP project ID is required for a model that is enabled: the gateway has no default project. Enter it, or save the model disabled.';
     }
     if (location) {
         if (!GCP_LOCATION.test(location)) {
             errors.location = 'GCP location must be a location name: a region such as europe-west4, or global, us or eu.';
         }
-    } else if (enabled && !addressGiven && !getString(metadata, 'region')) {
+    } else if (enabled && !addressGiven) {
         errors.location =
             'GCP location is required for a model that is enabled: the gateway has no default location. Enter a region such as europe-west4, or global, us or eu; or save the model disabled.';
     }
@@ -377,10 +374,11 @@ export function vertexProviderConfig(
  * (`providers::google_stt_service_account` of the gateway). It recognises
  * audio of up to about a minute and 10 MB synchronously, with the API key or
  * the model's service account. Longer audio is uploaded to the model's Cloud
- * Storage staging bucket (`model_metadata.gcs_staging_bucket`) and recognised
+ * Storage staging bucket (`provider_config.gcs_staging_bucket`) and recognised
  * from there, which takes the service account only (`auth_type`
- * `gcp_service_account`, `provider_config.gcp_credentials_json`: the only
- * Google key the gateway reads of such a model; no project, no location).
+ * `gcp_service_account`, `provider_config.gcp_credentials_json`: with the
+ * bucket, the Google keys the gateway reads of such a model; no project, no
+ * location).
  */
 export const GOOGLE_STT_PROVIDERS: readonly string[] = ['google', 'google_cloud', 'google-cloud'];
 
@@ -426,7 +424,7 @@ export function googleSttProviderConfig(
     return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
-/** Where the model's long audio is staged (`audio_transcribe.rs`). */
+/** Where the model's long audio is staged: a key of its `provider_config` (`audio_transcribe.rs`). */
 export const GCS_STAGING_BUCKET = 'gcs_staging_bucket';
 
 /**
@@ -456,50 +454,17 @@ export function gcsBucketNameError(name: string): string | undefined {
         : 'Staging bucket must be a Cloud Storage bucket name: 3 to 63 lower-case letters, digits, "-", "_" and "." (up to 222 with dots), starting and ending with a letter or digit, not containing "google". The bare name (my-stt-staging), not a gs:// URL.';
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** The staging bucket in a model's stored metadata; `''` for none. */
-export function storedStagingBucket(metadata: unknown): string {
-    return getString(metadata, GCS_STAGING_BUCKET) ?? '';
-}
-
-/** The model's metadata as the metadata JSON field shows it beside the bucket field: without the bucket. */
-export function metadataTextWithoutStagingBucket(metadata: unknown): string {
-    if (!isPlainObject(metadata)) return '';
-    const rest = Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== GCS_STAGING_BUCKET));
-    return Object.keys(rest).length > 0 ? JSON.stringify(rest, null, 2) : '';
-}
-
 /**
- * The `model_metadata` to send for a Google Speech-to-Text model: what the
- * metadata JSON field holds, with the bucket set (or removed when it is
- * cleared). An `error`, and nothing to send, when the field is no JSON
- * object, so none of it is lost, or sets the bucket too.
+ * The `provider_config` patch of a Google Speech-to-Text model's staging
+ * bucket: the name when it changes (trimmed), `null` when it is cleared,
+ * nothing when it is as stored. The bucket is a key of the model's
+ * provider config, which the gateway reads; the operator's metadata is never
+ * read.
  */
-export function metadataWithStagingBucket(
-    metadataText: string,
-    bucket: string,
-): { metadata?: Record<string, unknown>; error?: string } {
-    let base: Record<string, unknown> = {};
-    if (metadataText.trim()) {
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(metadataText);
-        } catch {
-            parsed = undefined;
-        }
-        if (!isPlainObject(parsed)) {
-            return { error: 'Model metadata must be a JSON object ({"key": "value"}) for the staging bucket to be added to it. Correct it, or empty it.' };
-        }
-        if (GCS_STAGING_BUCKET in parsed) {
-            return { error: `Model metadata sets ${GCS_STAGING_BUCKET} too: remove it there. The staging bucket is set in its own field.` };
-        }
-        base = parsed;
-    }
+export function stagingBucketConfig(bucket: string, stored: string): Record<string, string | null> {
     const name = bucket.trim();
-    return { metadata: name ? { ...base, [GCS_STAGING_BUCKET]: name } : base };
+    if (name === stored) return {};
+    return { [GCS_STAGING_BUCKET]: name || null };
 }
 
 /**

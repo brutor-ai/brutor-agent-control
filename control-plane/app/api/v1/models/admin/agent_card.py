@@ -278,7 +278,8 @@ class AgentCardCreateRequest(BrutorModel):
     def _task_pricing_normalised(cls, value: Any) -> Optional[Dict[str, Any]]:
         return _normalised_task_pricing(value)
 
-    outcome_signing_jwks: Optional[Dict[str, Any]] = Field(None, description=OUTCOME_SIGNING_JWKS_DESCRIPTION)
+    outcome_signing_jwks: Annotated[Optional[Dict[str, Any]], outcome_signing_keys.API_SCHEMA] = Field(
+        None, description=OUTCOME_SIGNING_JWKS_DESCRIPTION)
 
     @field_validator("outcome_signing_jwks", mode="before")
     @classmethod
@@ -391,7 +392,8 @@ class AgentCardUpdateRequest(BrutorModel):
     def _task_pricing_normalised(cls, value: Any) -> Optional[Dict[str, Any]]:
         return _normalised_task_pricing(value)
 
-    outcome_signing_jwks: Optional[Dict[str, Any]] = Field(None, description=OUTCOME_SIGNING_JWKS_DESCRIPTION)
+    outcome_signing_jwks: Annotated[Optional[Dict[str, Any]], outcome_signing_keys.API_SCHEMA] = Field(
+        None, description=OUTCOME_SIGNING_JWKS_DESCRIPTION)
 
     @field_validator("outcome_signing_jwks", mode="before")
     @classmethod

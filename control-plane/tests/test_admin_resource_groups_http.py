@@ -226,10 +226,22 @@ class TestLimits:
 
         r = h.client.patch(
             f"/v1/admin/resource-groups/{gid}/llm-global-limits",
-            json={"llm_global_limits": {"requests_per_minute": 60}},
+            json={"llm_global_limits": {"throughput": {"max_requests_per_minute": 60}}},
             headers=h.headers(),
         )
         assert r.status_code == 200, r.text
+        r = h.client.get(f"/v1/admin/resource-groups/{gid}/llm-global-limits", headers=h.headers())
+        assert r.json()["llm_global_limits"]["throughput"] == {"max_requests_per_minute": 60}, r.text
+
+    def test_llm_global_limits_refuse_a_key_the_gateway_does_not_read(self, h):
+        gid = _create(h)["id"]
+        for limits, path in (({"requests_per_minute": 60}, "requests_per_minute"),
+                             ({"budget": {"daily_limit_usdd": 5}}, "budget.daily_limit_usdd"),
+                             ({"tokens": {"daily_limit": "100"}}, "tokens.daily_limit")):
+            r = h.client.patch(f"/v1/admin/resource-groups/{gid}/llm-global-limits",
+                               json={"llm_global_limits": limits}, headers=h.headers())
+            assert r.status_code == 400, r.text
+            assert f"Invalid LLM limits: {path}:" in r.json()["detail"], r.text
 
     def test_group_limits_view_answers(self, h):
         gid = _create(h)["id"]
@@ -476,7 +488,7 @@ class TestMediaInheritance:
 
     def test_a_child_sees_the_inherited_media_limits(self, h):
         _, child = self._org_and_child(
-            h, limits={"image_generation": {"daily_limit": 100}}
+            h, limits={"image_generation": {"daily_images": 100}}
         )
         r = h.client.get(
             f"/v1/admin/resource-groups/{child['id']}/media-global-limits",
@@ -484,16 +496,16 @@ class TestMediaInheritance:
         )
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["inherited_media_limits"]["image_generation"]["daily_limit"] == 100
-        assert body["effective_media_limits"]["image_generation"]["daily_limit"] == 100
+        assert body["inherited_media_limits"]["image_generation"]["daily_images"] == 100
+        assert body["effective_media_limits"]["image_generation"]["daily_images"] == 100
 
     def test_a_looser_media_limit_is_refused(self, h):
         _, child = self._org_and_child(
-            h, limits={"image_generation": {"daily_limit": 100}}
+            h, limits={"image_generation": {"daily_images": 100}}
         )
         r = h.client.patch(
             f"/v1/admin/resource-groups/{child['id']}/media-global-limits",
-            json={"media_global_limits": {"image_generation": {"daily_limit": 500}}},
+            json={"media_global_limits": {"image_generation": {"daily_images": 500}}},
             headers=h.headers(),
         )
         assert r.status_code == 400, r.text
@@ -763,8 +775,8 @@ LIMIT_SURFACES = [
      {"execution": {"daily_limit": 100}}, {"execution": {"daily_limit": 500}},
      {"execution": {"daily_limit": 25}}),
     ("media-global-limits", "media_global_limits",
-     {"image_generation": {"daily_limit": 100}}, {"image_generation": {"daily_limit": 500}},
-     {"image_generation": {"daily_limit": 25}}),
+     {"image_generation": {"daily_images": 100}}, {"image_generation": {"daily_images": 500}},
+     {"image_generation": {"daily_images": 25}}),
 ]
 
 GOVERNANCE_SURFACES = [
@@ -975,3 +987,82 @@ class TestAiSystemLifecycleOnCreate:
     def test_other_group_types_keep_the_field_as_documentation(self, h):
         g = _create(h, name="team-active", group_type="team", lifecycle_stage="active")
         assert g["lifecycle_stage"] == "active"
+
+
+class TestGroupListsArePaginated:
+    """`/roots`, `/by-type/{type}` and `/search` page like the main list:
+    `limit` and `offset` in, `total` (all matches), `limit`, `offset` out, in
+    a stable order, so a client walks them to the end."""
+
+    PATHS = {
+        "roots": ("/roots", {}),
+        "by-type": ("/by-type/custom", {}),
+        "search": ("/search", {"q": "page-grp"}),
+    }
+
+    @staticmethod
+    def _walk(h, path, params, size):
+        names, offset = [], 0
+        while True:
+            r = h.client.get(
+                f"/v1/admin/resource-groups{path}",
+                params={**params, "limit": size, "offset": offset},
+                headers=h.headers(),
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert (body["limit"], body["offset"]) == (size, offset)
+            if not body["groups"]:
+                return names, body["total"]
+            names += [g["name"] for g in body["groups"]]
+            offset += len(body["groups"])
+            assert len(names) <= body["total"]
+
+    @pytest.mark.parametrize("which", sorted(PATHS))
+    def test_the_pages_make_the_whole_in_name_order(self, h, which):
+        for i in range(7):
+            _create(h, name=f"page-grp-{i}")
+        path, params = self.PATHS[which]
+        names, total = self._walk(h, path, params, 3)
+        mine = [n for n in names if n.startswith("page-grp-")]
+        assert mine == [f"page-grp-{i}" for i in range(7)]
+        assert total == len(names) == len(set(names))
+
+    @pytest.mark.parametrize("which", sorted(PATHS))
+    def test_total_counts_every_match_not_the_page(self, h, which):
+        for i in range(4):
+            _create(h, name=f"page-grp-{i}")
+        path, params = self.PATHS[which]
+        r = h.client.get(
+            f"/v1/admin/resource-groups{path}", params={**params, "limit": 2}, headers=h.headers()
+        )
+        body = r.json()
+        assert len(body["groups"]) == 2 and body["total"] >= 4
+
+    @pytest.mark.parametrize("which", sorted(PATHS))
+    def test_limit_is_bounded(self, h, which):
+        path, params = self.PATHS[which]
+        for bad in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+            r = h.client.get(
+                f"/v1/admin/resource-groups{path}", params={**params, **bad}, headers=h.headers()
+            )
+            assert r.status_code == 422, (path, bad)
+
+    def test_search_filters_are_applied_before_the_page(self, h):
+        for i in range(5):
+            _create(h, name=f"page-grp-{i}")
+        r = h.client.get(
+            "/v1/admin/resource-groups/search",
+            params={"q": "page-grp", "has_members": "true", "limit": 2},
+            headers=h.headers(),
+        )
+        body = r.json()
+        assert body["groups"] == [] and body["total"] == 0
+
+    @pytest.mark.parametrize("which", sorted(PATHS))
+    def test_each_list_declares_its_pagination(self, h, which):
+        path, _ = self.PATHS[which]
+        doc = h.app.openapi()
+        route = path.replace("/by-type/custom", "/by-type/{group_type}")
+        ext = doc["paths"][f"/v1/admin/resource-groups{route}"]["get"]["x-brutor-pagination"]
+        assert ext == {"style": "offset", "limit_max": 100, "items": "groups"}

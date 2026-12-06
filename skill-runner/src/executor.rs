@@ -26,9 +26,10 @@
 //!
 //! Every script, whatever its execution mode, runs in the sandbox of
 //! `sandbox.rs`: its own user, mount, PID, IPC, UTS and network namespaces,
-//! no capabilities, `no_new_privs`, Landlock (its own copy of the version's
-//! files read-only; read-write only its data directory, TMPDIR and HOME)
-//! and a seccomp allow-list, with the network reachable only through the
+//! no capabilities, `no_new_privs`, a private root (its own copy of the
+//! version's files read-only; read-write only its data directory, TMPDIR
+//! and HOME; nothing of other runs or of the runner exists in it), Landlock
+//! over the same paths where the kernel has it, and a seccomp allow-list, with the network reachable only through the
 //! egress proxy (`egress.rs`), which applies the version's verified
 //! allow-list. SANDBOX and TRUSTED differ only in **env** (SANDBOX gets the
 //! minimal fixed set; TRUSTED gets the operator's allowlist too) and in

@@ -14,12 +14,18 @@
 //!    (fd 3); the runner serves the proxy from its own network, so the
 //!    network namespace's only way out is the proxy (no route, no other
 //!    interface);
-//! 3. forks the namespace's PID 1, a reaper whose end ends every process the
+//! 3. builds the sandbox's private root (`rootfs`) in its new mount
+//!    namespace: the interpreter and library paths read-only, a minimal
+//!    /dev, the run's code read-only and its data directory, TMPDIR and HOME
+//!    read-write without execute; nothing else of the runner's file system
+//!    exists in it (no other run, no other tenant, not the runner's files,
+//!    not /proc), and the old root is detached;
+//! 4. forks the namespace's PID 1, a reaper whose end ends every process the
 //!    script started, which forks the script's process;
-//! 4. in that process: core dumps off, every capability dropped (bounding,
+//! 5. in that process: core dumps off, every capability dropped (bounding,
 //!    ambient, effective, permitted, inheritable), `no_new_privs`, a Landlock
-//!    ruleset (read-only interpreter and library paths, read-write the
-//!    workspace without execute, TCP connect only to the proxy's port and no
+//!    ruleset where the kernel has Landlock (`native`; any ABI: the same
+//!    paths as the private root, TCP connect only to the proxy's port and no
 //!    TCP bind where the kernel supports network rules, abstract sockets and
 //!    signals scoped where it supports scoping), then a seccomp allow-list,
 //!    then `execve` of the interpreter.
@@ -35,13 +41,10 @@
 //! * `gvisor` (Enterprise): the runner's container runs under gVisor
 //!   (`runsc`), whose application kernel answers every system call of the
 //!   runner and of its scripts, so a kernel bug the script reaches is
-//!   gVisor's, not the host's. gVisor has no Landlock: in its place `init`
-//!   builds each sandbox a root of its own (`rootfs`): read-only binds of the
-//!   interpreter and library paths, the device files, and the script's
-//!   workspace and TMPDIR read-write without execute; nothing else of the
-//!   runner's filesystem exists in it. Every other layer is the same. The
-//!   self-test checks that the runner really runs under gVisor and that the
-//!   root is the sandbox's own, instead of the Landlock check.
+//!   gVisor's, not the host's. gVisor has no Landlock; the private root
+//!   confines the file system, as on `native`. Every other layer is the
+//!   same. The self-test also checks that the runner really runs under
+//!   gVisor, and has no `landlock` check.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -78,10 +81,10 @@ pub const PROCESS_LIMIT_MARK: &str = "sandbox: the script started more than its 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    /// Namespaces, seccomp and Landlock on the host's kernel.
+    /// Namespaces, the private root, seccomp and (where the kernel has it)
+    /// Landlock on the host's kernel.
     Native,
-    /// The same inside gVisor (`runsc`), with a root of the sandbox's own in
-    /// place of Landlock (Enterprise).
+    /// The same inside gVisor (`runsc`), which has no Landlock (Enterprise).
     Gvisor,
 }
 
@@ -115,14 +118,17 @@ impl Backend {
     }
 }
 
-/// The checks of the `native` backend.
-pub const NATIVE_CHECKS: [&str; 13] = [
+/// The checks of the `native` backend. `landlock` passes without Landlock
+/// (it is an additional layer, and says so); `private_root` proves the file
+/// system's confinement either way.
+pub const NATIVE_CHECKS: [&str; 14] = [
     "network_namespace",
     "egress_blocked",
     "metadata_blocked",
     "core_unreachable",
     "raw_socket_denied",
     "filesystem_confined",
+    "private_root",
     "ptrace_denied",
     "no_new_privs",
     "seccomp",
@@ -133,9 +139,7 @@ pub const NATIVE_CHECKS: [&str; 13] = [
 ];
 
 /// The checks of the `gvisor` backend: the native ones, with
-/// `gvisor_runtime` (the runner runs under gVisor) and `mount_isolation`
-/// (the sandbox's root is its own: nothing outside its workspace exists, and
-/// the system paths are read-only) in place of `landlock`.
+/// `gvisor_runtime` (the runner runs under gVisor) in place of `landlock`.
 pub const GVISOR_CHECKS: [&str; 14] = [
     "gvisor_runtime",
     "network_namespace",
@@ -144,7 +148,7 @@ pub const GVISOR_CHECKS: [&str; 14] = [
     "core_unreachable",
     "raw_socket_denied",
     "filesystem_confined",
-    "mount_isolation",
+    "private_root",
     "ptrace_denied",
     "no_new_privs",
     "seccomp",
@@ -190,6 +194,47 @@ pub fn apparmor_userns_hint(sysctl: Option<&str>, error: &str) -> Option<&'stati
     )
 }
 
+/// What init puts before a failure to build the private root.
+pub const PRIVATE_ROOT_FAILURE: &str = "private root: ";
+
+/// What to do when the sandbox's private root could not be built (`error`,
+/// as init reported it). `mount`, `umount2` and `pivot_root` act only in the
+/// sandbox's own user and mount namespaces, where it holds every capability
+/// and nothing outside them; something above the runner still refused them:
+///
+/// * `EPERM`: a seccomp profile (Docker's default allows them only with
+///   CAP_SYS_ADMIN, which the runner never has);
+/// * `EACCES`: a Linux security module: AppArmor (Docker's `docker-default`
+///   and containerd's profile deny every mount) or SELinux.
+pub fn private_root_hint(error: &str) -> Option<&'static str> {
+    if !error.contains(PRIVATE_ROOT_FAILURE)
+        || error.contains("skill-runner-seccomp.json")
+        || error.contains("docker-default")
+    {
+        return None; // not the root's, or already explained (by init)
+    }
+    if error.contains("(os error 1)") {
+        return Some(
+            "the container's seccomp profile refuses mount, umount2 or pivot_root, which \
+             the sandbox needs to build its private root inside its own namespaces (they \
+             give the runner no capability outside them): run the runner with the profile \
+             shipped beside the package's compose file (skill-runner-seccomp.json) or the \
+             Helm chart's (skillRunner.seccompProfile), or run the gvisor backend",
+        );
+    }
+    if error.contains("(os error 13)") {
+        return Some(
+            "a Linux security module refuses the mounts the sandbox makes inside its own \
+             namespaces: the AppArmor profile the container runs under (Docker's \
+             docker-default, containerd's cri-containerd.apparmor.d) or SELinux. Run the \
+             runner's container without that profile (Compose: security_opt \
+             apparmor=unconfined; Kubernetes: appArmorProfile type Unconfined), or run the \
+             gvisor backend",
+        );
+    }
+    None
+}
+
 /// The `process_limit` check from its probe's end: native, the probe saw a
 /// fork refused (exit 0); gvisor, the sandbox's PID 1 ended the run at the
 /// limit ([`PROCESS_LIMIT_EXCEEDED`] and [`PROCESS_LIMIT_MARK`]).
@@ -206,9 +251,39 @@ pub fn process_limit_verdict(backend: Backend, limit: u64, code: i32, stderr: &s
         ),
         _ => format!(
             "fail: the process-limit probe ended with {code}: {}",
-            stderr.chars().take(300).collect::<String>()
+            excerpt(stderr)
         ),
     }
+}
+
+/// How much of a probe's standard error a check keeps: enough for every
+/// message the sandbox's own set-up writes (each under 1200 characters with
+/// its remedies), bounded so a probe that writes
+/// without end cannot fill `/health` and the log.
+pub const STDERR_EXCERPT_CHARS: usize = 4000;
+
+/// `stderr`, trimmed, whole up to [`STDERR_EXCERPT_CHARS`]; past it, cut
+/// there and marked, so a cut message never reads as a whole one.
+pub fn excerpt(stderr: &str) -> String {
+    let text = stderr.trim();
+    let total = text.chars().count();
+    if total <= STDERR_EXCERPT_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(STDERR_EXCERPT_CHARS).collect();
+    format!(
+        "{kept} [cut: {} more characters]",
+        total - STDERR_EXCERPT_CHARS
+    )
+}
+
+/// The checks' reason when the self-test's sandbox ended (exit `code`)
+/// without reporting: its set-up's own message, the remedy included.
+pub fn unreported_self_test(code: i32, stderr: &[u8]) -> String {
+    format!(
+        "the self-test reported nothing (exit {code}): {}",
+        excerpt(&String::from_utf8_lossy(stderr))
+    )
 }
 
 /// Whether the runner runs under gVisor, from the kernel log (`dmesg`, which
@@ -322,9 +397,12 @@ pub struct Probes {
     /// A file outside the workspace the probe must fail to read.
     pub outside_read: PathBuf,
     /// A listening pathname Unix socket in another TMPDIR (as another run's
-    /// would be) the probe must fail to connect to, where the backend
-    /// mediates it (gvisor: always; native: Landlock ABI 9).
+    /// would be) the probe must fail to connect to: it does not exist in the
+    /// private root.
     pub outside_socket: PathBuf,
+    /// The runner's own files (its binary): absent from the private root, or,
+    /// where they lie on a read-only system path, read-only.
+    pub runner_files: Vec<PathBuf>,
     /// The runner's network namespace (`readlink /proc/self/ns/net`).
     pub parent_netns: String,
 }
@@ -375,6 +453,40 @@ impl SandboxStatus {
         for c in self.backend.checks() {
             self.checks.insert(c.to_string(), format!("fail: {why}"));
         }
+    }
+
+    /// Why the sandbox is not ready, in one line: each reason once, after
+    /// the checks that failed with it (`landlock, filesystem_confined: <why>
+    /// | network_isolated: <why>`), or `every check failed for one reason:
+    /// <why>` when they all fail for one. `None` while it is ready.
+    pub fn cause(&self) -> Option<String> {
+        if self.ready() {
+            return None;
+        }
+        let mut by_reason: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (check, verdict) in self.checks.iter().filter(|(_, v)| !v.starts_with("pass")) {
+            let why = verdict.strip_prefix("fail: ").unwrap_or(verdict);
+            match by_reason.iter_mut().find(|(w, _)| *w == why) {
+                Some((_, checks)) => checks.push(check),
+                None => by_reason.push((why, vec![check])),
+            }
+        }
+        if by_reason.is_empty() {
+            return Some("the self-test has not run yet".to_string());
+        }
+        if let [(why, checks)] = by_reason.as_slice()
+            && self.checks.len() > 1
+            && checks.len() == self.checks.len()
+        {
+            return Some(format!("every check failed for one reason: {why}"));
+        }
+        Some(
+            by_reason
+                .iter()
+                .map(|(why, checks)| format!("{}: {why}", checks.join(", ")))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        )
     }
 
     /// The checks that did not pass.
@@ -541,7 +653,10 @@ impl Sandbox {
         if ready {
             tracing::info!(checks = ?status.checks, "sandbox self-test passed");
         } else {
-            tracing::error!(failed = ?status.failed(), "sandbox self-test failed: executions are refused");
+            tracing::error!(
+                cause = status.cause().unwrap_or_default(),
+                "sandbox self-test failed: executions are refused until it passes"
+            );
         }
         self.set_status(status);
         ready
@@ -805,9 +920,12 @@ mod imp {
     }
 
     /// `error`, with what to do when the host's AppArmor restriction of user
-    /// namespaces caused it.
+    /// namespaces, or a profile that refuses the private root's mounts,
+    /// caused it.
     fn explained(error: String) -> String {
-        match apparmor_userns_hint(apparmor_sysctl().as_deref(), &error) {
+        match apparmor_userns_hint(apparmor_sysctl().as_deref(), &error)
+            .or_else(|| private_root_hint(&error))
+        {
             Some(hint) => format!("{error}; {hint}"),
             None => error,
         }
@@ -815,16 +933,16 @@ mod imp {
 
     pub(super) async fn self_test(sandbox: &Sandbox) -> SandboxStatus {
         let mut status = run_self_test(sandbox).await;
-        // Native Landlock is absent under gVisor (the set-up fails before any
-        // probe reports): name the backend that fits.
-        if sandbox.backend == Backend::Native
-            && gvisor_runtime().is_ok()
-            && let Some(v) = status.checks.get_mut("landlock")
-            && !v.starts_with("pass")
-        {
-            *v = "fail: the runner runs under gVisor, which has no Landlock: set \
-                  BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor"
-                .to_string();
+        // The native backend's limits do not hold under gVisor, which counts
+        // RLIMIT_NPROC across its whole sandbox and does not apply
+        // RLIMIT_DATA to mmap: name the backend that fits.
+        if sandbox.backend == Backend::Native && gvisor_runtime().is_ok() {
+            status.checks.insert(
+                "resource_limits".into(),
+                "fail: the runner runs under gVisor, where the native backend's process and \
+                 memory limits do not hold: set BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor"
+                    .to_string(),
+            );
         }
         status
     }
@@ -891,6 +1009,7 @@ mod imp {
             outside_file: outside_file.clone(),
             outside_read,
             outside_socket,
+            runner_files: vec![sandbox.init_program.clone()],
             parent_netns: std::fs::read_link("/proc/self/ns/net")
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -966,14 +1085,7 @@ mod imp {
             Err(_) => {
                 fail_rest(
                     &mut status,
-                    explained(format!(
-                        "the self-test reported nothing (exit {}): {}",
-                        output.2,
-                        String::from_utf8_lossy(&output.1)
-                            .chars()
-                            .take(300)
-                            .collect::<String>()
-                    )),
+                    explained(unreported_self_test(output.2, &output.1)),
                 );
                 return status;
             }
@@ -1207,7 +1319,7 @@ mod imp {
             report_setup_failure(&control, &explained(format!("loopback: {e}")));
         }
         // What the self-test compares, read while /proc is still there (the
-        // gvisor backend's root has none).
+        // private root has none).
         let facts = crate::confine::NamespaceFacts::read();
         let listener = match std::net::TcpListener::bind(("127.0.0.1", egress::PROXY_PORT)) {
             Ok(l) => l,
@@ -1216,13 +1328,19 @@ mod imp {
         if let Err(e) = rustix::system::sethostname(b"brutor-skill") {
             report_setup_failure(&control, &explained(format!("sethostname: {e}")));
         }
-        // gvisor: the sandbox's own root replaces Landlock's file rules. Built
-        // here, before any script process exists, in the new mount namespace.
-        if spec.backend == Backend::Gvisor
-            && let Err(e) = crate::rootfs::isolate(&spec)
-        {
-            report_setup_failure(&control, &format!("root: {e}"));
-        }
+        // The sandbox's private root (both backends), built here, before any
+        // script process exists, in the new mount namespace. Refused by the
+        // container, the run goes on only where Landlock holds the file
+        // system alone (`confine`); broken half way, nothing runs.
+        let root_absent = match crate::rootfs::isolate(&spec) {
+            Ok(()) => None,
+            Err(crate::rootfs::RootFailure::Refused(e)) => {
+                Some(explained(format!("{PRIVATE_ROOT_FAILURE}{e}")))
+            }
+            Err(crate::rootfs::RootFailure::Broken(e)) => {
+                report_setup_failure(&control, &explained(format!("{PRIVATE_ROOT_FAILURE}{e}")))
+            }
+        };
         if let Err(e) = send_listener(&control, &listener) {
             report_setup_failure(&control, &e);
         }
@@ -1282,7 +1400,7 @@ mod imp {
                 std::process::exit(SETUP_FAILED);
             }
         }
-        let info = match crate::confine::confine(&spec) {
+        let info = match crate::confine::confine(&spec, root_absent.as_deref()) {
             Ok(info) => info,
             Err(e) => {
                 eprintln!("sandbox confinement failed: {e}");
@@ -1565,6 +1683,134 @@ pub fn init_main(_spec_json: &str) -> ! {
 mod tests {
     use super::*;
 
+    /// A private root the container's seccomp profile refused, as init
+    /// reports it (`rootfs`, then [`private_root_hint`]).
+    fn seccomp_refusal() -> String {
+        let error =
+            format!("{PRIVATE_ROOT_FAILURE}mount /tmp/w: Operation not permitted (os error 1)");
+        let hint = private_root_hint(&error).expect("a remedy");
+        format!("sandbox set-up failed: {error}; {hint}\n")
+    }
+
+    #[test]
+    fn a_private_root_that_cannot_be_built_names_its_cause_and_remedy() {
+        let seccomp = seccomp_refusal();
+        for named in [
+            "seccomp profile refuses mount, umount2 or pivot_root",
+            "skill-runner-seccomp.json",
+            "skillRunner.seccompProfile",
+            "gvisor backend",
+        ] {
+            assert!(seccomp.contains(named), "{named}: {seccomp}");
+        }
+        let lsm = private_root_hint(&format!(
+            "{PRIVATE_ROOT_FAILURE}mount /tmp/w: Permission denied (os error 13)"
+        ))
+        .expect("a remedy");
+        for named in [
+            "AppArmor",
+            "docker-default",
+            "SELinux",
+            "apparmor=unconfined",
+            "gvisor",
+        ] {
+            assert!(lsm.contains(named), "{named}: {lsm}");
+        }
+        // Explained once: init's message, already with its remedy, is not
+        // explained again by the runner.
+        assert_eq!(private_root_hint(&seccomp), None);
+        assert_eq!(
+            private_root_hint(&format!("{PRIVATE_ROOT_FAILURE}x (os error 13); {lsm}")),
+            None
+        );
+        // Another failure of the set-up, or another errno, is not explained
+        // as the root's.
+        assert_eq!(
+            private_root_hint("id maps: Operation not permitted (os error 1)"),
+            None
+        );
+        assert_eq!(
+            private_root_hint(&format!(
+                "{PRIVATE_ROOT_FAILURE}mount: No such file (os error 2)"
+            )),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_that_could_not_start_reports_its_whole_message_with_the_remedy() {
+        // The first run on Docker Desktop with kernel 6.10.11: the init's
+        // message was cut at 300 characters, before its remedy. Now the
+        // longest: neither file-system layer, both causes and remedies.
+        let root = seccomp_refusal();
+        let root = root
+            .trim_end()
+            .strip_prefix("sandbox set-up failed: ")
+            .expect("init's prefix");
+        let why = crate::confine::LandlockSupport::absence(libc::EOPNOTSUPP);
+        let stderr = format!(
+            "sandbox confinement failed: {}\n",
+            crate::confine::no_file_system_layer(root, &why)
+        );
+        let reason = unreported_self_test(125, stderr.as_bytes());
+        assert!(reason.starts_with("the self-test reported nothing (exit 125): "));
+        assert!(
+            reason.ends_with("(BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor)"),
+            "{reason}"
+        );
+        for named in [
+            "skill-runner-seccomp.json",
+            "lsm= boot parameter",
+            "Linux 6.2",
+        ] {
+            assert!(reason.contains(named), "{named}: {reason}");
+        }
+        assert!(stderr.len() < 1200, "{}", stderr.len());
+        assert!(!reason.contains("[cut:"));
+    }
+
+    #[test]
+    fn the_cause_names_each_reason_once_after_its_checks_and_one_reason_for_all_once() {
+        let mut s = SandboxStatus::unchecked(Backend::Native, test_memory_limit());
+        assert_eq!(
+            s.cause().as_deref(),
+            Some("every check failed for one reason: not checked yet")
+        );
+        s.checked_at = Some(now_rfc3339());
+        for c in NATIVE_CHECKS {
+            s.checks.insert(c.into(), "pass".into());
+        }
+        assert_eq!(s.cause(), None);
+        s.checks
+            .insert("landlock".into(), "fail: no Landlock".into());
+        s.checks
+            .insert("egress_blocked".into(), "fail: no Landlock".into());
+        s.checks.insert("pid_isolated".into(), "fail: other".into());
+        assert_eq!(
+            s.cause().as_deref(),
+            Some("egress_blocked, landlock: no Landlock | pid_isolated: other")
+        );
+    }
+
+    #[test]
+    fn a_probe_that_writes_without_end_is_cut_and_says_so() {
+        let long = "x".repeat(STDERR_EXCERPT_CHARS + 25);
+        let cut = excerpt(&long);
+        assert!(
+            cut.ends_with(" [cut: 25 more characters]"),
+            "{}",
+            &cut[cut.len() - 40..]
+        );
+        assert_eq!(
+            cut.chars().filter(|c| *c == 'x').count(),
+            STDERR_EXCERPT_CHARS
+        );
+        assert_eq!(excerpt("  short\n"), "short");
+        let verdict = process_limit_verdict(Backend::Native, 64, 9, &long);
+        assert!(verdict.ends_with("[cut: 25 more characters]"));
+    }
+
     #[test]
     fn an_unchecked_or_partly_failed_status_is_not_ready() {
         let mut s = SandboxStatus::unchecked(Backend::Native, test_memory_limit());
@@ -1607,18 +1853,17 @@ mod tests {
     fn each_backend_is_ready_only_on_its_own_checks() {
         assert!(all_pass(Backend::Native).ready());
         assert!(all_pass(Backend::Gvisor).ready());
-        // gVisor has no Landlock: its checks name the runtime and the root
-        // instead, and every other native check stays.
+        // gVisor has no Landlock: its checks name the runtime instead, and
+        // every other native check stays, the private root's included.
         let g = Backend::Gvisor.checks();
         assert!(!g.contains(&"landlock"));
-        for c in ["gvisor_runtime", "mount_isolation"] {
-            assert!(g.contains(&c), "{c}");
-        }
+        assert!(g.contains(&"gvisor_runtime"));
+        assert!(NATIVE_CHECKS.contains(&"private_root") && g.contains(&"private_root"));
         for c in NATIVE_CHECKS.iter().filter(|c| **c != "landlock") {
             assert!(g.contains(c), "{c}");
         }
-        // A native result does not make a gvisor sandbox ready: its own two
-        // checks are missing.
+        // A native result does not make a gvisor sandbox ready: its own
+        // check is missing.
         let mut s = all_pass(Backend::Native);
         s.backend = Backend::Gvisor;
         assert!(!s.ready());
@@ -1627,6 +1872,10 @@ mod tests {
             .insert("gvisor_runtime".into(), "fail: not under gVisor".into());
         assert!(!s.ready());
         assert_eq!(all_checks().len(), 15);
+        // Nor a gvisor result a native one: `landlock` is missing.
+        let mut s = all_pass(Backend::Gvisor);
+        s.backend = Backend::Native;
+        assert!(!s.ready());
     }
 
     #[test]

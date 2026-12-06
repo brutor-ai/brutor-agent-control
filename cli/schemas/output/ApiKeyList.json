@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiKeyList",
+  "description": "A list document: `items`, and the cursor of the next page (`null` on the last).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ApiKeyList"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/KeyItem"
+      },
+      "description": "The items of this page."
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The cursor of the next page, `null` on the last."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "items"
+  ],
+  "$defs": {
+    "KeyItem": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "description": "Derived: `active`, `disabled`, `revoked` or `expired` (from `revoked`,\n`is_expired` and `enabled`, in that order)."
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "additionalProperties": true,
+      "description": "An API key in a list, as the server sent it (never its secret), and its state."
+    }
+  }
+}

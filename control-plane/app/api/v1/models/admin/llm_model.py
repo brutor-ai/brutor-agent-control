@@ -7,9 +7,23 @@ With group-based access control and comprehensive completion parameters
 """
 
 from datetime import date
-from typing import Optional, List, Dict, Any, Literal
-from pydantic import Field, field_validator, model_validator, ConfigDict
+from typing import Annotated, Optional, List, Dict, Any, Literal
+from pydantic import AfterValidator, Field, ValidationInfo, field_validator, model_validator, ConfigDict
 from app.core.model_base import BrutorModel
+from app.api.v1.models.admin import limits_documents
+from app.api.v1.models.admin import governance_documents
+from app.api.v1.models.admin.governance_documents import _DescribedBy
+from app.api.v1.models.admin.model_capabilities import ModelCapabilitiesDocument
+from app.api.v1.models.admin.model_request_defaults import (
+    ResponseFormat,
+    ResponseFormatView,
+    StreamOptions,
+    StreamOptionsView,
+    Tools,
+    ToolsView,
+)
+from app.services.config_as_code.kinds.operator_metadata import ModelMetadata
+from app.api.v1.pagination import OffsetPage
 from app.services.llm.drop_param_paths import DropParamPaths
 from app.constants.llm import LLModelMode, LLModelProvider
 from app.api.v1.models.admin.resource_fields import ResourceVersionField
@@ -167,8 +181,41 @@ def circuit_breaker_pair_problem(allowed_fails: Optional[int], cooldown_time: Op
 
 
 
-def _tenant_limits_in_this_release(value):
-    problem = release_scope.llm_limits_problem(value)
+#: A model's tenant-wide limits: an LLM limits document, and a media
+#: model's also its mode's media limits (`limits_documents.model_tenant_limits`).
+ModelTenantLimits = Annotated[Dict[str, Any], _DescribedBy(limits_documents.ModelTenantLimitsDocument)]
+
+TENANT_LIMITS_DESCRIPTION = (
+    "The model's limits across the tenant: every group's limits on the model are folded with them, the most "
+    "restrictive applying. An LLM limits document (budget, tokens, requests, throughput, "
+    "concurrency); a media model's (audio_speech, audio_transcription, image_generation, video_generation) "
+    "also holds its mode's media limits beside those sections, at the top level: requests, the mode's units "
+    "and dollars a day and a month, and the warning percentages. A key the gateway does not read, a media "
+    "limit of another mode and hard_stop false are refused."
+)
+
+
+def _tenant_limits_of_the_mode(value: Optional[Dict[str, Any]], info: ValidationInfo) -> Optional[Dict[str, Any]]:
+    """Held to the closed document of the model's mode. An update that does
+    not state the mode is held to the row's (`llm_models.update`); a mode
+    that is refused leaves the check to the request that states a valid one."""
+    mode = info.data.get("mode")
+    if value is None or mode is None:
+        return value
+    problem = limits_documents.model_tenant_limits_problem(mode, value)
+    if problem:
+        raise ValueError(problem)
+    return value
+
+
+def _tenant_governance_of_the_mode(value: Optional[Dict[str, Any]], info: ValidationInfo) -> Optional[Dict[str, Any]]:
+    """Held to the closed governance document of the model's mode (a media
+    mode's flat field map, or the LLM governance document). An update that
+    does not state the mode is held to the row's (`llm_models.update`)."""
+    mode = info.data.get("mode")
+    if value is None or mode is None:
+        return value
+    problem = governance_documents.model_tenant_governance_problem(mode, value)
     if problem:
         raise ValueError(problem)
     return value
@@ -182,6 +229,22 @@ def _tenant_governance_in_this_release(value):
     if problem:
         raise ValueError(problem)
     return value
+
+
+def _capabilities_closed(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A model's capabilities as the catalogue describes them: a member or a
+    value the product does not read is refused."""
+    if value is not None:
+        ModelCapabilitiesDocument.model_validate(value)
+    return value
+
+
+#: A model's capabilities: the closed document, kept as sent.
+ModelCapabilities = Annotated[Dict[str, Any], AfterValidator(_capabilities_closed),
+                              _DescribedBy(ModelCapabilitiesDocument)]
+#: The same in a response: a stored row answered as stored.
+ModelCapabilitiesView = Annotated[Dict[str, Any], _DescribedBy(ModelCapabilitiesDocument)]
+MODEL_METADATA_VIEW = "Metadata the operator keeps on the model; never read by the product"
 
 
 class LLModelCreate(ResourceVersionField):
@@ -277,12 +340,14 @@ class LLModelCreate(ResourceVersionField):
     logit_bias: Optional[Dict[str, float]] = Field(None, description="Token ID to bias mapping")
 
     # Response Format & Output Control
-    response_format: Optional[Dict[str, Any]] = Field(None, description='e.g. {"type": "json_object"}')
+    response_format: Optional[ResponseFormat] = Field(
+        None, description='The response format of a request that sets none, e.g. {"type": "json_object"}')
     logprobs: Optional[bool] = Field(None, description="Return log probabilities")
     top_logprobs: Optional[int] = Field(None, ge=0, le=5, description="Number of top logprobs (0-5)")
 
     # Streaming Configuration
-    stream_options: Optional[Dict[str, Any]] = Field(None, description='e.g. {"include_usage": true}')
+    stream_options: Optional[StreamOptions] = Field(
+        None, description='The stream options of a request that sets none, e.g. {"include_usage": true}')
 
     # Capabilities
     supports_streaming: bool = Field(default=True, description="Supports streaming")
@@ -291,7 +356,7 @@ class LLModelCreate(ResourceVersionField):
     supports_batch: bool = Field(default=False, description="Supports batch processing")
 
     # Tools/Functions Configuration
-    tools: Optional[List[Dict[str, Any]]] = Field(None, description="Predefined tools/functions")
+    tools: Optional[Tools] = Field(None, description="The functions offered to a request that offers none")
     tool_choice: Optional[str] = Field(None, max_length=50, description="'none', 'auto', 'required', or function name")
     parallel_tool_calls: Optional[bool] = Field(None, description="Enable parallel function calling")
 
@@ -305,7 +370,7 @@ class LLModelCreate(ResourceVersionField):
     # Advanced configuration
     # NOTE: retry/fallback are routing-group concerns — a model has no
     # fallback_models / context_window_fallback.
-    model_metadata: Optional[Dict[str, Any]] = Field(None, description="Custom metadata for logging")
+    model_metadata: Optional[ModelMetadata] = None
     drop_params: Optional[bool] = Field(default=True, description=DROP_PARAMS_DESCRIPTION)
     additional_drop_params: Optional[DropParamPaths] = Field(
         None,
@@ -459,10 +524,7 @@ class LLModelCreate(ResourceVersionField):
     enabled: bool = Field(default=True, description="Whether model is enabled")
 
     # Tenant-wide default limit/policy posture for this model (min-wins with RG).
-    tenant_limits: Optional[Dict[str, Any]] = Field(
-        default=None,
-        description="Tenant-wide default LLM usage limits (throughput/concurrency/budget/tokens/requests).",
-    )
+    tenant_limits: Optional[ModelTenantLimits] = Field(default=None, description=TENANT_LIMITS_DESCRIPTION)
     tenant_governance: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Tenant-wide default LLM governance/policy (param caps, residency, guardrails).",
@@ -511,7 +573,8 @@ class LLModelCreate(ResourceVersionField):
     )
 
     # Capabilities JSON
-    capabilities: Optional[Dict[str, Any]] = Field(None, description="Additional capabilities")
+    capabilities: Optional[ModelCapabilities] = Field(
+        None, description="What the model is and supports, as the catalogue describes it")
 
     # =========================================================================
     # GROUP-BASED ACCESS CONTROL
@@ -524,8 +587,9 @@ class LLModelCreate(ResourceVersionField):
 
     # ── Shared validators ───────────────────────────────────────────────
     _validate_mode = field_validator('mode')(_validate_mode)
-    _tenant_limits = field_validator('tenant_limits')(_tenant_limits_in_this_release)
+    _tenant_limits = field_validator('tenant_limits')(_tenant_limits_of_the_mode)
     _tenant_governance = field_validator('tenant_governance')(_tenant_governance_in_this_release)
+    _tenant_governance_mode = field_validator('tenant_governance')(_tenant_governance_of_the_mode)
     _validate_provider = field_validator('provider')(_validate_provider)
     _validate_auth_type = field_validator('auth_type')(_validate_auth_type)
     _validate_system_prompt = field_validator('system_prompt')(_validate_system_prompt)
@@ -612,10 +676,10 @@ class LLModelUpdate(ResourceVersionField):
     presence_penalty: Optional[float] = Field(None, ge=-2.0, le=2.0)
     frequency_penalty: Optional[float] = Field(None, ge=-2.0, le=2.0)
     logit_bias: Optional[Dict[str, float]] = None
-    response_format: Optional[Dict[str, Any]] = None
+    response_format: Optional[ResponseFormat] = None
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(None, ge=0, le=5)
-    stream_options: Optional[Dict[str, Any]] = None
+    stream_options: Optional[StreamOptions] = None
 
     # Capabilities
     supports_streaming: Optional[bool] = None
@@ -624,7 +688,7 @@ class LLModelUpdate(ResourceVersionField):
     supports_batch: Optional[bool] = None
 
     # Tools/Functions
-    tools: Optional[List[Dict[str, Any]]] = None
+    tools: Optional[Tools] = None
     tool_choice: Optional[str] = Field(None, max_length=50)
     parallel_tool_calls: Optional[bool] = None
 
@@ -636,7 +700,7 @@ class LLModelUpdate(ResourceVersionField):
     extra_headers: Optional[Dict[str, str]] = None
 
     # Advanced (retry/fallback are routing-group concerns)
-    model_metadata: Optional[Dict[str, Any]] = None
+    model_metadata: Optional[ModelMetadata] = None
     drop_params: Optional[bool] = Field(None, description=DROP_PARAMS_DESCRIPTION)
     additional_drop_params: Optional[DropParamPaths] = Field(
         None,
@@ -732,7 +796,7 @@ class LLModelUpdate(ResourceVersionField):
     enabled: Optional[bool] = None
 
     # Tenant-wide default limit/policy posture (min-wins with RG).
-    tenant_limits: Optional[Dict[str, Any]] = None
+    tenant_limits: Optional[ModelTenantLimits] = Field(None, description=TENANT_LIMITS_DESCRIPTION)
     tenant_governance: Optional[Dict[str, Any]] = None
 
     # Retirement metadata — see LLModelCreate for semantics.
@@ -744,7 +808,7 @@ class LLModelUpdate(ResourceVersionField):
     retirement_notes: Optional[str] = None
 
     # Capabilities JSON
-    capabilities: Optional[Dict[str, Any]] = None
+    capabilities: Optional[ModelCapabilities] = None
 
     # Group Access Control
     group_ids: Optional[List[str]] = Field(
@@ -754,8 +818,9 @@ class LLModelUpdate(ResourceVersionField):
 
     # ── Shared validators ───────────────────────────────────────────────
     _validate_mode = field_validator('mode')(_validate_mode)
-    _tenant_limits = field_validator('tenant_limits')(_tenant_limits_in_this_release)
+    _tenant_limits = field_validator('tenant_limits')(_tenant_limits_of_the_mode)
     _tenant_governance = field_validator('tenant_governance')(_tenant_governance_in_this_release)
+    _tenant_governance_mode = field_validator('tenant_governance')(_tenant_governance_of_the_mode)
     _validate_provider = field_validator('provider')(_validate_provider)
     _validate_auth_type = field_validator('auth_type')(_validate_auth_type)
     _validate_system_prompt = field_validator('system_prompt')(_validate_system_prompt)
@@ -839,6 +904,10 @@ class LLModelResponse(ResourceMetaFields):
     gcp_location: Optional[str] = Field(
         None, description="The Google Cloud location stored in provider_config (Vertex AI); null when none is"
     )
+    gcs_staging_bucket: Optional[str] = Field(
+        None, description="The Cloud Storage bucket long audio is staged in (Google Cloud Speech-to-Text); "
+                          "null when none is"
+    )
     aws_batch_role_arn: Optional[str] = Field(
         None, description="The IAM service role Bedrock batch inference assumes (Amazon Bedrock)"
     )
@@ -916,10 +985,10 @@ class LLModelResponse(ResourceMetaFields):
     presence_penalty: Optional[float] = None
     frequency_penalty: Optional[float] = None
     logit_bias: Optional[Dict[str, float]] = None
-    response_format: Optional[Dict[str, Any]] = None
+    response_format: Optional[ResponseFormatView] = None
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = None
-    stream_options: Optional[Dict[str, Any]] = None
+    stream_options: Optional[StreamOptionsView] = None
 
     # Capabilities
     supports_streaming: bool
@@ -928,7 +997,7 @@ class LLModelResponse(ResourceMetaFields):
     supports_batch: bool = False
 
     # Tools/Functions
-    tools: Optional[List[Dict[str, Any]]] = None
+    tools: Optional[ToolsView] = None
     tool_choice: Optional[str] = None
     parallel_tool_calls: Optional[bool] = None
 
@@ -940,7 +1009,7 @@ class LLModelResponse(ResourceMetaFields):
     extra_headers: Optional[Dict[str, str]] = None
 
     # Advanced (retry/fallback are routing-group concerns)
-    model_metadata: Optional[Dict[str, Any]] = None
+    model_metadata: Optional[Dict[str, Any]] = Field(None, description=MODEL_METADATA_VIEW)
     drop_params: Optional[bool] = Field(None, description=DROP_PARAMS_DESCRIPTION)
     additional_drop_params: Optional[List[str]] = Field(
         None,
@@ -1066,7 +1135,7 @@ class LLModelResponse(ResourceMetaFields):
     retirement_notes: Optional[str] = None
 
     # Capabilities JSON
-    capabilities: Optional[Dict[str, Any]] = None
+    capabilities: Optional[ModelCapabilitiesView] = None
 
     # Access Control
     is_global: bool = False
@@ -1092,10 +1161,10 @@ class LLModelResponse(ResourceMetaFields):
 # List/Detail Response Wrappers
 # =============================================================================
 
-class LLModelListResponse(BrutorModel):
-    """Response model for listing LLM models"""
-    models: Dict[str, LLModelResponse] = Field(..., description="Dictionary of models by ID")
-    total: int = Field(..., description="Total number of models")
+class LLModelListResponse(OffsetPage):
+    """One page of the tenant's LLM models (`total`, `limit` and `offset` from `OffsetPage`)"""
+    models: Dict[str, LLModelResponse] = Field(
+        ..., description="The page's models by ID, in the page's order (newest first)")
 
 class LLModelDetailResponse(BrutorModel):
     """Response model for the single LLM model detail"""

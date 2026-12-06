@@ -27,7 +27,7 @@ from app.composition.extensions import Extension, compose
 from app.composition.routers import mount_routers
 from app.composition.services import build_services
 from app.composition.startup import StartupContext, run_steps
-from app.core import validation_errors
+from app.core import operation_permissions, validation_errors
 from app.middleware.maintenance import MaintenanceMiddleware
 
 
@@ -39,6 +39,7 @@ from app.middleware.tenant import TenantMiddleware
 from app.middleware.cors import CORSMiddleware
 from app.middleware.authorship import AuthorshipContextMiddleware
 from app.middleware.trusted_proxies import TrustedProxyMiddleware
+from app.middleware.audit_attribution import AuditAttributionMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.middleware.cache_invalidation import (
     CacheInvalidationWarningMiddleware,
@@ -202,8 +203,12 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
-    # What `/auth/info` and `/version` answer as `edition`: what was composed.
+    # What `/auth/info` and `/version` answer as `edition`, and what `/version`
+    # reports of each Enterprise feature: what was composed, and what the
+    # licence of the composition (if it has one) grants.
     app.state.edition = edition_of(enterprise_features)
+    app.state.enterprise_features = enterprise_features
+    app.state.feature_licence = composition.feature_licence
 
     # ========================================================================
     # 4. Add middleware (needs app to exist)
@@ -232,6 +237,11 @@ def create_app(
     # app/middleware/authorship.py for why a plain ContextVar.set there
     # silently does nothing.
     app.add_middleware(AuthorshipContextMiddleware)
+    # Beside it, for the same reason: the audit attribution slot (channel,
+    # client, user agent) has to exist in the request's own context before
+    # the admin dependency confirms the channel in a threadpool copy
+    # (app/middleware/audit_attribution.py).
+    app.add_middleware(AuditAttributionMiddleware)
     # Outside every middleware below that answers: every response, whichever
     # layer answered it, names its request (app/middleware/request_id.py),
     # and the id is in the request's state before anything below reads it.
@@ -259,5 +269,8 @@ def create_app(
     # ========================================================================
     mount_routers(app, services, composition.routers)
     app.state.extensions = composition.extensions
+    # Every operation of the document says what its caller needs
+    # (`x-brutor-permission`, read from the routes' own dependencies).
+    operation_permissions.install(app)
 
     return app

@@ -76,6 +76,8 @@ fn assemble(
     document: serde_json::Value,
     listener_routes: Router<SharedState>,
 ) -> anyhow::Result<Router> {
+    // `GET /v1/version` names the document served here, by its digest.
+    state.composition.record_served_document(&document);
     let mut extensions = Router::new();
     for routes in extension_routes {
         extensions = extensions.merge(routes);

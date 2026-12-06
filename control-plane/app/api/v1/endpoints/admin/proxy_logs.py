@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core.operation_permissions import PUBLIC
 from app.constants.proxy import PROXY_TYPES, ProxyTypeName
 from app.core.sync_bridge import block_on
 from app.constants.admin import AdminType
@@ -1154,7 +1155,7 @@ def create_unified_proxy_logs_admin_router(
             # with how the rest of the proxy_logs router treats
             # operator-supplied-but-invalid params.
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(e),
             )
         except Exception as e:
@@ -1175,6 +1176,7 @@ def create_unified_proxy_logs_admin_router(
             "Whether the logging system answers (public endpoint): the status "
             "and a timestamp, never a count or any figure of what was logged"
         ),
+        openapi_extra=PUBLIC,
     )
     def get_health(db: Session = Depends(get_db)):
         """The logging system's status: `healthy` or `unhealthy`, nothing else."""

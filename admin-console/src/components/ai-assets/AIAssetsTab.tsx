@@ -38,6 +38,9 @@ import {
 } from 'lucide-react';
 
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
 import { useToast } from '../common/Toast';
 import { useConfirm } from '../common/ConfirmationDialog';
 import InfoBanner from '../common/InfoBanner';
@@ -185,6 +188,9 @@ const AssetIcon: React.FC<{ asset: AIAsset }> = ({ asset }) => {
 
 const AIAssetsTab: React.FC = () => {
     const { gatewayClient } = useGateway();
+    // An asset an `AIAsset` document governs is managed as code.
+    const ownership = useConfigOwnership('AIAsset', gatewayClient);
+    const managed = useManagedEditGuard();
     const toast = useToast();
     const confirm = useConfirm();
 
@@ -596,6 +602,7 @@ const AIAssetsTab: React.FC = () => {
                                                         <span className="font-medium text-default truncate max-w-xs">
                                                             {a.display_name || a.ref_id}
                                                         </span>
+                                                        <ManagedAsCodeBadge owner={ownership.ownerOf(a.id)} className="flex-shrink-0" />
                                                         {a.observed && (
                                                             <span
                                                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-sky-50 text-sky-700 border border-sky-200 flex-shrink-0"
@@ -727,7 +734,7 @@ const AIAssetsTab: React.FC = () => {
                                                     <FileBarChart className="w-4 h-4" />
                                                 </button>
                                                 <button
-                                                    onClick={() => setEditing(a)}
+                                                    onClick={() => managed.guard(ownership.ownerOf(a.id), 'edit', () => setEditing(a))}
                                                     className="p-2 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
                                                     title="Edit asset"
                                                     aria-label={`Edit ${a.display_name || a.ref_id}`}
@@ -735,7 +742,9 @@ const AIAssetsTab: React.FC = () => {
                                                     <Pencil className="w-4 h-4" />
                                                 </button>
                                                 <button
-                                                    onClick={asyncHandler(() => handleDelete(a), 'click')}
+                                                    onClick={() =>
+                                                        managed.guard(ownership.ownerOf(a.id), 'delete', asyncHandler(() => handleDelete(a), 'click'))
+                                                    }
                                                     className="p-2 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                     title="Delete asset"
                                                     aria-label={`Delete ${a.display_name || a.ref_id}`}
@@ -806,6 +815,7 @@ const AIAssetsTab: React.FC = () => {
             )}
 
             {guideOpen && <AIAssetGuideDialog onClose={() => setGuideOpen(false)} />}
+            {managed.dialog}
         </div>
     );
 };

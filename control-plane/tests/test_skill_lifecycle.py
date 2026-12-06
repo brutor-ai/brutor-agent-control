@@ -43,6 +43,7 @@ from app.api.v1.endpoints.admin.agent_skills import create_agent_skills_admin_ro
 from app.api.v1.endpoints.admin.agent_skills_lifecycle import create_agent_skills_lifecycle_router
 
 from app.core.admin_user.permissions import Permission
+from app.services import agent_skill_admin as skill_admin
 from app.core.logging_system import BrutorLogger
 from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
 from app.database.models.resource_group import GroupType, ResourceGroup
@@ -88,6 +89,7 @@ def published(monkeypatch):
 
     monkeypatch.setattr(agent_skills_endpoints, "invalidate_proxy_cache", record)
     monkeypatch.setattr(lifecycle_endpoints, "invalidate_proxy_cache", record)
+    monkeypatch.setattr(skill_admin, "invalidate_proxy_cache", record)
     return calls
 
 

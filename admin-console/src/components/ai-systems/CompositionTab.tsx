@@ -623,11 +623,8 @@ function SystemHeader({
         <Fact
           label="Stage"
           value={
+            LIFECYCLE_STAGE_LABELS[system.lifecycle_stage as LifecycleStage] ??
             system.lifecycle_stage
-              ? (LIFECYCLE_STAGE_LABELS[
-                  system.lifecycle_stage as LifecycleStage
-                ] ?? system.lifecycle_stage)
-              : null
           }
         />
         <Fact

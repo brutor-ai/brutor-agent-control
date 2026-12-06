@@ -1,0 +1,460 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandTree",
+  "description": "The command tree.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "CommandTree"
+    },
+    "binary": {
+      "type": "string",
+      "description": "The binary's name."
+    },
+    "global_flags": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Flag"
+      },
+      "description": "The flags every command takes."
+    },
+    "commands": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CommandNode"
+      },
+      "description": "The top-level commands, in registration order."
+    },
+    "exit_codes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExitCodeInfo"
+      },
+      "description": "Every exit code."
+    },
+    "error_codes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ErrorCodeInfo"
+      },
+      "description": "The CLI's own error codes (a server's refusal codes come from the server)."
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/KindInfo"
+      },
+      "description": "Every document kind."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "binary",
+    "global_flags",
+    "commands",
+    "exit_codes",
+    "error_codes",
+    "kinds"
+  ],
+  "$defs": {
+    "Flag": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its long name, without `--`."
+        },
+        "short": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its short name, without `-`."
+        },
+        "help": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What it does."
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType",
+          "description": "Its value's type."
+        },
+        "value_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its value's placeholder (`FORMAT`)."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The values it accepts, for `enum`."
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its default, when it has one."
+        },
+        "env": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The variable it falls back to."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "Whether it must be given."
+        },
+        "repeatable": {
+          "type": "boolean",
+          "description": "Whether it may be given more than once."
+        }
+      },
+      "required": [
+        "name",
+        "value_type",
+        "values",
+        "required",
+        "repeatable"
+      ],
+      "description": "A flag."
+    },
+    "ValueType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "boolean",
+          "description": "No value: the flag is a switch."
+        },
+        {
+          "type": "string",
+          "const": "string",
+          "description": "Text."
+        },
+        {
+          "type": "string",
+          "const": "integer",
+          "description": "A whole number."
+        },
+        {
+          "type": "string",
+          "const": "enum",
+          "description": "One of `values`."
+        },
+        {
+          "type": "string",
+          "const": "path",
+          "description": "A file or directory path."
+        },
+        {
+          "type": "string",
+          "const": "url",
+          "description": "A URL."
+        },
+        {
+          "type": "string",
+          "const": "duration",
+          "description": "A duration (`30s`, `2m`, `500ms`)."
+        }
+      ],
+      "description": "The type of a flag's or argument's value."
+    },
+    "CommandNode": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "path": {
+          "type": "string",
+          "description": "Its full path below the binary (`skills install`)."
+        },
+        "about": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What it does."
+        },
+        "feature": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The edition feature it needs (`null`: every edition)."
+        },
+        "origin": {
+          "type": "string",
+          "description": "`community`, or the name of the extension that registered it."
+        },
+        "external": {
+          "type": "boolean",
+          "description": "Whether it is an external subcommand (`brutor-<name>` on `PATH`)."
+        },
+        "executable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The executable an external subcommand resolves to."
+        },
+        "availability": {
+          "$ref": "#/$defs/AvailabilityName",
+          "description": "Whether the server offers its feature."
+        },
+        "runnable": {
+          "type": "boolean",
+          "description": "Whether it runs (a group with subcommands only lists them)."
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kind of the document it writes on success."
+        },
+        "other_outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OtherOutput"
+          },
+          "description": "The documents it writes instead, and when (the flags that choose them)."
+        },
+        "exit_codes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExitCode"
+          },
+          "description": "The exit codes it can end with."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Positional"
+          },
+          "description": "Its positional arguments."
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Flag"
+          },
+          "description": "Its own flags (the global flags are under `global_flags`)."
+        },
+        "subcommands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommandNode"
+          },
+          "description": "Its subcommands."
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "origin",
+        "external",
+        "availability",
+        "runnable",
+        "exit_codes",
+        "args",
+        "flags",
+        "subcommands"
+      ],
+      "description": "A command."
+    },
+    "AvailabilityName": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "available",
+          "description": "Usable."
+        },
+        {
+          "type": "string",
+          "const": "not_in_edition",
+          "description": "The server's edition does not have it."
+        },
+        {
+          "type": "string",
+          "const": "not_licensed",
+          "description": "Not licensed on the server."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "The server's capabilities are not known (not signed in yet)."
+        }
+      ],
+      "description": "Whether the server offers a command's feature."
+    },
+    "OtherOutput": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Its kind."
+        },
+        "when": {
+          "type": "string",
+          "description": "When, as a phrase (\"With --to and --check\", \"Without NAME\")."
+        }
+      },
+      "required": [
+        "kind",
+        "when"
+      ],
+      "description": "A document a command writes instead of its `output`, and when."
+    },
+    "ExitCode": {
+      "description": "An exit code of `brutor`.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        130
+      ]
+    },
+    "Positional": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "help": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What it is."
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType",
+          "description": "Its value's type."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The values it accepts, for `enum`."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "Whether it must be given."
+        },
+        "repeatable": {
+          "type": "boolean",
+          "description": "Whether it takes several values."
+        }
+      },
+      "required": [
+        "name",
+        "value_type",
+        "values",
+        "required",
+        "repeatable"
+      ],
+      "description": "A positional argument."
+    },
+    "ExitCodeInfo": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ExitCode",
+          "description": "The code."
+        },
+        "name": {
+          "type": "string",
+          "description": "Its stable name."
+        },
+        "meaning": {
+          "type": "string",
+          "description": "What it means."
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "meaning"
+      ],
+      "description": "An exit code."
+    },
+    "ErrorCodeInfo": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "The code."
+        },
+        "exit_code": {
+          "$ref": "#/$defs/ExitCode",
+          "description": "The exit code it ends with."
+        },
+        "meaning": {
+          "type": "string",
+          "description": "What it means."
+        }
+      },
+      "required": [
+        "code",
+        "exit_code",
+        "meaning"
+      ],
+      "description": "A CLI error code."
+    },
+    "KindInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "owner": {
+          "type": "string",
+          "description": "`cli`; `raw` for a bare value that is not a document (a credential\nhelper's); or the product that owns it (an external subcommand's)."
+        },
+        "about": {
+          "type": "string",
+          "description": "What it is."
+        }
+      },
+      "required": [
+        "name",
+        "owner",
+        "about"
+      ],
+      "description": "A document kind."
+    }
+  }
+}

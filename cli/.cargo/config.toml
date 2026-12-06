@@ -1,0 +1,4 @@
+# `cargo xtask <task>`: the workspace's build tasks (xtask/), with the
+# committed lock file.
+[alias]
+xtask = "run --locked --quiet --package xtask --"

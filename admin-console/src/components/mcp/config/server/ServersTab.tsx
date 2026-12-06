@@ -18,6 +18,8 @@ import { env } from '../../../../env.ts';
 import { MCPServerConfig, PoisonedToolFinding } from '../../../../lib/types.ts';
 import { ErrorDisplay } from '../../../common/ErrorDisplay.tsx';
 import { useGateway } from '../../../../hooks/useGateway.ts';
+import { useConfigOwnership } from '../../../../hooks/useConfigOwnership';
+import { useManagedEditGuard } from '../../../../hooks/useManagedEditGuard';
 import { useToast } from '../../../common/Toast.tsx';
 import ServerForm from './ServerForm.tsx';
 import ServerRow from './ServerRow.tsx';
@@ -126,6 +128,8 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
         triggerServerHealthCheck,
         gatewayClient,
     } = useGateway();
+    const ownership = useConfigOwnership('MCPServer', gatewayClient);
+    const managed = useManagedEditGuard();
 
     const {
         isEnabled: healthCheckEnabled,
@@ -799,9 +803,10 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                                     loading={loading}
                                     gatewayBaseUrl={effectiveGatewayUrl}
                                     onSelect={(selected) => handleSelectServer(server.id, selected)}
-                                    onToggle={asyncHandler(() => handleToggleServer(server.id), 'toggle')}
-                                    onEdit={() => setEditingServer(server)}
-                                    onDelete={asyncHandler(() => handleDeleteServer(server.id), 'delete')}
+                                    onToggle={() => managed.guard(ownership.ownerOf(server.id), 'edit', asyncHandler(() => handleToggleServer(server.id), 'toggle'))}
+                                    onEdit={() => managed.guard(ownership.ownerOf(server.id), 'edit', () => setEditingServer(server))}
+                                    managedBy={ownership.ownerOf(server.id)}
+                                    onDelete={() => managed.guard(ownership.ownerOf(server.id), 'delete', asyncHandler(() => handleDeleteServer(server.id), 'delete'))}
                                     onHealthCheck={(healthCheckEnabled || lastCheckTime) ? handleServerHealthCheck : undefined}
                                     onRefreshCapabilities={handleRefreshCapabilities}
                                     onShowOAuthInfo={handleShowOAuthInfo}
@@ -858,6 +863,8 @@ const ServersTab: React.FC<ServersTabProps> = ({ onNavigateToVirtualServers }) =
                     onIconChange={handleIconChange}
                 />
             )}
+
+            {managed.dialog}
 
             {editingServer && (
                 <ServerForm

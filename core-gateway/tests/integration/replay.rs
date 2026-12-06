@@ -35,8 +35,8 @@ use super::common;
 pub(crate) async fn seed_system(pool: &PgPool, tenant: &str, id: &str, autonomy: Option<&str>) {
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind, autonomy_level) \
-         VALUES ($1, $2, 0, true, $1, true, false, 'AI_SYSTEM', 'agent', $3) \
+         name, is_active, is_system, autonomy_level) \
+         VALUES ($1, $2, 0, true, $1, true, false, $3) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -45,6 +45,7 @@ pub(crate) async fn seed_system(pool: &PgPool, tenant: &str, id: &str, autonomy:
     .execute(pool)
     .await
     .expect("seed_system");
+    common::make_ai_system(pool, id, Some("agent")).await;
 }
 
 pub(crate) async fn seed_model(pool: &PgPool, tenant: &str, id: &str, name: &str) {
@@ -939,12 +940,13 @@ async fn a_contract_that_cannot_be_evaluated_fails_the_run_with_its_reason(pool:
     common::seed_tenant(&pool, "t-rp-ctr-elsewhere").await;
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type) \
-         VALUES ('sys-elsewhere', 't-rp-ctr-elsewhere', 0, true, 'x', true, false, 'AI_SYSTEM')",
+         name, is_active, is_system) \
+         VALUES ('sys-elsewhere', 't-rp-ctr-elsewhere', 0, true, 'x', true, false)",
     )
     .execute(&pool)
     .await
     .unwrap();
+    common::make_ai_system(&pool, "sys-elsewhere", None).await;
     seed_contract(
         &pool,
         "t-rp-ctr-elsewhere",

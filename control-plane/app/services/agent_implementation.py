@@ -52,6 +52,11 @@ BUILD_PATTERN = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 WILDCARD_SUFFIX = ".*"
 #: An approver lists a handful of lines, not a catalogue.
 MAX_APPROVED_VERSIONS = 32
+#: An approved build: a content digest (prompts, context, procedure).
+APPROVED_BUILD_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+MAX_APPROVED_BUILDS = 64
+#: `record_approved_versions(builds=...)` left out: the builds stay as they are.
+UNCHANGED = object()
 
 
 class DeclarationError(ValueError):
@@ -101,6 +106,19 @@ def validate_approved_versions(values: Optional[Iterable[str]]) -> List[str]:
             f"at most {MAX_APPROVED_VERSIONS} approved version patterns"
         )
     return out
+
+
+def validate_approved_builds(values: Optional[Iterable[str]]) -> List[str]:
+    """The stored form of approved builds: each `sha256:` and 64 lower-case
+    hex digits, de-duplicated and SORTED (a set), at most 64."""
+    out = set()
+    for value in values or []:
+        if not isinstance(value, str) or not APPROVED_BUILD_PATTERN.match(value):
+            raise DeclarationError(f"approved build {value!r} must be sha256: followed by 64 lower-case hex digits")
+        out.add(value)
+    if len(out) > MAX_APPROVED_BUILDS:
+        raise DeclarationError(f"at most {MAX_APPROVED_BUILDS} approved builds")
+    return sorted(out)
 
 
 def version_matches(version: Optional[str], pattern: str) -> bool:
@@ -218,12 +236,14 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
 def record_approved_versions(
     db: Session,
     agent,
-    values: Optional[Iterable[str]],
+    values: Any = UNCHANGED,
     *,
+    builds: Any = UNCHANGED,
     by: Optional[str] = None,
     at: Optional[datetime] = None,
 ) -> bool:
-    """THE only writer of ``agent_identities.approved_versions``.
+    """THE only writer of ``agent_identities.approved_versions`` and
+    ``agent_identities.approved_builds`` (either left out: as it is).
 
     Validates the patterns (``DeclarationError`` → 422), sets the live
     declaration, and keeps ``agent_identity_approval_history`` in step: the
@@ -240,7 +260,10 @@ def record_approved_versions(
     ``approved_versions``, because a value set anywhere else would be judged
     as if it had always been in effect.
     """
-    versions = validate_approved_versions(values)
+    versions = (sorted(str(v) for v in (agent.approved_versions or [])) if values is UNCHANGED
+                else validate_approved_versions(values))
+    approved_builds = (sorted(str(b) for b in (getattr(agent, "approved_builds", None) or []))
+                       if builds is UNCHANGED else validate_approved_builds(builds))
     at = _aware(at) or datetime.now(timezone.utc)
     current = (
         db.query(AgentIdentityApprovalHistory)
@@ -251,10 +274,14 @@ def record_approved_versions(
         .one_or_none()
     )
     prior = sorted(str(v) for v in (agent.approved_versions or []))
+    prior_builds = sorted(str(b) for b in (getattr(agent, "approved_builds", None) or []))
     agent.approved_versions = versions
-    if current is not None and list(current.approved_versions or []) == versions:
+    agent.approved_builds = approved_builds
+    if (current is not None and list(current.approved_versions or []) == versions
+            and list(current.approved_builds or []) == approved_builds):
         return False
-    if current is None and prior != versions and _aware(getattr(agent, "created_at", None)):
+    if (current is None and (prior, prior_builds) != (versions, approved_builds)
+            and _aware(getattr(agent, "created_at", None))):
         # An identity with no history whose declaration changes: the value
         # it held until now has been in effect since it was created (this is
         # the only writer, so nothing else can have changed it). Recording
@@ -266,6 +293,7 @@ def record_approved_versions(
                 tenant_id=agent.tenant_id,
                 agent_id=agent.id,
                 approved_versions=prior,
+                approved_builds=prior_builds,
                 valid_from=created,
                 valid_to=at,
                 changed_by=None,
@@ -283,6 +311,7 @@ def record_approved_versions(
         tenant_id=agent.tenant_id,
         agent_id=agent.id,
         approved_versions=versions,
+        approved_builds=approved_builds,
         valid_from=at,
         valid_to=None,
         changed_by=by,

@@ -163,14 +163,17 @@ async fn refusal_rows(pool: &PgPool, want: usize) -> Vec<(Option<String>, Option
 /// The surface's own rate limit, so that its refusal can be compared: the
 /// group allows one call an hour.
 async fn arm_the_sibling_rate_limit(pool: &PgPool, rg: &str, surface: Surface) -> bool {
-    let limit = json!({"frequency": {"max_calls_per_hour": 1}});
-    let column = match surface {
+    let calls = json!({"frequency": {"max_calls_per_hour": 1}});
+    let requests = json!({"throughput": {"max_requests_per_hour": 1}});
+    let (column, limit) = match surface {
         Surface::Mcp
         | Surface::SkillServerList
         | Surface::SkillServerRunScript
-        | Surface::SearchServerWeb => "mcp_global_limits",
-        Surface::LlmChat | Surface::LlmMessages | Surface::Embeddings => "llm_global_limits",
-        Surface::A2aOutbound | Surface::A2aInbound | Surface::A2aV1 => "a2a_global_limits",
+        | Surface::SearchServerWeb => ("mcp_global_limits", calls),
+        Surface::LlmChat | Surface::LlmMessages | Surface::Embeddings => {
+            ("llm_global_limits", requests)
+        }
+        Surface::A2aOutbound | Surface::A2aInbound | Surface::A2aV1 => ("a2a_global_limits", calls),
         // The skill route has no rate limit of its own.
         _ => return false,
     };

@@ -71,6 +71,7 @@ from app.database.models.resource_group import (
 from app.database.models.server_config import ServerConfig
 from app.database.models.tenant import Tenant
 from app.services import ai_system_contract_service as contracts
+from tests.contract_actors import person
 from app.services import ai_system_lifecycle_gate as gate
 from app.services.ai_system_closure import (
     inheritance_chain,
@@ -424,8 +425,8 @@ class TestMinting:
         """
         sys = make_system(db, lifecycle_stage="approved")
         contract, _ = contracts.mint(db, sys)
-        contracts.approve(db, contract, approved_by="alice")
-        contracts.promote(db, contract, lifecycle_stage=sys.lifecycle_stage)
+        contracts.approve(db, contract, approver=person("alice"))
+        contracts.promote(db, contract, promoter=person("promoter"), lifecycle_stage=sys.lifecycle_stage)
 
         # The promotion moves the system on, as promotions do.
         sys.lifecycle_stage = "active"
@@ -579,8 +580,8 @@ class TestIdentityPolicyInClosure:
     def test_a_policy_change_after_promotion_is_drift(self, db):
         sys = make_system(db, lifecycle_stage="approved")
         contract, _ = contracts.mint(db, sys)
-        contracts.approve(db, contract, approved_by="alice")
-        contracts.promote(db, contract, lifecycle_stage=sys.lifecycle_stage)
+        contracts.approve(db, contract, approver=person("alice"))
+        contracts.promote(db, contract, promoter=person("promoter"), lifecycle_stage=sys.lifecycle_stage)
         sys = self._reload(db)
         assert contracts.is_config_drifted(db, sys) is False
         sys.identity_policy = dict(_POLICY)
@@ -827,13 +828,13 @@ class TestPromotion:
     def test_promoting_supersedes_the_predecessor(self, db):
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         sys.owner = "changed"
         db.flush()
         v2, _ = contracts.mint(db, sys)
-        contracts.approve(db, v2, approved_by="alice")
-        contracts.promote(db, v2)
+        contracts.approve(db, v2, approver=person("alice"))
+        contracts.promote(db, v2, promoter=person("promoter"))
         db.commit()
 
         assert db.query(AISystemContract).filter_by(version=1).one().status == (
@@ -848,26 +849,26 @@ class TestPromotion:
         # executed; deleting it would rewrite the past.
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         sys.owner = "changed"
         db.flush()
         v2, _ = contracts.mint(db, sys)
-        contracts.approve(db, v2, approved_by="alice")
-        contracts.promote(db, v2)
+        contracts.approve(db, v2, approver=person("alice"))
+        contracts.promote(db, v2, promoter=person("promoter"))
         db.commit()
         assert db.query(AISystemContract).count() == 2
 
     def test_only_one_contract_is_active(self, db):
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         sys.owner = "changed"
         db.flush()
         v2, _ = contracts.mint(db, sys)
-        contracts.approve(db, v2, approved_by="alice")
-        contracts.promote(db, v2)
+        contracts.approve(db, v2, approver=person("alice"))
+        contracts.promote(db, v2, promoter=person("promoter"))
         db.commit()
         assert (
             db.query(AISystemContract).filter_by(status=CONTRACT_ACTIVE).count() == 1
@@ -876,10 +877,10 @@ class TestPromotion:
     def test_a_promoted_contract_cannot_be_promoted_again(self, db):
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         with pytest.raises(contracts.ContractError):
-            contracts.promote(db, v1)
+            contracts.promote(db, v1, promoter=person("promoter"))
 
     def test_a_rejected_contract_cannot_be_promoted(self, db):
         sys = make_system(db)
@@ -887,7 +888,7 @@ class TestPromotion:
         contracts.reject(db, v1, reason="too broad")
         assert v1.status == CONTRACT_REJECTED
         with pytest.raises(contracts.ContractError):
-            contracts.promote(db, v1)
+            contracts.promote(db, v1, promoter=person("promoter"))
 
     def test_an_unapproved_contract_cannot_be_promoted(self, db):
         # The active contract is the one nobody may have signed otherwise:
@@ -897,7 +898,7 @@ class TestPromotion:
         v1, _ = contracts.mint(db, sys)
         assert not v1.is_approved
         with pytest.raises(contracts.ContractError, match="not been approved"):
-            contracts.promote(db, v1)
+            contracts.promote(db, v1, promoter=person("promoter"))
         assert v1.status == CONTRACT_DRAFT
         assert v1.promoted_at is None
         assert contracts.current_contract(db, "t1", "sys") is None
@@ -905,7 +906,7 @@ class TestPromotion:
     def test_approval_is_recorded_on_the_contract(self, db):
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
+        contracts.approve(db, v1, approver=person("alice"))
         assert v1.approved_by == "alice" and v1.approved_at is not None
         assert v1.is_approved
 
@@ -914,8 +915,8 @@ class TestConformance:
     def test_a_freshly_promoted_contract_is_not_drifted(self, db):
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         db.commit()
         assert contracts.is_config_drifted(db, sys) is False
 
@@ -924,8 +925,8 @@ class TestConformance:
         # because contracts are generated rather than authored.
         sys = make_system(db)
         v1, _ = contracts.mint(db, sys)
-        contracts.approve(db, v1, approved_by="alice")
-        contracts.promote(db, v1)
+        contracts.approve(db, v1, approver=person("alice"))
+        contracts.promote(db, v1, promoter=person("promoter"))
         db.commit()
         bind_model(db, "sys", "new-model")
         db.expire_all()
@@ -1034,8 +1035,8 @@ class TestGateEvaluation:
     def test_a_stale_contract_does_not_satisfy_the_requirement(self, db):
         sys = self._ready_system(db)
         latest = contracts.latest_contract(db, "t1", "sys")
-        contracts.approve(db, latest, approved_by="alice")
-        contracts.promote(db, latest)
+        contracts.approve(db, latest, approver=person("alice"))
+        contracts.promote(db, latest, promoter=person("promoter"))
         db.commit()
         bind_model(db, "sys", "added-later")
         db.expire_all()
@@ -1063,7 +1064,7 @@ class TestGateEvaluation:
             db, lifecycle_stage="approved", owner="team", intended_use="x"
         )
         contract, _ = contracts.mint(db, sys)
-        contracts.approve(db, contract, approved_by="alice")
+        contracts.approve(db, contract, approver=person("alice"))
         db.add(
             AISystemLivenessExpectation(
                 id="lv-1", tenant_id="t1", ai_system_id="sys",
@@ -1124,7 +1125,7 @@ class TestGateEvaluation:
         db.expire_all()
         sys = db.query(ResourceGroup).filter_by(id="sys").one()
         second, _ = contracts.mint(db, sys)
-        contracts.approve(db, second, approved_by="alice")
+        contracts.approve(db, second, approver=person("alice"))
         db.commit()
         assert gate.evaluate(db, sys, "active").allowed
 
@@ -1148,7 +1149,7 @@ class TestReplayGate:
             db, lifecycle_stage="approved", owner="team", intended_use="x"
         )
         contract, _ = contracts.mint(db, sys)
-        contracts.approve(db, contract, approved_by="alice")
+        contracts.approve(db, contract, approver=person("alice"))
         db.add(
             AISystemLivenessExpectation(
                 id="lv-1", tenant_id="t1", ai_system_id="sys",
@@ -1291,7 +1292,7 @@ class TestReplayEvidenceGoesStaleWithTheConfiguration:
         sys = self._passed_then_changed(db)
         contract, created = contracts.mint(db, sys)
         assert created
-        contracts.approve(db, contract, approved_by="alice")
+        contracts.approve(db, contract, approver=person("alice"))
         db.commit()
         assert "never been run against contract v2" in self._replay_requirement(
             gate.evaluate(db, sys, "active")).detail
@@ -1306,7 +1307,7 @@ class TestReplayEvidenceGoesStaleWithTheConfiguration:
         db.commit()
         latest = contracts.latest_contract(db, "t1", "sys")
         with pytest.raises(contracts.ContractError, match="configuration has changed"):
-            contracts.promote(db, latest)
+            contracts.promote(db, latest, promoter=person("promoter"))
 
 
 class TestContractPinsGovernanceContent:

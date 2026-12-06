@@ -44,6 +44,7 @@ import {
     type ToolFactTrustRow,
 } from '../runPolicies';
 import { parseCheckOutcome, parseConditionSchema, type CheckOutcome, type ConditionSchema } from '../runPolicyChecks';
+import { fetchEveryPage, pageQuery } from '../paging';
 
 export class RunPoliciesApi extends GatewayApiBase {
     async listRunPolicies(aiSystemId: string): Promise<RunPolicyList> {
@@ -216,7 +217,14 @@ export class RunPoliciesApi extends GatewayApiBase {
     }
 
     async fetchRunPolicyDecisions(runId: string): Promise<RunPolicyDecision[]> {
-        return parseRunPolicyDecisions(await this.request<unknown>(`/v1/admin/runs/${encodeURIComponent(runId)}/policy-decisions`));
+        // Every page: a run may hold more verdicts than one page serves.
+        return parseRunPolicyDecisions(
+            await fetchEveryPage(
+                (page) =>
+                    this.request<unknown>(`/v1/admin/runs/${encodeURIComponent(runId)}/policy-decisions${pageQuery(page)}`),
+                'decisions',
+            ),
+        );
     }
 
     async fetchToolFactTrust(serverId: string): Promise<ToolFactTrust> {

@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request, Response
 
+from app.core.operation_permissions import PUBLIC
 from app.core import validation_errors
 from app.core.logging_system import BrutorLogger
 from app.core.refusal import Refusal
@@ -124,6 +125,7 @@ def create_csp_report_router() -> APIRouter:
             "Limited per address; a body over 64 KiB is refused with 413."
         ),
         responses={413: {"description": "The body is over 64 KiB"}, 415: {"description": "Not a report"}},
+        openapi_extra=PUBLIC,
     )
     async def report(request: Request) -> Response:
         rate_limit.enforce(request, "csp_report")

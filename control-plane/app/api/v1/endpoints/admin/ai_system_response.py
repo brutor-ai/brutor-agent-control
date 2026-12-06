@@ -59,11 +59,26 @@ from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.api.v1.models.admin.assurance_report import (
+    AssuranceCertificate,
+    AssuranceHistory,
+    AssuranceReportDocument,
+    AssuranceSummary,
+    RecentRunsVerdict,
+)
+from app.api.v1.pagination import offset_pagination
 from app.api.v1.models.admin.ai_system_composition import (
     DependencyCap,
     DependencyHealthEntry,
 )
-from app.core.admin_user.dependencies import get_current_admin, require_permission
+from app.api.v1.models.admin.assurance_gate import (
+    AssuranceGateCondition,
+    AssuranceGateRequest,
+    AssuranceGateResult,
+)
+from app.core.admin_user.dependencies import get_audit_logger, get_current_admin, require_permission
+from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
+from app.core.refusal import Refusal
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
 from app.database import get_db
@@ -318,37 +333,9 @@ class RequestRunResponse(BrutorModel):
     )
 
 
-class RecentRun(BrutorModel):
-    run_id: str
-    terminal_state: str
-    # The run's class on the three questions, its declared
-    # outcome and, for a failed run, why it failed.
-    run_class: Optional[str] = None
-    outcome_id: Optional[str] = None
-    outcome_conformance: Optional[str] = None
-    error_cause: Optional[str] = None
-    ended_at: Optional[str] = None
-    failed: bool
-
-
-class RecentRunsVerdict(BrutorModel):
-    """THE down rule over the system's own latest finished runs."""
-
-    verdict: Optional[Literal["ok", "degraded", "down"]] = Field(
-        None,
-        description=(
-            "`down` (every run read failed) makes the state `failing`; "
-            "`degraded` caps reliability at 50%. None: no finished runs yet."
-        ),
-    )
-    considered: int = 0
-    failed: int = 0
-    rule_runs: int = Field(3, description="How many latest finished runs the rule reads.")
-    latest: List[RecentRun] = Field(default_factory=list, description="Newest first.")
-    window_success_rate: Optional[float] = Field(
-        None, description="Completed / finished runs over the health window, for contrast."
-    )
-    window_hours: Optional[int] = None
+#: Captured snapshots of one system: a scheduled capture adds a few a day at
+#: most; the history page reads the newest.
+ASSURANCE_HISTORY_LIMIT_MAX = 200
 
 
 class HealthWindows(BrutorModel):
@@ -496,30 +483,6 @@ class CaptureRequest(BrutorModel):
     model_config = ConfigDict(extra="forbid")
 
     period_hours: int = Field(720, ge=0, le=8760)
-
-
-class AssuranceSummary(BrutorModel):
-    id: str
-    ai_system_id: str
-    period_hours: int
-    health_state: Optional[str] = None
-    contract_version: Optional[int] = None
-    contract_hash: Optional[str] = None
-    trigger: str
-    captured_by: Optional[str] = None
-    created_at: Optional[str] = None
-    # Which snapshots are certificates, and what they concluded.
-    signed: bool = False
-    verdict_status: Optional[str] = None
-
-
-class AssuranceHistory(BrutorModel):
-    """One page of the captured snapshots, the latest first."""
-
-    reports: List[AssuranceSummary]
-    total: int = Field(description="Every snapshot of the system, not only this page's.")
-    limit: int
-    offset: int
 
 
 class RestoreRequest(BrutorModel):
@@ -1695,6 +1658,11 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
             "Answers the four guarantees with evidence, and states in its "
             "`not_covered` section what the platform did **not** observe."
         ),
+        # The report is the document a snapshot freezes, hashes and signs: it
+        # is served exactly as built, never filtered through a model. The
+        # model only describes it (see `assurance_report.py`).
+        response_model=None,
+        responses={200: {"model": AssuranceReportDocument, "description": "The Assurance Report, unaltered"}},
     )
     def assurance_report(
         ai_system_id: str,
@@ -1755,11 +1723,12 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         "/admin/ai-systems/{ai_system_id}/assurance/history",
         response_model=AssuranceHistory,
         summary="Captured assurance snapshots",
+        openapi_extra=offset_pagination(items="reports", limit_max=ASSURANCE_HISTORY_LIMIT_MAX),
     )
     def assurance_history(
         ai_system_id: str,
         tenant_id: Optional[str] = Query(None),
-        limit: int = Query(50, ge=1, le=200),
+        limit: int = Query(50, ge=1, le=ASSURANCE_HISTORY_LIMIT_MAX),
         offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -1771,13 +1740,13 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
         resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
         _load_system(db, resolved, ai_system_id)
 
-        reports = db.query(AISystemAssuranceReport).filter(
+        snapshots = db.query(AISystemAssuranceReport).filter(
             AISystemAssuranceReport.tenant_id == resolved,
             AISystemAssuranceReport.ai_system_id == ai_system_id,
         )
-        total = reports.count()
+        total = snapshots.count()
         rows = (
-            reports.order_by(AISystemAssuranceReport.created_at.desc(), AISystemAssuranceReport.id)
+            snapshots.order_by(AISystemAssuranceReport.created_at.desc(), AISystemAssuranceReport.id)
             .offset(offset)
             .limit(limit)
             .all()
@@ -1792,6 +1761,9 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/ai-systems/{ai_system_id}/assurance/history/{report_id}/export",
         summary="A captured snapshot as a portable Assurance Certificate",
+        # A signed, hashed document: served exactly as stored, never filtered.
+        response_model=None,
+        responses={200: {"model": AssuranceCertificate, "description": "The Assurance Certificate, unaltered"}},
         description=(
             "The canonical `ai.brutor/ai-system-assurance-report` document: "
             "the frozen report, its digest, and — when the deployment has an "
@@ -1828,5 +1800,98 @@ def create_ai_system_response_router(logger: BrutorLogger) -> APIRouter:
                 status_code=404, detail=f"Snapshot {report_id!r} not found"
             )
         return certificate_document(row)
+
+    @router.post(
+        "/admin/ai-systems/{ai_system_id}/assurance/gate",
+        response_model=AssuranceGateResult,
+        summary="The release gate: does the Assurance Report meet what a release requires?",
+        description=(
+            "Decided from the Assurance Report alone (the status, its order, open unexplained "
+            "drift and the contract in force are the report's), plus the lifecycle: the system "
+            "must be active or meet every requirement to become active. Every condition is "
+            "evaluated and listed; `passed` is false when any fails. With `snapshot`, the "
+            "report is captured as an immutable snapshot first (needs resourcegroup:update) "
+            "and the decision is over the frozen report. Every decision is audited."
+        ),
+    )
+    def assurance_gate(
+        request: Request,
+        ai_system_id: str,
+        payload: AssuranceGateRequest = Body(...),
+        tenant_id: Optional[str] = Query(None),
+        db: Session = Depends(get_db),
+        admin_and_type: tuple = Depends(get_current_admin),
+        audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
+        _perm=Depends(require_permission(Permission.RESOURCE_GROUP_READ)),
+    ) -> AssuranceGateResult:
+        from app.services import ai_system_assurance_gate as release_gate
+
+        admin, admin_type = admin_and_type
+        resolved = _resolve_tenant_id(admin, admin_type, tenant_id)
+        system = _load_system(db, resolved, ai_system_id)
+        if payload.snapshot and not admin.has_permission(Permission.RESOURCE_GROUP_UPDATE.value):
+            # Reading the verdict needs read; freezing a record needs what a capture needs.
+            raise Refusal(
+                403,
+                "assurance_gate_snapshot_forbidden",
+                "A gate with snapshot captures an assurance snapshot: that needs "
+                f"{Permission.RESOURCE_GROUP_UPDATE.value}. Run the gate without snapshot, or ask "
+                "for the permission.",
+                permission=Permission.RESOURCE_GROUP_UPDATE.value,
+            )
+        requirements = release_gate.GateRequirements(
+            require=payload.require,
+            period_hours=payload.period_hours,
+            max_open_drift=payload.max_open_drift,
+            require_current_contract=payload.require_current_contract,
+        )
+        outcome = release_gate.run(
+            db,
+            system,
+            requirements,
+            snapshot=payload.snapshot,
+            captured_by=getattr(admin, "username", None),
+        )
+        decision = outcome.decision
+        if outcome.snapshot_id is not None:
+            from app.database.models.ai_system_health import AISystemAssuranceReport
+
+            row = db.get(AISystemAssuranceReport, outcome.snapshot_id)
+            admin_audit.record(request, db, admin, admin_type, action="ai_system_assurance_capture",
+                               resource_type="ai_system_assurance", resource_id=row.id, tenant_id=resolved,
+                               after=row.to_dict(include_report=False))
+        audit.log(
+            action="ai_system_assurance_gate",
+            db=db,
+            admin=admin,
+            admin_type=admin_type,
+            tenant_id=resolved,
+            success=True,
+            resource_type="ai_system",
+            resource_id=ai_system_id,
+            details={
+                "passed": decision.passed,
+                "status": decision.status,
+                "require": payload.require,
+                "period_hours": payload.period_hours,
+                "max_open_drift": payload.max_open_drift,
+                "require_current_contract": payload.require_current_contract,
+                "failed": [c.condition for c in decision.failures],
+                "snapshot_id": outcome.snapshot_id,
+            },
+        )
+        db.commit()
+        conditions = [AssuranceGateCondition(**c.to_dict()) for c in decision.conditions]
+        return AssuranceGateResult(
+            ai_system_id=ai_system_id,
+            passed=decision.passed,
+            status=decision.status,
+            require=payload.require,
+            period_hours=payload.period_hours,
+            generated_at=outcome.report["generated_at"],
+            failures=[c for c in conditions if not c.passed],
+            conditions=conditions,
+            snapshot_id=outcome.snapshot_id,
+        )
 
     return router

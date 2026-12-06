@@ -516,7 +516,6 @@ fn synth_model_for_test(tenant_id: &str, id: &str) -> LlmModel {
         user_identifier: None,
         api_version: None,
         extra_headers: None,
-        model_metadata: None,
         drop_params: None,
         additional_drop_params: None,
         thinking_enabled: None,
@@ -605,7 +604,6 @@ fn synth_routing_group_for_test(tenant_id: &str, name: &str) -> LlmRoutingGroup 
         alerting_webhook_url: None,
         alerting_config: None,
         router_settings: None,
-        custom_metadata: None,
         enabled: true,
     }
 }

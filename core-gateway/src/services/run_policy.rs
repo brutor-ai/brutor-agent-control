@@ -4405,7 +4405,112 @@ async fn load_set_at(
             });
         }
     }
+    refuse_unresolved_names(pool, tenant_id, &stored, &mut set).await?;
     Ok(set)
+}
+
+/// The MCP servers, skills and agent cards of a tenant, by the names run
+/// policies write in their actions.
+#[derive(Debug, Default)]
+pub struct TenantNames {
+    pub servers: BTreeSet<String>,
+    pub skills: BTreeSet<String>,
+    pub cards: BTreeSet<String>,
+}
+
+/// Whether the exact `action` names an MCP server, a skill or an agent card
+/// the tenant does not have (`mcp:<server name>/...`, `skill:<name>`,
+/// `a2a:<name>`, the object's part written without `*` or `?`). A pattern
+/// over the object's name, and every other family, names nothing to check.
+pub fn names_nothing(action: &str, names: &TenantNames) -> bool {
+    let (object, known) = if let Some(rest) = action.strip_prefix("mcp:") {
+        (
+            rest.split_once('/').map_or(rest, |(server, _)| server),
+            &names.servers,
+        )
+    } else if let Some(rest) = action.strip_prefix("skill:") {
+        (rest, &names.skills)
+    } else if let Some(rest) = action.strip_prefix("a2a:") {
+        (rest, &names.cards)
+    } else {
+        return false;
+    };
+    !object.is_empty() && !object.contains(['*', '?']) && !known.contains(object)
+}
+
+/// The actions of a stored policy whose missing name would let a step the
+/// policy was written to refuse through: its `applies_to`, `event`
+/// (but a `requires` or a `consumes` rule's, whose missing event already
+/// refuses), `invalidated_by` and `per` actions and an `exclusive` rule's
+/// sides.
+fn stored_actions(rule: &Value) -> Vec<&str> {
+    let refuses_without_its_event = matches!(rule["kind"].as_str(), Some("requires" | "consumes"));
+    let mut out: Vec<&str> = ["applies_to", "event", "invalidated_by", "per"]
+        .iter()
+        .filter(|k| !(refuses_without_its_event && **k == "event"))
+        .filter_map(|k| rule[*k]["action"].as_str())
+        .collect();
+    if let Some(sides) = rule["sides"].as_array() {
+        out.extend(sides.iter().filter_map(|s| s["action"].as_str()));
+    }
+    out
+}
+
+/// An enforced policy whose action names an MCP server, a skill or an agent
+/// card the tenant does not have (deleted, renamed, misspelt) would match
+/// no step of what it was written for, and its deny or limit would stop
+/// applying: it is unreadable instead (fail closed), refusing the steps it
+/// may apply to, every step of its family when the missing name is its
+/// `applies_to` (the renamed object's steps carry another name). An audit
+/// policy refuses nothing: it is logged.
+async fn refuse_unresolved_names(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    stored: &[StoredPolicy],
+    set: &mut CompiledSet,
+) -> Result<(), sqlx::Error> {
+    let names_of = |sql: &'static str| async move {
+        sqlx::query_scalar::<_, String>(sql)
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map(|v| v.into_iter().collect::<BTreeSet<String>>())
+    };
+    let names = TenantNames {
+        servers: names_of("SELECT name FROM mcp_servers WHERE tenant_id = $1").await?,
+        skills: names_of("SELECT DISTINCT name FROM agent_skills WHERE tenant_id = $1").await?,
+        cards: names_of("SELECT name FROM agent_cards WHERE tenant_id = $1").await?,
+    };
+    for policy in stored.iter().filter(|p| p.enabled) {
+        let rule = policy.rule();
+        let missing: Vec<&str> = stored_actions(&rule)
+            .into_iter()
+            .filter(|a| names_nothing(a, &names))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if Mode::parse(&policy.mode) != Some(Mode::Enforce) {
+            tracing::warn!(ai_system_id = %set.ai_system_id, policy_id = %policy.id, actions = ?missing, "an audit run policy names what the tenant does not have; it records nothing for it");
+            continue;
+        }
+        let applies_to = rule["applies_to"]["action"].as_str().map(|a| {
+            if missing.contains(&a) {
+                format!("{}:*", a.split_once(':').map_or(a, |(family, _)| family))
+            } else {
+                a.to_owned()
+            }
+        });
+        tracing::error!(ai_system_id = %set.ai_system_id, policy_id = %policy.id, actions = ?missing, "an enforced run policy names what the tenant does not have; the steps it may apply to are refused (fail closed)");
+        set.policies.retain(|p| p.id != policy.id);
+        set.unreadable.retain(|u| u.id != policy.id);
+        set.unreadable.push(Unreadable {
+            id: policy.id.clone(),
+            applies_to,
+            mode: Some(Mode::Enforce),
+        });
+    }
+    Ok(())
 }
 
 /// The per-system cache of compiled sets: 30 s, dropped by the
@@ -4580,6 +4685,36 @@ pub fn attach_decisions(log: &mut crate::models::db::ProxyLogInsert, records: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exact_action_on_a_missing_server_skill_or_card_names_nothing() {
+        let names = TenantNames {
+            servers: ["crm".to_string()].into(),
+            skills: ["refunds".to_string()].into(),
+            cards: ["kyc-agent".to_string()].into(),
+        };
+        for gone in [
+            "mcp:old-crm/refund",
+            "skill:old",
+            "a2a:old-agent",
+            "mcp:old-crm/*",
+        ] {
+            assert!(names_nothing(gone, &names), "{gone}");
+        }
+        for fine in [
+            "mcp:crm/refund",
+            "mcp:crm/*",
+            "mcp:*/refund",
+            "mcp:cr?/x",
+            "skill:refunds",
+            "skill:*",
+            "a2a:kyc-agent",
+            "system:search",
+            "llm:gpt",
+        ] {
+            assert!(!names_nothing(fine, &names), "{fine}");
+        }
+    }
 
     /// The sealed form is signed: its digits never change. A time outside
     /// the range is the sentinel it has always been.

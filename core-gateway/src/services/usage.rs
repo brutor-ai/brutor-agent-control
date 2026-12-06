@@ -1080,8 +1080,8 @@ impl LimitFamily {
             // plane accepts 0..32); the invocation and frequency readers take
             // a value that is not positive as unset.
             Self::A2a => key == "max_delegation_depth",
-            // The LLM, skill and MCP frequency readers take such a value as
-            // unset. The MCP execution limits refuse it, at the level that
+            // The LLM throughput, skill and MCP frequency readers take such
+            // a value as unset. The MCP execution limits refuse it, at the level that
             // states it (`load_mcp_limit_sources` checks every level).
             Self::Llm | Self::Mcp | Self::Skill => false,
         }
@@ -3590,6 +3590,10 @@ struct LLMThroughputLimits {
     otpm: Option<i64>,
     /// USD per minute, in **cents**, charged from actual billed cost.
     usd_cents_per_minute: Option<i64>,
+    /// Requests per hour — a fixed epoch-aligned window counter.
+    rph: Option<i64>,
+    /// Requests per day — a fixed epoch-aligned (UTC) day counter.
+    rpd: Option<i64>,
     /// Token-bucket capacity for the RPM bucket. Defaults to `rpm`.
     rpm_burst: Option<i64>,
     /// Token-bucket capacity for ITPM and OTPM (each bucket gets the same
@@ -3608,6 +3612,8 @@ impl LLMThroughputLimits {
     /// are inert without a rate, so they don't count.
     fn is_empty(&self) -> bool {
         self.rpm.is_none()
+            && self.rph.is_none()
+            && self.rpd.is_none()
             && self.itpm.is_none()
             && self.otpm.is_none()
             && self.usd_cents_per_minute.is_none()
@@ -3633,6 +3639,8 @@ fn parse_llm_throughput(v: &serde_json::Value) -> LLMThroughputLimits {
     let to_cents = |f: f64| (f * 100.0).round() as i64;
     LLMThroughputLimits {
         rpm: geti("max_requests_per_minute"),
+        rph: geti("max_requests_per_hour"),
+        rpd: geti("max_requests_per_day"),
         itpm: geti("max_input_tokens_per_minute"),
         otpm: geti("max_output_tokens_per_minute"),
         usd_cents_per_minute: getf("max_usd_per_minute").map(to_cents),
@@ -4015,8 +4023,9 @@ pub async fn admit_a2a_limits(
 }
 
 /// The throughput dimensions of one LLM scope: penalty box, then the RPM,
-/// ITPM, OTPM and spend-rate buckets. Every bucket arms the scope's cooldown
-/// when it refuses.
+/// ITPM, OTPM and spend-rate buckets, then the hourly and daily request
+/// windows. Every bucket arms the scope's cooldown when it refuses; a window
+/// does not (it refuses until it rolls over).
 fn throughput_dims(
     scope: &'static str,
     scope_key: &str,
@@ -4103,17 +4112,33 @@ fn throughput_dims(
             },
         });
     }
+    dims.extend(limits::call_window_dims(
+        "LLM", scope, scope_key, t.rph, t.rpd,
+    ));
     dims
 }
 
-/// Every rate dimension of one LLM call: `frequency` and `throughput` at
-/// group, model and tenant-wide scope. `Err` when a limit cannot be read.
+/// The rate dimensions of one LLM scope's limits document: its `throughput`
+/// block, the one rate shape of LLM limits.
+fn llm_scope_rate_dims(
+    scope: &'static str,
+    scope_key: &str,
+    src: Option<&serde_json::Value>,
+) -> Vec<limits::LimitDim> {
+    throughput_dims(
+        scope,
+        scope_key,
+        &llm_throughput_at(&src.cloned(), &["throughput"]),
+    )
+}
+
+/// Every rate dimension of one LLM call: `throughput` at group, model and
+/// tenant-wide scope. `Err` when a limit cannot be read.
 pub async fn llm_rate_dims(
     db: &PgPool,
     group: &ResourceGroup,
     model_id: &str,
 ) -> Result<Vec<limits::LimitDim>, sqlx::Error> {
-    use limits::{FreqLimits, freq_dims};
     let group_limits = collect_effective_llm_limits(db, group, model_id).await?;
     let per_model_limits = fetch_per_model_limits(db, &group.id, model_id).await?;
     let tenant_limits = llm_tenant_limits(db, model_id).await?;
@@ -4132,17 +4157,7 @@ pub async fn llm_rate_dims(
             tenant_limits.as_ref(),
         ),
     ] {
-        dims.extend(freq_dims(
-            "LLM",
-            scope,
-            &key,
-            &FreqLimits::at(src, &["frequency"]),
-        ));
-        dims.extend(throughput_dims(
-            scope,
-            &key,
-            &llm_throughput_at(&src.cloned(), &["throughput"]),
-        ));
+        dims.extend(llm_scope_rate_dims(scope, &key, src));
     }
     Ok(dims)
 }
@@ -5260,28 +5275,35 @@ impl GroupCapabilityRules {
         capability_type: &str,
         group: &ResourceGroup,
     ) -> Self {
-        // The server's configuration in the tenant. Not filtered by group
-        // assignment: the server may be inherited from a parent group, but
-        // capability filters are stored against the child group.
-        let config_id: Option<String> = match sqlx::query_scalar(
+        // The server's enabled configurations in the tenant. A group's filter
+        // is stored against the configuration it is granted the server
+        // through, its own or one it inherits (the control plane accepts a
+        // filter of any configuration in effect for the group), and a tenant
+        // may configure one server several times. So the rows are read
+        // against every configuration of the server: the group's rows are
+        // the ones of its chain, whichever configuration they name. Reading
+        // one configuration of the tenant's (the first by id) missed the
+        // filter of a group granted the server through another, and its
+        // default served the tools the filter disables (fail open).
+        let config_ids: Vec<String> = match sqlx::query_scalar(
             "SELECT id FROM server_configs WHERE mcp_server_id = $1 AND tenant_id = $2 \
-             AND enabled = true ORDER BY id LIMIT 1",
+             AND enabled = true ORDER BY id",
         )
         .bind(mcp_server_id)
         .bind(&group.tenant_id)
-        .fetch_optional(db)
+        .fetch_all(db)
         .await
         {
-            Ok(id) => id,
+            Ok(ids) => ids,
             // This used to read as "no config found — allow".
             Err(e) => {
                 capability_lookup_failed("server configs", &e);
                 return Self::Unreadable;
             }
         };
-        let Some(config_id) = config_id else {
+        if config_ids.is_empty() {
             return Self::NoConfig;
-        };
+        }
         // Self + every ancestor, for governance inheritance.
         let group_ids = match ancestor_chain_ids(db, &group.id).await {
             Ok(ids) => ids,
@@ -5293,11 +5315,11 @@ impl GroupCapabilityRules {
         let found: Vec<(String, String, Option<i32>)> = match sqlx::query_as(
             r#"SELECT capability_name, access, approval_timeout_seconds
                FROM resource_group_mcp_capabilities
-               WHERE resource_group_id = ANY($1) AND server_config_id = $2
+               WHERE resource_group_id = ANY($1) AND server_config_id = ANY($2)
                  AND capability_type = $3"#,
         )
         .bind(&group_ids)
-        .bind(&config_id)
+        .bind(&config_ids)
         .bind(capability_type)
         .fetch_all(db)
         .await
@@ -9048,6 +9070,121 @@ mod tests {
         let t = parse_llm_throughput(&json!({"max_usd_per_minute": 0.50, "usd_burst": 2.25}));
         assert_eq!(t.usd_cents_per_minute, Some(50));
         assert_eq!(t.usd_cents_burst, Some(225));
+    }
+
+    #[test]
+    fn parse_llm_throughput_reads_the_hourly_and_daily_request_windows() {
+        let t = parse_llm_throughput(&json!({
+            "max_requests_per_hour": 100, "max_requests_per_day": 1000
+        }));
+        assert_eq!(t.rph, Some(100));
+        assert_eq!(t.rpd, Some(1000));
+        assert!(!t.is_empty(), "a window alone is a limit");
+        let unset = parse_llm_throughput(&json!({
+            "max_requests_per_hour": 0, "max_requests_per_day": -1
+        }));
+        assert!(unset.rph.is_none() && unset.rpd.is_none() && unset.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_hourly_request_window_refuses_at_the_limit() {
+        let st = UsageState::new(None);
+        let t = LLMThroughputLimits {
+            rph: Some(2),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(
+                admit_rate(&st, None, throughput_dims("group", "llm:g:rph", &t))
+                    .await
+                    .is_none()
+            );
+        }
+        let b = admit_rate(&st, None, throughput_dims("group", "llm:g:rph", &t))
+            .await
+            .expect("third call refused");
+        assert_eq!(b.scope, "group");
+        assert_eq!(b.limit_type, "hourly_quota");
+        assert_eq!(b.message, "LLM hourly quota exceeded at group scope (2/2)");
+        assert!((1..=3600).contains(&b.retry_after_secs));
+    }
+
+    #[tokio::test]
+    async fn the_daily_request_window_refuses_at_the_limit_per_scope() {
+        let st = UsageState::new(None);
+        let t = LLMThroughputLimits {
+            rpd: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            admit_rate(&st, None, throughput_dims("tenant", "llm:t:t1:m:m1", &t))
+                .await
+                .is_none()
+        );
+        let b = admit_rate(&st, None, throughput_dims("tenant", "llm:t:t1:m:m1", &t))
+            .await
+            .expect("second call refused");
+        assert_eq!(b.scope, "tenant");
+        assert_eq!(b.limit_type, "daily_quota");
+        assert_eq!(b.message, "LLM daily quota exceeded at tenant scope (1/1)");
+        assert!((1..=86_400).contains(&b.retry_after_secs));
+        // Another scope key counts on its own.
+        assert!(
+            admit_rate(&st, None, throughput_dims("tenant", "llm:t:t2:m:m1", &t))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_refusal_does_not_arm_the_cooldown() {
+        // As the per-call windows always behaved: the cooldown is the penalty
+        // of a bucket (a burst), not of a spent hour.
+        let st = UsageState::new(None);
+        let t = LLMThroughputLimits {
+            rph: Some(1),
+            cooldown_secs: Some(600),
+            ..Default::default()
+        };
+        assert!(
+            admit_rate(&st, None, throughput_dims("group", "llm:g:wcd", &t))
+                .await
+                .is_none()
+        );
+        let b = admit_rate(&st, None, throughput_dims("group", "llm:g:wcd", &t))
+            .await
+            .expect("refused");
+        assert_eq!(b.limit_type, "hourly_quota");
+    }
+
+    #[test]
+    fn the_rpm_bucket_and_the_windows_are_one_scopes_dimensions() {
+        let t = parse_llm_throughput(&json!({
+            "max_requests_per_minute": 10, "max_requests_per_hour": 100,
+            "max_requests_per_day": 1000, "request_burst": 5, "cooldown_seconds": 30
+        }));
+        let types: Vec<&str> = throughput_dims("model", "llm:gm:g:m", &t)
+            .iter()
+            .map(|d| match &d.refusal {
+                lim::DimRefusal::Rate { limit_type, .. } => *limit_type,
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(types, ["cooldown", "rpm", "hourly_quota", "daily_quota"]);
+    }
+
+    #[test]
+    fn an_llm_scope_reads_throughput_and_never_frequency() {
+        // `frequency` is no LLM limit: a document carrying it is refused at
+        // save, and the gateway reads none of it.
+        let legacy = json!({"frequency": {
+            "max_calls_per_minute": 1, "max_calls_per_hour": 1, "max_calls_per_day": 1,
+            "burst_limit": 1, "cooldown_seconds": 60
+        }});
+        assert!(llm_scope_rate_dims("group", "llm:g:x", Some(&legacy)).is_empty());
+        assert!(llm_scope_rate_dims("group", "llm:g:x", None).is_empty());
+        let t = json!({"throughput": {"max_requests_per_hour": 3}});
+        assert_eq!(llm_scope_rate_dims("group", "llm:g:x", Some(&t)).len(), 2);
     }
 
     #[test]

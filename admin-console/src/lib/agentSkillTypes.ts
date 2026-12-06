@@ -5,6 +5,7 @@
 
 import type { ApiResponse, ApiSendableBody } from './api/controlPlaneTypes';
 import type { SkillPricingTable } from './declaredPrices';
+import type { SkillGlobalLimits } from './groupTypes';
 import type { SkillOriginType } from './skillAdmission';
 import type { SkillVerificationStatus } from './skillProvenance';
 
@@ -143,7 +144,7 @@ export interface AgentSkillConfig {
     skill_md?: string | null;
 
     // Tenant-wide default Limits / Policies (min-wins with each Resource Group).
-    tenant_limits?: Record<string, any> | null;
+    tenant_limits?: SkillGlobalLimits | null;
     tenant_governance?: Record<string, any> | null;
 
     /**
@@ -357,6 +358,10 @@ export interface AgentSkillListResponse {
 
 /** The skill size limits, in bytes and skills, as the list of skills states them. */
 export type AgentSkillLimits = ApiResponse<'/v1/admin/agent-skills', 'get'>['limits'];
+
+/** What the skill runner can do for skill scripts, as the Control Plane reports it. */
+export type SkillRunnerStatus = ApiResponse<'/v1/admin/agent-skills/runner-status', 'get'>;
+export type SkillRunnerState = SkillRunnerStatus['state'];
 
 export interface AgentSkillDetailResponse {
     skill: AgentSkillConfig;

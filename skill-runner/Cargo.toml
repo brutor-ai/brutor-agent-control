@@ -1,6 +1,6 @@
 [package]
 name = "brutor-skill-runner"
-version = "0.11.33"
+version = "0.11.34"
 edition = "2024"
 description = "Brutor Agent Control Skill Runner: the sandbox that runs Agent Skill scripts (isolated subprocess executor)"
 license = "Apache-2.0"

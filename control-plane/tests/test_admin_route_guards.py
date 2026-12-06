@@ -55,6 +55,11 @@ _DRY_RUN = (
 
 #: Routes that change nothing, with what they do instead.
 CHANGES_NOTHING = {
+    ("POST", "/v1/admin/auth/device"): (
+        "a sign-in's first step, anonymous: it stores a pending request (the codes' hashes, what the client "
+        "said of itself) that opens nothing until a person approves it in the Console; the approval, the "
+        "denial and the session taken are audited with all it holds"
+    ),
     ("POST", "/v1/admin/users/audit-logs/facets"): _QUERY,
     ("POST", "/v1/admin/users/audit-logs/search"): _QUERY,
     ("POST", "/v1/admin/users/audit-logs/suggest"): _QUERY,
@@ -98,6 +103,14 @@ CHANGES_NOTHING = {
     ("POST", "/v1/admin/ai-systems/{ai_system_id}/reach-rules/preview"): _PREVIEW,
     ("POST", "/v1/admin/ai-systems/{ai_system_id}/response-policies/preview"): _PREVIEW,
     ("POST", "/v1/admin/assurance-digest/preview"): _PREVIEW,
+    ("POST", "/v1/admin/config/plan"): (
+        "a plan: it reads the documents' resources and answers what an apply would do; it stores nothing (the "
+        "apply, `POST /config/apply`, is audited)"
+    ),
+    ("POST", "/v1/admin/policies/bundles/{name}/plan"): (
+        "a plan of a policy bundle's next version: the configuration API's plan of its documents as the "
+        "bundle's stack; it stores nothing (the apply and the rollback are audited)"
+    ),
     ("POST", "/v1/admin/runtime-hooks/ai-systems/{ai_system_id}/acs-attachments/validate"): (
         "a check: it has the gateway validate an ACS manifest for the AI System and returns what a save "
         "would store or refuse; it stores nothing (saving is `POST .../acs-attachments`, which is audited)"

@@ -272,6 +272,46 @@ def with_limits_store(db: Session, card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# The skill runner (through the Core Gateway)
+# ---------------------------------------------------------------------------
+
+#: The card's status for each state of the runner the gateway answers.
+SKILL_RUNNER_CARD_STATUS = {
+    "ready": "healthy",
+    "unavailable": "down",
+    "unreachable": "down",
+    "not_configured": "disabled",
+    "unknown": "unknown",
+}
+
+
+def skill_runner_card(status: Dict[str, Any]) -> Dict[str, Any]:
+    """The skill runner's card from its state (`skill_runner_status`): what
+    it means for skills, then why. The detail names kernel features and the
+    runner's own settings, never an address."""
+    state = status.get("state", "unknown")
+    detail = status.get("detail") or ""
+    effect = status.get("effect") or ""
+    return dependency_card(
+        kind="skill_runner",
+        card_id="skill_runner",
+        label="Skill runner",
+        status=SKILL_RUNNER_CARD_STATUS.get(state, "unknown"),
+        detail=detail if state == "ready" else f"{effect} Cause: {detail}",
+        latency_ms=None,
+        target_route="agent-skills",
+    )
+
+
+async def _probe_skill_runner() -> Dict[str, Any]:
+    """The skill runner's card, asked of the Core Gateway off the event loop
+    (the client is synchronous and keeps its answer for a few seconds)."""
+    from app.services.skill_runner_status import skill_runner_status
+
+    return skill_runner_card(await asyncio.to_thread(skill_runner_status))
+
+
+# ---------------------------------------------------------------------------
 # Alert-driven cards (LLM upstreams + MCP servers)
 # ---------------------------------------------------------------------------
 
@@ -529,9 +569,10 @@ async def build_overview(
     # dependencies an Enterprise Edition feature brings with it (the
     # vector database), which are behaviour hooks (`composition/hooks.py`).
     # A composition without them probes what it uses and nothing else.
-    db_card, redis_card, *extra_cards = await asyncio.gather(
+    db_card, redis_card, runner_card, *extra_cards = await asyncio.gather(
         _probe_database(db),
         _probe_redis(),
+        _probe_skill_runner(),
         *[_hooked_probe(probe, logger) for probe in HOOKS.all(SYSTEM_OPS_DEPENDENCY_PROBES)],
         return_exceptions=False,
     )
@@ -539,7 +580,10 @@ async def build_overview(
     cards: List[Dict[str, Any]] = [db_card]
     if redis_card is not None:
         cards.append(with_limits_store(db, redis_card))
+    # The stores and the dependencies an edition brings first, then the skill
+    # runner (a service of the installation, not a store).
     cards.extend(card for card in extra_cards if card is not None)
+    cards.append(runner_card)
     # Sort LLM + MCP alphabetically within their kind so the grid
     # is stable across reloads (avoids cards reshuffling on every
     # poll).

@@ -364,12 +364,12 @@ account) is not read: such a row has no credential
   `https://bedrock-runtime.<region>.amazonaws.com`, then
   `/model/<id>/converse`, `/converse-stream` or `/invoke`, the id as one
   percent-encoded path segment. The region is derived as the Claude backend
-  derives it (`provider_config.aws_region`, `model_metadata.aws_region`, a
-  Bedrock Runtime `api_url`) and must be a region name. There is no default
+  derives it (`provider_config.aws_region`, then a Bedrock Runtime
+  `api_url`; a model's metadata is the operator's and never read) and must be a region name. There is no default
   region: a row that names none is refused (`provider_endpoint_invalid`,
   501), with or without an `api_url`, since the request is signed for a
-  region. A Vertex AI row that names no location (`gcp_location`, or `region`
-  in its metadata) and has no `api_url` is refused the same way. `providers::build_url`
+  region. A Vertex AI row that names no location (`gcp_location` of its
+  `provider_config`) and has no `api_url` is refused the same way. `providers::build_url`
   answers this URL for such a row.
 - **Signature.** SigV4 by the Claude backend's signing code, service
   `bedrock`, over the canonical form of the path as sent, with the row's

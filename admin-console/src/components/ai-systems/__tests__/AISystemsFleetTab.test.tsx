@@ -90,7 +90,7 @@ const undocumentedSystem: AISystemSummary = {
     system_kind: SystemKind.INTEGRATION,
     owner: null,
     intended_use: null,
-    lifecycle_stage: null,
+    lifecycle_stage: 'proposed',
     eu_ai_act_risk_tier: null,
     hierarchy_level: 1,
     hierarchy_path: '/acme/nightly-sync',
@@ -104,7 +104,7 @@ const undocumentedSystem: AISystemSummary = {
         idle: false,
         child_groups: 0,
     },
-    governance_gaps: ['owner', 'intended_use', 'lifecycle_stage', 'eu_ai_act_risk_tier'],
+    governance_gaps: ['owner', 'intended_use', 'eu_ai_act_risk_tier'],
 };
 
 function fleet(systems: AISystemSummary[]) {
@@ -215,7 +215,7 @@ describe('AISystemsFleetTab', () => {
         const gaps = await screen.findByTestId('gaps-group-nightly');
         expect(gaps).toHaveTextContent('Owner');
         expect(gaps).toHaveTextContent('Intended use');
-        expect(gaps).toHaveTextContent('Lifecycle stage');
+        expect(gaps).not.toHaveTextContent('Lifecycle stage');
         expect(gaps).toHaveTextContent('Risk tier');
     });
 
@@ -225,8 +225,9 @@ describe('AISystemsFleetTab', () => {
         await waitFor(() => {
             expect(screen.getByTestId('ai-system-row-group-nightly')).toBeInTheDocument();
         });
-        // owner / lifecycle / risk are all unset on the nightly sync row.
-        expect(screen.getAllByText('not set').length).toBeGreaterThanOrEqual(3);
+        // owner / risk are unset on the nightly sync row; its stage is a real one.
+        expect(screen.getAllByText('not set').length).toBeGreaterThanOrEqual(2);
+        expect(screen.getByTestId('ai-system-row-group-nightly')).toHaveTextContent('Proposed');
     });
 
     it('passes the kind filter through to the API', async () => {

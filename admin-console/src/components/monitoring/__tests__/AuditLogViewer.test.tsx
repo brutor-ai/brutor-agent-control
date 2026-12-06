@@ -197,4 +197,34 @@ describe('AuditLogViewer', () => {
             expect(mockExportAuditLogs).toHaveBeenCalledWith({ hours_ago: 24, resource_types: ['tenant'] }, 'csv');
         });
     });
+
+    describe('attribution', () => {
+        it('shows the verified channel in the row and the self-reported client in its details', async () => {
+            mockSearchAdminAuditLogs.mockResolvedValue({
+                logs: [{
+                    id: 'r1', timestamp: '2026-11-26T10:00:00Z', action: 'policy_update', success: true,
+                    channel: 'cli', client: 'brutor/0.12.0 (darwin-arm64; agent=claude-code)',
+                }],
+            });
+            render(<AuditLogViewer isLive={false} />);
+            expect(await screen.findByText('CLI')).toBeInTheDocument();
+            expect(screen.getByRole('columnheader', { name: 'Channel' })).toBeInTheDocument();
+            fireEvent.click(screen.getByText('policy_update'));
+            expect(await screen.findByText('brutor/0.12.0 (darwin-arm64; agent=claude-code)')).toBeInTheDocument();
+            expect(screen.getByText(/self-reported/i)).toBeInTheDocument();
+        });
+
+        it('names every channel in words', async () => {
+            const channels = ['console', 'cli', 'api_token', 'service_account', 'system'];
+            mockSearchAdminAuditLogs.mockResolvedValue({
+                logs: channels.map((channel, i) => ({
+                    id: `r${i}`, timestamp: '2026-11-26T10:00:00Z', action: `a${i}`, success: true, channel,
+                })),
+            });
+            render(<AuditLogViewer isLive={false} />);
+            for (const label of ['Console', 'CLI', 'API token', 'Service account', 'System']) {
+                expect(await screen.findByText(label)).toBeInTheDocument();
+            }
+        });
+    });
 });

@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AvailableSkillList",
+  "description": "A list document: `items`, and the cursor of the next page (`null` on the last).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "AvailableSkillList"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AvailableSkill"
+      },
+      "description": "The items of this page."
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The cursor of the next page, `null` on the last."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "items"
+  ],
+  "$defs": {
+    "AvailableSkill": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The version served."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its description."
+        },
+        "content_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The content hash of the version served."
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many files it has."
+        },
+        "uri": {
+          "type": "string",
+          "description": "The URI of its SKILL.md (`skill://`)."
+        }
+      },
+      "required": [
+        "name",
+        "files",
+        "uri"
+      ],
+      "description": "A skill the key may install, as the gateway described it."
+    }
+  }
+}

@@ -105,6 +105,7 @@ fn root_kind_for_auth(auth_type: &AuthType, is_root: bool) -> Option<&'static st
 /// `utoipa::path` blocks (rendered by Swagger UI).
 pub fn router() -> Router<SharedState> {
     Router::new()
+        .route("/", get(crate::routes::mcp_catalog::list_servers))
         .route("/health", get(health))
         .route("/{server_id}", any(proxy_root))
         .route("/{server_id}/", any(proxy_root))
@@ -500,15 +501,26 @@ async fn proxy_request(
         );
     }
 
-    // Resolve server_config_id for per-server limit enforcement
+    // The configuration the call's group is granted the server through: its
+    // binding (`resource_group_server_configs`) carries the group's
+    // per-server limits. A tenant may configure one server several times;
+    // a configuration of the tenant's taken at random (`LIMIT 1`) read the
+    // limits of a binding the group does not have, and enforced none (fail
+    // open). A group granted the server only through an ancestor has no
+    // binding of its own, so no per-server limits of its own.
     // A failed read is a 503: read as "no server config", the
     // per-server limits below were silently not enforced.
     let server_config_id: Option<String> = {
         let row: Result<Option<(String,)>, sqlx::Error> = sqlx::query_as(
-            "SELECT id FROM server_configs WHERE mcp_server_id = $1 AND tenant_id = $2 AND enabled = true LIMIT 1",
+            "SELECT sc.id FROM server_configs sc \
+               JOIN resource_group_server_configs b ON b.server_config_id = sc.id \
+              WHERE sc.mcp_server_id = $1 AND sc.tenant_id = $2 AND sc.enabled = true \
+                AND b.resource_group_id = $3 \
+              ORDER BY sc.id LIMIT 1",
         )
         .bind(server_id)
         .bind(&tenant_id)
+        .bind(target_group.as_ref().map(|g| g.id.as_str()))
         .fetch_optional(&state.db)
         .await;
         match row {
@@ -5555,8 +5567,14 @@ async fn handle_system_server(
     let axum_status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let mut response = axum::response::Response::builder().status(axum_status);
 
-    // Apply system server response headers
+    // Apply system server response headers, but its Content-Length: the
+    // body may have been rewritten since (the caller's listing, the stamped
+    // prices), and the length is the one of the body sent, which the
+    // response computes itself. A stale length cut the list off.
     for (name, value) in &sys_resp.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         response = response.header(name.as_str(), value.as_str());
     }
 

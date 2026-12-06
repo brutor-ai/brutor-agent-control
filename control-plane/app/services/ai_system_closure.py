@@ -235,6 +235,9 @@ def _llm_models(db: Session, chain: List[ResourceGroup]) -> List[Dict[str, Any]]
                 "inherited": r.resource_group_id != chain[0].id,
                 "portal_visible": bool(r.portal_visible),
                 "auto_bound": bool(getattr(r, "auto_bound", False)),
+                # Bound because the group binds this routing group and the
+                # model is a member of it ("yes, via routing group G").
+                "via_routing_group": getattr(r, "bound_via_routing_group_id", None),
                 "limits": r.limits or {},
             }
         )
@@ -570,6 +573,9 @@ def _agent_entry(member: ResourceGroupAgentMember, agent: Optional[AgentIdentity
         approved = sorted(agent.approved_versions or [])
         if approved:
             entry["approved_versions"] = approved
+        builds = sorted(getattr(agent, "approved_builds", None) or [])
+        if builds:
+            entry["approved_builds"] = builds
         if agent.require_release:
             entry["require_release"] = True
     return entry

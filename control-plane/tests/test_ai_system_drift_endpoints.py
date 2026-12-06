@@ -140,6 +140,9 @@ class _H:
             "/v1/admin/drift", headers=self.login(tenant_id), params=params
         )
 
+    def finding(self, tenant_id: str, event_id: str):
+        return self.client.get(f"/v1/admin/drift/{event_id}", headers=self.login(tenant_id))
+
     def baselines(self, tenant_id: str, system_id: str):
         return self.client.get(
             f"/v1/admin/ai-systems/{system_id}/baselines",
@@ -603,6 +606,50 @@ class TestTriage:
 
     def test_an_unknown_event_is_404(self, harness):
         assert harness.triage("t1", "no-such-event", "ack").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# One finding
+# ---------------------------------------------------------------------------
+
+
+class TestOneFinding:
+    def test_a_finding_is_read_by_its_id_whatever_its_status(self, harness):
+        def seed(s):
+            _add_system(s, "sys", "t1")
+            _add_event(s, "open", "t1", "sys")
+            _add_event(s, "closed", "t1", "sys", status=DRIFT_FALSE_POSITIVE, hours_ago=9000)
+
+        _seed(harness, seed)
+        r = harness.finding("t1", "open")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["id"] == "open" and body["ai_system_id"] == "sys"
+        assert body["is_open"] is True and body["attributed_cause"] == "model_change"
+        # Neither the feed's default status nor its period hides a finding read by id.
+        closed = harness.finding("t1", "closed").json()
+        assert closed["status"] == DRIFT_FALSE_POSITIVE and closed["resolution_kind"] == "false_positive"
+
+    def test_the_finding_is_the_one_the_feed_lists(self, harness):
+        def seed(s):
+            _add_system(s, "sys", "t1")
+            _add_event(s, "d1", "t1", "sys")
+
+        _seed(harness, seed)
+        (listed,) = harness.feed("t1").json()["events"]
+        assert harness.finding("t1", "d1").json() == listed
+
+    def test_another_tenants_finding_is_a_404(self, harness):
+        def seed(s):
+            _add_system(s, "sys-other", "t2")
+            _add_event(s, "theirs", "t2", "sys-other")
+
+        _seed(harness, seed)
+        assert harness.finding("t1", "theirs").status_code == 404
+        assert harness.finding("t2", "theirs").status_code == 200
+
+    def test_an_unknown_finding_is_a_404(self, harness):
+        assert harness.finding("t1", "no-such-event").status_code == 404
 
 
 # ---------------------------------------------------------------------------

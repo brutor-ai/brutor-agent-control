@@ -16,6 +16,41 @@ from app.core.logging_system import BrutorLogger
 from app.services.mcp.server.vmcp_normalizer import normalize_capabilities
 
 
+def _name_taken(name: str):
+    from app.core.refusal import Refusal
+
+    return Refusal(409, "name_taken", f"A virtual server named {name!r} already exists in this tenant", name=name)
+
+
+def refuse_taken_name(db: Session, tenant_id: str, name: str, *, excluding: Optional[str] = None) -> None:
+    """409 `name_taken` when another virtual server of the tenant has the
+    name: groups and configuration documents name a virtual server
+    (`virtualServerRef`), so the name is unique in the tenant (the database's
+    `uq_virtual_servers_tenant_name` holds it under a race)."""
+    q = db.query(VirtualServer.id).filter(VirtualServer.tenant_id == tenant_id, VirtualServer.name == name)
+    if excluding is not None:
+        q = q.filter(VirtualServer.id != excluding)
+    if q.first() is not None:
+        raise _name_taken(name)
+
+
+def _flush_unique(db: Session, name: str, stage: Any) -> None:
+    """Flush; a name another session took meanwhile (the unique index) is the
+    same 409 as `refuse_taken_name`. No savepoint: the refusal ends the
+    request, whose transaction is rolled back with what it staged (a
+    savepoint opened before the request's first write would, on SQLite, be
+    its outermost transaction, and releasing it would commit)."""
+    from sqlalchemy.exc import IntegrityError
+
+    stage()
+    try:
+        db.flush()
+    except IntegrityError as e:
+        if "uq_virtual_servers_tenant_name" not in str(e.orig) and "virtual_servers.tenant_id" not in str(e.orig):
+            raise
+        raise _name_taken(name) from e
+
+
 class VirtualServerManager:
     """
     Virtual Server Management Service
@@ -104,6 +139,7 @@ class VirtualServerManager:
         Returns:
             Created virtual server
         """
+        refuse_taken_name(db, tenant_id, name)
         # The stored shape is always the normalizer's (vmcp_normalizer.py):
         # snapshots, exposed names, the per-kind routing maps, collisions
         # refused (VMCPNormalizationError, a 400 at the API).
@@ -122,8 +158,7 @@ class VirtualServerManager:
             enabled=enabled
         )
 
-        db.add(server)
-        db.flush()
+        _flush_unique(db, name, lambda: db.add(server))
         db.refresh(server)
 
         self.logger.info("Virtual server created", context={
@@ -159,7 +194,8 @@ class VirtualServerManager:
             return None
 
         # Update allowed fields
-        if "name" in updates:
+        if "name" in updates and updates["name"] != server.name:
+            refuse_taken_name(db, server.tenant_id, updates["name"], excluding=server.id)
             server.name = updates["name"]
         if "description" in updates:
             server.description = updates["description"]
@@ -176,7 +212,7 @@ class VirtualServerManager:
         if "owner" in updates:
             server.owner = updates["owner"]
 
-        db.flush()
+        _flush_unique(db, server.name, lambda: None)
         db.refresh(server)
 
         self.logger.info("Virtual server updated", context={

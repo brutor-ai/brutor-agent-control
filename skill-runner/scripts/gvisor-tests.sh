@@ -23,7 +23,8 @@
 # 2. The image itself under runsc with BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor:
 #    /health must answer 200, backend gvisor, every check passed.
 # 3. Fail closed: the gvisor backend under runc, and the native backend under
-#    runsc, must each answer 503 naming the check that failed and why.
+#    runsc (whose process and memory limits gVisor does not hold), must each
+#    answer 503 naming the check that failed and why.
 #
 # The working tree is mounted read-only into the containers at its own path
 # (ROOT, default: the repository root), so ROOT must be a path the Docker
@@ -123,6 +124,6 @@ case $got in 503\ *'"gvisor_runtime":"fail: '*'does not run under gVisor'*) ;; *
 echo "== the image under runsc, native backend: fails closed"
 got=$(health runsc native)
 echo "$got"
-case $got in 503\ *'"landlock":"fail'*'BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor'*) ;; *) fail "the native backend did not name the gvisor backend under gVisor" ;; esac
+case $got in 503\ *'"resource_limits":"fail'*'BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor'*) ;; *) fail "the native backend did not name the gvisor backend under gVisor" ;; esac
 
 echo "gvisor-tests: passed"

@@ -112,14 +112,15 @@ async fn world(pool: &PgPool, limited: bool) -> World {
     let sys = format!("sys-{t}");
     sqlx::query(
         "INSERT INTO resource_groups (id, tenant_id, hierarchy_level, inherit_from_parent, \
-         name, is_active, is_system, group_type, system_kind) \
-         VALUES ($1, $2, 0, true, 'Depth System', true, false, 'AI_SYSTEM', 'agent')",
+         name, is_active, is_system) \
+         VALUES ($1, $2, 0, true, 'Depth System', true, false)",
     )
     .bind(&sys)
     .bind(&t)
     .execute(pool)
     .await
     .expect("seed system");
+    common::make_ai_system(pool, &sys, Some("agent")).await;
     let mut keys = BTreeMap::new();
     for agent in AGENTS {
         sqlx::query(

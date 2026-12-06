@@ -2350,7 +2350,10 @@ async fn run_and_govern(
                     .error
                     .clone()
                     .unwrap_or_else(|| exec_output.output.clone());
-                let msg: String = msg.chars().take(500).collect();
+                let msg: String = msg
+                    .chars()
+                    .take(crate::services::skill_runner_client::RUNNER_MESSAGE_CHARS)
+                    .collect();
                 // A refusal of the runner keeps its code (`content_hash_mismatch`,
                 // `sandbox_unavailable`, ...) as the error type.
                 let error_type = exec_output

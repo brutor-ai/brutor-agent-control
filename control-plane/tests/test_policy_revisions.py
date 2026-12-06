@@ -11,8 +11,9 @@ The revision of an agent grant and of an argument policy.
   only the first writes (on SQLite and, with BRUTOR_PG_TESTS=1, Postgres).
 * Every write path of the admin API states the revision it was made
   against, and a stale one is refused with 409, code `stale_revision`, and writes
-  nothing: update, group assignment, YAML import (an entry that states its
-  revision). Create answers revision 1; export carries the revision.
+  nothing: update and group assignment. Create answers revision 1.
+  (Configuration as code applies under row locks at the revision it holds:
+  `test_config_as_code_api.py`, `test_config_as_code_pg.py`.)
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ import importlib.util
 from pathlib import Path
 
 import pytest
-import yaml
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
@@ -262,69 +262,6 @@ class TestGroups:
         h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False, "revision": 1}, headers=h.headers("t1"))
         r = h.client.patch(f"{BASE}/{p['id']}/groups", json={"group_ids": [], "revision": 1}, headers=h.headers("t1"))
         _assert_stale(r, p["id"], 1, 2)
-
-
-def _import(h, policies: list):
-    doc = yaml.safe_dump({"apiVersion": "brutor.ai/v1", "kind": "ArgumentPolicyList", "policies": policies})
-    return h.client.post(
-        f"{BASE}/import.yaml", content=doc, headers={**h.headers("t1"), "Content-Type": "application/x-yaml"}
-    )
-
-
-def _exported(h, name: str) -> dict:
-    r = h.client.get(f"{BASE}/export.yaml", headers=h.headers("t1"))
-    assert r.status_code == 200, r.text
-    (entry,) = [p for p in yaml.safe_load(r.text)["policies"] if p["name"] == name]
-    return entry
-
-
-class TestImportAndExport:
-    def test_the_export_carries_the_revision(self, h):
-        p = _create(h)
-        h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False, "revision": 1}, headers=h.headers("t1"))
-        assert _exported(h, p["name"])["revision"] == 2
-
-    def test_an_import_that_changes_a_policy_raises_its_revision(self, h):
-        p = _create(h)
-        entry = {**_exported(h, p["name"]), "severity": "warn"}
-        r = _import(h, [entry])
-        assert r.status_code == 200, r.text
-        assert r.json()["updated"] == [p["name"]]
-        assert _stored(h, p["id"]).revision == 2
-
-    def test_a_stale_import_is_refused_and_writes_nothing(self, h):
-        p = _create(h)
-        other = _create(h)
-        exported = _exported(h, p["name"])
-        h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False, "revision": 1}, headers=h.headers("t1"))
-        r = _import(h, [{**_exported(h, other["name"]), "severity": "warn"}, {**exported, "severity": "warn"}])
-        assert r.status_code == 409, r.text
-        assert r.json()["detail"]["code"] == "stale_revision"
-        (conflict,) = r.json()["detail"]["conflicts"]
-        assert (conflict["id"], conflict["expected_revision"], conflict["current_revision"]) == (p["id"], 1, 2)
-        assert _stored(h, p["id"]).severity == "deny"
-        assert _stored(h, other["id"]).severity == "deny", "nothing in the document was written"
-
-    def test_an_unchanged_entry_is_not_checked(self, h):
-        p = _create(h)
-        exported = _exported(h, p["name"])
-        h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False, "revision": 1}, headers=h.headers("t1"))
-        r = _import(h, [{**exported, "enabled": False}])
-        assert r.status_code == 200, r.text
-        assert r.json()["unchanged"] == [p["name"]]
-
-    def test_an_entry_without_a_revision_applies_whatever_the_policys(self, h):
-        p = _create(h)
-        h.client.patch(f"{BASE}/{p['id']}", json={"enabled": False, "revision": 1}, headers=h.headers("t1"))
-        entry = {k: v for k, v in _exported(h, p["name"]).items() if k != "revision"}
-        r = _import(h, [{**entry, "severity": "warn"}])
-        assert r.status_code == 200, r.text
-        assert _stored(h, p["id"]).revision == 3
-
-    def test_a_revision_that_is_not_a_positive_integer_is_refused(self, h):
-        p = _create(h)
-        r = _import(h, [{**_exported(h, p["name"]), "severity": "warn", "revision": "two"}])
-        assert r.status_code == 400, r.text
 
 
 class TestGrants:

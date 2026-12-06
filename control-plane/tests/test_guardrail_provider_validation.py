@@ -161,7 +161,7 @@ def client(monkeypatch):
     monkeypatch.setattr(gr, "get_db", _stub_get_db)
     # The tenant quota check runs before the validator and would hit the
     # DB — stub it to a no-op.
-    monkeypatch.setattr(gr.TenantService, "check_quota", lambda *a, **k: None)
+    monkeypatch.setattr(TenantService, "check_quota", lambda *a, **k: None)
 
     app = FastAPI()
     app.include_router(

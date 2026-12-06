@@ -36,6 +36,7 @@ from pydantic import ConfigDict, Field
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
+from app.api.v1.pagination import OffsetPage, offset_pagination
 from app.composition.permissions import PERMISSIONS
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import require_permission, require_tenant_resource_access
@@ -78,22 +79,16 @@ class TokenInfo(BrutorModel):
     state: str
 
 
-class TokenPage(BrutorModel):
+class TokenPage(OffsetPage):
     """One page of an account's tokens, newest first."""
 
     tokens: List[TokenInfo]
-    total: int = Field(..., description="Every token of the account, not only this page's")
-    limit: int
-    offset: int
 
 
-class ServiceAccountList(BrutorModel):
+class ServiceAccountList(OffsetPage):
     """One page of the tenant's service accounts, by name."""
 
     service_accounts: List[ServiceAccountInfo]
-    total: int = Field(..., description="Every service account of the tenant, not only this page's")
-    limit: int
-    offset: int
     not_grantable: List[str] = Field(..., description="Permissions no service account can hold")
 
 
@@ -146,7 +141,7 @@ def create_service_account_router() -> APIRouter:
             raise Refusal(
                 403, "permission_not_grantable",
                 "A service account never holds a permission that manages administrators, roles, second "
-                "factors or service accounts.",
+                "factors or service accounts, nor one that decides a tool approval or a contract.",
                 permissions=forbidden,
             )
         beyond = [p for p in wanted if not admin.has_permission(p)]
@@ -177,23 +172,29 @@ def create_service_account_router() -> APIRouter:
         """The account; its tokens are their own paged list (`GET .../tokens`)."""
         return ServiceAccountInfo(**row.to_dict())
 
-    @router.get("", response_model=ServiceAccountList, summary="List service accounts")
+    @router.get(
+        "",
+        response_model=ServiceAccountList,
+        summary="List service accounts",
+        openapi_extra=offset_pagination(items="service_accounts", limit_max=PAGE_MAX),
+    )
     def list_accounts(
-        limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX, description="Accounts per page"),
-        offset: int = Query(0, ge=0, description="Accounts to skip"),
+        limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX, description="Service accounts per page"),
+        offset: int = Query(0, ge=0, description="Matching service accounts to skip"),
         scope: tuple = Depends(access),
         _: Any = Depends(read),
         db: Session = Depends(get_db),
     ) -> ServiceAccountList:
         _admin, tenant_id, _type = scope
         query = db.query(ServiceAccount).filter(ServiceAccount.tenant_id == tenant_id)
+        total = query.count()
         rows = query.order_by(ServiceAccount.name, ServiceAccount.id).offset(offset).limit(limit).all()
         return ServiceAccountList(
             service_accounts=[ServiceAccountInfo(**r.to_dict()) for r in rows],
-            total=query.count(),
+            not_grantable=sorted(NOT_GRANTABLE),
+            total=total,
             limit=limit,
             offset=offset,
-            not_grantable=sorted(NOT_GRANTABLE),
         )
 
     @router.post("", response_model=ServiceAccountInfo, status_code=201, summary="Create a service account")
@@ -234,7 +235,12 @@ def create_service_account_router() -> APIRouter:
         _admin, tenant_id, _type = scope
         return detail(db, account_of(db, tenant_id, account_id))
 
-    @router.get("/{account_id}/tokens", response_model=TokenPage, summary="A service account's tokens, newest first")
+    @router.get(
+        "/{account_id}/tokens",
+        response_model=TokenPage,
+        summary="A service account's tokens, newest first",
+        openapi_extra=offset_pagination(items="tokens", limit_max=PAGE_MAX),
+    )
     def list_tokens(
         account_id: str,
         limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX, description="Tokens per page"),

@@ -1,0 +1,39 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The Homebrew formula of the Brutor CLI, written by cli-publish.yml for each
+# release (cli/packaging/package.py homebrew) into the tap brutor-ai/homebrew-tap.
+# The archives it names are the release's, signed with Sigstore; brew checks
+# each against the sha256 below. Each archive carries the licence, the notice
+# and the third-party licences file; the formula installs all three.
+class Brutor < Formula
+  desc "One command line for people and agents: Brutor Agent Control from a terminal"
+  homepage "https://docs.brutor.ai/cli/"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  on_macos do
+    url "https://github.com/@REPO@/releases/download/v@VERSION@/brutor-@VERSION@-darwin-universal.tar.gz"
+    sha256 "@SHA256_DARWIN_UNIVERSAL@"
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/@REPO@/releases/download/v@VERSION@/brutor-@VERSION@-linux-x64.tar.gz"
+      sha256 "@SHA256_LINUX_X64@"
+    end
+    on_arm do
+      url "https://github.com/@REPO@/releases/download/v@VERSION@/brutor-@VERSION@-linux-arm64.tar.gz"
+      sha256 "@SHA256_LINUX_ARM64@"
+    end
+  end
+
+  def install
+    bin.install "brutor"
+    prefix.install "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"
+  end
+
+  test do
+    assert_equal "brutor #{version}", shell_output("#{bin}/brutor --version").strip
+  end
+end

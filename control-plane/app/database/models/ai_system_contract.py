@@ -65,6 +65,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     ForeignKeyConstraint,
@@ -88,6 +89,11 @@ CONTRACT_DRAFT = "draft"          # minted, not yet promoted
 CONTRACT_ACTIVE = "active"        # governing runs right now
 CONTRACT_SUPERSEDED = "superseded"  # was active; kept as evidence
 CONTRACT_REJECTED = "rejected"    # reviewed and refused
+
+SELF_APPROVED_COMMENT = (
+    "The person who minted the draft approved it (allowed only on an installation with "
+    "BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED); set with each approval, with the approver"
+)
 
 CONTRACT_STATUSES = frozenset({
     CONTRACT_DRAFT,
@@ -297,11 +303,35 @@ class AISystemContract(Base):
     )
 
     created_by = Column(String(255), nullable=True)
+    # Who minted the draft, as separation of duty compares them with the
+    # approver: the principal (`tenant`, `system`, `service_account`) and
+    # its id. A draft minted by a person may not be approved or promoted by
+    # that person; one minted by automation (CI) may be, by any person
+    # holding `ai_system_contract:approve`.
+    created_by_principal = Column(
+        String(32), nullable=True,
+        comment="The principal that minted the draft (tenant, system, service_account): separation of duty",
+    )
+    created_by_id = Column(
+        String(64), nullable=True,
+        comment="The id of the administrator or service account that minted the draft",
+    )
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     approved_by = Column(String(255), nullable=True)
+    approved_by_principal = Column(String(32), nullable=True, comment="The principal of the approver")
+    approved_by_id = Column(String(64), nullable=True, comment="The id of the approver")
     approved_at = Column(DateTime(timezone=True), nullable=True)
+    # Whether the person who minted the draft approved it. Separation of
+    # duty refuses that unless the installation allows it
+    # (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED); when it does, the approval is
+    # never silent: this flag travels with the contract into its document,
+    # the sealed promotion record, the audit row and the Admin Console.
+    self_approved = Column(
+        Boolean, nullable=False, default=False, server_default="false",
+        comment=SELF_APPROVED_COMMENT,
+    )
     promoted_at = Column(DateTime(timezone=True), nullable=True)
     rejection_reason = Column(Text, nullable=True)
 
@@ -388,9 +418,12 @@ class AISystemContract(Base):
             "lifecycle_stage_at_promotion": self.lifecycle_stage_at_promotion,
             "dry_run_summary": self.dry_run_summary,
             "created_by": self.created_by,
+            "created_by_principal": self.created_by_principal,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "approved_by": self.approved_by,
+            "approved_by_principal": self.approved_by_principal,
             "approved_at": self.approved_at.isoformat() if self.approved_at else None,
+            "self_approved": bool(self.self_approved),
             "promoted_at": self.promoted_at.isoformat() if self.promoted_at else None,
             "rejection_reason": self.rejection_reason,
             "is_active": self.is_active,

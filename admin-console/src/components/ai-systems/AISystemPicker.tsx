@@ -31,7 +31,7 @@ export const SEARCH_LIMIT = 20;
 export interface PickedAISystem {
     id: string;
     name: string;
-    lifecycle_stage: LifecycleStage | null;
+    lifecycle_stage: LifecycleStage;
 }
 
 interface Props {
@@ -43,8 +43,8 @@ interface Props {
 }
 
 /** The stage as a person reads it. */
-function stageText(stage: LifecycleStage | null): string {
-    return stage ? LIFECYCLE_STAGE_LABEL[stage] : 'No stage set';
+function stageText(stage: LifecycleStage): string {
+    return LIFECYCLE_STAGE_LABEL[stage];
 }
 
 const AISystemPicker: React.FC<Props> = ({ id, value, onChange, placeholder = 'Search the AI Systems of this tenant by name or ID' }) => {
@@ -75,7 +75,9 @@ const AISystemPicker: React.FC<Props> = ({ id, value, onChange, placeholder = 'S
                 try {
                     const answer = await gateway.searchAISystems(debounced, SEARCH_LIMIT);
                     if (ask !== asked.current) return;
-                    setOptions(answer.groups.map((group) => ({ id: group.id, name: group.display_name || group.name, lifecycle_stage: group.lifecycle_stage ?? null })));
+                    // The search is of AI Systems, each with a stage; the group type
+                    // that serves every kind of group types it as optional.
+                    setOptions(answer.groups.flatMap((group) => group.lifecycle_stage ? [{ id: group.id, name: group.display_name || group.name, lifecycle_stage: group.lifecycle_stage }] : []));
                     setActive(-1);
                 } catch (err) {
                     if (ask === asked.current) {

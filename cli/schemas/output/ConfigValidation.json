@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfigValidation",
+  "description": "`ConfigValidation`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ConfigValidation"
+    },
+    "valid": {
+      "type": "boolean",
+      "description": "Every check passed."
+    },
+    "documents": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "How many documents (the Stack document aside)."
+    },
+    "kinds": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "format": "uint",
+        "minimum": 0
+      },
+      "description": "How many of each kind."
+    },
+    "owners": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The owner of each kind: `agent-control` or `provider:<name>`."
+    },
+    "stack": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The stack the documents belong to, if they name one."
+    },
+    "schemas": {
+      "$ref": "#/$defs/SchemaOrigin",
+      "description": "Where Agent Control's schemas came from: `server` (asked this run), `cache` (the server's, kept for its API digest) or `builtin` (this CLI's own version)."
+    },
+    "api_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The server API the schemas are of (`null`: built in)."
+    },
+    "bundles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BundleRef"
+      },
+      "description": "The directories packed and checked (skills, agents): kind, name and `sha256:` digest."
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What an offline check cannot do: references to live resources, permissions, a provider's expansion."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "valid",
+    "documents",
+    "kinds",
+    "owners",
+    "schemas",
+    "bundles",
+    "notes"
+  ],
+  "$defs": {
+    "SchemaOrigin": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "server",
+          "description": "Read from the server in this run."
+        },
+        {
+          "type": "string",
+          "const": "cache",
+          "description": "The cache of the server's API (`~/.cache/brutor/config/`)."
+        },
+        {
+          "type": "string",
+          "const": "builtin",
+          "description": "Built into this CLI (the server of its own version)."
+        },
+        {
+          "type": "string",
+          "const": "provider",
+          "description": "A provider's description (`brutor-<name> config describe --json`)."
+        },
+        {
+          "type": "string",
+          "const": "provider_cache",
+          "description": "A provider's description, cached for its version."
+        }
+      ],
+      "description": "Where a set of schemas came from."
+    },
+    "BundleRef": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "The document's kind: `Skill` (a skill directory) or `Agent` (an agent directory)."
+        },
+        "name": {
+          "type": "string",
+          "description": "The document's name."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "`sha256:<hex>` of the zip."
+        },
+        "source": {
+          "type": "string",
+          "description": "The directory, as the document names it."
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "sha256",
+        "source"
+      ],
+      "description": "A packed skill directory."
+    }
+  }
+}

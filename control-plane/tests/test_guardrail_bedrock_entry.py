@@ -167,6 +167,29 @@ def test_an_enabled_entry_without_a_required_field_is_refused(h, field, value):
         assert s.query(GuardrailConfig).filter(GuardrailConfig.name == "g").count() == 0
 
 
+@pytest.mark.parametrize("config, issue", [
+    ({"guardrailIdentifier": "gr-1"}, "providers[0].config.guardrailIdentifier: bedrock reads no setting"),
+    ({"timeout_ms": 4000.0}, "providers[0].config.timeout_ms: Input should be a valid integer"),
+    ({"guardrail_version": "latest"}, "providers[0].config.guardrail_version"),
+    ({"aws_session_token": 7}, "providers[0].config.aws_session_token"),
+])
+def test_a_setting_the_gateway_does_not_read_is_refused_naming_it_never_its_value(h, config, issue):
+    r = _create(h, [_entry(**config)])
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert detail["code"] == "guardrail_provider_config_invalid"
+    assert any(i.startswith(issue) for i in detail["issues"]), detail
+    assert SECRET not in r.text and TOKEN not in r.text
+    with h.Factory() as s:
+        assert s.query(GuardrailConfig).filter(GuardrailConfig.name == "g").count() == 0
+
+
+def test_a_probe_refuses_a_setting_the_gateway_does_not_read(h):
+    r = h.client.post("/v1/admin/guardrails/providers/test", json={"provider": "presidio", "endpoint": "https://p.example",
+                                                       "config": {"threshold": 0.5}}, headers=h.headers())
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "guardrail_provider_config_invalid", r.text
+
+
 @pytest.mark.parametrize("region", ["EU-WEST-1", "x.attacker.example/", "-eu", "a" * 33])
 def test_a_region_that_is_not_a_region_name_is_refused(h, region):
     assert "config.region is not an AWS region name" in _issues(_create(h, [_entry(region=region)]))

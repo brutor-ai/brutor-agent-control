@@ -26,7 +26,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
-from app.constants.run_policies import FACT_EXTRACTOR_ACTION_PATTERN, FACT_EXTRACTOR_PHASES, sql_list
+from app.constants.run_policies import (
+    FACT_EXTRACTOR_ACTION_PATTERN,
+    FACT_EXTRACTOR_NAME_PATTERN,
+    FACT_EXTRACTOR_PHASES,
+    sql_list,
+)
 from app.database import Base
 from app.database.models.resource_mixins import ResourceAuthorshipMixin
 
@@ -43,6 +48,10 @@ class RunFactExtractor(ResourceAuthorshipMixin, Base):
         String(255), ForeignKey("resource_groups.id", ondelete="CASCADE"), nullable=False,
         comment="The AI System whose runs record the facts",
     )
+    name = Column(
+        String(64), nullable=False,
+        comment="The extractor's name: unique per AI System (configuration as code names it)",
+    )
     action = Column(String(512), nullable=False, comment="The canonical action whose result is read (exact)")
     phase = Column(String(16), nullable=False, comment="The outcome read: response or error")
     facts = Column(JSONB, nullable=False, comment="The facts read: [{name, path, type, sensitive?}]")
@@ -58,6 +67,10 @@ class RunFactExtractor(ResourceAuthorshipMixin, Base):
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "group_id", "action", "phase", name="uq_run_fact_extractors_action"),
+        UniqueConstraint("tenant_id", "group_id", "name", name="uq_run_fact_extractors_name"),
+        CheckConstraint(
+            f"name ~ '{FACT_EXTRACTOR_NAME_PATTERN}'", name="ck_run_fact_extractors_name",
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(f"phase IN {sql_list(FACT_EXTRACTOR_PHASES)}", name="ck_run_fact_extractors_phase"),
         CheckConstraint(
             "jsonb_typeof(facts) = 'array' AND jsonb_array_length(facts) BETWEEN 1 AND 16",
@@ -74,6 +87,7 @@ class RunFactExtractor(ResourceAuthorshipMixin, Base):
         return {
             "id": self.id,
             "ai_system_id": self.group_id,
+            "name": self.name,
             "action": self.action,
             "phase": self.phase,
             "facts": list(self.facts or []),

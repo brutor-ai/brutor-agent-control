@@ -1,0 +1,47 @@
+# Copyright 2026 Brutor AI Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# cargo-about: the third-party licences file (THIRD_PARTY_LICENSES) of the
+# `brutor` binary, written by scripts/third-party-licenses.sh from the
+# committed Cargo.lock. Third-party packages ship unmodified with their
+# licence texts: every archive, deb, rpm and apk package, the image and the
+# Homebrew and winget installs carry this file (packaging/package.py check
+# refuses a release file without it).
+#
+# `accepted` is deny.toml's `allow`, the same licences in the same order
+# (packaging/tests/test_notices.py compares them). deny.toml's one exception,
+# MPL-2.0 for `version-ranges`, is in the graph of xtask (the code generator)
+# only and never in the binary: it is not accepted here, so a shipped MPL-2.0
+# crate fails the generation (`--fail`). Where a crate offers a choice, the
+# first accepted licence in this order is the one named.
+accepted = [
+    # interprocess (the Windows credential channel) and its recvmsg and doctest-file:
+    # the zero-clause BSD licence, which asks less than MIT.
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# Every target a release ships (packaging/package.py TARGETS): one file for
+# all of them, so a platform's dependencies (the keychain clients) are listed.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+# Brutor's own crates (publish = false) are not third-party.
+private = { ignore = true }
+# Test and benchmark dependencies are not in the binary. Build dependencies
+# are kept: what a build script generates can end up in it.
+ignore-dev-dependencies = true

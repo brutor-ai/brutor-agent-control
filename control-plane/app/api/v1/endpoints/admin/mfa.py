@@ -31,6 +31,7 @@ asks another administrator for a reset (`mfa_resets.py`); the operator's
 break-glass command is `python main.py admin-2fa-reset`.
 """
 
+from app.core.operation_permissions import credential
 from app.core.password_rule import NewPassword
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -40,13 +41,14 @@ from pydantic import Field, ConfigDict
 from app.core.model_base import BrutorModel
 from sqlalchemy.orm import Session
 
+from app.api.v1.models.admin.admin_rbac import SignInResponse
 from app.core.sync_bridge import block_on
 from app.database import get_db
 from app.constants.admin import AdminType
 from app.database.models.admin import TenantAdmin
 from app.composition.principals import PRINCIPALS
 from app.core import account_lock
-from app.core.admin_user import browser_session, lockout
+from app.core.admin_user import browser_session, cli_sessions, lockout
 from app.core.admin_user.dependencies import get_audit_logger, get_current_admin
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.core.admin_user.services.session_revocation import deactivate_admin_sessions
@@ -144,7 +146,6 @@ def _audit_self_service(
         resource_id=str(row.id),
         details=details or {},
         ip_address=client_ip(request),
-        user_agent=request.headers.get("user-agent") if request else None,
         request_method=request.method if request else None,
         request_path=str(request.url.path) if request else None,
     )
@@ -631,7 +632,10 @@ def create_2fa_login_router() -> APIRouter:
     @router.post(
         "/login/2fa",
         summary="Complete login with 2FA code",
+        response_model=SignInResponse,
+        response_model_exclude_unset=True,
         responses={**account_lock.RESPONSES, **rate_limit.RESPONSES},
+        openapi_extra=credential("the sign-in's second-step token and a second-factor code"),
     )
     def login_with_2fa(
         req: TwoFactorLoginRequest,
@@ -657,6 +661,10 @@ def create_2fa_login_router() -> APIRouter:
             expired="2FA challenge expired. Please log in again.",
         )
         admin_id = payload.get("admin_id")
+        # The sign-in asked for a CLI session: a browser never completes one,
+        # and the step's rows are the `cli` channel.
+        if cli_sessions.CliSignIn.of_claims(payload) is not None:
+            cli_sessions.begin_sign_in(request)
 
         # The challenge names the principal that began the sign-in, and only
         # that principal completes it: it finds its own
@@ -745,8 +753,9 @@ def create_2fa_login_router() -> APIRouter:
 
     def enrolling_admin(
         temp_token: str, db: Session, audit: UnifiedAdminAuditLogger, request: Request
-    ) -> TenantAdmin:
-        """The tenant admin a `2fa_enrollment` token names, if they may enrol."""
+    ) -> tuple:
+        """The tenant admin a `2fa_enrollment` token names, if they may enrol,
+        and the token's claims."""
         payload = decode_second_step_token(
             db,
             temp_token,
@@ -773,7 +782,7 @@ def create_2fa_login_router() -> APIRouter:
         # spent (or was never owed): replacing a secret takes the current code.
         if row.totp_enabled:
             raise HTTPException(409, "Two-factor authentication is already enabled. Please sign in again.")
-        return row
+        return row, payload
 
     @router.post(
         "/login/2fa/enroll/setup",
@@ -785,6 +794,7 @@ def create_2fa_login_router() -> APIRouter:
             "of that answer; returns what `POST /admin/users/me/2fa/setup` returns."
         ),
         responses={**account_lock.RESPONSES, **rate_limit.RESPONSES},
+        openapi_extra=credential("the sign-in's second-step token"),
     )
     def enroll_setup(
         req: EnrollmentSetupRequest,
@@ -792,7 +802,7 @@ def create_2fa_login_router() -> APIRouter:
         db: Session = Depends(get_db),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
-        row = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        row, _claims = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
         rate_limit.enforce(request, "admin_mfa_change", account=account_of(AdminType.TENANT_ADMIN_TYPE, row))
         return begin_totp_setup(row, db, audit, request)
 
@@ -805,7 +815,10 @@ def create_2fa_login_router() -> APIRouter:
             "admin sign-in (`access_token`, ...; for a browser the session cookie "
             "instead) plus `recovery_codes`, which are shown this once."
         ),
+        response_model=SignInResponse,
+        response_model_exclude_unset=True,
         responses={**account_lock.RESPONSES, **rate_limit.RESPONSES},
+        openapi_extra=credential("the sign-in's second-step token and the new second factor's code"),
     )
     def enroll_verify(
         req: EnrollmentVerifyRequest,
@@ -813,7 +826,12 @@ def create_2fa_login_router() -> APIRouter:
         db: Session = Depends(get_db),
         audit: UnifiedAdminAuditLogger = Depends(get_audit_logger),
     ):
-        row = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        row, claims = enrolling_admin(browser_session.second_step_token(request, req.temp_token), db, audit, request)
+        # The sign-in asked for a CLI session: a browser never completes one,
+        # and the step's rows are the `cli` channel.
+        cli = cli_sessions.CliSignIn.of_claims(claims)
+        if cli is not None:
+            cli_sessions.begin_sign_in(request)
         rate_limit.enforce(request, "admin_second_step", account=account_of(AdminType.TENANT_ADMIN_TYPE, row))
         require_totp_setup_in_progress(row)
 
@@ -846,6 +864,7 @@ def create_2fa_login_router() -> APIRouter:
             db,
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
+            cli=cli,
         )
         return browser_session.deliver(request, {**result, "recovery_codes": codes})
 

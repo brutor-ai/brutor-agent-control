@@ -59,8 +59,9 @@ class VirtualServer(Base):
         # Multi-tenant queries - most common access pattern
         Index('ix_virtual_servers_tenant_enabled', 'tenant_id', 'enabled'),
 
-        # Virtual server lookup by name within tenant
-        Index('ix_virtual_servers_tenant_name', 'tenant_id', 'name'),
+        # A virtual server's name is unique in its tenant: groups and
+        # configuration documents name it (`virtualServerRef`).
+        Index('uq_virtual_servers_tenant_name', 'tenant_id', 'name', unique=True),
 
         # Owner queries - list all virtual servers for a user within tenant
         Index('ix_virtual_servers_tenant_owner', 'tenant_id', 'owner'),

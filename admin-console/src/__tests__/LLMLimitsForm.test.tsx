@@ -175,7 +175,7 @@ describe('LLMLimitsForm — Info popovers', () => {
         fireEvent.click(button);
         // Popover content includes the algorithm description.
         expect(
-            screen.getByText(/Token-bucket enforcement on requests-per-minute/),
+            screen.getByText(/Token buckets on requests, input tokens, output tokens and USD per minute, and fixed windows on requests per hour/),
         ).toBeInTheDocument();
     });
 

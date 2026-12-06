@@ -209,7 +209,7 @@ nothing, built from your clone, and check that every service becomes healthy:
 ```bash
 cd deploy/compose
 docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
-COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./start.sh
+COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./docker-start.sh
 ```
 
 The workflow `.github/workflows/compose.yml` does the same on every pull request.
@@ -229,6 +229,7 @@ scripts/ci-local.sh sdk-python                    # one workflow
 scripts/ci-local.sh sdk-python/lint repository    # a job and a workflow
 scripts/ci-local.sh 'sdk-dotnet/test[macos-15]'   # one matrix cell
 scripts/ci-local.sh --event push --ref refs/tags/v1.2.3 release   # another event
+scripts/ci-local.sh --fresh                       # run every cell, reusing no recorded PASS
 ```
 
 Each job, or each cell of a matrix, runs one of five ways (the `CLASS` column of `--list`):
@@ -237,7 +238,7 @@ Each job, or each cell of a matrix, runs one of five ways (the `CLASS` column of
 |---|---|
 | `act` | A Linux job, in `act` with the runner image `scripts/ci_local.py` pins by digest (`RUNNER_IMAGE`), on the machine's own architecture. On an arm64 machine an `ubuntu-24.04` job runs on arm64: what it builds is the same, and the job sets up its own toolchain, as on GitHub. |
 | `emulated-amd64` | A Linux x86-64 job whose steps fetch or test x86-64 binaries (a `linux_x64` download, a `runner.arch == 'X64'` condition): `act` runs it with `--container-architecture linux/amd64`, emulated and several times slower. `--amd64` runs every x86-64 job this way. A run that has such a job probes what emulates (Docker Desktop's Rosetta, or QEMU) and names it in the summary; `--list` reports Docker Desktop's Rosetta setting. Some x86-64 binaries crash under emulation (Go's `fatal error: lfstack.push`, seen under Rosetta too; the .NET runtime's `PAL_SEHException` under Rosetta); the summary says so, and such a cell is checked on GitHub's x86-64 runner only. |
-| `native-macos` | A job on a macOS arm64 runner: its steps run directly on your Mac, in a copy of the tree of their own, with the job's environment; `HOME`, the tool cache and the temporary directory are under the state directory. `actions/checkout`, `setup-dotnet`, `setup-node`, `setup-python` (a Python of that version must be installed), `rust-toolchain`, `upload-artifact` and `download-artifact` have native stand-ins; a step that uses any other action is skipped and named. |
+| `native-macos` | A job on a macOS arm64 runner: its steps run directly on your Mac, in a copy of the tree of their own, with the job's environment; `HOME`, the tool cache and the temporary directory are under the state directory. As on a GitHub-hosted macOS runner, `rustup` and its proxies (`cargo`, `rustc`, ...) are on the `PATH` with `CARGO_HOME` and `RUSTUP_HOME` set: they are your Mac's `rustup` (Homebrew's, or `~/.cargo/bin/rustup`), and the toolchains a job installs go to the tool cache, not to `~/.rustup`. As there, the job has a default keychain, unlocked: a throwaway keychain in the job's `HOME`, made the default and the search list of that `HOME` only, so your own default keychain and search list are never read or changed. `actions/checkout`, `setup-dotnet`, `setup-node`, `setup-python` (a Python of that version must be installed), `rust-toolchain`, `upload-artifact` and `download-artifact` have native stand-ins; a step that uses any other action is skipped and named. |
 | `gh-token` | A job that reads private repositories of the organisation with a secret `--gh-token` stands in for (`BRUTOR_LICENSE_TOKEN`): it runs, as `act`, `emulated-amd64` or `native-macos`, only with `--gh-token`. |
 | `not-local` | Not run, with the reason: a Windows or Intel macOS runner, a job that needs a secret only GitHub holds, a job whose every working step needs GitHub, or a job that needs the runner's own kernel (it sets AppArmor's restriction of user namespaces, and Docker's Linux kernel here has no AppArmor: probed once). |
 
@@ -262,7 +263,10 @@ changed files from git (the pull request's base to `HEAD`), not from the API.
   workflow the event triggers runs; `--paths` also applies the workflows' `paths:` filters to
   the files changed since the base (`--base`, default `origin/main`).
 - **The tree.** The jobs run on a clone of your repository at `HEAD` with your uncommitted
-  changes on top (git-ignored files left out), so a job sees the tree as it is now. Its
+  changes on top, staged or not, and your untracked files (git-ignored files left out), so a
+  job sees the tree as it is now. The changes are read as one git tree through an index of the
+  run's own (your index, your staged changes and your working tree are left as they are; never
+  a stash), and in the clone they are uncommitted and unstaged. Its
   branches are the ones a `fetch-depth: 0` checkout has on GitHub: the repository's, as your
   clone last fetched them (`origin/*`), and this one; a local branch you never pushed is not in
   a job's history (`gitleaks git`, `git log --all` read only what GitHub would). Each cell
@@ -293,10 +297,14 @@ changed files from git (the pull request's base to `HEAD`), not from the API.
   rustc does by default on x86-64 Linux; arm64 Linux's default, GNU ld, takes about three
   times the memory per link, and the Enterprise suite's links went past the 16 GB. Two jobs that publish the same host port (a service's, or a step's: `docker run -p`,
   a fixture's `--port`) never run together, nor two jobs that start a Compose stack (the
-  packages' stacks share one project name, network and ports). A job that starts a Compose
-  stack also holds every host port the packages' Compose files (`deploy/compose/`, each
-  override) publish, so it never starts while a job's service holds one (the stack's
-  database and Core Gateway's test Postgres both publish 5432). No heavy job
+  packages' stacks share one project name, network and ports). A job starts a Compose stack
+  when a step, or a script a step runs, runs `docker compose ... up` (`run`, `start`,
+  `create`) or a package's start script by its name (a script of `deploy/compose/` that
+  starts Compose itself, `docker-start.sh` of each edition), wherever it runs it from: a
+  copy of the package after a `cd` counts (`deploy/e2e/cli-e2e.sh`). A job that starts a
+  Compose stack also holds every host port the packages' Compose files (`deploy/compose/`,
+  each edition, each override) publish, so it never starts while a job's service holds one
+  (the stack's database and Core Gateway's test Postgres both publish 5432). No heavy job
   starts with less than `--min-free-gb` (80) free on the disk.
 - **Secrets.** None are passed. `GITHUB_TOKEN` is empty, as for a pull request from a fork
   (an invalid placeholder would make `act` and the setup actions fail where an anonymous
@@ -314,8 +322,40 @@ changed files from git (the pull request's base to `HEAD`), not from the API.
   run, any file on the Mac that holds the token (the job's tree, its temporary directory, the
   run's artifacts) is deleted and fails the job.
 - **Logs.** Each cell's log is `.scratch/ci-local/<run>/<workflow>/<job>.log`; the run ends with
-  one table of every cell (`PASS`, `FAIL`, `SKIPPED`, `NOT-LOCAL`) in `summary.txt` and
+  one table of every cell (`PASS`, `REUSED`, `FAIL`, `SKIPPED`, `NOT-LOCAL`) in `summary.txt` and
   `summary.json` beside them, and exits 1 when any cell failed.
+- **Going on after an outage or Ctrl-C.** A cell that passes is recorded, at once, under
+  `.scratch/ci-local/results/<fingerprint>.json`. Its fingerprint is the sha256 of everything
+  that decides its outcome: the tree as the run sees it (tracked files and untracked ones, not
+  git-ignored ones), `HEAD`, the base, the branches a job's clone carries, the event and its
+  ref; the cell itself (workflow, job, matrix values, class, runner, how its tree reaches it,
+  its skipped and stood-in steps, its inputs) and the results and outputs of the jobs it needs;
+  `--amd64`, `--bind`/`--no-bind`, whether `--gh-token` is given (never its value) and
+  `--no-needs`; ci-local's own files (`scripts/ci_local*.py`, `ci_local_link_lld.sh`,
+  `ci-local.sh`, the constraints); the runner image, `act --version` and the Docker engine;
+  the `ACT_*`, `DOCKER_*`, `BUILDX_*`, `COMPOSE_*` and `CI_LOCAL_*` environment; for an
+  `emulated-amd64` cell the emulator, and for a `native-macos` cell this Mac's tools (macOS,
+  Xcode and clang, git, bash, rustup, each Python `setup-python` can pick). `--parallel`,
+  `--heavy-parallel`, `--paths`, `--keep-tree` and `--min-free-gb` are not in it: they
+  choose which cells run and when, not whether one passes. Nor is what a job fetches from the
+  network while it runs, as on GitHub. The next run reuses a recorded `PASS` of an equal
+  fingerprint and runs every other cell (one that failed, one that never ran, one whose
+  fingerprint differs), in the order `needs:` gives: a reused cell hands the cells that need
+  it its outputs and the artifacts it uploaded (copied from its run's folder; when they are
+  gone, it runs again). Each is named, with the run it passed in:
+  `REUSED    core-gateway/clippy (PASS in 20261204-070200)`, and the summary counts them
+  apart (`reused N`). `--fresh` reuses nothing. A pass that ends after Ctrl-C is not kept, nor
+  any pass of a run in which the `--gh-token` value was found on the disk. A record is written
+  to a temporary file beside it and renamed into place, so two runs at once never leave half of
+  one. A run's start removes the records unused for 14 days, then the least recently used
+  beyond 5,000, and the temporary files a killed writer left: only those files, by their
+  names. A failed cell whose log shows a name that did not resolve (`lookup <nil>: no such
+  host`, `NameResolutionError`, `Temporary failure in name resolution`, `Could not resolve
+  host`, ...) is marked `FAIL (network?)`, and the summary says: "these look like an outage:
+  once the network is back, rerun the same command; the passes are kept". It is only a label:
+  the cell failed, and nothing is retried. A run that did not pass ends with the command that
+  goes on from there. A `--state-dir` inside the repository must be git-ignored, as the default
+  is: else its logs are part of the tree, and no pass can be reused (the run warns).
 - **Clean-up and caches.** A job reaches the Docker daemon only through a socket of its own
   (`scripts/ci_local_docker_proxy.py`, at `/var/run/docker.sock` in its container, or
   `DOCKER_HOST` for a macOS job), which labels every container, network and volume the job
@@ -323,13 +363,34 @@ changed files from git (the pull request's base to `HEAD`), not from the API.
   leaves to Docker (`-p 127.0.0.1::5050`) it chooses itself, in the Docker host's network, where
   the job runs (Docker Desktop's own choice is reachable from the Mac, not from there). When the job ends,
   pass or fail, they are removed, with the named volumes its containers made; act's own
-  objects too, and the Compose projects a job started, when the run ends, Ctrl-C included.
+  objects too, and the Compose projects a job started, when the run ends.
+- **The run's own objects, and an interrupted run.** Every container, network and volume of
+  a run carries its id (six hexadecimal digits, printed on the run's first line): ci-local's
+  own by the label `brutor.ci-local.run=<id>` and the name `cilocal-<id>-...`, act's job
+  containers and service containers by that label too, act's networks and volumes by the
+  name `act-cilocal-<id>-...`. Ctrl-C, SIGTERM or SIGHUP starts no further cell and gives
+  the running jobs 30 seconds to end, then stops them (Ctrl-C again stops them at once);
+  whatever ends the run, it then removes everything that carries its id, says what, names
+  anything still left (`LEFT on the Docker daemon by this run: ...`, which the next run
+  removes), keeps the passes so far and exits 1. The `docker` commands of that clean-up run in
+  a session of their own, so a further Ctrl-C reaches ci-local and never cuts one short, and a
+  line the terminal can no longer take (it was closed) does not stop it. While its process lives, a run holds
+  a lock on `~/.cache/brutor-ci-local/runs/<id>.lock` (one folder for every checkout, as
+  they share one Docker daemon; `CI_LOCAL_RUNS_DIR` moves it), which the system releases
+  when the process ends, even when it is killed outright. At its start a run removes what
+  each earlier run that is over left, and says so; it leaves what a run that is still running
+  holds, and names it; and it leaves what a run with no lock file left (a run of a ci-local
+  from before the lock), because nothing says whether that run still runs: when it does not,
+  `scripts/ci-local.sh --remove-run <id>` removes it (refused while that run holds its lock).
+  Nothing else is ever touched: an object that carries neither the label nor the name is
+  never removed. A macOS job's Docker socket ends with the ci-local that started it.
   A cell that needs a host port a container holds that no running job of the run owns
   (another program's, or one left over) does not wait: it fails at once and names the
   container. What
   is kept between runs: the runner image, `act`'s tool cache volume (`act-toolcache`), and,
-  under `.scratch/ci-local/`, the fetched actions, the action cache, the macOS tool cache and
-  the virtual environment. Delete `.scratch/ci-local/` to start from nothing.
+  under `.scratch/ci-local/`, the fetched actions, the action cache, the macOS tool cache, the
+  recorded passes (`results/`) and the virtual environment. Delete `.scratch/ci-local/` to
+  start from nothing.
 - **Names under `.localhost`.** A GitHub-hosted runner's resolver (systemd-resolved) answers
   every name under `.localhost` with the loopback address (a special-use name reserved for loopback); a container's does not.
   The run starts a resolver of its own (`scripts/ci_local_dns.py`, on a loopback address of

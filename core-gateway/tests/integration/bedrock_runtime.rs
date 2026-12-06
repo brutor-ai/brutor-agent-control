@@ -105,16 +105,19 @@ pub(crate) async fn seed_row(
 ) {
     let provider_id = format!("prov-f600-{provider}");
     common::seed_llm_provider(pool, &provider_id, T, provider).await;
-    common::seed_llm_model_with_mode(
+    // Named by its id: the cases seed several rows of one upstream model, and
+    // a model's name is unique in its tenant (`uq_llm_model_tenant_name`).
+    common::seed_named_llm_model_with_api_url(
         pool,
         id,
         T,
         &provider_id,
+        id,
         model_name,
         api_url.unwrap_or(""),
-        mode,
     )
     .await;
+    common::set_model_mode(pool, id, mode).await;
     sqlx::query(
         "UPDATE llm_model SET api_url = $2, api_key = NULL, auth_type = 'aws_iam', \
                 provider_config = $3, cost_per_input_token = $4, cost_per_output_token = $5 \

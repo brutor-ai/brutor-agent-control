@@ -1,6 +1,6 @@
 [project]
 name = "brutor-agent-control-plane"
-version = "0.11.33"
+version = "0.11.34"
 description = "Brutor Agent Control: the control plane (Community Edition)"
 license = "Apache-2.0"
 readme = "README.md"
@@ -145,6 +145,11 @@ dependencies = [
     # The keyring's other provider backends use boto3 (AWS KMS) and httpx
     # (Cloud KMS, Key Vault, Vault Transit), already here.
     "python-pkcs11>=0.10.1,<0.11",
+    # A model's request defaults check the JSON Schema documents inside a
+    # response format and a tool (app/api/v1/models/admin/model_request_defaults.py).
+    # MIT; it already arrives with `mcp` (constraints.txt pins it), declared
+    # because Community code imports it.
+    "jsonschema>=4.0.0",
 ]
 
 # Build backend. Without this, pip falls back to setuptools' flat-layout
@@ -177,9 +182,6 @@ dev = [
     "pytest>=9.0.3",
     "pytest-asyncio>=1.0.0",
     "pytest-cov>=6.0.0",
-    # Imported by the suite (schema checks). It also arrives with `mcp`; the
-    # suite does not rely on that.
-    "jsonschema>=4.0.0",
     # `tests/test_undefined_names.py`: the gate against a name used and neither
     # defined nor imported.
     "pyflakes>=3.2.0",

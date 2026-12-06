@@ -1838,7 +1838,7 @@ mod tests {
         let row = |provider: &str, name: &str| {
             let mut m = crate::services::llm_adapter::make_test_model(provider, name);
             m.api_url = None;
-            m.model_metadata = Some(serde_json::json!({"aws_region": "us-east-1"}));
+            m.provider_config = Some(serde_json::json!({"aws_region": "us-east-1"}).to_string());
             m
         };
         // Families the gateway does not implement.
@@ -1981,7 +1981,8 @@ mod tests {
         let mut signed = nova.clone();
         signed.provider_config = Some(
             serde_json::json!({"aws_access_key_id": "AKIAUNITTEST",
-                               "aws_secret_access_key": "unit-secret"})
+                               "aws_secret_access_key": "unit-secret",
+                               "aws_region": "us-east-1"})
             .to_string(),
         );
         for api in [Chat, ChatForward] {
@@ -2439,7 +2440,6 @@ mod tests {
             user_identifier: None,
             api_version: None,
             extra_headers: None,
-            model_metadata: None,
             drop_params: None,
             additional_drop_params: None,
             thinking_enabled: None,
@@ -2674,12 +2674,15 @@ mod tests {
         // A Claude row on Bedrock is sent signed or not at all: the
         // row carries a (made-up) AWS credential.
         let mut claude = row("bedrock", "bedrock/global.anthropic.claude-sonnet-5-5");
-        claude.provider_config = Some(
-            serde_json::json!({"aws_access_key_id": "AKIAUNITTESTMADEUP01",
-                               "aws_secret_access_key": "unit-test-made-up-secret"})
-            .to_string(),
-        );
-        claude.model_metadata = Some(serde_json::json!({"aws_region": "eu-west-1"}));
+        let signed = |region: Option<&str>| {
+            let mut config = serde_json::json!({"aws_access_key_id": "AKIAUNITTESTMADEUP01",
+                                                "aws_secret_access_key": "unit-test-made-up-secret"});
+            if let Some(region) = region {
+                config["aws_region"] = serde_json::json!(region);
+            }
+            Some(config.to_string())
+        };
+        claude.provider_config = signed(Some("eu-west-1"));
         let unsigned = row("bedrock", "bedrock/global.anthropic.claude-sonnet-5-5");
         for api in [ProviderApi::Chat, ProviderApi::AnthropicNative] {
             assert_eq!(
@@ -2688,8 +2691,7 @@ mod tests {
                 "{api:?}"
             );
             let mut elsewhere = claude.clone();
-            elsewhere.model_metadata =
-                Some(serde_json::json!({"aws_region": "x.attacker.example/"}));
+            elsewhere.provider_config = signed(Some("x.attacker.example/"));
             assert_eq!(
                 dispatch_refusal(&elsewhere, api).map(|r| r.error_type),
                 Some("provider_endpoint_invalid"),
@@ -2697,7 +2699,7 @@ mod tests {
             );
             // A row that names no region is not given one.
             let mut nowhere = claude.clone();
-            nowhere.model_metadata = None;
+            nowhere.provider_config = signed(None);
             assert_eq!(
                 dispatch_refusal(&nowhere, api).map(|r| r.error_type),
                 Some("provider_endpoint_invalid"),

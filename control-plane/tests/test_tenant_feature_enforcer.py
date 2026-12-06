@@ -208,9 +208,24 @@ class TestEndpointWiring:
     # The Community package's router modules. The Enterprise package's are
     # held by `enterprise/tests/test_tenant_feature_enforcer.py`: what this
     # file asserts does not depend on whether the checkout has `enterprise/`.
+    # An area whose writes are a service shared with configuration as code:
+    # the check is in the service the endpoint calls.
+    SHARED_WRITES = {
+        "guardrails.py": "app/services/guardrails/configs.py",
+        "llm_models.py": "app/services/llm_models.py",
+        "llm_providers.py": "app/services/llm_providers.py",
+        "llm_routing_groups.py": "app/services/routing_groups.py",
+        "mcp_servers.py": "app/services/mcp_servers.py",
+        "agent_identities.py": "app/services/agent_identities.py",
+    }
+
     @pytest.mark.parametrize("fname,needles", sorted(WIRING.items()), ids=sorted(WIRING))
     def test_area_endpoint_enforces_its_feature(self, fname, needles):
         src = admin_endpoint_module(fname).read_text()
+        if fname in self.SHARED_WRITES:
+            service = Path(__file__).resolve().parents[1] / self.SHARED_WRITES[fname]
+            assert f"{Path(self.SHARED_WRITES[fname]).stem}.create(" in src, fname
+            src = service.read_text()
         for needle in needles:
             assert needle in src, (
                 f"{fname} must enforce its feature flag — expected `{needle}`"

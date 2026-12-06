@@ -5,7 +5,7 @@
 # Proof of possession, end to end, on the Community package with the spire
 # profile and the mTLS override (docker-compose.mtls.yml), with a stub model:
 # no provider and no provider key. The package's own start script brings it
-# up (./start.sh --with-spire --with-mtls), as a person does; the CI-only
+# up (./docker-start.sh --with-spire --with-mtls), as a person does; the CI-only
 # overrides under deploy/compose/spire/ shorten SPIRE's lifetimes (a CA of 30
 # minutes, SVIDs of 5), switch the bundle endpoint to https_spiffe, and put
 # Envoy in front of the gateway's proxy listener.
@@ -224,7 +224,7 @@ pass "$(basename "$built_wheel")"
 
 step "The stack, SPIRE and the mTLS listener, by the package's start script"
 set +e
-start_output=$(./start.sh --with-spire --with-mtls 2>&1)
+start_output=$(./docker-start.sh --with-spire --with-mtls 2>&1)
 start_status=$?
 set -e
 printf '%s\n' "$start_output" | sed 's/^/   | /'
@@ -232,7 +232,7 @@ printf '%s\n' "$start_output" | sed 's/^/   | /'
 # no key, and register.sh assigns none of them): the sample agent's call
 # stops at the model list (exit 3), after the JWT-SVID, the exchange and the
 # registration, and the start ends with the next step and exits 0.
-[ "$start_status" -eq 0 ] || fail "./start.sh --with-spire --with-mtls exited $start_status"
+[ "$start_status" -eq 0 ] || fail "./docker-start.sh --with-spire --with-mtls exited $start_status"
 grep -qF "registration entry: spiffe://brutor.local/brutor-core for uid 10202" <<<"$start_output" \
   || fail "the start script did not register the gateway's identity"
 grep -qF "trust bundle source https://spire-server:8444: added (https_web" <<<"$start_output" \
@@ -240,7 +240,7 @@ grep -qF "trust bundle source https://spire-server:8444: added (https_web" <<<"$
 grep -qF "no enabled chat model with its credential yet" <<<"$start_output" \
   || fail "register.sh assigned a model on the first start, which has none with its credential"
 grep -q "lists no model" <<<"$start_output" \
-  || fail "./start.sh --with-spire --with-mtls exited $start_status, and not at the empty model list"
+  || fail "./docker-start.sh --with-spire --with-mtls exited $start_status, and not at the empty model list"
 pass "every service healthy; the gateway's server certificate is its X.509-SVID"
 # From here every compose call has the profile: with the mTLS override the
 # core depends on spire-tls-helper, a service of the spire profile, and

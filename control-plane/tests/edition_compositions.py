@@ -172,6 +172,8 @@ _ROW_VALUES = {
     # A Portal end user's second-factor reset, waiting for its second approver.
     "end_user_mfa_resets": {"status": "pending", "reason": "lost the phone, checked by phone call"},
     "policy_templates": {"category": "compliance"},
+    # A version applied from the API (ck_policy_bundle_versions_action, _source).
+    "policy_bundle_versions": {"action": "apply", "source": "api", "rollback_of": None},
     # The digest of the event's content: 64 lower-case hex digits.
     "discovery_events": {"content_sha256": "0" * 64},
     "hook_decisions": {"point": "pre_tool_call", "request_hash": "0" * 64},

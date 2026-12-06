@@ -5,7 +5,8 @@
 //! (`quota.rs`), and how the runner reads it.
 //!
 //! A run can fill its data directory (`SKILL_DATA_DIR`), its HOME and its
-//! TMPDIR, and nothing else (Landlock, or under gVisor a root of its own).
+//! TMPDIR, and nothing else (the sandbox's private root, and Landlock where
+//! the kernel has it).
 //! What they hold is counted so that no way of storing data escapes it:
 //!
 //! * every file's data at the larger of its apparent size and the space

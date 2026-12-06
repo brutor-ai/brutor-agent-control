@@ -386,15 +386,14 @@ fn boost_with_tag_smuggling(hit: se::Hit) -> se::Hit {
 //
 // ## Provider config shape
 //
-// On the policy's `providers` JSON column:
+// An entry of the configuration's `providers` JSON column:
 //
 // ```json
-// { "lakera_guard": {
-//     "enabled": true,
-//     "api_key": "lk_...",
-//     "endpoint": "https://api.lakera.ai/v2/guard",  // optional
-//     "timeout_ms": 2000                              // optional, default 2000
-//   }
+// { "provider": "lakera",
+//   "enabled": true,
+//   "api_key": "lk_...",
+//   "endpoint": "https://api.lakera.ai/v2/guard",  // optional
+//   "config": { "timeout_ms": 2000 }                // optional, default 2000
 // }
 // ```
 //
@@ -489,8 +488,10 @@ impl LakeraDetector {
             .to_string();
         super::detector::check_endpoint("lakera_guard", &endpoint)?;
 
+        // Brutor's settings for the provider are the entry's `config`.
         let timeout_ms = cfg
-            .get("timeout_ms")
+            .get("config")
+            .and_then(|c| c.get("timeout_ms"))
             .and_then(|v| v.as_u64())
             .unwrap_or(LAKERA_DEFAULT_TIMEOUT_MS);
 
@@ -912,7 +913,7 @@ mod lakera_tests {
         let cfg = json!({
             "api_key": "lk_test_key",
             "endpoint": format!("{}/v2/guard", server.uri()),
-            "timeout_ms": 1000
+            "config": { "timeout_ms": 1000 }
         });
         let http = reqwest::Client::new();
         match name {
@@ -923,6 +924,21 @@ mod lakera_tests {
     }
 
     // ----- Constructor validation ------------------------------------------
+
+    /// The call's timeout is Brutor's setting in the entry's `config`; a
+    /// member of the entry itself is not a setting.
+    #[test]
+    fn the_timeout_is_the_configs() {
+        let build =
+            |cfg: Value| LakeraDetector::for_jailbreak(&cfg, reqwest::Client::new()).unwrap();
+        let set = build(json!({"api_key": "lk", "config": {"timeout_ms": 750}}));
+        assert_eq!(set.timeout, Duration::from_millis(750));
+        let outside = build(json!({"api_key": "lk", "timeout_ms": 750}));
+        assert_eq!(
+            outside.timeout,
+            Duration::from_millis(LAKERA_DEFAULT_TIMEOUT_MS)
+        );
+    }
 
     #[tokio::test]
     async fn build_rejects_missing_api_key() {

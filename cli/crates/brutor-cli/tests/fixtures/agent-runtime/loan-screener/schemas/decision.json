@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Screening recommendation",
+  "type": "object",
+  "required": ["recommendation", "reasons"],
+  "additionalProperties": false,
+  "properties": {
+    "recommendation": {"enum": ["approve", "decline", "refer"]},
+    "reasons": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"type": "string", "maxLength": 300}}
+  }
+}

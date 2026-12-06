@@ -5,8 +5,8 @@
     "enterprise": "enterprise/brutor_enterprise/permissions.py (class EnterprisePermission)"
   },
   "source_sha256": {
-    "community": "5b71edac5b9210368579af8b03f54845b0b5a7861eaea1b4e7cae37f8d7d7ce8",
-    "enterprise": "e592eac7b9dd151baec3b33dc5361657dadc3211d6ab2e712b5839d9d78daacc"
+    "community": "7b64add96decc1134c629bdc936ce319ba32b41646ff427f690aaaa826a4d8df",
+    "enterprise": "e595602682d40eed4c030b046bf0ce5f0745ed3c4afa23a668c31430ea6c7fa6"
   },
   "community": [
     "guardrail:read",
@@ -16,8 +16,6 @@
     "argument_policy:create",
     "argument_policy:update",
     "argument_policy:delete",
-    "argument_policy:import",
-    "argument_policy:export",
     "mcp:server:create",
     "mcp:server:read",
     "mcp:server:update",
@@ -128,6 +126,8 @@
     "integration_credentials:manage",
     "run_policy:read",
     "run_policy:manage",
+    "config_stack:read",
+    "config_stack:manage",
     "semantic_policy:read",
     "semantic_policy:write",
     "assurance_inbox:read",
@@ -138,6 +138,7 @@
     "assurance_check:manage",
     "tool_approval:read",
     "tool_approval:manage",
+    "ai_system_contract:approve",
     "evidence:read",
     "evidence:manage",
     "compliance:read",

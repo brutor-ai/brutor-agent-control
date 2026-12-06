@@ -324,7 +324,7 @@ def test_per_model_capacity_resolves_names_without_a_query_per_binding(harness):
     id into a display name; a group with 40 bound models was 41 queries."""
     from sqlalchemy import event
 
-    from app.api.v1.endpoints.admin.resource_groups import (
+    from app.services.resource_groups import (
         _compute_per_model_capacity_info,
     )
 
@@ -375,7 +375,9 @@ def test_per_model_capacity_resolves_names_without_a_query_per_binding(harness):
 
 def test_capacity_falls_back_to_the_id_when_the_row_is_gone(harness):
     """A binding whose model row was deleted still has to render."""
-    from app.api.v1.endpoints.admin.resource_groups import _names_by_id
+    from app.services.resource_groups import (
+        _names_by_id,
+    )
 
     s = harness.SessionFactory()
     try:

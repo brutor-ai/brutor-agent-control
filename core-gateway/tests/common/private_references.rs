@@ -48,6 +48,7 @@ pub const PUBLIC_RFCS: &[(u32, &str)] = &[
         "The OAuth 2.0 Authorization Framework: Bearer Token Usage",
     ),
     (6890, "Special-Purpose IP Address Registries"),
+    (6901, "JavaScript Object Notation (JSON) Pointer"),
     (7009, "OAuth 2.0 Token Revocation"),
     (7515, "JSON Web Signature (JWS)"),
     (7517, "JSON Web Key (JWK)"),
@@ -66,6 +67,7 @@ pub const PUBLIC_RFCS: &[(u32, &str)] = &[
         8446,
         "The Transport Layer Security (TLS) Protocol Version 1.3",
     ),
+    (8628, "OAuth 2.0 Device Authorization Grant"),
     (8693, "OAuth 2.0 Token Exchange"),
     (8707, "Resource Indicators for OAuth 2.0"),
     (8785, "JSON Canonicalization Scheme (JCS)"),
@@ -103,6 +105,10 @@ pub const PUBLIC_DATES: &[(&str, &str)] = &[
     ),
     (
         "2025-11-25",
+        "Model Context Protocol specification revision",
+    ),
+    (
+        "2026-07-28",
         "Model Context Protocol specification revision",
     ),
     ("2022-11-28", "GitHub REST API version"),

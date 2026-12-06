@@ -206,6 +206,9 @@ class TestSemanticPolicyPatch:
 
 
 def _group(harness, group_id: str, **extra) -> dict:
+    # A fallback names a routing group of the tenant (an entry naming nothing is refused).
+    if group_id != "other":
+        harness.client.post(GROUPS, json={"id": "other", "name": "other", "mode": "chat"}, headers=harness.headers("t1"))
     r = harness.client.post(
         GROUPS,
         json={
@@ -216,7 +219,7 @@ def _group(harness, group_id: str, **extra) -> dict:
             "rpm_limit": 100,
             "tpm_limit": 1000,
             "max_parallel_requests": 5,
-            "fallback_models": ["other"],
+            **({"fallback_models": ["other"]} if group_id != "other" else {}),
             **extra,
         },
         headers=harness.headers("t1"),

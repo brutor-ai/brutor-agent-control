@@ -7,12 +7,54 @@ Authentication endpoints Pydantic REQUEST/RESPONSE models
 
 from pydantic import EmailStr, Field
 from app.core.model_base import BrutorModel
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 
-from pydantic import ConfigDict
+from app.api.v1.pagination import OffsetPage
+
+from pydantic import ConfigDict, model_validator
 
 from app.constants.tenant import TenantDefault
+from app.core.admin_user.session_kinds import ClientKind
 from app.core.password_rule import NewPassword
+
+#: The most permissions a scope may name.
+MAX_SCOPE_PERMISSIONS = 500
+
+
+class SessionKindRequest(BrutorModel):
+    """What a sign-in asks of the session it issues
+    (`app/core/admin_user/session_kinds.py`)."""
+
+    client_kind: Optional[ClientKind] = Field(
+        None,
+        description=(
+            "The kind of session to issue. Omitted or `console`: the session token as today (the "
+            "Admin Console's cookie for a browser, a bearer token for anyone else). `cli`: a CLI "
+            "session (an opaque `bcs_` bearer token, 8 hours idle and 30 days at most, listed and "
+            "revocable with the person's sessions); a browser is refused it. The set is extensible."
+        ),
+    )
+    scope: Optional[List[str]] = Field(
+        None, max_length=MAX_SCOPE_PERMISSIONS,
+        description=(
+            "`cli` only: the permissions the session may use, of the ones the person holds. "
+            "A permission the person does not hold is never granted. Omitted: all they hold."
+        ),
+    )
+    read_only: bool = Field(
+        False, description="`cli` only: keep only the read-only permissions of the ones granted."
+    )
+    host_label: Optional[str] = Field(
+        None, max_length=128,
+        description="`cli` only: a name for the machine the CLI runs on, shown with the session. Self-reported.",
+    )
+
+    @model_validator(mode="after")
+    def _narrowing_is_for_cli(self):
+        if self.client_kind != ClientKind.CLI and (self.scope is not None or self.read_only or self.host_label):
+            raise ValueError("scope, read_only and host_label are for client_kind cli")
+        return self
+
 
 class ProofOfWork(BrutorModel):
     """The answer to the challenge of a `428 proof_of_work_required`."""
@@ -23,7 +65,7 @@ class ProofOfWork(BrutorModel):
     )
 
 
-class SystemAdminLoginRequest(BrutorModel):
+class SystemAdminLoginRequest(SessionKindRequest):
     """Login request for system administrators"""
     username: str = Field(..., min_length=3, max_length=100, description="System admin username (any case)")
     password: str = Field(..., min_length=1, description="System admin password")
@@ -42,7 +84,7 @@ class SystemAdminLoginRequest(BrutorModel):
     )
 
 
-class TenantAdminLoginRequest(BrutorModel):
+class TenantAdminLoginRequest(SessionKindRequest):
     """Login request for tenant administrators"""
     tenant_id: Optional[str] = Field(None, description="Tenant ID (optional: resolved from the user name when omitted)")
     username: str = Field(..., min_length=3, max_length=100, description="Tenant admin username (any case)")
@@ -62,38 +104,157 @@ class TenantAdminLoginRequest(BrutorModel):
         },
     )
 
-class LoginResponse(BrutorModel):
-    """
-    Unified login response for both system and tenant admins
-    """
-    access_token: str = Field(..., description="JWT access token")
-    token_type: str = Field(default="bearer", description="Token type (always 'bearer')")
-    expires_in: int = Field(..., description="Token expiration time in seconds")
-    admin: dict = Field(..., description="Admin user information")
-    session_id: Optional[str] = Field(None, description="Session identifier")
+class SignInAdmin(BrutorModel):
+    """The administrator a sign-in step answers about: the account's own
+    members (`to_dict()` of the administrator row) once a session is issued;
+    only `username` and `email` in a second-step challenge."""
 
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-                "token_type": "bearer",
-                "expires_in": 3600,
-                "admin": {
-                    "id": "admin-123",
-                    "username": "sysadmin",
-                    "email": "sysadmin@system.local",
-                    "full_name": "System Administrator",
-                    "role_id": "role-tenant-admin",
-                    "role_name": "Tenant Admin",
-                    "permissions": ["system:admin"],
-                    "admin_type": "system",
-                    "tenant_id": None,
-                    "is_active": True,
-                    "last_login": "2025-11-02T10:30:00Z"
-                },
-                "session_id": "session-abc-123"
-            }
-        }
+    id: Optional[str] = Field(None, description="Administrator ID (absent in a second-step challenge)")
+    admin_type: Optional[str] = Field(None, description="`tenant` or `system`")
+    tenant_id: Optional[str] = Field(None, description="Tenant ID (tenant administrators)")
+    username: str
+    email: str
+    full_name: Optional[str] = None
+    is_active: Optional[bool] = None
+    failed_sign_ins: Optional[int] = Field(None, description="Wrong answers since the last good sign-in")
+    role_id: Optional[str] = None
+    role_name: Optional[str] = None
+    roles: Optional[List[str]] = None
+    permissions: Optional[List[str]] = None
+    last_login: Optional[str] = Field(None, description="ISO 8601")
+    created_at: Optional[str] = Field(None, description="ISO 8601")
+    avatar_url: Optional[str] = None
+    totp_enabled: Optional[bool] = None
+    password_change_required: Optional[bool] = None
+
+
+class SignInResponse(BrutorModel):
+    """What a sign-in step answers, for every administrator principal (the
+    tenant administrator's `POST /tenant/login`, the system administrator's
+    `POST /system/login`, `POST /login/2fa` and the enrolment's
+    `POST /login/2fa/enroll/verify`). Members present depend on the step; a
+    member the step does not carry is absent, not null.
+
+    * Session issued by a password step: `access_token`, `token_type`,
+      `expires_in`, `session_kind`, `admin_type`, `admin`; a tenant
+      administrator's also the tenant members and `password_change_required`.
+    * Session issued by the second step: `token` (a Console session) or
+      `access_token` (a CLI session), `admin`, `session_kind` and the tenant
+      members.
+    * Session issued by the enrolment at sign-in: the password step's members
+      and `recovery_codes`, shown this once.
+    * A CLI session (`client_kind: cli`), at any of those steps: `access_token`
+      is its opaque `bcs_` token, `session_kind` is `cli`, with `session_id`,
+      `session_expires_at` (its absolute end), `idle_timeout_seconds` and
+      `scope` (null: every permission the person holds).
+    * Second factor owed: `requires_2fa` and `temp_token`, with `admin_type`,
+      `admin` (user name and email) and, for a tenant administrator,
+      `tenant_id` and `tenant_display_name`.
+    * Enrolment owed (the tenant requires 2FA of administrators and this one
+      has none): `requires_2fa_enrollment` and `temp_token`, with the same
+      members as a challenge.
+
+    A browser (a request with a listed `Origin`) gets no token member: the
+    session is an HttpOnly cookie, and `csrf_token` and `session_expires_at`
+    are carried instead (a second step's `temp_token` is a cookie too). A
+    browser is never issued a CLI session.
+    """
+
+    access_token: Optional[str] = Field(
+        None,
+        description=(
+            "The session token: the session JWT of a password step, or a CLI session's opaque `bcs_` "
+            "token at any step (not sent to a browser)"
+        ),
+    )
+    token: Optional[str] = Field(
+        None, description="The session JWT of a Console session issued by the second step (not sent to a browser)"
+    )
+    token_type: Optional[str] = Field(None, description="`bearer`")
+    expires_in: Optional[int] = Field(None, description="Seconds the session lasts at the most")
+    session_kind: Optional[ClientKind] = Field(None, description="The kind of the session issued (`console`, `cli`)")
+    session_id: Optional[str] = Field(None, description="A CLI session: its identifier, as the session lists show it")
+    session_expires_at: Optional[str] = Field(
+        None,
+        description=(
+            "When the session ends at the latest (ISO 8601): a CLI session's absolute end, or a "
+            "browser's cookie session"
+        ),
+    )
+    idle_timeout_seconds: Optional[int] = Field(
+        None, description="A CLI session: how long it lives without a request"
+    )
+    scope: Optional[List[str]] = Field(
+        None, description="A CLI session: the permissions it may use; null for every permission the person holds"
+    )
+    requires_2fa: Optional[bool] = Field(None, description="A code of the second factor is owed: send it to `POST /login/2fa`")
+    requires_2fa_enrollment: Optional[bool] = Field(None, description="The administrator has to enrol a second factor first")
+    temp_token: Optional[str] = Field(None, description="The second step's token (not sent to a browser)")
+    admin_type: Optional[str] = Field(None, description="`tenant`, `system`, or a contributed principal's name")
+    tenant_id: Optional[str] = None
+    tenant_display_name: Optional[str] = None
+    is_trial: Optional[bool] = None
+    trial_ends_at: Optional[str] = Field(None, description="ISO 8601")
+    suspended: Optional[bool] = None
+    suspension_reason: Optional[str] = None
+    password_change_required: Optional[bool] = Field(
+        None, description="A generated password: change it before anything else"
+    )
+    recovery_codes: Optional[List[str]] = Field(
+        None, description="The enrolment at sign-in: the new recovery codes, shown this once"
+    )
+    admin: SignInAdmin
+    csrf_token: Optional[str] = Field(None, description="Browsers only: the token to send as the CSRF header")
+
+
+class AdminAuditLogEntry(BrutorModel):
+    """One row of the administrators' audit trail."""
+
+    id: str
+    tenant_id: str
+    admin_id: Optional[str] = None
+    admin_type: str
+    action: str
+    resource_type: Optional[str] = None
+    resource_id: Optional[str] = None
+    success: bool
+    details: Dict[str, Any] = Field(description="What the action recorded (never a secret)")
+    ip_address: Optional[str] = None
+    user_agent: Optional[str] = None
+    channel: Optional[str] = Field(None, description="Verified: decided by the server from the credential")
+    client: Optional[str] = Field(None, description="Self-reported: the caller's `X-Brutor-Client` label")
+    request_method: Optional[str] = None
+    request_path: Optional[str] = None
+    timestamp: str = Field(description="ISO 8601")
+
+
+class AuditLogFiltersApplied(BrutorModel):
+    """The filters the list applied: the three of its own, then those it
+    shares with the search, the facets and the download (only when given)."""
+
+    user_filter: Optional[str] = None
+    action_filter: Optional[str] = None
+    success_only: Optional[bool] = None
+    admin_ids: Optional[List[str]] = None
+    actions: Optional[List[str]] = None
+    resource_types: Optional[List[str]] = None
+    ip_addresses: Optional[List[str]] = None
+    request_methods: Optional[List[str]] = None
+    channels: Optional[List[str]] = None
+    clients: Optional[List[str]] = None
+    success: Optional[bool] = None
+    hours_ago: Optional[float] = None
+    start_time: Optional[str] = Field(None, description="ISO 8601")
+    end_time: Optional[str] = Field(None, description="ISO 8601")
+    q: Optional[str] = None
+
+
+class AdminAuditLogPage(OffsetPage):
+    """A page of the audit trail, newest first."""
+
+    logs: List[AdminAuditLogEntry]
+    filters_applied: AuditLogFiltersApplied
+
 
 class LogoutResponse(BrutorModel):
     """Logout response"""
@@ -454,15 +615,21 @@ class TenantAdminSessionOut(BrutorModel):
     is_expired: bool
     deactivation_reason: Optional[str] = None
     is_current: bool = Field(description="The session this request was made with.")
+    kind: ClientKind = Field(description="The session's kind, chosen at sign-in (`console`, `cli`)")
+    scope: Optional[List[str]] = Field(
+        None, description="A CLI session: the permissions it may use; null for every permission the person holds"
+    )
+    client: Optional[str] = Field(None, description="Self-reported: the client's label at sign-in")
+    host_label: Optional[str] = Field(None, description="A CLI session: the machine it was issued to. Self-reported.")
+    idle_expires_at: Optional[str] = Field(
+        None, description="A CLI session: when it ends unless a request comes first (ISO 8601)"
+    )
 
 
-class TenantAdminSessionListResponse(BrutorModel):
+class TenantAdminSessionListResponse(OffsetPage):
     """One page of tenant administrators' sessions, newest first."""
 
     sessions: List[TenantAdminSessionOut]
-    total: int = Field(description="Every session matching the scope and filter, not only this page's.")
-    limit: int
-    offset: int
     current_session_id: Optional[str] = Field(
         None, description="The caller's own session, whichever page it is on (or none in scope)."
     )

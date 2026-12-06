@@ -1,0 +1,112 @@
+{
+  "$defs": {
+    "ConfigResourceKey": {
+      "additionalProperties": false,
+      "description": "A resource by its natural key.",
+      "properties": {
+        "kind": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "title": "ConfigResourceKey",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "What to plan: the documents, the stack they belong to and what the\napply may do beyond creating and updating.\n\nSent as JSON, or, when documents carry bundles (a `Skill`'s), as\n`multipart/form-data`: this document as the `request` part (JSON), and\neach bundle as a `bundle` part, a zip named `<name>.zip` after its Skill\ndocument's `metadata.name`. A plan carries each bundle's `sha256`, never\nits bytes: an apply of a saved plan sends the same bundles again, and a\nbundle whose bytes differ makes the plan stale.",
+  "properties": {
+    "documents": {
+      "description": "The `ai.brutor/config/v1` documents, one resource each, as the files hold them (camelCase fields, references by name, secrets as `{secretRef: {env: NAME}}` or `{secretRef: {file: PATH}}`). At most one `Stack` document names the stack and whether it prunes.",
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "maxItems": 1000,
+      "title": "Documents",
+      "type": "array"
+    },
+    "stack": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The stack the documents belong to, when neither a document's `metadata.stack` nor a `Stack` document names it.",
+      "title": "Stack"
+    },
+    "prune": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Delete the resources the stack owns that the documents no longer name. Without it (or a `Stack` document's `spec.prune`), they are reported and kept.",
+      "title": "Prune"
+    },
+    "prune_only": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ConfigResourceKey"
+          },
+          "maxItems": 1000,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Prune only these resources the stack owns (by kind and name); the others the documents do not name are kept. Implies `prune`. `brutor delete KIND NAME` sends no documents and the one resource.",
+      "title": "Prune Only"
+    },
+    "adopt": {
+      "default": false,
+      "description": "Take ownership of resources of the same name that no stack owns (otherwise 409 `unowned_exists`).",
+      "title": "Adopt",
+      "type": "boolean"
+    },
+    "secrets": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The values of the secrets the documents reference, resolved by the client, keyed `env:<NAME>` or `file:<PATH>` as the reference names them. Never stored in a plan, never returned: a plan carries each secret's fingerprint.",
+      "title": "Secrets",
+      "type": "object",
+      "writeOnly": true
+    },
+    "mint_contracts": {
+      "default": false,
+      "description": "After the commit, mint a draft contract for each AI System whose resolved configuration the apply changed (follow-up `contract_mint`). Approval and promotion stay with people, through the contract endpoints.",
+      "title": "Mint Contracts",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "documents"
+  ],
+  "title": "ConfigPlanRequest",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/PlanRequest.json"
+}

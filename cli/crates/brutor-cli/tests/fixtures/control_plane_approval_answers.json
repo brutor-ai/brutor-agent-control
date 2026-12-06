@@ -1,0 +1,402 @@
+{
+  "recorded_by": "control-plane/tests/test_cli_approval_answers.py",
+  "exchanges": [
+    {
+      "name": "list_pending",
+      "method": "GET",
+      "path": "/v1/admin/approvals",
+      "query": {
+        "limit": "200",
+        "offset": "0",
+        "status_filter": "pending"
+      },
+      "request": null,
+      "step_up": null,
+      "status": 200,
+      "response": {
+        "total": 4,
+        "limit": 200,
+        "offset": 0,
+        "items": [
+          {
+            "id": "01jcliapproval0000000000a4",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "close_ticket",
+            "requester_type": "agent",
+            "requester_display": "agent-4",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a3",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "rotate_key",
+            "requester_type": "agent",
+            "requester_display": "admin_t1",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a2",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "delete_branch",
+            "requester_type": "agent",
+            "requester_display": "agent-2",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a1",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "send_payment",
+            "requester_type": "agent",
+            "requester_display": "agent-1",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          }
+        ],
+        "status_filter": "pending"
+      }
+    },
+    {
+      "name": "list_pending_page",
+      "method": "GET",
+      "path": "/v1/admin/approvals",
+      "query": {
+        "limit": "1",
+        "offset": "1",
+        "status_filter": "pending"
+      },
+      "request": null,
+      "step_up": null,
+      "status": 200,
+      "response": {
+        "total": 4,
+        "limit": 1,
+        "offset": 1,
+        "items": [
+          {
+            "id": "01jcliapproval0000000000a3",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "rotate_key",
+            "requester_type": "agent",
+            "requester_display": "admin_t1",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          }
+        ],
+        "status_filter": "pending"
+      }
+    },
+    {
+      "name": "show",
+      "method": "GET",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a1",
+      "query": null,
+      "request": null,
+      "step_up": null,
+      "status": 200,
+      "response": {
+        "approval": {
+          "id": "01jcliapproval0000000000a1",
+          "tenant_id": "t1",
+          "server_config_id": null,
+          "server_name": "apps",
+          "capability_type": "tool",
+          "capability_name": "send_payment",
+          "requester_type": "agent",
+          "requester_user_id": null,
+          "requester_api_key_id": null,
+          "requester_group_id": "g1",
+          "requester_display": "agent-1",
+          "call_arguments": {
+            "amount": 1200,
+            "currency": "EUR"
+          },
+          "request_metadata": null,
+          "status": "pending",
+          "decision": "pending",
+          "token_used": false,
+          "timeout_seconds": 3600,
+          "expires_at": "{{expires_at}}",
+          "resolved_by": null,
+          "resolved_at": null,
+          "resolution_note": null,
+          "created_at": "{{created_at}}",
+          "originating_trace_root_id": null,
+          "originating_trace_root_kind": null,
+          "reminded_at": null,
+          "escalated_at": null
+        }
+      }
+    },
+    {
+      "name": "show_missing",
+      "method": "GET",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000zz",
+      "query": null,
+      "request": null,
+      "step_up": null,
+      "status": 404,
+      "response": {
+        "detail": "Approval request not found"
+      }
+    },
+    {
+      "name": "approve_step_up_required",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a1/approve",
+      "query": null,
+      "request": {
+        "note": "checked with the payee"
+      },
+      "step_up": null,
+      "status": 428,
+      "response": {
+        "detail": {
+          "code": "step_up_required",
+          "message": "A decision made from the CLI needs a fresh code from your authenticator: send X-Brutor-Step-Up: totp=<code>.",
+          "header": "X-Brutor-Step-Up",
+          "methods": [
+            "totp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "approve_with_step_up",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a1/approve",
+      "query": null,
+      "request": {
+        "note": "checked with the payee"
+      },
+      "step_up": "totp={{code}}",
+      "status": 200,
+      "response": {
+        "id": "01jcliapproval0000000000a1",
+        "status": "approved",
+        "resolved_by": "admin_t1",
+        "resolved_at": "{{resolved_at}}",
+        "approval_token": "{{approval_token}}",
+        "message": "Tool call 'send_payment' approved"
+      }
+    },
+    {
+      "name": "reject_replayed_code",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a2/reject",
+      "query": null,
+      "request": {
+        "note": "the branch is protected"
+      },
+      "step_up": "totp={{code}}",
+      "status": 401,
+      "response": {
+        "detail": {
+          "code": "step_up_failed",
+          "message": "The code is wrong or was used already: wait for the next code of your authenticator."
+        }
+      }
+    },
+    {
+      "name": "reject_with_step_up",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a2/reject",
+      "query": null,
+      "request": {
+        "note": "the branch is protected"
+      },
+      "step_up": "totp={{code}}",
+      "status": 200,
+      "response": {
+        "id": "01jcliapproval0000000000a2",
+        "status": "rejected",
+        "resolved_by": "admin_t1",
+        "resolved_at": "{{resolved_at}}",
+        "approval_token": null,
+        "message": "Tool call 'delete_branch' rejected"
+      }
+    },
+    {
+      "name": "approve_already_decided",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a1/approve",
+      "query": null,
+      "request": {},
+      "step_up": "totp={{code}}",
+      "status": 409,
+      "response": {
+        "detail": "Request already resolved with status: approved"
+      }
+    },
+    {
+      "name": "approve_self_approval",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a3/approve",
+      "query": null,
+      "request": {},
+      "step_up": "totp={{code}}",
+      "status": 403,
+      "response": {
+        "detail": {
+          "code": "self_approval_refused",
+          "message": "You raised this request: another administrator or a member of the resource group must approve it"
+        }
+      }
+    },
+    {
+      "name": "approve_expired",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a4/approve",
+      "query": null,
+      "request": {},
+      "step_up": "totp={{code}}",
+      "status": 410,
+      "response": {
+        "detail": "Approval request has expired"
+      }
+    },
+    {
+      "name": "list_service_account",
+      "method": "GET",
+      "path": "/v1/admin/approvals",
+      "query": {
+        "limit": "200",
+        "offset": "0",
+        "status_filter": "pending"
+      },
+      "request": null,
+      "step_up": null,
+      "status": 200,
+      "response": {
+        "total": 4,
+        "limit": 200,
+        "offset": 0,
+        "items": [
+          {
+            "id": "01jcliapproval0000000000a4",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "close_ticket",
+            "requester_type": "agent",
+            "requester_display": "agent-4",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a3",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "rotate_key",
+            "requester_type": "agent",
+            "requester_display": "admin_t1",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a2",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "delete_branch",
+            "requester_type": "agent",
+            "requester_display": "agent-2",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          },
+          {
+            "id": "01jcliapproval0000000000a1",
+            "server_name": "apps",
+            "capability_type": "tool",
+            "capability_name": "send_payment",
+            "requester_type": "agent",
+            "requester_display": "agent-1",
+            "requester_group_id": "g1",
+            "status": "pending",
+            "decision": "pending",
+            "token_used": false,
+            "timeout_seconds": 3600,
+            "expires_at": "{{expires_at}}",
+            "created_at": "{{created_at}}",
+            "originating_trace_root_id": null,
+            "originating_trace_root_kind": null
+          }
+        ],
+        "status_filter": "pending"
+      }
+    },
+    {
+      "name": "approve_service_account",
+      "method": "POST",
+      "path": "/v1/admin/approvals/01jcliapproval0000000000a3/approve",
+      "query": null,
+      "request": {},
+      "step_up": null,
+      "status": 403,
+      "response": {
+        "detail": "Permission required: tool_approval:manage"
+      }
+    }
+  ]
+}

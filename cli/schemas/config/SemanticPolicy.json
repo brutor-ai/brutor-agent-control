@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/SemanticPolicy.json",
+  "title": "SemanticPolicy",
+  "description": "A natural-language governance policy evaluated by an LLM judge (/v1/admin/semantic-policies)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "SemanticPolicy"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "properties": {
+        "constraintText": {
+          "description": "The constraint the judge evaluates, in natural language",
+          "minLength": 1,
+          "title": "Constrainttext",
+          "type": "string"
+        },
+        "action": {
+          "default": "block",
+          "description": "What enforce mode does on a violation",
+          "enum": [
+            "block",
+            "warn"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "mode": {
+          "default": "shadow",
+          "description": "shadow records a would-block verdict; enforce acts",
+          "enum": [
+            "shadow",
+            "enforce"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "surfaces": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "a2a_inbound",
+                  "a2a_outbound",
+                  "chat_input",
+                  "mcp_input",
+                  "skill_input"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The surfaces it applies to; omitted: every surface",
+          "title": "Surfaces"
+        },
+        "judgeModelRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The judge model (a Model); omitted: the tenant's default"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "constraintText"
+      ],
+      "title": "SemanticPolicySpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "SemanticPolicy",
+      "metadata": {
+        "name": "no-customer-pii-to-peers"
+      },
+      "spec": {
+        "constraintText": "Never send a customer's personal data to another agent",
+        "surfaces": [
+          "a2a_outbound"
+        ],
+        "mode": "shadow",
+        "judgeModelRef": {
+          "name": "support-chat"
+        }
+      }
+    }
+  ]
+}

@@ -23,8 +23,6 @@ class Permission(enum.Enum):
     ARGUMENT_POLICY_CREATE = "argument_policy:create"
     ARGUMENT_POLICY_UPDATE = "argument_policy:update"
     ARGUMENT_POLICY_DELETE = "argument_policy:delete"
-    ARGUMENT_POLICY_IMPORT = "argument_policy:import"
-    ARGUMENT_POLICY_EXPORT = "argument_policy:export"
 
     # MCP Server Management
     MCP_SERVER_CREATE = "mcp:server:create"
@@ -216,6 +214,11 @@ class Permission(enum.Enum):
     # extractors they read, and which fact sources are trusted.
     RUN_POLICY_READ = "run_policy:read"
     RUN_POLICY_MANAGE = "run_policy:manage"
+    # Configuration stacks — the stored Stack documents of configuration as
+    # code (`/v1/admin/config/stacks`): a stack's description, labels,
+    # default prune and generator; releasing a stack.
+    CONFIG_STACK_READ = "config_stack:read"
+    CONFIG_STACK_MANAGE = "config_stack:manage"
 
     # Semantic Governance Policy — NL/LLM-judged policy.
     SEMANTIC_POLICY_READ = "semantic_policy:read"
@@ -237,6 +240,12 @@ class Permission(enum.Enum):
     # Tool Approval Management
     TOOL_APPROVAL_READ = "tool_approval:read"
     TOOL_APPROVAL_MANAGE = "tool_approval:manage"
+
+    # Deciding an AI System's contract (approve, reject, promote). Human
+    # oversight, as deciding a tool approval is: never a service account's
+    # (`NOT_GRANTABLE`), and the person who minted a draft may not approve
+    # or promote it. Held by the roles that hold RESOURCE_GROUP_UPDATE.
+    AI_SYSTEM_CONTRACT_APPROVE = "ai_system_contract:approve"
 
     # Compliance evidence programme. `evidence:*` is the sealed
     # record ledger — records, tenant logs, tree heads, receipts, witnesses,
@@ -486,6 +495,12 @@ PERMISSION_DESCRIPTIONS = {
         "policies proposed, and (with the source's update permission) mark MCP servers, tools, skills "
         "and agent cards as trusted fact sources"
     ),
+    # Configuration stacks
+    Permission.CONFIG_STACK_READ: "View the configuration stacks, their Stack documents and what each owns",
+    Permission.CONFIG_STACK_MANAGE: (
+        "Apply a stack's Stack document (its description, labels, default prune and generator) and release a "
+        "stack (with the update permission of every kind it owns)"
+    ),
 
     # Semantic Governance Policy
     Permission.SEMANTIC_POLICY_READ: "View semantic governance policies",
@@ -515,6 +530,9 @@ PERMISSION_DESCRIPTIONS = {
     ),
     Permission.TOOL_APPROVAL_READ: "View tool approval requests and history",
     Permission.TOOL_APPROVAL_MANAGE: "Approve or reject tool approval requests",
+    Permission.AI_SYSTEM_CONTRACT_APPROVE: (
+        "Approve, reject or promote an AI System's contract; never the draft one minted oneself"
+    ),
 
     # Compliance evidence programme
     Permission.EVIDENCE_READ: (
@@ -577,8 +595,6 @@ PERMISSION_READ_ONLY = {
     Permission.ARGUMENT_POLICY_CREATE: False,
     Permission.ARGUMENT_POLICY_UPDATE: False,
     Permission.ARGUMENT_POLICY_DELETE: False,
-    Permission.ARGUMENT_POLICY_IMPORT: False,
-    Permission.ARGUMENT_POLICY_EXPORT: True,
     Permission.MCP_SERVER_CREATE: False,
     Permission.MCP_SERVER_READ: True,
     Permission.MCP_SERVER_UPDATE: False,
@@ -689,6 +705,8 @@ PERMISSION_READ_ONLY = {
     Permission.INTEGRATION_CREDENTIALS_MANAGE: False,
     Permission.RUN_POLICY_READ: True,
     Permission.RUN_POLICY_MANAGE: False,
+    Permission.CONFIG_STACK_READ: True,
+    Permission.CONFIG_STACK_MANAGE: False,
     Permission.SEMANTIC_POLICY_READ: True,
     Permission.SEMANTIC_POLICY_WRITE: False,
     Permission.ASSURANCE_INBOX_READ: True,
@@ -699,6 +717,7 @@ PERMISSION_READ_ONLY = {
     Permission.ASSURANCE_CHECK_MANAGE: False,
     Permission.TOOL_APPROVAL_READ: True,
     Permission.TOOL_APPROVAL_MANAGE: False,
+    Permission.AI_SYSTEM_CONTRACT_APPROVE: False,
     Permission.EVIDENCE_READ: True,
     Permission.EVIDENCE_MANAGE: False,
     Permission.COMPLIANCE_READ: True,

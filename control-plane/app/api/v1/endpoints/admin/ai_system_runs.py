@@ -51,6 +51,7 @@ from app.api.v1.models.admin.ai_system_run import (
     RunPolicyDecisionItem,
     RunPolicyDecisionsResponse,
 )
+from app.api.v1.pagination import cursor_pagination, offset_pagination
 from app.core.admin_user.dependencies import get_current_admin, require_permission
 from app.core.admin_user.permissions import Permission
 from app.core.logging_system import BrutorLogger
@@ -271,6 +272,7 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/ai-systems/{ai_system_id}/runs",
         response_model=RunListResponse,
+        openapi_extra=offset_pagination(items="runs", limit_max=500),
         summary="List runs for an AI System",
     )
     def list_runs(
@@ -813,6 +815,8 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/runs/{run_id}/trajectory",
         response_model=TrajectoryResponse,
+        # The turns are paged; `total` counts every turn the step filter matches.
+        openapi_extra=offset_pagination(items="turns", limit_max=trajectory_search.PAGE_MAX),
         summary="Step → Turn → Action rollup for one run",
         description=(
             "Groups a run's actions by turn, optionally filtered to one "
@@ -868,6 +872,11 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/runs/{run_id}/events",
         response_model=RunEventsResponse,
+        # A run's history grows while the run is open: paged by `seq`, never
+        # by offset, so a page read later cannot skip or repeat an event.
+        openapi_extra=cursor_pagination(
+            items="events", limit_max=run_history.PAGE_MAX, cursor="after_seq", next="next_after_seq"
+        ),
         summary="The run's history: every recorded step, its decision, outcome, inputs and facts",
         description=(
             "Paged by `seq` (`after_seq`, `limit` up to 500). Recorded for AI Systems with a run policy or a "
@@ -903,10 +912,16 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/runs/{run_id}/policy-decisions",
         response_model=RunPolicyDecisionsResponse,
+        # Verdicts are recorded as the run's steps are decided and a run's
+        # history is capped, so a run's verdicts are a bounded set read after
+        # the run: paged by offset in `(seq, policy_id)` order.
+        openapi_extra=offset_pagination(items="decisions", limit_max=1000),
         summary="Every run-policy verdict on the run's steps, with the events each relied on",
     )
     def run_policy_decisions(
         run_id: str,
+        limit: int = Query(1000, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
         tenant_id: Optional[str] = Query(None),
         db: Session = Depends(get_db),
         admin_and_type: tuple = Depends(get_current_admin),
@@ -917,15 +932,24 @@ def create_ai_system_runs_router(logger: BrutorLogger) -> APIRouter:
         run, root = run_history.find_run(db, resolved, run_id)
         if root is None:
             raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+        page, total = run_history.decisions(db, resolved, root, limit=limit, offset=offset)
         return RunPolicyDecisionsResponse(
             run_id=run.id if run is not None else None,
             root_task_id=root,
-            decisions=[RunPolicyDecisionItem(**d) for d in run_history.decisions(db, resolved, root)],
+            decisions=[RunPolicyDecisionItem(**d) for d in page],
+            total=total,
+            limit=limit,
+            offset=offset,
         )
 
     @router.get(
         "/admin/runs/{run_id}/consequences",
         response_model=ConsequenceResponse,
+        # Computed from the run's recorded calls, an ordered set paged in the
+        # query (at most `trajectory_search.PAGE_MAX` pairs a page). `total`
+        # is every pair found, counted exactly: the set is bounded by the
+        # run's own actions times `within`, so counting it is not unbounded.
+        openapi_extra=offset_pagination(items="pairs", limit_max=trajectory_search.PAGE_MAX),
         summary="What ran shortly after a guardrail or policy trip",
         description=(
             "Co-occurrence ordered in time — NOT causation. `actions_apart` "

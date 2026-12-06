@@ -4,7 +4,7 @@ The core gateway reads this folder (read-only, at `/etc/brutor/cloud-ip-ranges`)
 address `cloud` when it falls inside the IP ranges a cloud provider publishes. The label feeds the
 identity findings only; it is never used to allow or refuse a call.
 
-No range file is shipped with this package. The start script (`./start.sh` or `.\start.ps1` in the
+No range file is shipped with this package. The start script (`./docker-start.sh` or `.\docker-start.ps1` in the
 Community package, `./docker-start.sh` or `.\docker-start.ps1` in the Enterprise package) downloads
 them here before it starts the stack, after naming the sources:
 

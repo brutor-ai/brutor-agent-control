@@ -44,36 +44,33 @@ from app.database import Base
 
 
 # =============================================================================
-# Binding table — one policy per resource group at a time.
+# Binding table — the policy of a group, and per-model overrides.
 #
-# The UNIQUE(resource_group_id) constraint matches the runtime loader's
-# assumption that `group_id → policy` is a function, not a relation.
-# Flipping a group from policy A to policy B is DELETE + INSERT, not an
-# UPSERT, so the stored key never collides.
+# A row with `model_id` NULL is the group's default policy: one per group
+# (`uq_rgpcp_group_default`). A row with a model is an override that wins
+# for that model of the group: one per group and model
+# (`uq_rgpcp_group_model`). A policy may be one group's default and the
+# override of several of its models' at once, so the key is a surrogate.
+# Flipping a group from policy A to policy B is DELETE + INSERT.
 # =============================================================================
 
 resource_group_prompt_cache_policies = Table(
     "resource_group_prompt_cache_policies",
     Base.metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
     Column(
         "resource_group_id",
         String(50),
         ForeignKey("resource_groups.id", ondelete="CASCADE"),
-        primary_key=True,
+        nullable=False,
     ),
     Column(
         "prompt_cache_policy_id",
         String(50),
         ForeignKey("prompt_cache_policies.id", ondelete="CASCADE"),
-        primary_key=True,
+        nullable=False,
     ),
-    # Per-model override (Gap #10). NULL = the group's default policy
-    # (one allowed per group). NOT NULL = an override that wins for
-    # that specific model. Uniqueness is enforced via partial indexes
-    # built in migration a029_prompt_cache_per_model_override —
-    # model_id is deliberately NOT in the PK because Postgres requires
-    # PK columns to be NOT NULL, which would break the NULL=default
-    # row contract.
+    # NULL: the group's default policy. A model: the override for it.
     Column(
         "model_id",
         String(50),
@@ -83,6 +80,21 @@ resource_group_prompt_cache_policies = Table(
     Index(
         "ix_resource_group_prompt_cache_policies_policy",
         "prompt_cache_policy_id",
+    ),
+    Index(
+        "uq_rgpcp_group_default",
+        "resource_group_id",
+        unique=True,
+        postgresql_where=text("model_id IS NULL"),
+        sqlite_where=text("model_id IS NULL"),
+    ),
+    Index(
+        "uq_rgpcp_group_model",
+        "resource_group_id",
+        "model_id",
+        unique=True,
+        postgresql_where=text("model_id IS NOT NULL"),
+        sqlite_where=text("model_id IS NOT NULL"),
     ),
     comment=(
         "Binds prompt-cache policies to resource groups. NULL model_id "

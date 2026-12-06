@@ -4,8 +4,8 @@
  */
 
 /**
- * LLMLimitsForm — per-field round-trip coverage for the Budget /
- * Tokens / Requests / Concurrency sections that the primary
+ * LLMLimitsForm — per-field round-trip coverage for the Throughput /
+ * Budget / Tokens / Requests / Concurrency sections that the primary
  * LLMLimitsForm.test.tsx exercises only at the section level. Each
  * field here gets an individual onChange nested-shape assertion.
  *
@@ -37,6 +37,12 @@ interface Case {
 }
 
 const CASES: Case[] = [
+    // Throughput: the rates a minute and the request windows of an hour and a day
+    { section: 'Throughput', sectionKey: 'throughput', label: 'Requests / min', key: 'max_requests_per_minute', value: 60 },
+    { section: 'Throughput', sectionKey: 'throughput', label: 'Requests / hour', key: 'max_requests_per_hour', value: 1000 },
+    { section: 'Throughput', sectionKey: 'throughput', label: 'Requests / day', key: 'max_requests_per_day', value: 10000 },
+    { section: 'Throughput', sectionKey: 'throughput', label: 'Request burst', key: 'request_burst', value: 10 },
+    { section: 'Throughput', sectionKey: 'throughput', label: 'Cooldown s', key: 'cooldown_seconds', value: 30 },
     // Budget
     { section: 'Budget', sectionKey: 'budget', label: 'Daily Limit', key: 'daily_limit_usd', value: 100 },
     { section: 'Budget', sectionKey: 'budget', label: 'Monthly Limit', key: 'monthly_limit_usd', value: 2500 },
@@ -121,5 +127,17 @@ describe('LLMLimitsForm — clear semantics per section', () => {
         const next = onChange.mock.calls[0][0];
         expect(next.concurrency).toBeUndefined();
         expect(next.budget).toEqual({ daily_limit_usd: 100 });
+    });
+});
+
+describe('LLMLimitsForm: one rate shape', () => {
+    it('offers no call-frequency fields and writes no frequency section', () => {
+        const onChange = vi.fn();
+        render(<LLMLimitsForm limits={{}} onChange={onChange} mode="group" />);
+        expect(screen.queryByText(/calls?\s*\/\s*min/i)).toBeNull();
+        expect(screen.queryByText(/frequency/i)).toBeNull();
+        fireEvent.change(fieldInput('Throughput', 'Requests / hour'), { target: { value: '5' } });
+        const next = onChange.mock.calls[0]?.[0] as Record<string, unknown>;
+        expect(Object.keys(next)).toEqual(['throughput']);
     });
 });

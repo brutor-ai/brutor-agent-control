@@ -200,11 +200,11 @@ class _H:
         self.client = client
         self.Factory = Factory
 
-    def login(self, tenant_id: str) -> Dict[str, str]:
+    def login(self, tenant_id: str, who: str = "admin") -> Dict[str, str]:
         r = self.client.post(
             "/v1/admin/users/tenant/login",
             json={
-                "username": f"admin_{tenant_id}",
+                "username": f"{who}_{tenant_id}",
                 "password": "Secret123!",
                 "tenant_id": tenant_id,
             },
@@ -302,6 +302,11 @@ def harness():
             s.close()
 
     app = FastAPI()
+    # A 422 is answered as production answers it (where and what, never the
+    # value): the data scope body is a typed model, refused by the framework.
+    from app.core import validation_errors
+
+    validation_errors.install(app)
     logger = BrutorLogger("test-ai-system-response")
     app.include_router(create_admin_users_router(logger), prefix="/v1")
     app.include_router(create_ai_system_response_router(logger), prefix="/v1")
@@ -341,10 +346,13 @@ def harness():
                         role_id=role.id, permission=p.value,
                     )
                 )
-            auth.create_tenant_admin(
-                username=f"admin_{tid}", email=f"admin@{tid}.example",
-                password="Secret123!", tenant_id=tid, db=s, role_id=role.id,
-            )
+            # Two people: the one who mints a contract, and another who
+            # approves and promotes it (separation of duty).
+            for who in ("admin", "second"):
+                auth.create_tenant_admin(
+                    username=f"{who}_{tid}", email=f"{who}@{tid}.example",
+                    password="Secret123!", tenant_id=tid, db=s, role_id=role.id,
+                )
         s.commit()
     finally:
         s.close()
@@ -1988,11 +1996,12 @@ class TestAssuranceStatusVocabulary:
         r = harness.client.post("/v1/admin/ai-systems/sys/contracts", headers=h)
         assert r.status_code == 200, r.text
         cid = r.json()["contract"]["id"]
+        second = harness.login("t1", "second")
         assert harness.client.post(
-            f"/v1/admin/contracts/{cid}/approve", headers=h, json={}
+            f"/v1/admin/contracts/{cid}/approve", headers=second, json={}
         ).status_code == 200
         assert harness.client.post(
-            f"/v1/admin/contracts/{cid}/promote", headers=h
+            f"/v1/admin/contracts/{cid}/promote", headers=second
         ).status_code == 200
         summary = self._summary(harness)
         assert summary["status"]["code"] in ("assured", "assured_with_exceptions")

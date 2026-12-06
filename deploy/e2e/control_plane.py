@@ -244,11 +244,29 @@ def foreign_idp(token, ca_file):
     print(f"  issuer spiffe://other.e2e ({idp}) with the throwaway CA as its bundle")
 
 
+def release_token(token):
+    """A service account's token for minting, as a release pipeline mints:
+    the person who mints a draft may not approve it, and a draft automation
+    minted is approved by any person holding ai_system_contract:approve."""
+    status, body = call("GET", "/v1/admin/service-accounts", token=token)
+    accounts = rows(expect(status, body, 200), "service_accounts")
+    account = next((a for a in accounts if a.get("name") == "e2e-release"), None)
+    if account is None:
+        status, body = call("POST", "/v1/admin/service-accounts", {
+            "name": "e2e-release", "description": "End-to-end run: mints the contract",
+            "permissions": ["resourcegroup:read", "resourcegroup:update"],
+        }, token=token)
+        account = expect(status, body, 200, 201)
+    status, body = call("POST", f"/v1/admin/service-accounts/{account['id']}/tokens",
+                        {"name": "e2e-run", "expires_in_days": 1}, token=token)
+    return expect(status, body, 200, 201)["token"]
+
+
 def high_risk(token):
     system = ids(token)["system_id"]
     status, body = call("PATCH", f"/v1/admin/resource-groups/{system}", {"eu_ai_act_risk_tier": "high"}, token=token)
     expect(status, body, 200)
-    status, body = call("POST", f"/v1/admin/ai-systems/{system}/contracts", {}, token=token)
+    status, body = call("POST", f"/v1/admin/ai-systems/{system}/contracts", {}, token=release_token(token))
     body = expect(status, body, 200, 201, 409)
     contract = body.get("contract") if isinstance(body, dict) and isinstance(body.get("contract"), dict) else body
     contract_id = (contract or {}).get("id")

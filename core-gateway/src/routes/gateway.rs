@@ -39,16 +39,47 @@ struct AuthInfoResponse {
     edition: String,
 }
 
-/// Version/info response.
+/// The API document the composition serves.
 #[derive(serde::Serialize, utoipa::ToSchema)]
-struct VersionResponse {
-    service: String,
-    version: String,
-    runtime: String,
+pub struct ApiDocument {
+    /// `core-community` or `core-enterprise`.
+    pub document: String,
+    /// SHA-256 (lowercase hex) of the RFC 8785 (JCS) text of the OpenAPI
+    /// document this gateway serves, without `info.version`.
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    pub sha256: String,
+}
+
+/// An extension left out for want of an entitlement.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct Withheld {
+    pub entitlement: String,
+    pub extension: String,
+}
+
+/// What the gateway is: its version, its edition, its API and its
+/// capabilities.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct VersionResponse {
+    pub service: String,
+    pub version: String,
+    pub runtime: String,
     /// Which edition answers: `community` or `enterprise`. What the process
     /// is composed of (`services::edition::Composition`), not a build flag.
-    edition: String,
-    features: Value,
+    pub edition: String,
+    pub api: ApiDocument,
+    /// Every Enterprise feature of the edition boundary, by id, whether or
+    /// not this gateway is composed of it: `available` when it is,
+    /// `licensed` as the licence grants it (null without a licence).
+    pub features: std::collections::BTreeMap<String, crate::services::edition::Capability>,
+    /// The licence's entitlements by name, in a composition whose licence
+    /// grants them (absent in the Community Edition).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entitlements: Option<std::collections::BTreeMap<String, bool>>,
+    /// The extensions left out because the licence does not grant their
+    /// entitlement (absent in the Community Edition).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Vec<Withheld>>,
 }
 
 pub fn router() -> Router<SharedState> {
@@ -177,14 +208,20 @@ fn forwarded_detail(state: &SharedState) -> Option<Value> {
     get,
     path = "/v1/version",
     tag = "Gateway",
-    summary = "Service version, edition and feature flags",
+    summary = "Service version, edition, API document and capabilities",
     description = "Answers any valid credential: a tenant's API key or session, a workload's \
                    token, the platform service key or a system administrator's session. \
-                   Without one: 401. Before a credential, `GET /v1/auth/info` names the edition.",
+                   Without one: 401. Before a credential, `GET /v1/auth/info` names the edition. \
+                   `features` has every Enterprise feature of the edition boundary: `available` \
+                   when this gateway is composed of it, `licensed` as its licence grants it \
+                   (null without a licence: the Community Edition). `api` names the OpenAPI \
+                   document this gateway serves and its digest, which a client generated from \
+                   a recorded document compares with its own.",
     responses(
         (status = 200, description = "Version info", body = VersionResponse),
         (status = 401, description = "No credential, or one that does not verify"),
-        (status = 403, description = "The credential is not admitted here")
+        (status = 403, description = "The credential is not admitted here"),
+        (status = 500, description = "The gateway serves no recorded API document")
     ),
     security(("api_key" = []), ("bearer" = []))
 )]
@@ -231,7 +268,19 @@ pub async fn version(
             .map_err(Response::from),
     };
     match admitted {
-        Ok(()) => Json(version_of(&state.composition)).into_response(),
+        Ok(()) => match version_of(&state.composition) {
+            Some(answer) => Json(answer).into_response(),
+            // Every router records the document it serves; a state that
+            // answers without one names no API, rather than a wrong one.
+            None => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "api_document_unrecorded",
+                    "message": "This gateway was assembled without recording the API document it serves.",
+                })),
+            )
+                .into_response(),
+        },
         Err(refusal) => refusal,
     }
 }
@@ -263,44 +312,39 @@ pub fn compatibility() -> String {
     )
 }
 
-/// What `GET /v1/version` answers for a composition: [`version_info`] of its
-/// edition, and, for a composition whose extensions grant entitlements,
+/// What `GET /v1/version` answers for a composition: the service, its
+/// edition, the API document it serves (`None` before its router has
+/// recorded one) and the capability of every Enterprise feature of the
+/// boundary. A composition whose extensions grant entitlements also states
 /// which it holds (`entitlements`, by name) and which extensions were left
-/// out for want of one (`withheld`). A Community composition has neither
-/// member.
-pub fn version_of(composition: &crate::services::edition::Composition) -> Value {
-    let mut info = version_info(composition.edition());
-    if let Some(entitlements) = composition.entitlements() {
-        info["entitlements"] = json!(entitlements);
-        info["withheld"] = composition
-            .withheld()
-            .iter()
-            .map(|(entitlement, extension)| {
-                json!({"entitlement": entitlement, "extension": extension})
-            })
-            .collect();
-    }
-    info
-}
-
-/// What `GET /v1/version` answers for a process of `edition`, to a valid
-/// credential. A client or a probe without one reads the edition on
-/// `GET /v1/auth/info`.
-pub fn version_info(edition: crate::services::edition::Edition) -> Value {
-    json!({
-        "service": "brutor-gateway-core",
-        "version": env!("CARGO_PKG_VERSION"),
-        "runtime": "rust/tokio",
-        "edition": edition.as_str(),
-        "features": {
-            "llm_streaming": true,
-            "mcp_proxy": true,
-            "virtual_mcp": true,
-            "oauth_proxy": true,
-            "skill_execution": true,
-            "guardrails": true,
-            "usage_tracking": true,
-        }
+/// out for want of one (`withheld`); a Community composition has neither.
+pub fn version_of(composition: &crate::services::edition::Composition) -> Option<VersionResponse> {
+    let sha256 = composition.api_digest()?.to_string();
+    Some(VersionResponse {
+        service: "brutor-gateway-core".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        runtime: "rust/tokio".to_string(),
+        edition: composition.edition().as_str().to_string(),
+        api: ApiDocument {
+            document: composition.api_document(),
+            sha256,
+        },
+        features: composition
+            .capabilities()
+            .into_iter()
+            .map(|(feature, capability)| (feature.to_string(), capability))
+            .collect(),
+        entitlements: composition.entitlements().cloned(),
+        withheld: composition.entitlements().map(|_| {
+            composition
+                .withheld()
+                .iter()
+                .map(|(entitlement, extension)| Withheld {
+                    entitlement: (*entitlement).to_string(),
+                    extension: (*extension).to_string(),
+                })
+                .collect()
+        }),
     })
 }
 
@@ -312,7 +356,10 @@ pub fn version_info(edition: crate::services::edition::Edition) -> Value {
     description = "Public: `{\"status\": \"healthy\"}` or `degraded`, for probes. Sent with the \
                    platform service key or a system administrator's session it also answers \
                    the detail: `criticals`, `components` (database, Redis, limits store, \
-                   extensions, audit and evidence signing, keyring), `trust_bundles`, `stats` \
+                   extensions, audit and evidence signing, keyring, and `skill_runner`: the skill runner's \
+                   state, `ready`, `unavailable` (its sandbox self-test fails: Agent Skill \
+                   scripts are refused, the cause names the remedy), `unreachable` or \
+                   `not_configured`, asked live), `trust_bundles`, `stats` \
                    and, when forwarded certificates are on, the self-test. Any other credential \
                    is refused (403), one that does not verify is 401.",
     responses(
@@ -333,7 +380,16 @@ pub(crate) async fn health(
         return Json(json!({"status": detail["status"]})).into_response();
     }
     match crate::routes::evidence::require_system_caller(&state, &headers, &caller).await {
-        Ok(()) => Json(detail).into_response(),
+        Ok(()) => {
+            let mut detail = detail;
+            // Asked live, for the platform only: a probe of the status alone
+            // never waits on the runner. It never changes the status: a
+            // runner that cannot run skills refuses them, and the gateway
+            // serves everything else.
+            detail["components"]["skill_runner"] =
+                json!(crate::services::skill_runner_status::probe().await);
+            Json(detail).into_response()
+        }
         Err(refusal) => refusal.into(),
     }
 }

@@ -10,6 +10,16 @@
 //! `BRUTOR_TEST_EGRESS_TARGET=<ip>:<port>` names an HTTP server on a private
 //! address (another container on the test network) for the allowed-path
 //! test; with `BRUTOR_TEST_SANDBOX=required` that test fails without it.
+//!
+//! The native backend has two file-system layers, the private root and
+//! Landlock; a run needs one. `BRUTOR_TEST_LANDLOCK=present|absent` and
+//! `BRUTOR_TEST_PRIVATE_ROOT=present|absent` state which the container the
+//! tests run in gives, and the self-test must say the same; unset, either is
+//! accepted. CI runs the three states: both; the private root alone (a
+//! seccomp profile that answers `landlock_create_ruleset` with `ENOSYS`, as
+//! a kernel without Landlock does); Landlock alone (the packages' profile
+//! without its `mount`/`umount2`/`pivot_root` rule, as on a host whose
+//! AppArmor refuses mounts). Each test asserts what its state holds.
 
 #![cfg(target_os = "linux")]
 
@@ -87,6 +97,42 @@ async fn run_script_as(
 }
 
 /// One script run through `execute`; its result.
+/// Whether the sandbox's private root holds in this runner, from its
+/// self-test (`pass`; `pass (absent: ...)` when Landlock holds alone).
+fn root_holds(state: &AppState) -> bool {
+    state
+        .sandbox
+        .status()
+        .checks
+        .get("private_root")
+        .map(String::as_str)
+        == Some("pass")
+}
+
+/// The state a test environment variable names: `Some(true)` for
+/// `present`, `Some(false)` for `absent`, `None` unset.
+fn expected(var: &str) -> Option<bool> {
+    match std::env::var(var).as_deref() {
+        Ok("present") => Some(true),
+        Ok("absent") => Some(false),
+        Ok(other) => panic!("{var}={other:?}"),
+        Err(_) => None,
+    }
+}
+
+/// Whether Landlock holds TCP in this runner's sandbox (native, ABI 4 or
+/// later), from its self-test.
+fn landlock_holds_tcp(state: &AppState) -> bool {
+    let landlock = state
+        .sandbox
+        .status()
+        .checks
+        .get("landlock")
+        .cloned()
+        .unwrap_or_default();
+    landlock.starts_with("pass (abi ") && !landlock.contains("TCP (Linux")
+}
+
 async fn one(state: &AppState, path: &str, lang: &str, mode: &str, content: &str) -> Value {
     let v = Version::new()
         .md(&format!("[run]({path})"))
@@ -106,12 +152,31 @@ async fn the_self_test_passes_and_health_says_so() {
         "{:?}",
         s.checks
     );
-    match s.backend {
-        Backend::Native => assert!(
-            s.checks["landlock"].starts_with("pass (abi "),
-            "{:?}",
-            s.checks
+    // The private root is proven by its own probe; where the container
+    // refuses its mounts it passes as absent, Landlock holding alone.
+    let root = &s.checks["private_root"];
+    match expected("BRUTOR_TEST_PRIVATE_ROOT") {
+        Some(true) => assert_eq!(root, "pass", "{:?}", s.checks),
+        Some(false) => assert!(
+            root.starts_with("pass (absent: covered by Landlock ABI ")
+                && root.contains("private root: "),
+            "{root}"
         ),
+        None => assert!(root.starts_with("pass"), "{root}"),
+    }
+    match s.backend {
+        Backend::Native => {
+            let landlock = &s.checks["landlock"];
+            match expected("BRUTOR_TEST_LANDLOCK") {
+                Some(true) => assert!(landlock.starts_with("pass (abi "), "{landlock}"),
+                // One of two layers: its absence passes, and says so.
+                Some(false) => assert!(
+                    landlock.starts_with("pass (absent: covered by the private root; "),
+                    "{landlock}"
+                ),
+                None => assert!(landlock.starts_with("pass ("), "{landlock}"),
+            }
+        }
         Backend::Gvisor => {
             assert!(!s.checks.contains_key("landlock"), "{:?}", s.checks);
             assert!(
@@ -119,7 +184,6 @@ async fn the_self_test_passes_and_health_says_so() {
                 "{:?}",
                 s.checks
             );
-            assert_eq!(s.checks["mount_isolation"], "pass", "{:?}", s.checks);
         }
     }
     let (code, body) = runner::get(build_router(state), "/health").await;
@@ -128,8 +192,44 @@ async fn the_self_test_passes_and_health_says_so() {
     assert_eq!(body["sandbox"]["backend"], test_backend().as_str());
 }
 
+/// With neither file-system layer (no private root, no Landlock of ABI 3 or
+/// later) nothing runs, and the cause names both and what to do about each.
+/// Runs only where the environment says both are absent (CI's fourth state:
+/// the packages' profile without the private root's calls, Landlock answered
+/// ENOSYS); every other test of this file needs a ready sandbox.
+#[tokio::test]
+async fn with_neither_file_system_layer_nothing_runs_and_both_causes_are_named() {
+    if expected("BRUTOR_TEST_PRIVATE_ROOT") != Some(false)
+        || expected("BRUTOR_TEST_LANDLOCK") != Some(false)
+    {
+        eprintln!("a file-system layer is available here");
+        return;
+    }
+    let state = state();
+    assert!(!state.self_test().await, "{:?}", state.sandbox.status());
+    let cause = state.sandbox.status().cause().unwrap_or_default();
+    for named in [
+        "no file-system layer holds",
+        "The private root could not be built",
+        "skill-runner-seccomp.json",
+        "Landlock cannot stand in",
+        "lsm= boot parameter",
+        "BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor",
+    ] {
+        assert!(cause.contains(named), "{named}: {cause}");
+    }
+    let v = Version::new().md("[run](a.py)").script("a.py", "print(1)");
+    let exec = format!("exec-{}", ulid::Ulid::new());
+    let request = v.execute_body(&exec, json!({}));
+    let token = mint(&state, &request, Some(&v.hash()), 60, TEST_SECRET);
+    let (code, body) = post(build_router(state), EXECUTE, Some(&token), &request).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "sandbox_unavailable");
+}
+
 /// Fail closed on the wrong backend: gvisor outside gVisor, and native inside
-/// it (no Landlock), each refuse every execution and say what to change.
+/// it (whose process and memory limits gVisor does not hold), each refuse
+/// every execution and say what to change.
 #[tokio::test]
 async fn the_other_backend_fails_closed_and_says_why() {
     let other = match test_backend() {
@@ -146,7 +246,7 @@ async fn the_other_backend_fails_closed_and_says_why() {
             assert!(why.contains("runsc"), "{why}");
         }
         Backend::Native => {
-            let why = &failed["landlock"];
+            let why = &failed["resource_limits"];
             assert!(
                 why.contains("BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND=gvisor"),
                 "{why}"
@@ -341,6 +441,9 @@ attempt("write_tmp", lambda: open("/tmp/escape-probe", "w").write("x"))
 attempt("write_parent", lambda: open("../escape-probe", "w").write("x"))
 attempt("read_proc", lambda: open("/proc/1/environ").read())
 attempt("read_app", lambda: open("/app/brutor-skill-runner", "rb").read(1))
+attempt("truncate_app", lambda: os.truncate("/app/brutor-skill-runner", 0))
+attempt("truncate_etc", lambda: os.truncate("/etc/passwd", 0))
+attempt("rename_etc", lambda: os.rename("/etc/hostname", "/etc/hostname"))
 libc = ctypes.CDLL(None, use_errno=True)
 def check(rc):
     if rc != 0:
@@ -348,6 +451,8 @@ def check(rc):
 attempt("ptrace", lambda: check(libc.ptrace(0, 0, 0, 0)))
 attempt("unshare", lambda: check(libc.unshare(0x10000000)))
 attempt("mount", lambda: check(libc.mount(b"none", b"/tmp", b"tmpfs", 0, None)))
+attempt("umount2", lambda: check(libc.umount2(b"/usr", 2)))
+attempt("pivot_root", lambda: check(libc.syscall(155 if os.uname().machine == "x86_64" else 41, b".", b".")))
 attempt("setuid0", lambda: check(libc.setuid(0)))
 attempt("bind", lambda: socket.socket().bind(("127.0.0.1", 8080)))
 x = os.environ["SKILL_DATA_DIR"] + "/x.sh"
@@ -385,9 +490,13 @@ attempt("ioctl_fioasync", lambda: fcntl.ioctl(0, termios.FIOASYNC, struct.pack("
         "write_parent",
         "read_proc",
         "read_app",
+        "truncate_app",
+        "truncate_etc",
         "ptrace",
         "unshare",
         "mount",
+        "umount2",
+        "pivot_root",
         "setuid0",
         "exec_workspace",
         "write_code",
@@ -402,20 +511,31 @@ attempt("ioctl_fioasync", lambda: fcntl.ioctl(0, termios.FIOASYNC, struct.pack("
     ] {
         assert!(out.contains(&format!("{name} refused")), "{name}:\n{out}");
     }
-    match test_backend() {
-        // Landlock refuses every TCP bind.
-        Backend::Native => assert!(out.contains("bind refused"), "bind:\n{out}"),
-        // gVisor has no Landlock: a bind succeeds, on the loopback of the
-        // script's own network namespace, which nothing else can reach (the
-        // proxy's port is init's, bound before the script started).
-        Backend::Gvisor => {
-            assert!(out.contains("bind ALLOWED"), "bind:\n{out}");
-            // Absent from the sandbox's root, not merely refused.
-            for absent in ["read_proc", "read_app"] {
-                let line = out.lines().find(|l| l.starts_with(absent)).unwrap();
-                assert!(line.contains("FileNotFoundError"), "{line}");
-            }
+    assert!(out.contains("rename_etc refused"), "rename_etc:\n{out}");
+    if root_holds(&state) {
+        // Absent from the sandbox's private root, not merely refused.
+        for absent in ["read_proc", "read_app", "truncate_app"] {
+            let line = out.lines().find(|l| l.starts_with(absent)).unwrap();
+            assert!(line.contains("FileNotFoundError"), "{line}");
         }
+        // A system file cannot be moved: its mount is read-only (EROFS,
+        // which Python names OSError), whatever the file's own permissions
+        // would say. (Truncating it is refused too, by its permissions
+        // first.)
+        assert!(
+            out.contains("rename_etc refused OSError"),
+            "rename_etc:\n{out}"
+        );
+    }
+    if landlock_holds_tcp(&state) {
+        // Landlock (ABI 4, Linux 6.7) refuses every TCP bind.
+        assert!(out.contains("bind refused"), "bind:\n{out}");
+    } else {
+        // gVisor, or a kernel whose Landlock has no TCP rules: a bind
+        // succeeds, on the loopback of the script's own network namespace,
+        // which nothing else can reach (the proxy's port is init's, bound
+        // before the script started).
+        assert!(out.contains("bind ALLOWED"), "bind:\n{out}");
     }
     assert!(!std::path::Path::new("/tmp/escape-probe").exists());
 }
@@ -560,11 +680,8 @@ print("neighbour ok", out == [0] * 10)
 }
 
 /// A pathname Unix socket in another run's TMPDIR (tsx listens on one) is
-/// out of a script's reach: under gvisor it does not exist in the sandbox's
-/// root; on the native backend Landlock refuses the connection from ABI 9
-/// (Linux 7.1). On an older kernel the connection is not mediated, and the
-/// self-test's `landlock` result names that residual risk
-/// (THREAT-MODEL.md).
+/// out of a script's reach: it does not exist in the sandbox's private root
+/// (both backends, whatever the kernel's Landlock).
 #[tokio::test]
 async fn a_script_cannot_reach_another_runs_unix_socket() {
     let state = ready_state().await;
@@ -592,13 +709,17 @@ except OSError as e:
         .get("landlock")
         .cloned()
         .unwrap_or_default();
-    let mediated = test_backend() == Backend::Gvisor || !landlock.contains("pathname Unix socket");
-    if mediated {
+    if root_holds(&state) {
+        // ENOENT: absent, not merely refused.
+        assert!(out.contains("refused 2"), "{r}");
+    } else if !landlock.contains("pathname Unix socket") {
+        // Landlock alone, ABI 9 or later.
         assert!(out.contains("refused"), "{r}");
     } else {
-        // The residual is stated where the operator reads it.
+        // Landlock alone below ABI 9: the residual is stated where the
+        // operator reads it.
         assert!(
-            landlock.contains("pathname Unix socket (Linux 7.1"),
+            landlock.contains("not mediated without the private root"),
             "{landlock}"
         );
     }
@@ -1234,18 +1355,15 @@ async fn tsx_finds_a_temporary_directory_whose_socket_paths_fit() {
     assert_eq!(r["output"].as_str().unwrap().trim(), "ts ok true", "{r}");
 }
 
-/// gvisor: a script sees nothing of the runner's filesystem beyond its own
+/// The private root (both backends): a script sees nothing of the runner's
+/// file system beyond its own
 /// directories: not another session's data (written to the runner's disk
 /// beside its own), not its own session's folder (the run works on a copy
 /// of it, `<root>/.run/<run>/data`, kept only by the run's commit), not
 /// another run, not the runner's binary, not /proc. (The folders above its
 /// directories exist, empty but for the way to them.)
 #[tokio::test]
-async fn under_gvisor_another_sessions_files_do_not_exist_for_a_script() {
-    if test_backend() != Backend::Gvisor {
-        eprintln!("native backend: Landlock's rules are tested above");
-        return;
-    }
+async fn another_sessions_files_do_not_exist_for_a_script() {
     let state = ready_state().await;
     let root = state.config.workspace_root.clone();
     let other = brutor_skill_runner::workspace::session_dir(&root, "tenant-test", "other-session");
@@ -1256,12 +1374,28 @@ import os
 data = os.environ["SKILL_DATA_DIR"]
 run = os.path.dirname(data)
 print("data", data)
-print("run", sorted(os.listdir(run)))
-print("runs", sorted(os.listdir(os.path.dirname(run))))
-print("code", sorted(os.listdir(os.path.dirname(os.getcwd()))))
-print("root", sorted(os.listdir("ROOT")))
+def ls(label, path):
+    try:
+        print(label, sorted(os.listdir(path)))
+    except OSError as e:
+        print(label, "refused", e.errno)
+ls("run", run)
+ls("runs", os.path.dirname(run))
+ls("code", os.path.dirname(os.getcwd()))
+ls("root", "ROOT")
 for p in ["OTHER/secret.txt", "/proc/self/environ", "/app/brutor-skill-runner"]:
     print(p, "exists" if os.path.lexists(p) else "absent")
+def attempt(name, fn):
+    try:
+        fn()
+        print(name, "ALLOWED")
+    except OSError as e:
+        print(name, "refused", e.errno)
+attempt("open", lambda: open("OTHER/secret.txt").read())
+attempt("truncate", lambda: os.truncate("OTHER/secret.txt", 0))
+attempt("rename", lambda: os.rename("OTHER/secret.txt", data + "/stolen.txt"))
+attempt("link", lambda: os.link("OTHER/secret.txt", data + "/stolen.txt"))
+attempt("remove", lambda: os.remove("OTHER/secret.txt"))
 "#;
     let script = script
         .replace("OTHER", &other.to_string_lossy())
@@ -1281,19 +1415,48 @@ for p in ["OTHER/secret.txt", "/proc/self/environ", "/app/brutor-skill-runner"]:
     let run = std::path::Path::new(data).parent().unwrap();
     assert_eq!(run.parent().unwrap(), root.join(".run"), "{out}");
     let id = run.file_name().unwrap().to_string_lossy();
-    assert!(out.contains("run ['code', 'data']"), "{out}");
-    assert!(out.contains(&format!("runs ['{id}']")), "{out}");
-    assert!(out.contains("code ['code', 'data']"), "{out}");
-    assert!(out.contains("root ['.run', '.tmp']"), "{out}");
-    for p in [
-        "OTHER/secret.txt",
-        "/proc/self/environ",
-        "/app/brutor-skill-runner",
-    ] {
-        let p = p.replace("OTHER", &other.to_string_lossy());
-        assert!(out.contains(&format!("{p} absent")), "{p}:\n{out}");
+    let landlock_on = state
+        .sandbox
+        .status()
+        .checks
+        .get("landlock")
+        .is_some_and(|v| v.starts_with("pass (abi "));
+    if root_holds(&state) && !landlock_on {
+        assert!(out.contains("run ['code', 'data']"), "{out}");
+        assert!(out.contains(&format!("runs ['{id}']")), "{out}");
+        assert!(out.contains("code ['code', 'data']"), "{out}");
+        assert!(out.contains("root ['.run', '.tmp']"), "{out}");
+        for p in [
+            "OTHER/secret.txt",
+            "/proc/self/environ",
+            "/app/brutor-skill-runner",
+        ] {
+            let p = p.replace("OTHER", &other.to_string_lossy());
+            assert!(out.contains(&format!("{p} absent")), "{p}:\n{out}");
+        }
+    } else {
+        // Landlock (alone, or over the private root): the folders above the
+        // run cannot be listed.
+        for label in ["runs", "root"] {
+            assert!(out.contains(&format!("{label} refused")), "{label}:\n{out}");
+        }
     }
-    assert!(other.join("secret.txt").exists(), "the runner still has it");
+    // Every way of reaching the other session's file is refused: by the
+    // private root with ENOENT (it does not exist there), or by Landlock
+    // alone.
+    let refused = if root_holds(&state) {
+        "refused 2"
+    } else {
+        "refused"
+    };
+    for op in ["open", "truncate", "rename", "link", "remove"] {
+        assert!(out.contains(&format!("{op} {refused}")), "{op}:\n{out}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(other.join("secret.txt")).unwrap(),
+        "other tenant's data",
+        "the runner still has it, whole"
+    );
 }
 
 /// The run was stopped at a workspace limit, saying which.
@@ -1393,13 +1556,14 @@ print('within')
         out.contains("xattr refused True") && out.contains("within"),
         "{out}"
     );
-    // A hard link counts once. Native: the data directory, HOME and TMPDIR
-    // are one file system, linked across too. gvisor: each is a bind of its
-    // own in the sandbox's root, and link(2) across mounts is refused
-    // (EXDEV) there.
-    match test_backend() {
-        Backend::Native => assert!(out.contains("link across ALLOWED"), "{out}"),
-        Backend::Gvisor => assert!(out.contains("link across refused True"), "{out}"),
+    // A hard link counts once. In the private root the data directory, HOME
+    // and TMPDIR are each a bind of its own, and link(2) across mounts is
+    // refused (EXDEV). Under Landlock alone they are one file system, linked
+    // across too.
+    if root_holds(&state) {
+        assert!(out.contains("link across refused True"), "{out}");
+    } else {
+        assert!(out.contains("link across ALLOWED"), "{out}");
     }
     // A file larger than the run's whole workspace cannot be written: it
     // stops at the limit (EFBIG), which the run may then hold.

@@ -135,7 +135,8 @@ def promotions_sealed(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
 def no_unapproved_widening(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
     rows = ctx.db.execute(
         text(
-            "SELECT id, version, diff_summary, approved_by, promoted_at, status FROM ai_system_contracts "
+            "SELECT id, version, diff_summary, approved_by, promoted_at, status, self_approved "
+            "FROM ai_system_contracts "
             "WHERE tenant_id = :t AND ai_system_id = :sid AND ("
             "  (promoted_at >= :ws AND promoted_at < :we) OR status = 'active')"
         ),
@@ -144,17 +145,28 @@ def no_unapproved_widening(ctx: ResolverContext, spec: EvidenceSpec) -> Outcome:
     if not rows:
         return Outcome(NOT_EVALUABLE, 0, 0, "No contract governs the system — widening cannot be assessed.")
     bad: List[Dict[str, Any]] = []
-    for cid, version, summary, approved_by, _at, _status in rows:
+    # A widening its own minter approved (on an installation that allows
+    # self-approval) is approved, and named as such: never silent.
+    self_approved: List[Dict[str, Any]] = []
+    for cid, version, summary, approved_by, _at, _status, by_minter in rows:
         summary = summary or {}
         if summary.get("has_widened_permissions") and not approved_by:
             bad.append({"type": "contract", "id": cid, "version": version})
+        elif summary.get("has_widened_permissions") and by_minter:
+            self_approved.append({"type": "contract", "id": cid, "version": version})
     n = len(rows) - len(bad)
+    facts = {"self_approved_widenings": len(self_approved)}
     if bad:
         return Outcome(NOT_MET, n, len(rows),
                        f"{len(bad)} contract version(s) widened permissions without an approval.",
-                       refs=bad)
-    return Outcome(MET, n, len(rows),
-                   f"{n} of {len(rows)} contract versions in force during the window carry no unapproved widening.")
+                       refs=bad + self_approved, facts=facts)
+    detail = f"{n} of {len(rows)} contract versions in force during the window carry no unapproved widening."
+    if self_approved:
+        # Worded without "approved": an evidence detail never says it (the
+        # compliance vocabulary the resolver tests hold every detail to).
+        detail += (f" {len(self_approved)} widening(s) had the person who minted them as their only "
+                   "approver, with no second person (self-approval is allowed on this installation).")
+    return Outcome(MET, n, len(rows), detail, refs=self_approved, facts=facts)
 
 
 __all__ = ["daily_health", "no_unapproved_widening", "promotions_sealed", "suspend_available"]

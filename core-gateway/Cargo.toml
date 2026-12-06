@@ -1,6 +1,6 @@
 [package]
 name = "brutor-gateway-core"
-version = "0.11.33"
+version = "0.11.34"
 edition = "2024"
 description = "Brutor Agent Control Core Gateway: high-performance proxy layer in Rust"
 license = "Apache-2.0"
@@ -483,3 +483,13 @@ path = "src/bin/run_backfill.rs"
 # nobody is setting breakpoints anyway.
 [profile.test]
 debug = "line-tables-only"
+
+# The gateway package's lints. Its production targets also forbid `unsafe`
+# by crate attribute (src/lib.rs, src/main.rs, src/bin/*); the manifest
+# cannot, because the integration tests need `unsafe` for
+# `std::env::set_var` (edition 2024). The table is declared, not left out:
+# a workspace that depends on one of crates/* by path (the CLI's xtask reads
+# brutor-evidence) loads this manifest, and cargo asks a manifest without a
+# `[lints]` table to inherit that workspace's lints.
+[lints.rust]
+unused_must_use = "deny"

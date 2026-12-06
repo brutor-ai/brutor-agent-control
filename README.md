@@ -48,10 +48,10 @@ The simplest way is the Community package, which pulls ready-made images:
 
 ```bash
 cd deploy/compose
-./start.sh            # macOS, Linux.  Windows: .\start.ps1
+./docker-start.sh            # macOS, Linux.  Windows: .\docker-start.ps1
 ```
 
-`start.sh` writes the secrets this installation needs into `deploy/compose/.env`, starts seven
+`docker-start.sh` writes the secrets this installation needs into `deploy/compose/.env`, starts seven
 containers, waits until they are healthy and prints the addresses. It never replaces a value
 that is already in `.env`. The first start pulls the images and sets up the database.
 
@@ -75,7 +75,7 @@ cd deploy/compose
 docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
 ```
 
-`./start.sh` fills the secrets in `.env` first; run it once, or fill them yourself. To build
+`./docker-start.sh` fills the secrets in `.env` first; run it once, or fill them yourself. To build
 the images alone, with the names they are published under, run from the repository root
 `docker buildx bake -f package/docker-bake.hcl --load`.
 
@@ -94,7 +94,7 @@ To work on a component from source, read its guide:
 
 ## Configuration
 
-Each package reads its settings from `deploy/compose/.env`, which `start.sh` fills in. The
+Each package reads its settings from `deploy/compose/.env`, which `docker-start.sh` fills in. The
 settings of every component, their defaults and what they do are in the documentation at
 <https://docs.brutor.ai>; each component's README names its key variables.
 

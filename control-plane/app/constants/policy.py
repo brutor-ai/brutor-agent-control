@@ -2,42 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Policy-as-Code Constants and Enums
+Policy-as-Code constants (the Enterprise Edition's policy bundles).
 
-Defines lifecycle states for policy bundles, event types for the
-audit trail, and template categories.
+A policy bundle is a named, versioned, scoped set of `ai.brutor/config/v1`
+documents applied through the Declarative Configuration API's engine; these
+are the vocabularies its tables store.
 """
 
 from enum import Enum
 
 
-class PolicyBundleStatus(str, Enum):
-    """
-    Policy bundle lifecycle
-
-    Flow: DRAFT → VALIDATED → ACTIVE → SUPERSEDED
-    - DRAFT: Created but not yet validated
-    - VALIDATED: Passed schema + reference validation
-    - ACTIVE: Currently applied — at most one active per (tenant, scope
-      group). `apply()` supersedes on `(tenant_id, scope_group_id)`, so each
-      resource group can carry its own active bundle; it is NOT one per tenant
-    - SUPERSEDED: Was active, replaced by a newer bundle
-    - ROLLED_BACK: Was active, rolled back to an earlier version
-    """
-    DRAFT = "draft"
-    VALIDATED = "validated"
-    ACTIVE = "active"
-    SUPERSEDED = "superseded"
-    ROLLED_BACK = "rolled_back"
-
-
-class PolicyEventType(str, Enum):
-    """Types of policy bundle events for the audit trail"""
-    VALIDATED = "validated"
-    APPLIED = "applied"
-    ROLLED_BACK = "rolled_back"
-    DRY_RUN = "dry_run"
-    SUPERSEDED = "superseded"
+class PolicyBundleAction(str, Enum):
+    """How a version of a bundle came to be."""
+    #: New documents were applied.
+    APPLY = "apply"
+    #: The documents of an earlier version were applied again.
+    ROLLBACK = "rollback"
 
 
 class PolicyTemplateCategory(str, Enum):
@@ -48,23 +28,9 @@ class PolicyTemplateCategory(str, Enum):
     DEVELOPMENT = "development"
 
 
-class PolicySource(str, Enum):
-    """How a policy bundle was created"""
+class PolicyBundleSource(str, Enum):
+    """Where the documents of a bundle version came from"""
     API = "api"
     CI_CD = "ci_cd"
     ADMIN_UI = "admin_ui"
-    IMPORT = "import"
-
-
-# The API version for the YAML schema
-POLICY_API_VERSION = "brutor.ai/v1"
-POLICY_KIND = "PolicyBundle"
-
-# Allowed guardrail actions in YAML
-ALLOWED_GUARDRAIL_ACTIONS = ["block", "redact", "warn", "allow"]
-
-# Allowed skill execution modes in YAML
-ALLOWED_SKILL_EXECUTION_MODES = ["unrestricted", "approval_required", "disabled"]
-
-# Allowed MCP capability types in YAML
-ALLOWED_CAPABILITY_TYPES = ["tool", "resource", "prompt", "resource_template"]
+    CLI = "cli"

@@ -15,7 +15,9 @@ into its cells, and each cell is classified:
     emulated-amd64  a Linux x86-64 job whose steps fetch x86-64 binaries: run by `act` with
                     --container-architecture linux/amd64 (emulated, several times slower)
     native-macos    a macOS arm64 job: its steps run directly on this Mac, in a clone of the
-                    tree of its own, with the job's environment
+                    tree of its own, with the job's environment; rustup is on its PATH as on
+                    a GitHub-hosted runner (this Mac's, the toolchains in the tool cache), and
+                    a default keychain of its own, unlocked, in its HOME (never this Mac's)
     gh-token        a job that checks out private repositories with BRUTOR_LICENSE_TOKEN: it
                     runs (as one of the above) only with --gh-token, which stands in for that
                     secret in those checkouts and nowhere else
@@ -33,7 +35,19 @@ download. `--parallel` bounds the jobs that run at once, `--heavy-parallel` the 
 image builds and Compose end-to-end runs among them.
 
 Every log is written to <state>/<run>/<workflow>/<job>.log; the run ends with one table of
-every cell (pass, fail, skipped, not-local) and exits 1 when any cell failed.
+every cell (pass, reused, fail, skipped, not-local) and exits 1 when any cell failed.
+
+A cell that passes is recorded (<state>/results/, scripts/ci_local_results.py) under the
+fingerprint of everything that decides its outcome (cell_fingerprint). The next run reuses a
+recorded PASS of an equal fingerprint (`REUSED  <cell> (PASS in <run>)`) and runs every other
+cell, so a run cut short by an outage or Ctrl-C goes on, when started again, from where it
+stopped. `--fresh` reuses nothing. A failed cell whose log shows a name that did not resolve is
+marked `FAIL (network?)`: a label only, never a pass and never a retry.
+
+Whatever ends a run (its end, Ctrl-C, SIGTERM, SIGHUP, an error), it removes every container,
+network and volume that carries its id; what a run killed outright left, the next run removes
+at its start, once the run's lock (RunLock) says it is over. `--remove-run ID` removes what a
+run with no lock file left.
 
 PyYAML is the one dependency: scripts/ci-local.sh installs it, by hash, into a virtual
 environment of its own.
@@ -49,6 +63,7 @@ import http.server
 import json
 import os
 import platform
+import pwd
 import re
 import shlex
 import secrets as _secrets
@@ -67,6 +82,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ci_local_expr as ex  # noqa: E402
+import ci_local_results as cr  # noqa: E402
 
 try:
     import yaml
@@ -192,8 +208,13 @@ SCRIPT_REF = re.compile(r"(?<![\w$/.-])((?:\./)?[\w.-]+(?:/[\w.-]+)*\.(?:sh|bash
 NESTED_REF = re.compile(r"([\w.-]+(?:/[\w.-]+)*\.(?:sh|bash|py))\b")
 # A host port a step publishes: `docker run -p 6380:6379`, or a fixture script's `--port 6380`.
 STEP_PORT = re.compile(r"(?:\s-p|--publish)[\s=](?:127\.0\.0\.1:)?(\d+):|--port[\s=](\d+)\b")
-# A step, or a script it runs, that starts a Compose stack.
+# A step, or a script it runs, that starts a Compose stack. A package's start script
+# (deploy/compose/docker-start.sh) counts by its name too, wherever it is run from: a script
+# runs it after a `cd` into a copy of the package, where its path cannot be followed
+# (compose_start gives the names the tree has).
 COMPOSE_START = re.compile(r"\bdocker[ -]compose\b[^\n]*\s(?:up|run|start|create)\b|(?<![\w-])start\.sh\b")
+# Where the packages' start scripts are: a script of these folders that starts Compose.
+PACKAGE_SCRIPTS = ("deploy/compose/*.sh", "deploy/compose/*/*.sh")
 # A Python program that runs docker with a bind mount, or runs Compose (whose file binds paths
 # relative to it): subprocess arguments as string literals.
 DAEMON_PATHS_PY = re.compile(r"""["']docker["'][\s\S]*?["'](?:-v|--volume|--mount)["']"""
@@ -586,12 +607,40 @@ def job_resources(job, doc, root):
     for st in job.get("steps") or []:
         for m in STEP_PORT.finditer(_joined(_code(st.get("run")))):
             res.add("port:%s" % (m.group(1) or m.group(2)))
-    if root and _scripts_that(job, doc, root, COMPOSE_START, None):
+    if root and _scripts_that(job, doc, root, compose_start(root), None):
         # The stack also publishes host ports (the database's 5432, ...), which a job's service
         # containers may publish too (Core Gateway's tests): those jobs cannot run together.
         res.add("compose")
         res |= {"port:%d" % p for p in package_stack_ports(root)}
     return res
+
+
+_COMPOSE_START = {}
+
+
+def package_start_scripts(root):
+    """The names of the packages' start scripts: the scripts of deploy/compose (each edition's
+    folder) whose own text starts Compose (`docker compose ... up`)."""
+    names = set()
+    for pattern in PACKAGE_SCRIPTS:
+        for path in _glob.glob(os.path.join(root, pattern)):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if COMPOSE_START.search(_joined(_code(text))):
+                names.add(os.path.basename(path))
+    return sorted(names)
+
+
+def compose_start(root):
+    """COMPOSE_START, and a run of any of the packages' start scripts by its name."""
+    key = os.path.abspath(root)
+    if key not in _COMPOSE_START:
+        alts = [COMPOSE_START.pattern] + [r"(?<![\w.-])%s\b" % re.escape(n) for n in package_start_scripts(root)]
+        _COMPOSE_START[key] = re.compile("|".join(alts))
+    return _COMPOSE_START[key]
 
 
 # The Compose files of the packages' stacks (both editions, every override they ship).
@@ -1103,6 +1152,15 @@ class ArtifactStore:
                     os.remove(p)
             return m
 
+    def adopt(self, meta, blob):
+        """An artifact that a reused cell uploaded in an earlier run, copied into this run's store
+        (the jobs that need the cell download it here). Its job id is marked as not this run's."""
+        m = self.create(meta["name"], meta.get("mime"), "reused:%s" % (meta.get("job") or ""))
+        if m is None:
+            return None
+        shutil.copyfile(blob, self.blob_path(meta["name"]))
+        return self.finalize(meta["name"], meta.get("size"), meta.get("digest"))
+
 
 def _safe(name):
     return re.sub(r"[^A-Za-z0-9._-]", lambda m: "%%%02X" % ord(m.group(0)), name)
@@ -1374,6 +1432,13 @@ def derived_workflow(unit, needs_ctx, event, token, index, platform_label):
             if "if" in steps[i]:
                 own["if"] = steps[i]["if"]
             steps.insert(i + 1, own)
+    # act labels a service container with nothing of ours (it takes no --container-options for
+    # them): the service's own options carry the run's and the job's labels, so that the run's
+    # end, the next run's start and a port's holder know it as this job's.
+    for svc in (job.get("services") or {}).values():
+        if isinstance(svc, dict):
+            svc["options"] = ("%s --label %s=%s --label %s=%s" % (
+                svc.get("options") or "", RUN_LABEL, token, JOB_LABEL, "%s-%d" % (token, index))).strip()
     services = sorted(set(SERVICE_ID_REF.findall(_text(steps))) & set((job.get("services") or {}).keys()))
     if services:
         # act leaves job.services.<id>.id empty: the first step finds each service's container
@@ -1511,7 +1576,9 @@ def parse_outputs(lines):
 # Docker: the image, and the objects a run made.
 
 def docker(*args, check=False, capture=True):
-    return subprocess.run(["docker", *args], capture_output=capture, text=True, check=check)
+    # A session of its own: the terminal's Ctrl-C reaches ci-local, which ends the run in order,
+    # and never a `docker rm` of that clean-up half-way.
+    return subprocess.run(["docker", *args], capture_output=capture, text=True, check=check, start_new_session=True)
 
 
 def ensure_image(platform, log):
@@ -1526,11 +1593,17 @@ def ensure_image(platform, log):
 
 def sweep(prefix, label_value, compose_root, log):
     """Remove the containers, networks and volumes of this run: act's (named act-<prefix>...,
-    or labelled with the run), and the Compose projects a job started from this run's tree."""
+    or labelled with the run), and the Compose projects a job started from this run's tree. At
+    the run's level (label_value given) also those named <prefix>..., ci-local's own names."""
     removed = []
     names = set()
-    r = docker("ps", "-a", "--format", "{{.ID}} {{.Names}}", "--filter", "name=act-" + prefix)
-    names |= {l.split()[0] for l in r.stdout.splitlines() if l.split()[1].startswith("act-" + prefix)}
+    prefixes = ("act-" + prefix, prefix) if label_value else ("act-" + prefix,)
+
+    def named(lines):
+        return [l for l in lines if l.startswith(prefixes)]
+    for p in prefixes:
+        r = docker("ps", "-a", "--format", "{{.ID}} {{.Names}}", "--filter", "name=" + p)
+        names |= {l.split()[0] for l in r.stdout.splitlines() if len(l.split()) == 2 and l.split()[1].startswith(p)}
     if label_value:
         r = docker("ps", "-a", "-q", "--filter", "label=brutor.ci-local.run=" + label_value)
         names |= set(r.stdout.split())
@@ -1539,31 +1612,161 @@ def sweep(prefix, label_value, compose_root, log):
         r = docker("ps", "-a", "--format", '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}')
         for l in r.stdout.splitlines():
             p = l.split(" ", 2)
-            if len(p) == 3 and p[2].startswith(compose_root):
+            if len(p) == 3 and (p[2] == compose_root or p[2].startswith(compose_root.rstrip("/") + "/")):
                 names.add(p[0])
                 projects.add(p[1])
     if names:
         docker("rm", "-f", "-v", *sorted(names))
         removed.append("%d containers" % len(names))
-    nets = [l for l in docker("network", "ls", "--format", "{{.Name}}").stdout.split() if l.startswith("act-" + prefix)]
+    nets = named(docker("network", "ls", "--format", "{{.Name}}").stdout.split())
     if label_value:     # the end of the run: what its jobs' sockets labelled, and its own volumes
-        nets += docker("network", "ls", "-q", "--filter", "label=brutor.ci-local.run=" + label_value).stdout.split()
+        nets += docker("network", "ls", "--format", "{{.Name}}", "--filter", "label=brutor.ci-local.run=" + label_value).stdout.split()
     for p in projects:
-        nets += docker("network", "ls", "-q", "--filter", "label=com.docker.compose.project=" + p).stdout.split()
+        nets += docker("network", "ls", "--format", "{{.Name}}", "--filter", "label=com.docker.compose.project=" + p).stdout.split()
+    nets = sorted(set(nets))
     if nets:
         docker("network", "rm", *nets)
         removed.append("%d networks" % len(nets))
-    vols = [l for l in docker("volume", "ls", "--format", "{{.Name}}").stdout.split() if l.startswith("act-" + prefix)]
+    vols = named(docker("volume", "ls", "--format", "{{.Name}}").stdout.split())
     if label_value:
         vols += docker("volume", "ls", "-q", "--filter", "label=brutor.ci-local.run=" + label_value).stdout.split()
     for p in projects:
         vols += docker("volume", "ls", "-q", "--filter", "label=com.docker.compose.project=" + p).stdout.split()
+    vols = sorted(set(vols))
     if vols:
         docker("volume", "rm", "-f", *vols)
         removed.append("%d volumes" % len(vols))
     if removed and log:
         log("removed " + ", ".join(removed))
     return removed
+
+
+# ---------------------------------------------------------------------------
+# A run's lock, and what an earlier run left. Every object a run makes on the Docker daemon
+# carries its id: ci-local's own by the label brutor.ci-local.run=<id> and the name
+# cilocal-<id>-..., act's by the name act-cilocal-<id>-... (act labels neither its networks nor
+# its service containers). While its process lives, a run holds a lock (flock) on the file
+# <id>.lock of RUNS_DIR, one folder for every checkout, since they share one Docker daemon; the
+# kernel releases it when the process ends, however it ends. A run removes everything of its own
+# at its end, Ctrl-C included; what a run killed outright left, the next run removes at its start,
+# once that run's lock is free. A run id with objects and no lock file (a run of a ci-local before
+# the lock, or one whose file was deleted) is never guessed to be over: it is reported, and
+# `--remove-run <id>` removes it.
+
+RUNS_DIR = os.environ.get("CI_LOCAL_RUNS_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "brutor-ci-local", "runs")
+RUN_NAME = re.compile(r"^(?:act-)?cilocal-([0-9a-f]{6})-")
+RUN_ID = re.compile(r"^[0-9a-f]{6}$")
+
+
+class RunLock:
+    """The lock a live run holds on RUNS_DIR/<id>.lock (its id, its pid and its folder inside)."""
+
+    def __init__(self, token, fh, path):
+        self.token, self.fh, self.path = token, fh, path
+
+    @classmethod
+    def take(cls, runs_dir=None):
+        """A new run id, not in use on the Docker daemon, with its lock held."""
+        runs_dir = runs_dir or RUNS_DIR
+        os.makedirs(runs_dir, exist_ok=True)
+        on_daemon = run_ids_on_daemon()
+        for _ in range(100):
+            token = _secrets.token_hex(3)
+            if token in on_daemon:
+                continue
+            path = os.path.join(runs_dir, token + ".lock")
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                continue
+            fh = os.fdopen(fd, "w")
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)      # the file is new: nobody holds it
+            return cls(token, fh, path)
+        raise RuntimeError("no free run id in %s" % runs_dir)
+
+    def describe(self, run_dir):
+        self.fh.seek(0)
+        self.fh.truncate()
+        json.dump({"pid": os.getpid(), "dir": run_dir, "started": int(time.time())}, self.fh)
+        self.fh.flush()
+
+    def release(self):
+        """The end of the run: its lock file goes when nothing of the run is left on the daemon;
+        else it stays, free, and the next run removes what is left."""
+        if self.token not in run_ids_on_daemon():
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+        self.fh.close()
+
+
+def run_state(token, runs_dir=None):
+    """("live", info) while the run's process holds its lock; ("over", info) when its lock file is
+    there and free; ("unknown", {}) when there is no lock file."""
+    path = os.path.join(runs_dir or RUNS_DIR, token + ".lock")
+    try:
+        fh = open(path, "r+")
+    except FileNotFoundError:
+        return "unknown", {}
+    with fh:
+        try:
+            info = json.loads(fh.read() or "{}")
+        except ValueError:
+            info = {}
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "live", info
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return "over", info
+
+
+def run_ids_on_daemon():
+    """{run id: [object names]} of every container, network and volume of a ci-local run on the
+    Docker daemon: by the run label, or by the name ci-local or act gives it."""
+    found = {}
+    for args, name in ((("ps", "-a"), "{{.Names}}"), (("network", "ls"), "{{.Name}}"), (("volume", "ls"), "{{.Name}}")):
+        r = docker(*args, "--format", '%s\t{{.Label "%s"}}' % (name, RUN_LABEL))
+        for line in r.stdout.splitlines():
+            obj, _, label = line.partition("\t")
+            m = RUN_NAME.match(obj)
+            for token in {label.strip() if RUN_ID.match(label.strip()) else None, m.group(1) if m else None} - {None}:
+                found.setdefault(token, []).append(obj)
+    return found
+
+
+def remove_run(token, run_dir, log):
+    """Remove every container, network and volume of the run `token`: its label, its names."""
+    return sweep("cilocal-%s-" % token, token, run_dir, log)
+
+
+def remove_leftovers(own, log, runs_dir=None):
+    """At a run's start: remove what earlier runs that are over left, and say what; name what a
+    live run holds, and what a run with no lock file left. Returns {id: "removed"|"live"|"unknown"}."""
+    out = {}
+    for token, names in sorted(run_ids_on_daemon().items()):
+        if token == own:
+            continue
+        state, info = run_state(token, runs_dir)
+        some = ", ".join(sorted(names)[:4]) + (", ..." if len(names) > 4 else "")
+        if state == "live":
+            log("leftovers: run %s is still running (pid %s): its %d objects are left (%s)" % (
+                token, info.get("pid", "?"), len(names), some))
+        elif state == "over":
+            removed = remove_run(token, info.get("dir"), None)
+            log("leftovers: run %s is over; removed %s (%s)" % (token, ", ".join(removed) or "nothing", some))
+            if token not in run_ids_on_daemon():     # else the next run tries again
+                try:
+                    os.unlink(os.path.join(runs_dir or RUNS_DIR, token + ".lock"))
+                except FileNotFoundError:
+                    pass
+        else:
+            log("leftovers: run %s has %d objects and no lock file, so whether it still runs is not known: "
+                "left (%s); when it is not running, `scripts/ci-local.sh --remove-run %s` removes them" % (
+                    token, len(names), some, token))
+        out[token] = state if state != "over" else "removed"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1703,7 +1906,8 @@ class JobDocker:
         if self.native:
             self.socket = os.path.join(self.temp, "docker.sock")
             self.proc = subprocess.Popen([sys.executable, "-I", PROXY_SCRIPT, "--listen", self.socket,
-                                          "--upstream", mac_docker_socket(), *self.labels()],
+                                          "--upstream", mac_docker_socket(), "--parent", str(os.getpid()),
+                                          *self.labels()],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          stdin=subprocess.DEVNULL, start_new_session=True)
             for _ in range(100):
@@ -1849,6 +2053,88 @@ def shell_command(shell, script):
     raise StepFailed("shell %r is not supported" % s)
 
 
+# A GitHub-hosted macOS runner has rustup: CARGO_HOME and RUSTUP_HOME are set and $CARGO_HOME/bin
+# (rustup and its proxies) is on the PATH, so a `run: rustup toolchain install` step needs no setup
+# action. A native job gets the same from this Mac's rustup: the proxies are links to it under the
+# tool cache's CARGO_HOME, and the toolchains go to the tool cache's RUSTUP_HOME, never ~/.rustup.
+RUSTUP_PROXIES = ("rustup", "cargo", "rustc", "rustdoc", "rust-gdb", "rust-gdbserver", "rust-lldb",
+                  "cargo-clippy", "clippy-driver", "cargo-fmt", "rustfmt", "cargo-miri", "rust-analyzer")
+
+
+def host_rustup(home=None):
+    """This Mac's rustup (Homebrew's, or rustup.rs's in ~/.cargo/bin), or None. `home` is this Mac's
+    home directory (default: the one ci-local runs with; a native job's HOME is another)."""
+    home = home or os.path.expanduser("~")
+    return shutil.which("rustup", path=BASE_PATH + ":" + os.path.join(home, ".cargo", "bin"))
+
+
+def runner_rustup(tool_cache, rustup):
+    """The environment a native job has rustup in, as a GitHub-hosted macOS runner has it:
+    {CARGO_HOME, RUSTUP_HOME} under `tool_cache`, with $CARGO_HOME/bin holding rustup and its
+    proxies (links to `rustup`, which dispatches on the name it is run as)."""
+    cargo_home = os.path.join(tool_cache, "cargo")
+    bindir = os.path.join(cargo_home, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    target = os.path.realpath(rustup)
+    with _FileLock(os.path.join(tool_cache, ".rustup-proxies.lock")):     # parallel native jobs
+        for name in RUSTUP_PROXIES:
+            link = os.path.join(bindir, name)
+            if os.path.islink(link):
+                if os.readlink(link) == target:
+                    continue
+            elif os.path.exists(link):
+                continue                # a real file (a tool a job installed there): not rustup's to replace
+            tmp = link + ".ci-local-new"
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+    return {"CARGO_HOME": cargo_home, "RUSTUP_HOME": os.path.join(tool_cache, "rustup")}
+
+
+# A GitHub-hosted macOS runner has a default keychain (its user's login keychain, unlocked), so a
+# test that stores an item in "the" keychain works there. A native job's HOME is the state
+# directory's, where macOS finds none ("A default keychain could not be found"). The job gets one of
+# its own: a keychain in that HOME, unlocked, made the default and the search list of the user domain
+# in that HOME's Library/Preferences/com.apple.security.plist, which is where `security` reads and
+# writes the user domain under $HOME. This Mac's own default keychain and search list (the person's
+# real HOME) are never read nor written; the keychain holds only what the jobs' tests store.
+RUNNER_KEYCHAIN = "ci-local.keychain-db"
+
+
+def runner_keychain(home, security="/usr/bin/security"):
+    """Make a throwaway keychain under `home` (a native job's HOME, never this Mac user's own) the
+    user domain's default and only keychain for every process run with HOME=`home`; it is unlocked
+    and never locks, as a runner's login keychain. Returns its path; raises RuntimeError when the
+    default it reads back is not that keychain."""
+    if os.path.realpath(home) == os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir):
+        raise RuntimeError("refusing to set the keychain of this Mac user's own home %s" % home)
+    keychains = os.path.join(home, "Library", "Keychains")
+    # Without Library/Preferences, `security default-keychain -s` exits 0 and keeps nothing.
+    os.makedirs(os.path.join(home, "Library", "Preferences"), exist_ok=True)
+    os.makedirs(keychains, exist_ok=True)
+    path = os.path.join(keychains, RUNNER_KEYCHAIN)
+    env = {"HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+    def sec(*args):
+        p = subprocess.run([security, *args], env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError("security %s: %s" % (args[0], (p.stderr or p.stdout).strip()))
+        return p.stdout
+
+    with _FileLock(os.path.join(keychains, ".ci-local.lock")):            # parallel native jobs
+        if not os.path.exists(path):
+            sec("create-keychain", "-p", "", path)    # an empty password: nothing to keep secret
+        sec("set-keychain-settings", path)            # no timeout, no lock on sleep
+        sec("unlock-keychain", "-p", "", path)
+        sec("list-keychains", "-d", "user", "-s", path)
+        sec("default-keychain", "-d", "user", "-s", path)
+        got = sec("default-keychain", "-d", "user").strip().strip('"')
+    if os.path.realpath(got) != os.path.realpath(path):
+        raise RuntimeError("the job's default keychain is %r, not %s" % (got, path))
+    return path
+
+
 class NativeRunner:
     def __init__(self, run, unit, needs_ctx, log, idx=0):
         self.run = run
@@ -1870,6 +2156,13 @@ class NativeRunner:
         self.status = "success"
         self.job_backend = "native-" + unit.slug
         self.docker = JobDocker(run, idx, native=True, temp=self.temp)
+        # The runner image's own environment and PATH (rustup, as a GitHub-hosted macOS runner has it)
+        rustup = host_rustup()
+        self.image_env = runner_rustup(self.tool_cache, rustup) if rustup else {}
+        self.image_path = ":".join(([os.path.join(self.image_env["CARGO_HOME"], "bin")] if rustup else [])
+                                   + [BASE_PATH])
+        # ... and a default keychain, unlocked, in the job's HOME
+        runner_keychain(self.home)
 
     # -- contexts
     def ctx(self, env):
@@ -1906,7 +2199,7 @@ class NativeRunner:
              "GITHUB_GRAPHQL_URL": gh["graphql_url"], "GITHUB_ACTOR": "ci-local",
              "GITHUB_TRIGGERING_ACTOR": "ci-local", "GITHUB_RUN_ID": gh["run_id"], "GITHUB_RUN_NUMBER": "1",
              "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW": u.wf_name, "GITHUB_JOB": u.job_id.rsplit("/", 1)[-1],
-             "GITHUB_RETENTION_DAYS": "90"}
+             "GITHUB_RETENTION_DAYS": "90", **self.image_env}
         return e
 
     # -- the job
@@ -2025,7 +2318,7 @@ class NativeRunner:
     def _proc_env(self, env, files=None):
         e = dict(env)
         e.update(files or {})
-        e["PATH"] = ":".join(self.path + [env.get("PATH") or BASE_PATH]) if "PATH" not in self.env else \
+        e["PATH"] = ":".join(self.path + [env.get("PATH") or self.image_path]) if "PATH" not in self.env else \
             ":".join(self.path + [self.env["PATH"]])
         return {k: ex.to_string(v) for k, v in e.items()}
 
@@ -2213,7 +2506,7 @@ class NativeRunner:
             raise StepFailed("dtolnay/rust-toolchain pinned to a commit needs the toolchain input")
         self.env.setdefault("RUSTUP_HOME", os.path.join(self.tool_cache, "rustup"))
         self.env.setdefault("CARGO_HOME", os.path.join(self.tool_cache, "cargo"))
-        rustup = shutil.which("rustup", path=BASE_PATH + ":" + os.path.expanduser("~/.cargo/bin"))
+        rustup = host_rustup()
         if not rustup:
             raise StepFailed("rustup is not installed on this Mac")
         args = [rustup, "toolchain", "install", tc, "--profile", "minimal", "--no-self-update"]
@@ -2320,11 +2613,183 @@ def _terminate(p):
             pass
 
 
+def terminate_all(children):
+    """End every child at once (each is given its 20 s side by side, not one after the other)."""
+    ts = [threading.Thread(target=_terminate, args=(p,), daemon=True) for p in list(children)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+# After Ctrl-C, how long the running jobs have to end by themselves (act removes its containers)
+# before they are stopped; a second Ctrl-C stops them at once.
+INTERRUPT_GRACE = 30
+
+
+def on_interrupt(run, signum):
+    """A signal to end the run (SIGINT, SIGTERM, SIGHUP). The handler only counts it and hands
+    the work to a thread: it runs on the main thread, which may hold the log's lock."""
+    run.interrupts = getattr(run, "interrupts", 0) + 1
+    run.stop = True
+    first = run.interrupts == 1
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+
+    def work():
+        if not first:
+            run.say("%s again: stopping the running jobs now" % name)
+            terminate_all(run.children)
+            return
+        run.say("interrupted (%s): ending the running jobs (%d s, then they are stopped; Ctrl-C again stops "
+                "them now), then removing everything of this run on the Docker daemon" % (name, INTERRUPT_GRACE))
+        for p in list(run.children):
+            try:
+                os.killpg(p.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.time() + INTERRUPT_GRACE
+        while run.children and time.time() < end and run.interrupts == 1:
+            time.sleep(0.5)
+        if run.children and run.interrupts == 1:
+            run.say("the running jobs did not end in %d s: stopping them" % INTERRUPT_GRACE)
+            terminate_all(run.children)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def remove_runs(tokens, runs_dir=None, out=print):
+    """--remove-run: remove what each run left; refused for a run that holds its lock."""
+    rc = 0
+    for token in tokens:
+        if not RUN_ID.match(token):
+            out("ci-local: %r is not a run id (six hexadecimal digits, as in cilocal-<id>-dns)" % token)
+            rc = 2
+            continue
+        state, info = run_state(token, runs_dir)
+        if state == "live":
+            out("ci-local: run %s is running (pid %s): nothing removed" % (token, info.get("pid", "?")))
+            rc = 1
+            continue
+        removed = remove_run(token, info.get("dir"), None)
+        out("ci-local: run %s: removed %s" % (token, ", ".join(removed) or "nothing (none of its objects is left)"))
+        if state == "over" and token not in run_ids_on_daemon():
+            try:
+                os.unlink(os.path.join(runs_dir or RUNS_DIR, token + ".lock"))
+            except FileNotFoundError:
+                pass
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# What decides a cell's outcome: its fingerprint. A recorded PASS is reused only for an equal one
+# (Scheduler.reusable), so every input that could change the outcome is in it; where it is not
+# clear whether one does, it is in. Left out, because they cannot change whether a cell passes:
+# --parallel, --heavy-parallel, --paths (it chooses which cells run, not how), --keep-tree,
+# --min-free-gb and --state-dir. Not in it either: what a job fetches from the network while it
+# runs (a package index, the newest patch of a toolchain channel), as on GitHub.
+
+# ci-local's own files: a change to any of them reruns every cell.
+CI_LOCAL_FILES = ("ci_local.py", "ci_local_expr.py", "ci_local_results.py", "ci_local_dns.py",
+                  "ci_local_docker_proxy.py", "ci_local_link_lld.sh", "ci-local.sh", "ci-local-constraints.txt",
+                  "ci-local-constraints.hashes.txt")
+# The environment act and its jobs inherit that can change what they do (values are hashed, never kept).
+FINGERPRINT_ENV = re.compile(r"^(?:ACT_|DOCKER_|CI_LOCAL_|BUILDX_|COMPOSE_)")
+
+
+def _probe(argv, env=None, cwd=None):
+    """A tool's answer (its version), or why there is none: either way part of a fingerprint."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env, cwd=cwd,
+                           stdin=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "unavailable: %s" % type(e).__name__
+    out = (r.stdout + r.stderr).strip()
+    return out if r.returncode == 0 else "exit %d: %s" % (r.returncode, out[:500])
+
+
+def ci_local_code():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return {n: cr.file_digest(os.path.join(here, n)) for n in CI_LOCAL_FILES}
+
+
+def run_fingerprint(run, sha, base_sha, ref, head_ref):
+    """What every cell's fingerprint holds: the tree and its history as the jobs see it, the
+    event, the options that change how a cell runs, ci-local's own code, the runner image, act,
+    and the Docker engine."""
+    a = run.args
+    return {
+        "schema": 1,
+        "tree": run.tree,                       # tracked and untracked files, not the ignored ones
+        "head": sha, "head_ref": head_ref, "base": base_sha,
+        # the branches a job's clone carries (prune_refs): gitleaks and `git log --all` read them
+        "origin_refs": cr.digest(git("for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin",
+                                     cwd=run.root)),
+        "repository": REPOSITORY, "event": a.event, "ref": ref,
+        "options": {"amd64": bool(a.amd64), "bind": a.bind, "gh_token": bool(a.gh_token),
+                    "no_needs": bool(a.no_needs)},
+        "ci_local": ci_local_code(),
+        "runner_image": RUNNER_IMAGE, "rustup": RUSTUP_VERSION,
+        "runner": {"cpus": RUNNER_CPUS, "memory_gb": RUNNER_MEMORY_GB},
+        "act": _probe(["act", "--version"]),
+        "docker": _probe(["docker", "version", "--format",
+                          "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}} {{.Server.KernelVersion}}"]),
+        "host_arch": platform.machine(),
+        "env": cr.digest(sorted((k, v) for k, v in os.environ.items() if FINGERPRINT_ENV.match(k))),
+    }
+
+
+def host_toolchain():
+    """The tools of this Mac a native-macos cell runs with: macOS, Xcode and its compiler, git,
+    bash, rustup (its toolchains go to the tool cache, by the job's own pin), and each Python
+    setup-python can pick."""
+    env = dict(os.environ, PATH=BASE_PATH)
+    pythons = set()
+    for d in BASE_PATH.split(":") + sorted(_glob.glob("/Library/Frameworks/Python.framework/Versions/*/bin")):
+        for p in _glob.glob(os.path.join(d, "python3*")):
+            if re.fullmatch(r"python3(\.\d+)?", os.path.basename(p)):
+                pythons.add(p)
+    rustup = host_rustup()
+    return {
+        "macos": platform.mac_ver()[0], "build": _probe(["sw_vers", "-buildVersion"]), "machine": platform.machine(),
+        "xcode": _probe(["xcode-select", "-p"]), "sdk": _probe(["xcrun", "--show-sdk-version"], env=env),
+        "clang": _probe(["clang", "--version"], env=env), "git": _probe(["git", "--version"], env=env),
+        "bash": _probe(["bash", "--version"], env=env).split("\n")[0],
+        "rustup": _probe([rustup, "--version"], env=env, cwd="/") if rustup else None,
+        "pythons": {p: "%s %s" % (_probe([p, "--version"], env=env), os.path.realpath(p)) for p in sorted(pythons)},
+    }
+
+
+def cell_fingerprint(run, u, needs_ctx):
+    """The sha256 of everything that decides the outcome of cell `u` in this run: what every cell
+    holds (run_fingerprint), the cell itself (its workflow, job, matrix values, class, runner,
+    how its tree reaches it, its skipped and stood-in steps, its inputs), the results and outputs
+    of the jobs it needs, and, for the cells that use them, the emulator and this Mac's tools."""
+    f = dict(run.fp_base, cell={
+        "uid": u.uid, "workflow": u.wf, "job": u.job_id, "matrix": u.cell, "class": u.cls, "runner": u.label,
+        "bind": u.bind, "arm_for_x86": u.arm_for_x86, "skipped_steps": u.skipped_steps,
+        "standin_steps": u.standin_steps, "inputs": getattr(u, "inputs", None),
+        "caller": u.caller[0] if u.caller else None}, needs=needs_ctx)
+    if u.cls == "emulated-amd64":
+        f["emulator"] = run.emulator
+    if u.cls == "native-macos":
+        f["host"] = run.host_toolchain()
+    return cr.digest(f)
+
+
+def resume_command(run):
+    """The command that goes on from this run: the same one, without --fresh (which would run
+    every cell again)."""
+    argv = [a for a in run.argv if a != "--fresh"]
+    return "scripts/ci-local.sh" + ("" if not argv else " " + " ".join(shlex.quote(a) for a in argv))
+
+
 # ---------------------------------------------------------------------------
 # A run.
 
 class Run:
-    def __init__(self, args, units):
+    def __init__(self, args, units, token=None):
         self.args = args
         self.root = args.root
         self.state = os.path.abspath(args.state_dir or os.path.join(self.root, ".scratch", "ci-local"))
@@ -2335,7 +2800,7 @@ class Run:
             n += 1
             self.dir = os.path.join(self.state, "%s-%d" % (stamp, n))
         os.makedirs(self.dir)
-        self.token = _secrets.token_hex(3)
+        self.token = token or _secrets.token_hex(3)     # main: the id of the run's lock (RunLock)
         self.src = os.path.join(self.dir, "src", os.path.basename(self.root.rstrip("/")))
         self.event_path = os.path.join(self.dir, "event.json")
         self.empty = os.path.join(self.dir, "empty")
@@ -2343,11 +2808,18 @@ class Run:
         self.children = set()
         self.lock = threading.Lock()
         self.stop = False
+        self.interrupts = 0             # the signals that ended it (on_interrupt)
         self.units = units
         self.results = {}
         self.gh_token = None
         self.emulator = None
         self.dns = None                 # the address of the run's resolver (start_dns)
+        self.tree = None                # the git tree id of the tree the jobs run on (snapshot)
+        self.records = None             # the recorded passes (ci_local_results.Records), set by main
+        self.fp_base = None             # what every cell's fingerprint holds (run_fingerprint)
+        self.recorded = []              # the fingerprints this run recorded
+        self.argv = []                  # the command line, for "run the same command again"
+        self._host = None
         self.run_log = open(os.path.join(self.dir, "run.log"), "a", encoding="utf-8")
 
     def redact(self, text):
@@ -2360,9 +2832,20 @@ class Run:
     def say(self, msg):
         line = "%s %s" % (time.strftime("%H:%M:%S"), self.redact(msg))
         with self.lock:
-            print(line, flush=True)
+            # The terminal may be gone (closed, or the command that started this run ended):
+            # a line that cannot be printed never stops the run, nor its clean-up.
+            try:
+                print(line, flush=True)
+            except (OSError, ValueError):
+                pass
             self.run_log.write(line + "\n")
             self.run_log.flush()
+
+    def host_toolchain(self):
+        """The Mac's tools a native-macos cell uses, read once per run (cell_fingerprint)."""
+        if self._host is None:
+            self._host = host_toolchain()
+        return self._host
 
     # -- the tree every job runs on
     def prune_refs(self, sha):
@@ -2395,35 +2878,25 @@ class Run:
 
     def snapshot(self):
         """A clone of the repository at HEAD with the working tree's changes on top (tracked and
-        untracked, git-ignored files left out), so that every job sees the tree as it is now and a
-        git command in a job finds a repository of its own (a worktree's .git is a pointer that a
-        container cannot follow)."""
+        untracked, staged or not, git-ignored files left out), so that every job sees the tree as
+        it is now and a git command in a job finds a repository of its own (a worktree's .git is
+        a pointer that a container cannot follow). The changes are read as one git tree
+        (ci_local_results.worktree_tree, which leaves the repository's index alone); the same
+        tree id is in every cell's fingerprint, so a recorded pass names exactly what it ran on.
+        In the clone the changes are left uncommitted and unstaged, as they are here."""
+        self.tree = cr.worktree_tree(self.root)
         os.makedirs(os.path.dirname(self.src))
         git("clone", "--quiet", "--local", "--no-checkout", self.root, self.src, cwd=self.root)
-        sha = git("rev-parse", "HEAD")
+        sha = git("rev-parse", "HEAD", cwd=self.root)
         git("checkout", "--quiet", "--detach", sha, cwd=self.src)
         self.prune_refs(sha)
         base = self.base_sha
         if base:
             git("update-ref", "refs/remotes/origin/main", base, cwd=self.src)
-        changed = git("ls-files", "-z", "-m", "-o", "--exclude-standard", cwd=self.root)
-        n = 0
-        for rel in [p for p in changed.split("\0") if p]:
-            s, d = os.path.join(self.root, rel), os.path.join(self.src, rel)
-            if os.path.lexists(s):
-                os.makedirs(os.path.dirname(d), exist_ok=True)
-                if os.path.lexists(d):
-                    os.remove(d)
-                if os.path.islink(s):
-                    os.symlink(os.readlink(s), d)
-                else:
-                    shutil.copy2(s, d)
-                n += 1
-        for rel in [p for p in git("ls-files", "-z", "-d", cwd=self.root).split("\0") if p]:
-            d = os.path.join(self.src, rel)
-            if os.path.lexists(d):
-                os.remove(d)
-                n += 1
+        git("read-tree", "-u", "--reset", self.tree, cwd=self.src)
+        git("reset", "--quiet", cwd=self.src)
+        n = len([p for p in git("diff", "--name-only", "-z", "--no-renames", sha, self.tree,
+                                cwd=self.src).split("\0") if p])
         return sha, n
 
 
@@ -2527,14 +3000,107 @@ class Scheduler:
                 return False
         return True
 
-    def finish(self, u, status, detail="", seconds=0.0, outputs=None, log=None):
+    def finish(self, u, status, detail="", seconds=0.0, outputs=None, log=None, reused=None):
+        network = None
+        if status in ("fail", "error") and not reused:
+            network = cr.network_signs(detail) or (cr.network_signs_in_file(log) if log else None)
+        if status == "pass" and not reused:
+            self.record(u, outputs or {}, log, seconds)
         with self.cv:
             self.done[id(u)] = {"status": status, "detail": detail, "seconds": seconds,
-                                "outputs": outputs or {}, "log": log}
+                                "outputs": outputs or {}, "log": log, "reused": reused, "network": network}
             self.running.pop(id(u), None)
             self.ports -= getattr(u, "_ports", set())
             self.cv.notify_all()
-        self.run.say("%-9s %s%s" % (status.upper(), u.uid, (" - " + detail) if detail else ""))
+        if reused:
+            self.run.say("%-9s %s (PASS in %s)" % ("REUSED", u.uid, reused))
+        else:
+            label = status.upper() + (" (network?)" if network else "")
+            self.run.say("%-9s %s%s" % (label, u.uid, (" - " + detail) if detail else "") +
+                         ("  [%s]" % network if network else ""))
+
+    # -- the passes kept between runs
+    def reusable(self, u):
+        """The recorded PASS cell `u` may reuse, or None. Its fingerprint is taken once, when its
+        needs have run (it holds their results and outputs), and kept for recording its pass."""
+        run = self.run
+        if getattr(run, "records", None) is None or getattr(u, "_no_reuse", False):
+            return None
+        if getattr(u, "_fp", None) is None:
+            try:
+                u._fp = cell_fingerprint(run, u, self._needs_ctx(u))
+            except Exception as e:     # it runs; its pass is not recorded
+                u._fp, u._no_reuse = "", True
+                run.say("note: %s has no fingerprint (%s): it runs, and its result is not kept" % (u.uid, e))
+                return None
+        if not u._fp or run.args.fresh:
+            return None
+        rec = run.records.load(u._fp)
+        if rec is None or rec.get("uid") != u.uid:
+            return None
+        for a in rec.get("artifacts") or []:
+            blob = os.path.join(a.get("dir", ""), _safe(a.get("name", "")) + ".blob")
+            if not os.path.isfile(blob) or os.path.getsize(blob) != a.get("size"):
+                u._no_reuse = True
+                run.say("RERUN     %s: its PASS in %s uploaded %s, which is no longer there" % (
+                    u.uid, rec.get("run"), a.get("name")))
+                return None
+        return rec
+
+    def reuse(self, u, rec):
+        """Finish `u` as its recorded PASS, with its outputs and the artifacts it uploaded; False
+        when an artifact cannot be brought over (the cell then runs)."""
+        run = self.run
+        adopted = []
+        try:
+            for a in rec.get("artifacts") or []:
+                blob = os.path.join(a["dir"], _safe(a["name"]) + ".blob")
+                if cr.file_digest(blob) != a["sha256"]:
+                    raise ValueError("%s changed since it was uploaded" % a["name"])
+                if run.store.adopt(a, blob) is None:
+                    raise ValueError("an artifact named %s is already in this run" % a["name"])
+                adopted.append(a["name"])
+        except (OSError, KeyError, ValueError) as e:
+            for name in adopted:
+                run.store.delete(name)
+            u._no_reuse = True
+            run.say("RERUN     %s: its PASS in %s cannot be reused (%s)" % (u.uid, rec.get("run"), e))
+            return False
+        try:
+            run.records.touch(u._fp, os.path.basename(run.dir))
+        except OSError:
+            pass
+        self.finish(u, "pass", "PASS in %s" % rec["run"], 0, rec.get("outputs") or {}, rec.get("log"),
+                    reused=rec["run"])
+        return True
+
+    def record(self, u, outputs, log, seconds):
+        """Keep the PASS of `u` for the next run. Not after an interrupt (a pass then is not
+        trusted), and not when an output holds the --gh-token value."""
+        run = self.run
+        fp = getattr(u, "_fp", None)
+        if not fp or getattr(run, "records", None) is None or run.stop:
+            return
+        if run.gh_token and run.gh_token in json.dumps(outputs, default=str):
+            return
+        backend = getattr(u, "_backend", None)
+        arts = []
+        store = getattr(run, "store", None)
+        if store is not None and backend:
+            for m in store.all():
+                if m.get("job") == backend:
+                    blob = store.blob_path(m["name"])
+                    arts.append({"name": m["name"], "mime": m.get("mime"), "size": os.path.getsize(blob),
+                                 "digest": m.get("digest"), "sha256": cr.file_digest(blob), "job": backend,
+                                 "dir": os.path.abspath(store.dir)})
+        now = time.time()
+        name = os.path.basename(run.dir)
+        try:
+            run.records.save(fp, {"uid": u.uid, "run": name, "recorded_at": now, "last_used": now, "last_run": name,
+                                  "seconds": round(seconds, 1), "outputs": outputs, "log": log, "artifacts": arts})
+            run.recorded.append(fp)
+        except OSError as e:
+            run.say("warning: the PASS of %s could not be kept for the next run (%s)" % (u.uid, e))
 
     def decide(self, u):
         """None to run it, or (status, why) when it does not run."""
@@ -2624,6 +3190,8 @@ class Scheduler:
                 log("# skipped step: %s (%s)" % (lab, why))
             try:
                 nctx = self._needs_ctx(u)
+                # the job id its artifacts carry (the artifacts a recorded pass names)
+                u._backend = "native-" + u.slug if u.cls == "native-macos" else "act-%d" % idx
                 if u.cls == "native-macos":
                     status, outs = NativeRunner(self.run, u, nctx, log, idx).execute()
                 else:
@@ -2720,6 +3288,17 @@ class Scheduler:
                         else:
                             self.units[i:i + 1] = cells
                             pending += cells
+                        progressed = True
+                        continue
+                    rec = self.reusable(u)
+                    if rec is not None:
+                        pending.remove(u)
+                        self.cv.release()
+                        try:
+                            if not self.reuse(u, rec):
+                                pending.append(u)       # it runs after all
+                        finally:
+                            self.cv.acquire()
                         progressed = True
                         continue
                     if len(self.running) >= self.parallel:
@@ -3025,32 +3604,52 @@ def prefetch_actions(run, units):
 
 def summary(run, sched, t_start):
     rows, counts_ = [], {}
+    network = []
     for u in sched.units:
         d = sched.done.get(id(u), {"status": "skipped", "detail": "not reached", "seconds": 0})
-        counts_[d["status"]] = counts_.get(d["status"], 0) + 1
+        kind = "reused" if d.get("reused") else d["status"]
+        counts_[kind] = counts_.get(kind, 0) + 1
         note = d["detail"] or ("skips: " + "; ".join(s[1] for s in u.skipped_steps) if u.skipped_steps else "")
         if u.cls == "emulated-amd64" and d["status"] not in ("skipped", "not-local"):
             note = "emulated by %s" % (run.emulator or "an unknown emulator") + ("; " + note if note else "")
+        result = "REUSED" if d.get("reused") else d["status"].upper()
+        if d.get("network"):
+            result += " (network?)"
+            note = (note + "; " if note else "") + "the log shows: " + d["network"]
+            network.append(u.uid)
         rows.append([u.wf.rsplit(".", 1)[0], u.job_id + ("[%s]" % cell_label(u.cell) if u.cell else ""),
-                     u.cls or "", d["status"].upper(), "%ds" % d["seconds"] if d["seconds"] else "", note])
-    order = {"FAIL": 0, "ERROR": 0, "PASS": 1, "SKIPPED": 2, "NOT-LOCAL": 3}
-    rows.sort(key=lambda r: (order.get(r[3], 9), r[0], r[1]))
+                     u.cls or "", result, "%ds" % d["seconds"] if d["seconds"] else "", note])
+    order = {"FAIL": 0, "ERROR": 0, "PASS": 1, "REUSED": 1, "SKIPPED": 2, "NOT-LOCAL": 3}
+    rows.sort(key=lambda r: (order.get(r[3].split()[0], 9), r[0], r[1]))
     table = render_table(rows, ["WORKFLOW", "JOB", "CLASS", "RESULT", "TIME", "NOTE"])
     total = time.time() - t_start
     tail = "\n%s in %dm%02ds; logs in %s" % (", ".join("%s %d" % (k, v) for k, v in sorted(counts_.items())),
                                             total // 60, total % 60, run.dir)
     if run.emulator is not None:
         tail += "\nx86-64 emulation: %s" % run.emulator
+    if network:
+        tail += ("\n%d failed cell%s (network?): these look like an outage: once the network is back, rerun the "
+                 "same command; the passes are kept" % (len(network), "" if len(network) == 1 else "s"))
+    if counts_.get("fail") or counts_.get("error") or run.stop:
+        kept = counts_.get("pass", 0) + counts_.get("reused", 0)
+        tail += ("\n%s: to go on from here, run the same command again: %s\n(the %d passes are kept and "
+                 "reused while nothing they ran on changes; --fresh runs every cell again)" % (
+                     "interrupted" if run.stop else "not every cell passed", resume_command(run), kept))
     table, tail = run.redact(table), run.redact(tail)
     with open(os.path.join(run.dir, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write(table + tail + "\n")
     rows_json = [dict(u.row(), result=sched.done.get(id(u), {}).get("status"),
                       seconds=round(sched.done.get(id(u), {}).get("seconds", 0), 1),
                       detail=sched.done.get(id(u), {}).get("detail"),
-                      log=sched.done.get(id(u), {}).get("log")) for u in sched.units]
+                      log=sched.done.get(id(u), {}).get("log"),
+                      reused_from=sched.done.get(id(u), {}).get("reused"),
+                      network=sched.done.get(id(u), {}).get("network")) for u in sched.units]
     with open(os.path.join(run.dir, "summary.json"), "w", encoding="utf-8") as fh:
         fh.write(run.redact(json.dumps(rows_json, indent=2)))
-    print("\n" + table + tail)
+    try:
+        print("\n" + table + tail)
+    except (OSError, ValueError):       # the terminal is gone: summary.txt has it
+        pass
     return counts_
 
 
@@ -3089,8 +3688,14 @@ def parse_args(argv):
     p.add_argument("--no-bind", dest="bind", action="store_false", help="copy every Linux job's tree")
     p.add_argument("--keep-tree", action="store_true",
                    help="keep the run's copy of the tree and the native jobs' workspaces (default: removed at the end)")
+    p.add_argument("--fresh", action="store_true",
+                   help="reuse no recorded PASS: run every cell (its passes are still recorded for the next run)")
     p.add_argument("--min-free-gb", type=int, default=80, help="start no heavy job below this much free disk")
     p.add_argument("--state-dir", help="where runs, logs and caches go (default: <repo>/.scratch/ci-local)")
+    p.add_argument("--remove-run", metavar="ID", action="append", default=[],
+                   help="remove every container, network and volume of the ci-local run ID (its label "
+                        "brutor.ci-local.run, its names cilocal-ID-* and act-cilocal-ID-*), and run nothing; "
+                        "refused while that run holds its lock (repeatable)")
     p.add_argument("--root", default=ROOT, help=argparse.SUPPRESS)
     return p.parse_args(argv)
 
@@ -3109,7 +3714,8 @@ def resolve_base(root, base):
 
 def main(argv=None):
     global REPOSITORY
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = parse_args(argv)
     root = args.root
     REPOSITORY = repository_of(root)
     sha = git("rev-parse", "HEAD", cwd=root)
@@ -3140,58 +3746,83 @@ def main(argv=None):
     args.parallel = args.parallel or light
     args.heavy_parallel = args.heavy_parallel or heavy
 
-    run = Run(args, todo)
-    run.base_sha = base_sha
-    run.units_by_caller = {}
-    for wf in {u.wf for u in todo}:
-        doc = load_workflow(os.path.join(root, WORKFLOWS, wf))
-        for jid, job in (doc.get("jobs") or {}).items():
-            if job.get("uses"):
-                run.units_by_caller[(wf, jid)] = job
-    t_start = time.time()
-    run.say("ci-local run %s: %d cells, event %s (base %s %s), %d at once, %d heavy" % (
-        os.path.basename(run.dir), len(todo), args.event, base_name, base_sha[:12], args.parallel, args.heavy_parallel))
-    if args.gh_token:
-        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
-        if r.returncode != 0 or not r.stdout.strip():
-            raise SystemExit("ci_local: --gh-token: `gh auth token` gives no token")
-        run.gh_token = r.stdout.strip()
-    sha_, n = run.snapshot()
-    run.say("the tree: %s at %s, %d changed files on top" % (run.src, sha_[:12], n))
-    payload = event_payload(args.event, sha, ref, "main", base_sha, head_ref)
-    with open(run.event_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
-    run.store = ArtifactStore(os.path.join(run.dir, "artifacts"))
-    run.server = ArtifactServer(run.store).start()
-    if any(u.cls in ("act", "emulated-amd64") and u.trigger[0] for u in todo):
-        prefetch_actions(run, todo)
-        run.dns = start_dns(run)
-    if any(u.cls == "emulated-amd64" and u.trigger[0] for u in todo):
-        ensure_image("linux/amd64", run.say)
-        run.emulator = probe_emulator("cilocal-%s-emulator-probe" % run.token) or "unknown (the probe failed)"
-        run.say("x86-64 emulation: %s (Docker Desktop's Rosetta setting: %s)" % (
-            run.emulator, {True: "on", False: "off", None: "not found"}[rosetta_setting()]))
-    sched = Scheduler(run, todo, args.parallel, args.heavy_parallel)
+    if args.remove_run:
+        return remove_runs(args.remove_run)
+
+    # The run's lock first: from here on, what the run makes on the Docker daemon is its own, and
+    # whatever ends it (the jobs' end, Ctrl-C, SIGTERM, SIGHUP, an error) removes it.
+    lock = RunLock.take()
+    run = Run(args, todo, token=lock.token)
+    run.argv = argv
+    lock.describe(run.dir)
+    run.server = None
+    sched = None
 
     def on_signal(signum, frame):
-        if run.stop:
-            return
-        run.stop = True
-        run.say("interrupted: ending the running jobs and removing their containers")
-        for p in list(run.children):
-            try:
-                os.killpg(p.pid, signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
+        on_interrupt(run, signum)
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    t_start = time.time()
     try:
+        remove_leftovers(run.token, run.say)
+        run.base_sha = base_sha
+        run.units_by_caller = {}
+        for wf in {u.wf for u in todo}:
+            doc = load_workflow(os.path.join(root, WORKFLOWS, wf))
+            for jid, job in (doc.get("jobs") or {}).items():
+                if job.get("uses"):
+                    run.units_by_caller[(wf, jid)] = job
+        run.say("ci-local run %s (id %s): %d cells, event %s (base %s %s), %d at once, %d heavy" % (
+            os.path.basename(run.dir), run.token, len(todo), args.event, base_name, base_sha[:12], args.parallel,
+            args.heavy_parallel))
+        if args.gh_token:
+            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+            if r.returncode != 0 or not r.stdout.strip():
+                raise SystemExit("ci_local: --gh-token: `gh auth token` gives no token")
+            run.gh_token = r.stdout.strip()
+        sha_, n = run.snapshot()
+        run.say("the tree: %s at %s, %d changed files on top (tree %s)" % (run.src, sha_[:12], n, run.tree[:12]))
+        run.records = cr.Records(os.path.join(run.state, "results"))
+        pruned = run.records.prune()
+        if pruned:
+            run.say("results: %d recorded passes unused for %d days (or beyond the newest %d) removed" % (
+                pruned, cr.KEEP_DAYS, cr.MAX_RECORDS))
+        run.fp_base = run_fingerprint(run, sha_, base_sha, ref, head_ref)
+        inside = os.path.relpath(os.path.realpath(run.state), os.path.realpath(root))
+        if not inside.startswith(os.pardir) and subprocess.run(
+                ["git", "check-ignore", "-q", inside], cwd=root).returncode != 0:
+            run.say("warning: the state directory %s is in the repository and not git-ignored: its logs are part "
+                    "of the tree each run fingerprints, so no recorded PASS can be reused" % run.state)
+        if args.fresh:
+            run.say("--fresh: no recorded PASS is reused; every cell runs")
+        payload = event_payload(args.event, sha, ref, "main", base_sha, head_ref)
+        with open(run.event_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        run.store = ArtifactStore(os.path.join(run.dir, "artifacts"))
+        run.server = ArtifactServer(run.store).start()
+        if not run.stop and any(u.cls in ("act", "emulated-amd64") and u.trigger[0] for u in todo):
+            prefetch_actions(run, todo)
+            run.dns = start_dns(run)
+        if not run.stop and any(u.cls == "emulated-amd64" and u.trigger[0] for u in todo):
+            ensure_image("linux/amd64", run.say)
+            run.emulator = probe_emulator("cilocal-%s-emulator-probe" % run.token) or "unknown (the probe failed)"
+            run.say("x86-64 emulation: %s (Docker Desktop's Rosetta setting: %s)" % (
+                run.emulator, {True: "on", False: "off", None: "not found"}[rosetta_setting()]))
+        sched = Scheduler(run, todo, args.parallel, args.heavy_parallel)
         sched.go()
     finally:
-        for p in list(run.children):
-            _terminate(p)
-        sweep("cilocal-%s-" % run.token, run.token, run.dir, run.say)
-        run.server.stop()
+        terminate_all(run.children)
+        removed = remove_run(run.token, run.dir, None)
+        run.say("removed what the run made on the Docker daemon: %s" % ", ".join(removed) if removed
+                else "nothing of the run is left on the Docker daemon")
+        left = run_ids_on_daemon().get(run.token)
+        if left:
+            # Said exactly; its lock file stays, so the next run removes them at its start.
+            run.say("LEFT on the Docker daemon by this run: %s. The next ci-local run removes them at its start; "
+                    "`scripts/ci-local.sh --remove-run %s` removes them now" % (", ".join(sorted(left)), run.token))
+        lock.release()
+        if run.server is not None:
+            run.server.stop()
         if not args.keep_tree:
             for d in (os.path.dirname(run.src), os.path.join(run.dir, "native"), os.path.join(run.dir, "cells")):
                 shutil.rmtree(d, ignore_errors=True)
@@ -3199,6 +3830,11 @@ def main(argv=None):
     if leaked:
         run.say("the --gh-token value was in %d files of the run (artifacts, workspaces), now deleted: %s" % (
             len(leaked), ", ".join(leaked[:10])))
+        # No pass of such a run is reused: which cell wrote it is not known.
+        for fp in run.recorded:
+            run.records.remove(fp)
+        if run.recorded:
+            run.say("the %d passes this run recorded are dropped: they run again next time" % len(run.recorded))
     c = summary(run, sched, t_start)
     if leaked:
         return 1

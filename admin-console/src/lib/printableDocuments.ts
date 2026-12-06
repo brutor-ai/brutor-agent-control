@@ -324,7 +324,9 @@ export function printContractDocument(doc: Dict): void {
              ['Hash', `<span class="mono">${esc(contract.hash)}</span>`],
              ['Hash algorithm', esc(contract.hash_algorithm)],
              ['Created', `${esc(contract.created_at)} by ${esc(contract.created_by)}`],
-             ['Approved', contract.approved_by ? `${esc(contract.approved_at)} by ${esc(contract.approved_by)}` : ''],
+             ['Approved', contract.approved_by
+                 ? `${esc(contract.approved_at)} by ${esc(contract.approved_by)}${contract.self_approved === true ? ' <span class="pill mut">self-approved: no second person</span>' : ''}`
+                 : ''],
              ['Promoted', esc(contract.promoted_at)],
          ])}</table>
          <h2>Authorization closure</h2>

@@ -83,32 +83,6 @@ CREATE TYPE public.grouptype AS ENUM (
 
 
 --
--- Name: policybundlestatus; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.policybundlestatus AS ENUM (
-    'DRAFT',
-    'VALIDATED',
-    'ACTIVE',
-    'SUPERSEDED',
-    'ROLLED_BACK'
-);
-
-
---
--- Name: policyeventtype; Type: TYPE; Schema: public; Owner: -
---
-
-CREATE TYPE public.policyeventtype AS ENUM (
-    'VALIDATED',
-    'APPLIED',
-    'ROLLED_BACK',
-    'DRY_RUN',
-    'SUPERSEDED'
-);
-
-
---
 -- Name: scriptexecutionmode; Type: TYPE; Schema: public; Owner: -
 --
 
@@ -1103,6 +1077,39 @@ CREATE TABLE public.action_records (
 
 
 --
+-- Name: admin_device_authorizations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_device_authorizations (
+    id character varying(50) NOT NULL,
+    device_code_sha256 character varying(64) NOT NULL,
+    user_code_sha256 character varying(64) NOT NULL,
+    client_kind character varying(16) NOT NULL,
+    client character varying(128),
+    host_label character varying(128),
+    ip_address character varying(45),
+    user_agent text,
+    requested_scope json,
+    read_only boolean NOT NULL,
+    status character varying(16) NOT NULL,
+    interval_seconds integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    last_polled_at timestamp with time zone,
+    decided_at timestamp with time zone,
+    approver_admin_type character varying(32),
+    approver_admin_id character varying(50),
+    approver_tenant_id character varying(255),
+    granted_scope json,
+    session_id character varying(50),
+    issued_at timestamp with time zone,
+    CONSTRAINT ck_admin_device_authorizations_client_kind CHECK (((client_kind)::text = 'cli'::text)),
+    CONSTRAINT ck_admin_device_authorizations_interval CHECK ((interval_seconds > 0)),
+    CONSTRAINT ck_admin_device_authorizations_status CHECK (((status)::text = ANY ((ARRAY['approved'::character varying, 'denied'::character varying, 'expired'::character varying, 'issued'::character varying, 'pending'::character varying])::text[])))
+);
+
+
+--
 -- Name: admin_mfa_resets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1313,6 +1320,8 @@ CREATE TABLE public.agent_identities (
     deleted_at timestamp with time zone,
     deleted_by character varying(255),
     credential_binding character varying(16) DEFAULT 'any'::character varying NOT NULL,
+    approved_builds jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT ck_agent_identities_approved_builds CHECK (((jsonb_typeof(approved_builds) = 'array'::text) AND (jsonb_array_length(approved_builds) <= 64) AND (NOT jsonb_path_exists(approved_builds, '$[*]?(!(@ like_regex "^sha256:[0-9a-f]{64}$"))'::jsonpath)))),
     CONSTRAINT ck_agent_identities_credential_binding CHECK (((credential_binding)::text = ANY ((ARRAY['any'::character varying, 'token'::character varying, 'mtls'::character varying, 'pop'::character varying])::text[]))),
     CONSTRAINT ck_agent_identities_deleted CHECK ((((status)::text = 'deleted'::text) = (deleted_at IS NOT NULL))),
     CONSTRAINT ck_agent_identities_required_claims CHECK (((required_claims IS NULL) OR (jsonb_typeof(required_claims) = 'object'::text)))
@@ -1332,6 +1341,7 @@ CREATE TABLE public.agent_identity_approval_history (
     valid_to timestamp with time zone,
     changed_by character varying(255),
     source character varying(32) NOT NULL,
+    approved_builds jsonb DEFAULT '[]'::jsonb NOT NULL,
     CONSTRAINT ck_agent_identity_approval_history_period CHECK (((valid_to IS NULL) OR (valid_to >= valid_from))),
     CONSTRAINT ck_agent_identity_approval_history_source CHECK (((source)::text = ANY ((ARRAY['declaration'::character varying, 'backfill_contract'::character varying, 'backfill_live'::character varying])::text[])))
 );
@@ -1886,7 +1896,12 @@ CREATE TABLE public.ai_system_contracts (
     approved_by character varying(255),
     approved_at timestamp with time zone,
     promoted_at timestamp with time zone,
-    rejection_reason text
+    rejection_reason text,
+    created_by_principal character varying(32),
+    created_by_id character varying(64),
+    approved_by_principal character varying(32),
+    approved_by_id character varying(64),
+    self_approved boolean DEFAULT false NOT NULL
 );
 
 
@@ -3141,6 +3156,51 @@ CREATE TABLE public.compliance_reports (
     countersignatures jsonb DEFAULT '[]'::jsonb NOT NULL,
     generated_by character varying(255),
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: config_ownership; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.config_ownership (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    kind character varying(64) NOT NULL,
+    resource_id character varying(255) NOT NULL,
+    name character varying(255) NOT NULL,
+    stack character varying(63) NOT NULL,
+    applied_digest character varying(71) NOT NULL,
+    plan_digest character varying(71) NOT NULL,
+    fingerprint_kid character varying(16),
+    labels jsonb,
+    generated_by character varying(128),
+    applied_at timestamp with time zone DEFAULT now() NOT NULL,
+    applied_by character varying(255) NOT NULL,
+    channel character varying(20) NOT NULL,
+    CONSTRAINT ck_config_ownership_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_config_ownership_stack CHECK (((stack)::text ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'::text)),
+    CONSTRAINT ck_config_ownership_stack_length CHECK (((length((stack)::text) >= 1) AND (length((stack)::text) <= 63)))
+);
+
+
+--
+-- Name: config_stacks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.config_stacks (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(255) NOT NULL,
+    name character varying(63) NOT NULL,
+    description text,
+    labels jsonb,
+    prune boolean DEFAULT false NOT NULL,
+    generated_by character varying(128),
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_config_stacks_description_length CHECK (((description IS NULL) OR (length(description) <= 1024))),
+    CONSTRAINT ck_config_stacks_name CHECK (((name)::text ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'::text)),
+    CONSTRAINT ck_config_stacks_name_length CHECK (((length((name)::text) >= 1) AND (length((name)::text) <= 63)))
 );
 
 
@@ -5658,21 +5718,30 @@ CREATE TABLE public.platform_settings (
 
 
 --
--- Name: policy_bundle_events; Type: TABLE; Schema: public; Owner: -
+-- Name: policy_bundle_versions; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.policy_bundle_events (
+CREATE TABLE public.policy_bundle_versions (
     id character varying(255) NOT NULL,
     tenant_id character varying(255) NOT NULL,
-    bundle_id character varying(255),
-    scope_group_id character varying(255) NOT NULL,
-    event_type public.policyeventtype NOT NULL,
-    diff json,
-    dry_run_result json,
-    admin_id character varying(255) NOT NULL,
-    admin_type character varying(20) NOT NULL,
-    ip_address character varying(50),
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    bundle_id character varying(255) NOT NULL,
+    version integer NOT NULL,
+    documents json NOT NULL,
+    documents_digest character varying(80) NOT NULL,
+    plan_digest character varying(80) NOT NULL,
+    action character varying(16) NOT NULL,
+    rollback_of integer,
+    summary json NOT NULL,
+    message text,
+    source character varying(16) NOT NULL,
+    source_ref character varying(500),
+    applied_at timestamp with time zone NOT NULL,
+    applied_by character varying(255) NOT NULL,
+    channel character varying(32),
+    CONSTRAINT ck_policy_bundle_versions_action CHECK (((action)::text = ANY ((ARRAY['apply'::character varying, 'rollback'::character varying])::text[]))),
+    CONSTRAINT ck_policy_bundle_versions_rollback_of CHECK ((((action)::text = 'rollback'::text) = (rollback_of IS NOT NULL))),
+    CONSTRAINT ck_policy_bundle_versions_source CHECK (((source)::text = ANY ((ARRAY['api'::character varying, 'ci_cd'::character varying, 'admin_ui'::character varying, 'cli'::character varying])::text[]))),
+    CONSTRAINT ck_policy_bundle_versions_version CHECK ((version >= 1))
 );
 
 
@@ -5683,25 +5752,17 @@ CREATE TABLE public.policy_bundle_events (
 CREATE TABLE public.policy_bundles (
     id character varying(255) NOT NULL,
     tenant_id character varying(255) NOT NULL,
-    scope_group_id character varying(255) NOT NULL,
-    scope_group_path character varying(1000),
-    name character varying(255) NOT NULL,
+    name character varying(63) NOT NULL,
     description text,
-    version character varying(50) NOT NULL,
     labels json,
-    yaml_content text NOT NULL,
-    resolved_config json,
-    status public.policybundlestatus NOT NULL,
-    is_active boolean NOT NULL,
-    diff_summary json,
-    source character varying(50),
-    source_ref character varying(500),
-    applied_at timestamp with time zone,
-    applied_by character varying(255),
-    rolled_back_at timestamp with time zone,
-    rolled_back_by character varying(255),
+    scope_group_id character varying(255),
+    active_version integer,
+    latest_version integer NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    created_by character varying(255)
+    created_by character varying(255),
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_policy_bundles_active_version CHECK (((active_version IS NULL) OR ((active_version >= 1) AND (active_version <= latest_version)))),
+    CONSTRAINT ck_policy_bundles_latest_version CHECK ((latest_version >= 0))
 );
 
 
@@ -5715,11 +5776,11 @@ CREATE TABLE public.policy_templates (
     description text,
     category character varying(100) NOT NULL,
     tags json,
-    yaml_content text NOT NULL,
     is_system boolean NOT NULL,
     tenant_id character varying(255),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    documents json NOT NULL,
     CONSTRAINT ck_policy_templates_category CHECK (((category)::text = ANY ((ARRAY['compliance'::character varying, 'security'::character varying, 'cost'::character varying, 'development'::character varying])::text[])))
 );
 
@@ -6205,7 +6266,9 @@ CREATE TABLE public.resource_group_llm_models (
     created_by character varying(255),
     limits json,
     portal_visible boolean DEFAULT true NOT NULL,
-    auto_bound boolean DEFAULT false NOT NULL
+    auto_bound boolean DEFAULT false NOT NULL,
+    bound_via_routing_group_id character varying(100),
+    CONSTRAINT ck_rg_llm_models_derived CHECK (((bound_via_routing_group_id IS NULL) OR ((auto_bound = false) AND (portal_visible = false))))
 );
 
 
@@ -6268,10 +6331,31 @@ ALTER SEQUENCE public.resource_group_memberships_id_seq OWNED BY public.resource
 --
 
 CREATE TABLE public.resource_group_prompt_cache_policies (
+    id integer NOT NULL,
     resource_group_id character varying(50) NOT NULL,
     prompt_cache_policy_id character varying(50) NOT NULL,
     model_id character varying(50)
 );
+
+
+--
+-- Name: resource_group_prompt_cache_policies_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.resource_group_prompt_cache_policies_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: resource_group_prompt_cache_policies_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.resource_group_prompt_cache_policies_id_seq OWNED BY public.resource_group_prompt_cache_policies.id;
 
 
 --
@@ -6365,6 +6449,7 @@ CREATE TABLE public.resource_groups (
     skill_activation character varying(16) DEFAULT 'optional'::character varying NOT NULL,
     skill_activation_ttl_secs integer DEFAULT 1800 NOT NULL,
     CONSTRAINT ck_resource_groups_a2a_pending_timeout CHECK (((a2a_pending_timeout_seconds IS NULL) OR ((a2a_pending_timeout_seconds >= 60) AND (a2a_pending_timeout_seconds <= 86400)))),
+    CONSTRAINT ck_resource_groups_ai_system_lifecycle_stage CHECK (((group_type IS NULL) OR (group_type <> 'AI_SYSTEM'::public.grouptype) OR (lifecycle_stage IS NOT NULL))),
     CONSTRAINT ck_resource_groups_approval_escalation CHECK (((approval_escalation_percent IS NULL) OR ((approval_escalation_percent >= 0) AND (approval_escalation_percent <= 99)))),
     CONSTRAINT ck_resource_groups_approval_escalation_after_reminder CHECK (((approval_reminder_percent IS NULL) OR (approval_escalation_percent IS NULL) OR (approval_reminder_percent = 0) OR (approval_escalation_percent = 0) OR (approval_escalation_percent > approval_reminder_percent))),
     CONSTRAINT ck_resource_groups_approval_reminder CHECK (((approval_reminder_percent IS NULL) OR ((approval_reminder_percent >= 0) AND (approval_reminder_percent <= 99)))),
@@ -6451,8 +6536,10 @@ CREATE TABLE public.run_fact_extractors (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     created_by character varying(255),
     updated_by character varying(255),
+    name character varying(64) NOT NULL,
     CONSTRAINT ck_run_fact_extractors_action CHECK (((action)::text ~ '^(mcp:[^/]+/.+|skill:.+|a2a:.+|host:.+)$'::text)),
     CONSTRAINT ck_run_fact_extractors_facts CHECK (((jsonb_typeof(facts) = 'array'::text) AND ((jsonb_array_length(facts) >= 1) AND (jsonb_array_length(facts) <= 16)))),
+    CONSTRAINT ck_run_fact_extractors_name CHECK (((name)::text ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'::text)),
     CONSTRAINT ck_run_fact_extractors_phase CHECK (((phase)::text = ANY ((ARRAY['response'::character varying, 'error'::character varying])::text[]))),
     CONSTRAINT ck_run_fact_extractors_version CHECK ((version >= 1))
 );
@@ -6921,7 +7008,11 @@ CREATE TABLE public.system_admin_audit_logs (
     request_path character varying(500),
     success boolean NOT NULL,
     details json,
-    "timestamp" timestamp with time zone DEFAULT now() NOT NULL
+    "timestamp" timestamp with time zone DEFAULT now() NOT NULL,
+    channel character varying(20) NOT NULL,
+    client character varying(128),
+    CONSTRAINT ck_system_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_system_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
 
@@ -6941,7 +7032,12 @@ CREATE TABLE public.system_admin_sessions (
     last_activity timestamp with time zone DEFAULT now() NOT NULL,
     is_active boolean NOT NULL,
     deactivated_at timestamp with time zone,
-    deactivation_reason character varying(100)
+    deactivation_reason character varying(100),
+    kind character varying(16) DEFAULT 'console'::character varying NOT NULL,
+    scope json,
+    client character varying(128),
+    host_label character varying(128),
+    CONSTRAINT ck_system_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
 
@@ -7053,7 +7149,11 @@ CREATE TABLE public.tenant_admin_audit_logs (
     request_path character varying(500),
     success boolean NOT NULL,
     details json,
-    "timestamp" timestamp with time zone DEFAULT now() NOT NULL
+    "timestamp" timestamp with time zone DEFAULT now() NOT NULL,
+    channel character varying(20) NOT NULL,
+    client character varying(128),
+    CONSTRAINT ck_tenant_admin_audit_logs_channel CHECK (((channel)::text = ANY ((ARRAY['api_token'::character varying, 'cli'::character varying, 'console'::character varying, 'service_account'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT ck_tenant_admin_audit_logs_client CHECK (((client)::text ~ '^[A-Za-z0-9._:/;=()+,-]+( [A-Za-z0-9._:/;=()+,-]+)*$'::text))
 );
 
 
@@ -7074,7 +7174,12 @@ CREATE TABLE public.tenant_admin_sessions (
     last_activity timestamp with time zone DEFAULT now() NOT NULL,
     is_active boolean NOT NULL,
     deactivated_at timestamp with time zone,
-    deactivation_reason character varying(100)
+    deactivation_reason character varying(100),
+    kind character varying(16) DEFAULT 'console'::character varying NOT NULL,
+    scope json,
+    client character varying(128),
+    host_label character varying(128),
+    CONSTRAINT ck_tenant_admin_sessions_kind CHECK (((kind)::text = ANY ((ARRAY['cli'::character varying, 'console'::character varying])::text[])))
 );
 
 
@@ -7621,6 +7726,13 @@ ALTER TABLE ONLY public.resource_group_memberships ALTER COLUMN id SET DEFAULT n
 
 
 --
+-- Name: resource_group_prompt_cache_policies id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.resource_group_prompt_cache_policies ALTER COLUMN id SET DEFAULT nextval('public.resource_group_prompt_cache_policies_id_seq'::regclass);
+
+
+--
 -- Name: search_provider_configs id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -7679,6 +7791,22 @@ ALTER TABLE ONLY public.acs_policy_attachments
 
 ALTER TABLE ONLY public.action_records
     ADD CONSTRAINT action_records_pkey PRIMARY KEY (record_id);
+
+
+--
+-- Name: admin_device_authorizations admin_device_authorizations_device_code_sha256_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_device_authorizations
+    ADD CONSTRAINT admin_device_authorizations_device_code_sha256_key UNIQUE (device_code_sha256);
+
+
+--
+-- Name: admin_device_authorizations admin_device_authorizations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_device_authorizations
+    ADD CONSTRAINT admin_device_authorizations_pkey PRIMARY KEY (id);
 
 
 --
@@ -8295,6 +8423,22 @@ ALTER TABLE ONLY public.compliance_notice_configs
 
 ALTER TABLE ONLY public.compliance_reports
     ADD CONSTRAINT compliance_reports_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: config_ownership config_ownership_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_ownership
+    ADD CONSTRAINT config_ownership_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: config_stacks config_stacks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_stacks
+    ADD CONSTRAINT config_stacks_pkey PRIMARY KEY (id);
 
 
 --
@@ -9082,11 +9226,11 @@ ALTER TABLE ONLY public.platform_settings
 
 
 --
--- Name: policy_bundle_events policy_bundle_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: policy_bundle_versions policy_bundle_versions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.policy_bundle_events
-    ADD CONSTRAINT policy_bundle_events_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.policy_bundle_versions
+    ADD CONSTRAINT policy_bundle_versions_pkey PRIMARY KEY (id);
 
 
 --
@@ -9262,7 +9406,7 @@ ALTER TABLE ONLY public.resource_group_memberships
 --
 
 ALTER TABLE ONLY public.resource_group_prompt_cache_policies
-    ADD CONSTRAINT resource_group_prompt_cache_policies_pkey PRIMARY KEY (resource_group_id, prompt_cache_policy_id);
+    ADD CONSTRAINT resource_group_prompt_cache_policies_pkey PRIMARY KEY (id);
 
 
 --
@@ -9674,14 +9818,6 @@ ALTER TABLE ONLY public.docker_images
 
 
 --
--- Name: resource_groups uix_end_user_groups_tenant_parent_name; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.resource_groups
-    ADD CONSTRAINT uix_end_user_groups_tenant_parent_name UNIQUE (tenant_id, parent_group_id, name);
-
-
---
 -- Name: iso42001_control_coverage uix_iso42001_coverage_tenant_control; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9943,6 +10079,22 @@ ALTER TABLE ONLY public.batch_requests
 
 ALTER TABLE ONLY public.brutor_token_keys
     ADD CONSTRAINT uq_brutor_token_keys_kid UNIQUE (tenant_id, kid);
+
+
+--
+-- Name: config_ownership uq_config_ownership_resource; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_ownership
+    ADD CONSTRAINT uq_config_ownership_resource UNIQUE (tenant_id, kind, resource_id);
+
+
+--
+-- Name: config_stacks uq_config_stacks_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_stacks
+    ADD CONSTRAINT uq_config_stacks_tenant_name UNIQUE (tenant_id, name);
 
 
 --
@@ -10226,6 +10378,22 @@ ALTER TABLE ONLY public.oauth_tokens
 
 
 --
+-- Name: policy_bundle_versions uq_policy_bundle_versions_version; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.policy_bundle_versions
+    ADD CONSTRAINT uq_policy_bundle_versions_version UNIQUE (bundle_id, version);
+
+
+--
+-- Name: policy_bundles uq_policy_bundles_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.policy_bundles
+    ADD CONSTRAINT uq_policy_bundles_tenant_name UNIQUE (tenant_id, name);
+
+
+--
 -- Name: policy_templates uq_policy_template_name_tenant; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10250,6 +10418,14 @@ ALTER TABLE ONLY public.ai_system_replay_suites
 
 
 --
+-- Name: resource_groups uq_resource_groups_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.resource_groups
+    ADD CONSTRAINT uq_resource_groups_tenant_name UNIQUE (tenant_id, name);
+
+
+--
 -- Name: ai_system_response_policies uq_response_policies_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10266,6 +10442,14 @@ ALTER TABLE ONLY public.run_fact_extractors
 
 
 --
+-- Name: run_fact_extractors uq_run_fact_extractors_name; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_fact_extractors
+    ADD CONSTRAINT uq_run_fact_extractors_name UNIQUE (tenant_id, group_id, name);
+
+
+--
 -- Name: run_interventions uq_run_interventions_run; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10274,11 +10458,11 @@ ALTER TABLE ONLY public.run_interventions
 
 
 --
--- Name: server_configs uq_server_config_tenant_server_client_name; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: semantic_policies uq_semantic_policies_tenant_name; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.server_configs
-    ADD CONSTRAINT uq_server_config_tenant_server_client_name UNIQUE (tenant_id, mcp_server_id, oauth_client_id, name);
+ALTER TABLE ONLY public.semantic_policies
+    ADD CONSTRAINT uq_semantic_policies_tenant_name UNIQUE (tenant_id, name);
 
 
 --
@@ -10572,6 +10756,13 @@ CREATE INDEX ix_action_records_tenant_ts ON public.action_records USING btree (t
 --
 
 CREATE INDEX ix_action_records_verdict ON public.action_records USING btree (tenant_id, verdict);
+
+
+--
+-- Name: ix_admin_device_authorizations_expires_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_admin_device_authorizations_expires_at ON public.admin_device_authorizations USING btree (expires_at);
 
 
 --
@@ -11639,6 +11830,13 @@ CREATE INDEX ix_compliance_reports_tenant ON public.compliance_reports USING btr
 
 
 --
+-- Name: ix_config_ownership_tenant_stack; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_config_ownership_tenant_stack ON public.config_ownership USING btree (tenant_id, stack);
+
+
+--
 -- Name: ix_cost_rollup_daily_tenant_day; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -12542,13 +12740,6 @@ CREATE INDEX ix_llm_model_tenant_enabled ON public.llm_model USING btree (tenant
 
 
 --
--- Name: ix_llm_model_tenant_name; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_llm_model_tenant_name ON public.llm_model USING btree (tenant_id, name);
-
-
---
 -- Name: ix_llm_provider_catalog_category; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -12829,13 +13020,6 @@ CREATE INDEX ix_mcp_servers_tenant_enabled ON public.mcp_servers USING btree (te
 
 
 --
--- Name: ix_mcp_servers_tenant_name; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_mcp_servers_tenant_name ON public.mcp_servers USING btree (tenant_id, name);
-
-
---
 -- Name: ix_mcp_service_tokens_tenant_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13088,24 +13272,10 @@ CREATE INDEX ix_observed_agent_events_tenant_time ON public.observed_agent_event
 
 
 --
--- Name: ix_policy_bundles_tenant; Type: INDEX; Schema: public; Owner: -
+-- Name: ix_policy_bundle_versions_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX ix_policy_bundles_tenant ON public.policy_bundles USING btree (tenant_id);
-
-
---
--- Name: ix_policy_bundles_tenant_created; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_bundles_tenant_created ON public.policy_bundles USING btree (tenant_id, created_at);
-
-
---
--- Name: ix_policy_bundles_tenant_name; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_bundles_tenant_name ON public.policy_bundles USING btree (tenant_id, name);
+CREATE INDEX ix_policy_bundle_versions_tenant ON public.policy_bundle_versions USING btree (tenant_id);
 
 
 --
@@ -13113,48 +13283,6 @@ CREATE INDEX ix_policy_bundles_tenant_name ON public.policy_bundles USING btree 
 --
 
 CREATE INDEX ix_policy_bundles_tenant_scope ON public.policy_bundles USING btree (tenant_id, scope_group_id);
-
-
---
--- Name: ix_policy_bundles_tenant_scope_active; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_bundles_tenant_scope_active ON public.policy_bundles USING btree (tenant_id, scope_group_id, is_active);
-
-
---
--- Name: ix_policy_bundles_tenant_status; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_bundles_tenant_status ON public.policy_bundles USING btree (tenant_id, status);
-
-
---
--- Name: ix_policy_events_bundle; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_events_bundle ON public.policy_bundle_events USING btree (bundle_id);
-
-
---
--- Name: ix_policy_events_tenant; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_events_tenant ON public.policy_bundle_events USING btree (tenant_id);
-
-
---
--- Name: ix_policy_events_tenant_created; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_events_tenant_created ON public.policy_bundle_events USING btree (tenant_id, created_at);
-
-
---
--- Name: ix_policy_events_tenant_scope; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_policy_events_tenant_scope ON public.policy_bundle_events USING btree (tenant_id, scope_group_id);
 
 
 --
@@ -13795,6 +13923,13 @@ CREATE INDEX ix_rg_kb_connectors_connector ON public.resource_group_kb_connector
 
 
 --
+-- Name: ix_rg_llm_models_bound_via; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_rg_llm_models_bound_via ON public.resource_group_llm_models USING btree (bound_via_routing_group_id);
+
+
+--
 -- Name: ix_rg_llm_models_llm_model_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14208,6 +14343,20 @@ CREATE INDEX ix_system_admin_audit_logs_affected_tenant ON public.system_admin_a
 
 
 --
+-- Name: ix_system_admin_audit_logs_channel; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_system_admin_audit_logs_channel ON public.system_admin_audit_logs USING btree (channel, "timestamp");
+
+
+--
+-- Name: ix_system_admin_audit_logs_client; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_system_admin_audit_logs_client ON public.system_admin_audit_logs USING btree (client, "timestamp");
+
+
+--
 -- Name: ix_system_admin_audit_logs_ip; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14380,6 +14529,20 @@ CREATE INDEX ix_tenant_admin_audit_logs_tenant_action_timestamp ON public.tenant
 --
 
 CREATE INDEX ix_tenant_admin_audit_logs_tenant_admin_timestamp ON public.tenant_admin_audit_logs USING btree (tenant_id, admin_id, "timestamp");
+
+
+--
+-- Name: ix_tenant_admin_audit_logs_tenant_channel; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_tenant_admin_audit_logs_tenant_channel ON public.tenant_admin_audit_logs USING btree (tenant_id, channel, "timestamp");
+
+
+--
+-- Name: ix_tenant_admin_audit_logs_tenant_client; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_tenant_admin_audit_logs_tenant_client ON public.tenant_admin_audit_logs USING btree (tenant_id, client, "timestamp");
 
 
 --
@@ -15006,13 +15169,6 @@ CREATE INDEX ix_virtual_servers_tenant_enabled ON public.virtual_servers USING b
 
 
 --
--- Name: ix_virtual_servers_tenant_name; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX ix_virtual_servers_tenant_name ON public.virtual_servers USING btree (tenant_id, name);
-
-
---
 -- Name: ix_virtual_servers_tenant_owner; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15031,6 +15187,13 @@ CREATE INDEX ix_virtual_servers_tenant_owner_enabled ON public.virtual_servers U
 --
 
 CREATE INDEX ix_witnesses_tenant ON public.witnesses USING btree (tenant_id);
+
+
+--
+-- Name: uix_admin_device_authorizations_pending_user_code; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uix_admin_device_authorizations_pending_user_code ON public.admin_device_authorizations USING btree (user_code_sha256) WHERE ((status)::text = 'pending'::text);
 
 
 --
@@ -15370,17 +15533,24 @@ CREATE UNIQUE INDEX uq_keyring_versions_one_staged ON public.keyring_versions US
 
 
 --
+-- Name: uq_llm_model_tenant_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_llm_model_tenant_name ON public.llm_model USING btree (tenant_id, name);
+
+
+--
+-- Name: uq_mcp_servers_tenant_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_mcp_servers_tenant_name ON public.mcp_servers USING btree (tenant_id, name);
+
+
+--
 -- Name: uq_ndel_subscription_event; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_ndel_subscription_event ON public.notification_deliveries USING btree (subscription_id, inbox_event_id);
-
-
---
--- Name: uq_policy_bundles_active_per_scope; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX uq_policy_bundles_active_per_scope ON public.policy_bundles USING btree (tenant_id, scope_group_id) WHERE (is_active = true);
 
 
 --
@@ -15405,6 +15575,34 @@ CREATE UNIQUE INDEX uq_proxy_logs_chain_seq ON public.proxy_logs USING btree (ch
 
 
 --
+-- Name: uq_rgpcp_group_default; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_rgpcp_group_default ON public.resource_group_prompt_cache_policies USING btree (resource_group_id) WHERE (model_id IS NULL);
+
+
+--
+-- Name: uq_rgpcp_group_model; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_rgpcp_group_model ON public.resource_group_prompt_cache_policies USING btree (resource_group_id, model_id) WHERE (model_id IS NOT NULL);
+
+
+--
+-- Name: uq_server_configs_tenant_server_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_server_configs_tenant_server_name ON public.server_configs USING btree (tenant_id, mcp_server_id, name);
+
+
+--
+-- Name: uq_server_configs_tenant_vserver_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_server_configs_tenant_vserver_name ON public.server_configs USING btree (tenant_id, virtual_server_id, name);
+
+
+--
 -- Name: uq_skill_scan_request_pending; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15416,6 +15614,13 @@ CREATE UNIQUE INDEX uq_skill_scan_request_pending ON public.agent_skill_scan_req
 --
 
 CREATE UNIQUE INDEX uq_system_alerts_active_dedup ON public.system_alerts USING btree (dedup_key) WHERE ((status)::text = ANY ((ARRAY['active'::character varying, 'acknowledged'::character varying])::text[]));
+
+
+--
+-- Name: uq_virtual_servers_tenant_name; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_virtual_servers_tenant_name ON public.virtual_servers USING btree (tenant_id, name);
 
 
 --
@@ -16628,6 +16833,22 @@ ALTER TABLE ONLY public.compliance_incident_events
 
 
 --
+-- Name: config_ownership config_ownership_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_ownership
+    ADD CONSTRAINT config_ownership_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: config_stacks config_stacks_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.config_stacks
+    ADD CONSTRAINT config_stacks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+
+
+--
 -- Name: cost_rollup_daily cost_rollup_daily_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16985,6 +17206,14 @@ ALTER TABLE ONLY public.idp_trust_bundle_sources
 
 ALTER TABLE ONLY public.integration_credentials
     ADD CONSTRAINT fk_integration_credentials_source FOREIGN KEY (tenant_id, source_name) REFERENCES public.integration_sources(tenant_id, source_name);
+
+
+--
+-- Name: resource_group_llm_models fk_rg_llm_models_bound_via; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.resource_group_llm_models
+    ADD CONSTRAINT fk_rg_llm_models_bound_via FOREIGN KEY (bound_via_routing_group_id) REFERENCES public.llm_routing_group(id) ON DELETE CASCADE;
 
 
 --
@@ -17596,19 +17825,19 @@ ALTER TABLE ONLY public.observed_agent_events
 
 
 --
--- Name: policy_bundle_events policy_bundle_events_bundle_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: policy_bundle_versions policy_bundle_versions_bundle_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.policy_bundle_events
-    ADD CONSTRAINT policy_bundle_events_bundle_id_fkey FOREIGN KEY (bundle_id) REFERENCES public.policy_bundles(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.policy_bundle_versions
+    ADD CONSTRAINT policy_bundle_versions_bundle_id_fkey FOREIGN KEY (bundle_id) REFERENCES public.policy_bundles(id) ON DELETE CASCADE;
 
 
 --
--- Name: policy_bundle_events policy_bundle_events_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: policy_bundle_versions policy_bundle_versions_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.policy_bundle_events
-    ADD CONSTRAINT policy_bundle_events_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.policy_bundle_versions
+    ADD CONSTRAINT policy_bundle_versions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
 --

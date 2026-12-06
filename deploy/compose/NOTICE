@@ -44,7 +44,7 @@ Cloud IP ranges
             yourself and give to the start script with --azure-file
 
   Those files are not part of this package and are not offered under its
-  license: each provider's terms apply to your download. ./start.sh
+  license: each provider's terms apply to your download. ./docker-start.sh
   --no-cloud-ranges downloads nothing.
 
   No IP database (ASN or country) is in this package or in any image: no

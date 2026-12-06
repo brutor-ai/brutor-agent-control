@@ -61,8 +61,8 @@ const GroupSkillLimitsTab: React.FC<Props> = ({ group, onUpdate }) => {
     };
 
     // Apply an edit from the presentational form
-    const handleChange = (next: SkillGlobalLimits | Record<string, any>) => {
-        setLimits(next as SkillGlobalLimits);
+    const handleChange = (next: SkillGlobalLimits) => {
+        setLimits(next);
         setHasChanges(true);
     };
 

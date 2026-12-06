@@ -304,6 +304,7 @@ pub(crate) async fn world_keeping_history_answering(
         "effect": "deny", "mode": "enforce",
         "message": "Verify the customer first."
     });
+    common::seed_names_a_policy_names(pool, T, &rule).await;
     let stored = brutor_gateway_core::services::run_policy::StoredPolicy::from_rule(&rule, 1, true);
     sqlx::query(
         "INSERT INTO run_policies (tenant_id, group_id, id, kind, definition, effect, mode, version, enabled) \
@@ -365,13 +366,7 @@ async fn world_on(
         common::set_model_mode(pool, "m-rcpar", mode).await;
         common::set_model_api_key(pool, "m-rcpar", "sk-test").await;
     }
-    sqlx::query(
-        "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent' WHERE id = $1",
-    )
-    .bind(rg)
-    .execute(pool)
-    .await
-    .expect("an AI System");
+    common::make_ai_system(pool, rg, Some("agent")).await;
     let asked = Arc::new(Mutex::new(Vec::new()));
     let responses = Arc::new(Mutex::new(Vec::new()));
     state.policy_attachments = Arc::new(Scripted {

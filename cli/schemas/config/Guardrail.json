@@ -1,0 +1,1801 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.brutor.ai/schemas/config/v1/Guardrail.json",
+  "title": "Guardrail",
+  "description": "A guardrail configuration: built-in checks and external providers (/v1/admin/guardrails/configs)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/config/v1"
+    },
+    "kind": {
+      "const": "Guardrail"
+    },
+    "metadata": {
+      "additionalProperties": false,
+      "description": "A configuration document's `metadata`.",
+      "properties": {
+        "name": {
+          "description": "The natural key: unique per tenant and kind",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,253}[^\\s\\x00-\\x1f\\x7f])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Labels, kept with the resource's ownership and written back by an export. The `ai.brutor/` prefix is reserved: only `ai.brutor/generated-by` (`<tool>[/<version>]`, or `<Kind>/<name>` of the provider document a document was expanded from) may be set.",
+          "title": "Labels"
+        },
+        "stack": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stack the document belongs to",
+          "title": "Stack"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ConfigMetadata",
+      "type": "object"
+    },
+    "spec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "The master switch",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "isDefault": {
+          "default": false,
+          "description": "The tenant's default configuration (one at most)",
+          "title": "Isdefault",
+          "type": "boolean"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Higher runs first",
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuardrailScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "streamingOutputMode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "sync",
+            "async"
+          ],
+          "title": "Streamingoutputmode",
+          "type": "string"
+        },
+        "surfaces": {
+          "description": "The surfaces the configuration runs on; every surface not named is off",
+          "items": {
+            "enum": [
+              "chat_input",
+              "chat_output",
+              "embeddings_input",
+              "image_gen_input",
+              "image_gen_output",
+              "audio_tts_input",
+              "audio_tts_output",
+              "audio_stt_input",
+              "audio_stt_output",
+              "video_gen_input",
+              "video_gen_output",
+              "batch_input",
+              "batch_output",
+              "moderation_input",
+              "mcp_input",
+              "mcp_output",
+              "skill_input",
+              "skill_output",
+              "a2a_inbound",
+              "a2a_outbound"
+            ],
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "builtin": {
+          "$ref": "#/$defs/GuardrailBuiltin"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/GuardrailProvider"
+          },
+          "title": "Providers",
+          "type": "array"
+        },
+        "maxCheckTimeoutMs": {
+          "default": 2000.0,
+          "maximum": 30000.0,
+          "minimum": 100.0,
+          "title": "Maxchecktimeoutms",
+          "type": "number"
+        },
+        "failOpen": {
+          "default": false,
+          "title": "Failopen",
+          "type": "boolean"
+        },
+        "failOpenOverrides": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "boolean"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failopenoverrides"
+        },
+        "logAllChecks": {
+          "default": false,
+          "title": "Logallchecks",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "surfaces"
+      ],
+      "title": "GuardrailSpec",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "BannedPatternsCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "patterns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Patterns",
+          "type": "array"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "patterns": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "pattern": {
+                                  "title": "Pattern",
+                                  "type": "string"
+                                },
+                                "action": {
+                                  "anyOf": [
+                                    {
+                                      "enum": [
+                                        "block",
+                                        "warn"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "default": null,
+                                  "title": "Action"
+                                }
+                              },
+                              "required": [
+                                "pattern"
+                              ],
+                              "title": "_BannedPatternEntry",
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its patterns here",
+                    "title": "Patterns"
+                  }
+                },
+                "title": "BannedPatternsSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, patterns",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, patterns",
+          "title": "Persurface"
+        }
+      },
+      "title": "BannedPatternsCheck",
+      "type": "object"
+    },
+    "BannedWordsCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "words": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Words",
+          "type": "array"
+        },
+        "matchMode": {
+          "default": "substring",
+          "enum": [
+            "substring",
+            "word_boundary"
+          ],
+          "title": "Matchmode",
+          "type": "string"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "words": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "word": {
+                                  "title": "Word",
+                                  "type": "string"
+                                },
+                                "action": {
+                                  "anyOf": [
+                                    {
+                                      "enum": [
+                                        "block",
+                                        "warn"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ],
+                                  "default": null,
+                                  "title": "Action"
+                                }
+                              },
+                              "required": [
+                                "word"
+                              ],
+                              "title": "_BannedWordEntry",
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its words here",
+                    "title": "Words"
+                  }
+                },
+                "title": "BannedWordsSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, words",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, words",
+          "title": "Persurface"
+        }
+      },
+      "title": "BannedWordsCheck",
+      "type": "object"
+    },
+    "EnvSecret": {
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "description": "An environment variable of the client",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+          "title": "Env",
+          "type": "string"
+        }
+      },
+      "required": [
+        "env"
+      ],
+      "title": "EnvSecret",
+      "type": "object"
+    },
+    "FileSecret": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "A file the client reads (as data, never run)",
+          "maxLength": 4096,
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "title": "FileSecret",
+      "type": "object"
+    },
+    "GuardrailBuiltin": {
+      "additionalProperties": false,
+      "properties": {
+        "pii": {
+          "$ref": "#/$defs/PiiCheck"
+        },
+        "promptInjection": {
+          "$ref": "#/$defs/PromptInjectionCheck"
+        },
+        "jailbreak": {
+          "$ref": "#/$defs/JailbreakCheck"
+        },
+        "toxicContent": {
+          "$ref": "#/$defs/ToxicContentCheck"
+        },
+        "secrets": {
+          "$ref": "#/$defs/SecretsCheck"
+        },
+        "bannedWords": {
+          "$ref": "#/$defs/BannedWordsCheck"
+        },
+        "bannedPatterns": {
+          "$ref": "#/$defs/BannedPatternsCheck"
+        }
+      },
+      "title": "GuardrailBuiltin",
+      "type": "object"
+    },
+    "GuardrailProvider": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "lakera"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "Lakera Guard (prompt injection, jailbreak): its key is the entry's\n`apiKey`, its URL the entry's `endpoint` (default Lakera's v2 guard).",
+                    "properties": {
+                      "timeoutMs": {
+                        "default": null,
+                        "description": "The call's timeout in milliseconds (default 2000)",
+                        "maximum": 30000,
+                        "minimum": 100,
+                        "title": "Timeout Ms",
+                        "type": "integer",
+                        "x-brutor-exact-integer": true
+                      }
+                    },
+                    "title": "LakeraGuardrailConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "openai_moderation"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "OpenAI Moderation (toxic content): its key is the entry's `apiKey`,\nits URL the entry's `endpoint` (default OpenAI's moderations).",
+                    "properties": {
+                      "timeoutMs": {
+                        "default": null,
+                        "description": "The call's timeout in milliseconds (default 2000)",
+                        "maximum": 30000,
+                        "minimum": 100,
+                        "title": "Timeout Ms",
+                        "type": "integer",
+                        "x-brutor-exact-integer": true
+                      }
+                    },
+                    "title": "OpenAIModerationGuardrailConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "presidio"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "Microsoft Presidio Analyzer (PII): self-hosted, at the entry's\n`endpoint` (required).",
+                    "properties": {
+                      "language": {
+                        "default": null,
+                        "description": "The language of the text Presidio analyses (default en)",
+                        "pattern": "^[a-z]{2,3}([-_][A-Za-z0-9]{2,8})?$",
+                        "title": "Language",
+                        "type": "string"
+                      },
+                      "scoreThreshold": {
+                        "anyOf": [
+                          {
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        ],
+                        "default": null,
+                        "description": "The lowest score Presidio reports, 0 to 1 (default 0.5); the PII check's own threshold, when stated, is used instead",
+                        "title": "Score Threshold"
+                      },
+                      "entities": {
+                        "default": null,
+                        "description": "The entity types Presidio looks for (EMAIL_ADDRESS, US_SSN, ...); omitted: every type it knows",
+                        "items": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "maxItems": 100,
+                        "title": "Entities",
+                        "type": "array"
+                      },
+                      "timeoutMs": {
+                        "default": null,
+                        "description": "The call's timeout in milliseconds (default 3000)",
+                        "maximum": 30000,
+                        "minimum": 100,
+                        "title": "Timeout Ms",
+                        "type": "integer",
+                        "x-brutor-exact-integer": true
+                      }
+                    },
+                    "title": "PresidioGuardrailConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "bedrock"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "Amazon Bedrock Guardrails (a standalone provider): the guardrail and\nthe AWS credential the gateway calls it with, and no other. The entry's\n`endpoint` replaces the regional Bedrock runtime URL.",
+                    "properties": {
+                      "guardrailId": {
+                        "default": null,
+                        "description": "The guardrail's identifier or ARN (required when enabled)",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "title": "Guardrail Id",
+                        "type": "string"
+                      },
+                      "guardrailVersion": {
+                        "default": null,
+                        "description": "The guardrail's version: DRAFT (the default) or a number",
+                        "pattern": "^(DRAFT|[1-9][0-9]{0,7})$",
+                        "title": "Guardrail Version",
+                        "type": "string"
+                      },
+                      "region": {
+                        "default": null,
+                        "description": "The guardrail's AWS region, such as eu-west-1 (required when enabled)",
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "title": "Region",
+                        "type": "string"
+                      },
+                      "awsAccessKeyId": {
+                        "default": null,
+                        "description": "The access key ID of the guardrail's own AWS credential (required when enabled)",
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "title": "Aws Access Key Id",
+                        "type": "string"
+                      },
+                      "timeoutMs": {
+                        "default": null,
+                        "description": "The call's timeout in milliseconds (default 4000)",
+                        "maximum": 30000,
+                        "minimum": 100,
+                        "title": "Timeout Ms",
+                        "type": "integer",
+                        "x-brutor-exact-integer": true
+                      }
+                    },
+                    "title": "BedrockGuardrailSettings",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "custom"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "A custom webhook at the entry's `endpoint` (required).",
+                    "properties": {
+                      "authHeader": {
+                        "default": null,
+                        "description": "The header the entry's `apiKey` is sent in (default Authorization: Bearer <apiKey>)",
+                        "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$",
+                        "title": "Auth Header",
+                        "type": "string"
+                      },
+                      "timeoutMs": {
+                        "default": null,
+                        "description": "The call's timeout in milliseconds (default 3000)",
+                        "maximum": 30000,
+                        "minimum": 100,
+                        "title": "Timeout Ms",
+                        "type": "integer",
+                        "x-brutor-exact-integer": true
+                      }
+                    },
+                    "title": "CustomGuardrailConfig",
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "provider": {
+                  "enum": [
+                    "lakera",
+                    "openai_moderation",
+                    "presidio",
+                    "bedrock",
+                    "custom"
+                  ]
+                }
+              },
+              "required": [
+                "provider"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "maxProperties": 0,
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "provider": {
+          "enum": [
+            "lakera",
+            "openai_moderation",
+            "presidio",
+            "bedrock",
+            "custom"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "endpoint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "description": "Lakera Guard (prompt injection, jailbreak): its key is the entry's\n`apiKey`, its URL the entry's `endpoint` (default Lakera's v2 guard).",
+              "properties": {
+                "timeoutMs": {
+                  "default": null,
+                  "description": "The call's timeout in milliseconds (default 2000)",
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "title": "Timeout Ms",
+                  "type": "integer",
+                  "x-brutor-exact-integer": true
+                }
+              },
+              "title": "LakeraGuardrailConfig",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "OpenAI Moderation (toxic content): its key is the entry's `apiKey`,\nits URL the entry's `endpoint` (default OpenAI's moderations).",
+              "properties": {
+                "timeoutMs": {
+                  "default": null,
+                  "description": "The call's timeout in milliseconds (default 2000)",
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "title": "Timeout Ms",
+                  "type": "integer",
+                  "x-brutor-exact-integer": true
+                }
+              },
+              "title": "OpenAIModerationGuardrailConfig",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Microsoft Presidio Analyzer (PII): self-hosted, at the entry's\n`endpoint` (required).",
+              "properties": {
+                "language": {
+                  "default": null,
+                  "description": "The language of the text Presidio analyses (default en)",
+                  "pattern": "^[a-z]{2,3}([-_][A-Za-z0-9]{2,8})?$",
+                  "title": "Language",
+                  "type": "string"
+                },
+                "scoreThreshold": {
+                  "anyOf": [
+                    {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The lowest score Presidio reports, 0 to 1 (default 0.5); the PII check's own threshold, when stated, is used instead",
+                  "title": "Score Threshold"
+                },
+                "entities": {
+                  "default": null,
+                  "description": "The entity types Presidio looks for (EMAIL_ADDRESS, US_SSN, ...); omitted: every type it knows",
+                  "items": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "title": "Entities",
+                  "type": "array"
+                },
+                "timeoutMs": {
+                  "default": null,
+                  "description": "The call's timeout in milliseconds (default 3000)",
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "title": "Timeout Ms",
+                  "type": "integer",
+                  "x-brutor-exact-integer": true
+                }
+              },
+              "title": "PresidioGuardrailConfig",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Amazon Bedrock Guardrails (a standalone provider): the guardrail and\nthe AWS credential the gateway calls it with, and no other. The entry's\n`endpoint` replaces the regional Bedrock runtime URL.",
+              "properties": {
+                "guardrailId": {
+                  "default": null,
+                  "description": "The guardrail's identifier or ARN (required when enabled)",
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "title": "Guardrail Id",
+                  "type": "string"
+                },
+                "guardrailVersion": {
+                  "default": null,
+                  "description": "The guardrail's version: DRAFT (the default) or a number",
+                  "pattern": "^(DRAFT|[1-9][0-9]{0,7})$",
+                  "title": "Guardrail Version",
+                  "type": "string"
+                },
+                "region": {
+                  "default": null,
+                  "description": "The guardrail's AWS region, such as eu-west-1 (required when enabled)",
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "title": "Region",
+                  "type": "string"
+                },
+                "awsAccessKeyId": {
+                  "default": null,
+                  "description": "The access key ID of the guardrail's own AWS credential (required when enabled)",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "title": "Aws Access Key Id",
+                  "type": "string"
+                },
+                "timeoutMs": {
+                  "default": null,
+                  "description": "The call's timeout in milliseconds (default 4000)",
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "title": "Timeout Ms",
+                  "type": "integer",
+                  "x-brutor-exact-integer": true
+                }
+              },
+              "title": "BedrockGuardrailSettings",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A custom webhook at the entry's `endpoint` (required).",
+              "properties": {
+                "authHeader": {
+                  "default": null,
+                  "description": "The header the entry's `apiKey` is sent in (default Authorization: Bearer <apiKey>)",
+                  "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$",
+                  "title": "Auth Header",
+                  "type": "string"
+                },
+                "timeoutMs": {
+                  "default": null,
+                  "description": "The call's timeout in milliseconds (default 3000)",
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "title": "Timeout Ms",
+                  "type": "integer",
+                  "x-brutor-exact-integer": true
+                }
+              },
+              "title": "CustomGuardrailConfig",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Brutor's settings for the provider (camelCase), closed per provider: lakera and openai_moderation take timeoutMs; presidio language, scoreThreshold, entities and timeoutMs; bedrock guardrailId, guardrailVersion, region, awsAccessKeyId and timeoutMs (its secrets under `secrets`); custom authHeader and timeoutMs. The API key is the entry's `apiKey`",
+          "title": "Config"
+        },
+        "apiKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "secrets": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuardrailProviderSecrets"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "GuardrailProvider",
+      "type": "object"
+    },
+    "GuardrailProviderSecrets": {
+      "additionalProperties": false,
+      "description": "The secrets of a Bedrock entry's credential, by reference.",
+      "properties": {
+        "awsSecretAccessKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "awsSessionToken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "GuardrailProviderSecrets",
+      "type": "object"
+    },
+    "GuardrailScope": {
+      "additionalProperties": false,
+      "properties": {
+        "mcpServerRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NameRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only calls on this MCPServer"
+        },
+        "toolName": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only tools/call of this tool",
+          "title": "Toolname"
+        }
+      },
+      "title": "GuardrailScope",
+      "type": "object"
+    },
+    "JailbreakCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "action": {
+          "default": "block",
+          "title": "Action",
+          "type": "string"
+        },
+        "provider": {
+          "default": "built_in",
+          "title": "Provider",
+          "type": "string"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "built_in",
+                          "lakera_guard"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its provider here",
+                    "title": "Provider"
+                  }
+                },
+                "title": "JailbreakSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, provider",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, provider",
+          "title": "Persurface"
+        }
+      },
+      "title": "JailbreakCheck",
+      "type": "object"
+    },
+    "NameRef": {
+      "additionalProperties": false,
+      "description": "A reference to another resource, by its name.",
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NameRef",
+      "type": "object"
+    },
+    "PiiCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "action": {
+          "default": "redact",
+          "title": "Action",
+          "type": "string"
+        },
+        "provider": {
+          "default": "built_in",
+          "title": "Provider",
+          "type": "string"
+        },
+        "categories": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The categories to run; omitted: all",
+          "title": "Categories"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Presidio's score threshold",
+          "title": "Threshold"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "threshold": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its threshold here",
+                    "title": "Threshold"
+                  },
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "built_in",
+                          "presidio"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its provider here",
+                    "title": "Provider"
+                  }
+                },
+                "title": "PiiSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold, provider",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold, provider",
+          "title": "Persurface"
+        }
+      },
+      "title": "PiiCheck",
+      "type": "object"
+    },
+    "PromptInjectionCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "action": {
+          "default": "block",
+          "title": "Action",
+          "type": "string"
+        },
+        "sensitivity": {
+          "default": 0.7,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Sensitivity",
+          "type": "number"
+        },
+        "provider": {
+          "default": "built_in",
+          "title": "Provider",
+          "type": "string"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "built_in",
+                          "lakera_guard"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its provider here",
+                    "title": "Provider"
+                  }
+                },
+                "title": "PromptInjectionSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, provider",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, provider",
+          "title": "Persurface"
+        }
+      },
+      "title": "PromptInjectionCheck",
+      "type": "object"
+    },
+    "SecretRef": {
+      "additionalProperties": false,
+      "description": "A secret, by reference only: `{secretRef: {env: NAME}}` or\n`{secretRef: {file: PATH}}`. A literal value is refused. The client\nresolves it and sends the value beside the documents (`secrets`).",
+      "properties": {
+        "secretRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvSecret"
+            },
+            {
+              "$ref": "#/$defs/FileSecret"
+            }
+          ],
+          "description": "Where the client reads the secret",
+          "title": "Secretref"
+        }
+      },
+      "required": [
+        "secretRef"
+      ],
+      "title": "SecretRef",
+      "type": "object"
+    },
+    "SecretsCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "action": {
+          "default": "redact",
+          "title": "Action",
+          "type": "string"
+        },
+        "categories": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Categories",
+          "type": "array"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "threshold": {
+          "default": 0.8,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "threshold": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its threshold here",
+                    "title": "Threshold"
+                  }
+                },
+                "title": "SecretsSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold",
+          "title": "Persurface"
+        }
+      },
+      "title": "SecretsCheck",
+      "type": "object"
+    },
+    "ToxicContentCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "action": {
+          "default": "warn",
+          "title": "Action",
+          "type": "string"
+        },
+        "threshold": {
+          "default": 0.8,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
+        },
+        "provider": {
+          "default": "openai_moderation",
+          "title": "Provider",
+          "type": "string"
+        },
+        "categoryThresholds": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Categorythresholds"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces",
+          "type": "array"
+        },
+        "perSurface": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "The check on this surface",
+                    "title": "Enabled"
+                  },
+                  "action": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "block",
+                          "redact",
+                          "warn",
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its action here",
+                    "title": "Action"
+                  },
+                  "threshold": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its threshold here",
+                    "title": "Threshold"
+                  },
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "openai_moderation",
+                          "built_in"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Its provider here",
+                    "title": "Provider"
+                  }
+                },
+                "title": "ToxicContentSurfaceOverride",
+                "type": "object"
+              },
+              "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold, provider",
+              "properties": {},
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Overrides by surface token (chat_input, mcp_output, ...): enabled, action, threshold, provider",
+          "title": "Persurface"
+        }
+      },
+      "title": "ToxicContentCheck",
+      "type": "object"
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "ai.brutor/config/v1",
+      "kind": "Guardrail",
+      "metadata": {
+        "name": "pii-strict"
+      },
+      "spec": {
+        "surfaces": [
+          "chat_input",
+          "mcp_input"
+        ],
+        "builtin": {
+          "pii": {
+            "enabled": true
+          }
+        },
+        "providers": [
+          {
+            "provider": "lakera",
+            "apiKey": {
+              "secretRef": {
+                "env": "LAKERA_API_KEY"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

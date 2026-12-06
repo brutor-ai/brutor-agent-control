@@ -440,10 +440,25 @@ class TestItemLimits:
 
         h.seed(bind)
         path = f"{BASE}/{gid}/agent-skills/skill-t1/limits"
-        r = h.client.patch(path, json={"limits": {"frequency": {"max_calls_per_minute": 5}}}, headers=h.headers("t1"))
+        r = h.client.patch(path, json={"limits": {"execution": {"daily_limit": 5}}}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
-        assert h.client.get(path, headers=h.headers("t1")).status_code == 200
+        assert h.client.get(path, headers=h.headers("t1")).json()["limits"] == {"execution": {"daily_limit": 5}}
         assert h.client.delete(path, headers=h.headers("t1")).status_code == 204
+
+    def test_a_skill_binding_refuses_a_rate_limit_the_gateway_does_not_read(self, h):
+        """A skill's limits are executions a day and a month: the gateway
+        reads no `frequency` for a skill, so one is refused, not stored."""
+        gid = _group(h)
+
+        def bind(s):
+            s.execute(resource_group_agent_skills.insert().values(resource_group_id=gid, agent_skill_id="skill-t1"))
+
+        h.seed(bind)
+        path = f"{BASE}/{gid}/agent-skills/skill-t1/limits"
+        r = h.client.patch(path, json={"limits": {"frequency": {"max_calls_per_minute": 5}}}, headers=h.headers("t1"))
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == "Invalid per-skill limits: frequency: Extra inputs are not permitted"
+        assert h.client.get(path, headers=h.headers("t1")).json()["limits"] in (None, {})
 
     def test_portal_visibility_and_model_limits(self, h):
         gid = _group(h)
@@ -452,7 +467,18 @@ class TestItemLimits:
         r = h.client.patch(f"{BASE}/{gid}/llm-models/llm-t1/portal-visibility", json={"portal_visible": False}, headers=h.headers("t1"))
         assert r.status_code == 200, r.text
         path = f"{BASE}/{gid}/llm-models/llm-t1/limits"
-        assert h.client.patch(path, json={"limits": {"frequency": {"max_calls_per_minute": 5}}}, headers=h.headers("t1")).status_code == 200
+        # `throughput` is the LLM rate limit the gateway enforces per binding (`usage::llm_rate_dims`).
+        limits = {"throughput": {"max_requests_per_minute": 5, "max_requests_per_hour": 100,
+                                 "max_requests_per_day": 1000, "request_burst": 2}}
+        r = h.client.patch(path, json={"limits": limits}, headers=h.headers("t1"))
+        assert r.status_code == 200, r.text
+        assert h.client.get(path, headers=h.headers("t1")).json()["limits"] == limits
+        r = h.client.patch(path, json={"limits": {"throughput": {"max_requests_per_minut": 5}}}, headers=h.headers("t1"))
+        assert r.status_code == 400 and "throughput.max_requests_per_minut" in r.json()["detail"], r.text
+        # There is no `frequency` in an LLM limits document: refused, never stored.
+        r = h.client.patch(path, json={"limits": {"frequency": {"max_calls_per_minute": 5}}}, headers=h.headers("t1"))
+        assert r.status_code == 400 and "frequency" in r.json()["detail"], r.text
+        assert h.client.get(path, headers=h.headers("t1")).json()["limits"] == limits
         assert h.client.delete(path, headers=h.headers("t1")).status_code == 204
         assert h.client.get(f"{BASE}/{gid}/llm-models/llm-t1/governance", headers=h.headers("t1")).status_code == 200
 

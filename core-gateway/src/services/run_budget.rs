@@ -1012,6 +1012,20 @@ pub fn action_field(action: &str) -> String {
     }
 }
 
+/// The action a step is counted under: a skill's step by the skill's
+/// name (`skill:<skill name>`, `named` — every version of a skill is one
+/// action to an envelope's cap), any other by its canonical action.
+pub fn counted_action<'a>(
+    surface: BookingSurface,
+    action: &'a str,
+    named: Option<&'a str>,
+) -> &'a str {
+    match (surface, named) {
+        (BookingSurface::Skill, Some(named)) if named.starts_with("skill:") => named,
+        _ => action,
+    }
+}
+
 /// The run's per-surface and per-action counters for one action, as
 /// accounting dimensions (they refuse nothing; a per-action ceiling reads
 /// them). Booked in the action's admission with [`action_dim_for`].
@@ -1364,13 +1378,38 @@ pub struct BookedCallCaps {
     /// Booked action → (limit, the action as written).
     pub per_action: std::collections::BTreeMap<String, (i64, String)>,
     pub per_surface: std::collections::BTreeMap<String, i64>,
-    /// Whether every written action resolved. An action that names nothing
-    /// (yet) caps no step; the set is then read again on the next step, so a
-    /// server registered later is capped from its first call.
+    /// Whether every written action resolved. The set is otherwise read
+    /// again on the next step, so a name that comes to exist is capped from
+    /// its first call.
     pub complete: bool,
+    /// The written actions that name nothing in the tenant (a server, a
+    /// skill or a card that does not exist, a misspelt or an old name). A
+    /// term that cannot say which steps it caps never caps nothing: every
+    /// step of its surface is refused ([`Self::unresolved_for`]).
+    pub unresolved: Vec<String>,
 }
 
 impl BookedCallCaps {
+    /// The refusal of a step on `surface` while a per-action term of that
+    /// surface names nothing in the tenant (fail closed), or `None`.
+    pub fn unresolved_for(&self, surface: BookingSurface) -> Option<RunCapBlock> {
+        let written = self.unresolved.iter().find(|w| {
+            w.split_once(':')
+                .is_some_and(|(family, _)| family == surface.as_str())
+        })?;
+        Some(RunCapBlock {
+            term: TERM_MAX_CALLS_PER_ACTION_PER_RUN,
+            limit: 0.0,
+            observed: 0.0,
+            message: format!(
+                "{TERM_MAX_CALLS_PER_ACTION_PER_RUN}[{written}] names nothing in the tenant: the \
+                 envelope cannot say which steps it caps, so every {} step is refused until the \
+                 name exists or the term is removed",
+                surface.as_str()
+            ),
+        })
+    }
+
     /// The refusal for a step whose booked action is `booked` on `surface`
     /// that the admission refused on the map term `term`.
     pub fn refusal(
@@ -1490,10 +1529,13 @@ async fn envelope_chain(
     Ok(out)
 }
 
-/// The booked form of one written action: `mcp:<server name>/<tool>`,
-/// `skill:<skill name>`, `a2a:<card name>` resolved to the stable id the
-/// counters are keyed by; `system:<tool>` as it is. `Ok(None)`: it names
-/// nothing in the tenant (yet).
+/// The booked form of one written action: `mcp:<server name>/<tool>` and
+/// `a2a:<card name>` resolved to the stable id the counters are keyed by;
+/// `skill:<skill name>` as written, a skill's identity across its versions
+/// (a step of a skill is counted by its name, [`counted_action`], so a cap
+/// counts every version of it); `system:<tool>` as it is. `Ok(None)`: it
+/// names nothing in the tenant, and the term fails closed
+/// ([`BookedCallCaps::unresolved_for`]).
 async fn booked_action(
     pool: &sqlx::PgPool,
     tenant_id: &str,
@@ -1518,12 +1560,12 @@ async fn booked_action(
         return Ok(id.map(|id| canonical_action(BookingSurface::Mcp, &id, Some(tool))));
     }
     if let Some(name) = written.strip_prefix("skill:") {
-        let id = lookup(
-            "SELECT id FROM agent_skills WHERE name = $1 AND tenant_id = $2",
+        let any = lookup(
+            "SELECT id FROM agent_skills WHERE name = $1 AND tenant_id = $2 LIMIT 1",
             name.to_owned(),
         )
         .await?;
-        return Ok(id.map(|id| canonical_action(BookingSurface::Skill, &id, None)));
+        return Ok(any.map(|_| written.to_owned()));
     }
     if let Some(name) = written.strip_prefix("a2a:") {
         let id = lookup(
@@ -1575,7 +1617,11 @@ pub async fn call_caps_for_group(
                         *e = (limit, written);
                     }
                 }
-                None => booked.complete = false,
+                None => {
+                    tracing::error!(group_id, action = %written, "an envelope per-action term names nothing in the tenant; the steps of its surface are refused (fail closed)");
+                    booked.complete = false;
+                    booked.unresolved.push(written);
+                }
             }
         }
         Ok::<_, sqlx::Error>(booked)
@@ -1615,6 +1661,44 @@ pub fn invalidate_call_caps() {
 
 #[cfg(test)]
 mod tests {
+    use super::{BookedCallCaps, BookingSurface, counted_action};
+
+    #[test]
+    fn a_skill_step_is_counted_by_the_skills_name_every_other_by_its_action() {
+        assert_eq!(
+            counted_action(BookingSurface::Skill, "skill:sk-01", Some("skill:refunds")),
+            "skill:refunds"
+        );
+        assert_eq!(
+            counted_action(BookingSurface::Skill, "skill:sk-01", None),
+            "skill:sk-01"
+        );
+        assert_eq!(
+            counted_action(BookingSurface::Mcp, "mcp:ms-1/t", Some("mcp:crm/t")),
+            "mcp:ms-1/t"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_term_refuses_the_steps_of_its_surface_only() {
+        let caps = BookedCallCaps {
+            unresolved: vec!["mcp:gone/refund".into()],
+            ..Default::default()
+        };
+        let block = caps.unresolved_for(BookingSurface::Mcp).expect("refused");
+        assert!(
+            block
+                .message
+                .contains("[mcp:gone/refund] names nothing in the tenant")
+        );
+        assert!(caps.unresolved_for(BookingSurface::Skill).is_none());
+        assert!(
+            BookedCallCaps::default()
+                .unresolved_for(BookingSurface::Mcp)
+                .is_none()
+        );
+    }
+
     /// An extension's step is booked as every surface's: the run's total,
     /// `actions.<extension>` and the action's own count.
     #[test]

@@ -1295,6 +1295,8 @@ const ProviderFormRow: React.FC<ProviderFormRowProps> = ({ provider, info, onCha
     const runTest = async () => {
         if (!gatewayClient) return;
         setTest({ status: 'testing' });
+        // The provider's settings as the request types them (closed per provider), as the save sends them.
+        const config: GuardrailProviderConfigRequest['config'] = provider.config ?? null;
         try {
             const res = await gatewayClient.testGuardrailProviderConnection({
                 provider: provider.provider,
@@ -1302,7 +1304,7 @@ const ProviderFormRow: React.FC<ProviderFormRowProps> = ({ provider, info, onCha
                 // Send the key only when the operator typed one in this
                 // session; otherwise let the server use the saved key.
                 api_key: provider.api_key || null,
-                config: provider.config ?? null,
+                config,
                 config_id: configId,
             });
             const ms = Math.round(res.response_time_ms);

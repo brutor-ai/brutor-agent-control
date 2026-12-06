@@ -4,15 +4,16 @@
 """
 Tenant-scope MEDIA controls on ``llm_model``.
 
-The tenant-wide limit/governance blobs (``tenant_limits`` /
-``tenant_governance``) are opaque ``Dict[str, Any]`` JSON columns. For a
-media-mode model (embedding, image_generation, audio_speech, …) the blob
-carries that mode's own limit/governance keys. This test proves the whole
-persistence + response surface (ORM column -> ``to_dict()`` ->
-``LLModelResponse``) carries the media-mode keys verbatim — i.e. the blob is
-genuinely mode-agnostic and no media key is silently dropped (the recurring
-"Pydantic strips undeclared fields" gotcha would bite if the response model
-ever stopped declaring the blob).
+The tenant-wide limit/governance documents (``tenant_limits`` /
+``tenant_governance``) are JSON columns. A media model's limits
+(image_generation, audio_speech, ...) carry its mode's media limits beside
+the LLM sections; an embedding model's are an LLM limits document, and its
+governance the embedding keys. This test proves the whole persistence +
+response surface (ORM column -> ``to_dict()`` -> ``LLModelResponse``) carries
+each mode's keys verbatim, and that what it stores is what a save takes
+(``limits_documents.model_tenant_limits``): no key is silently dropped (the
+recurring "Pydantic strips undeclared fields" gotcha would bite if the
+response model ever stopped declaring the document).
 
 Follows the harness in ``test_llm_model_tenant_controls.py``.
 
@@ -31,6 +32,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.api.v1.models.admin import limits_documents
 from app.api.v1.models.admin.llm_model import LLModelResponse
 from app.database import Base
 from app.database.models.llm_model import LLModel
@@ -49,10 +51,12 @@ BASE_LIMIT_KEYS = {
 }
 
 # ---- Per-mode media key sets -------------------------------------------------
+# An embedding model's limits are an LLM limits document (the gateway
+# counts embeddings against the LLM limits).
 EMBEDDING_LIMITS = {
-    **BASE_LIMIT_KEYS,
-    "daily_input_tokens": 1_000_000,
-    "monthly_input_tokens": 30_000_000,
+    "budget": {"daily_limit_usd": 5.0, "monthly_limit_usd": 100.0},
+    "requests": {"daily_limit": 500, "monthly_limit": 10000},
+    "tokens": {"daily_input_limit": 1_000_000, "monthly_input_limit": 30_000_000},
 }
 EMBEDDING_GOV = {
     "dim_whitelist": [256, 512, 1536],
@@ -125,6 +129,11 @@ def _round_trip_response(m: LLModel) -> LLModelResponse:
     return LLModelResponse(**d)
 
 
+@pytest.mark.parametrize("mode, limits", [("embedding", EMBEDDING_LIMITS), ("image_generation", IMAGE_LIMITS)])
+def test_what_is_stored_here_is_what_a_save_takes(mode, limits):
+    assert limits_documents.model_tenant_limits_problem(mode, limits) is None
+
+
 def test_response_declares_tenant_control_blobs():
     """Regression guard for the strip-undeclared class: the opaque blobs must
     be declared on the response model or every media key vanishes on GET."""
@@ -191,4 +200,4 @@ def test_blob_is_mode_agnostic_survives_reload(db):
     assert image.tenant_limits == IMAGE_LIMITS
     # media-mode-specific keys don't leak across rows
     assert "daily_images" not in embed.tenant_limits
-    assert "daily_input_tokens" not in image.tenant_limits
+    assert "tokens" not in image.tenant_limits

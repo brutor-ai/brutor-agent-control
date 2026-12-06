@@ -528,7 +528,8 @@ async fn an_agent_shared_with_a_suspended_system_replays_as_production_decided(p
     annotate_tool(&pool, json!({"readOnlyHint": true})).await;
     grant(&pool, "g-rp-shared", "allow", json!(null)).await;
     common::seed_resource_group(&pool, "rg-rp-other", T).await;
-    sqlx::query("UPDATE resource_groups SET group_type = 'AI_SYSTEM', autonomy_level = 'suspended' WHERE id = 'rg-rp-other'")
+    common::make_ai_system(&pool, "rg-rp-other", None).await;
+    sqlx::query("UPDATE resource_groups SET autonomy_level = 'suspended' WHERE id = 'rg-rp-other'")
         .execute(&pool)
         .await
         .expect("other system");

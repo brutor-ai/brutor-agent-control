@@ -36,6 +36,8 @@ the shape that races.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -60,6 +62,7 @@ from app.services.ai_system_outcome_catalogue import (
     diff_catalogues,
     diff_expected_outcomes,
 )
+from app.services import admin_audit
 
 # Sections of the closure whose *growth* means the system gained something.
 _GRANT_SECTIONS = ("llm_models", "mcp_servers", "skills", "knowledge_bases",
@@ -69,6 +72,74 @@ _GRANT_SECTIONS = ("llm_models", "mcp_servers", "skills", "knowledge_bases",
 
 class ContractError(Exception):
     """Raised when a contract operation is refused, with a readable reason."""
+
+
+class SelfApprovalRefused(ContractError):
+    """The person who minted a draft may not approve or promote it."""
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Who acts on a contract, as separation of duty compares them: the
+    principal (`tenant`, `system`, `service_account`), its id, its user
+    name, and whether it is a person."""
+
+    principal: str
+    id: str
+    username: Optional[str]
+    is_person: bool
+
+
+def _minted_by_a_person(contract: AISystemContract) -> bool:
+    """Whether a person minted the draft. A principal that is not
+    registered now (or none recorded) counts as a person: separation of duty
+    is never waived for want of knowing."""
+    from app.composition.principals import HUMAN_SESSION, PRINCIPALS
+
+    spec = PRINCIPALS.get(contract.created_by_principal)
+    return spec is None or spec.credential_class == HUMAN_SESSION
+
+
+def _is_the_minter(contract: AISystemContract, actor: Actor) -> bool:
+    if contract.created_by_principal is not None and contract.created_by_id is not None:
+        return contract.created_by_principal == actor.principal and contract.created_by_id == str(actor.id)
+    # No minter recorded by id: the user name is all there is.
+    return bool(contract.created_by) and contract.created_by == actor.username
+
+
+def self_approval_allowed() -> bool:
+    """Whether this installation lets the person who minted a contract
+    approve and promote it (BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED). Read from
+    the installation's environment at each decision: no tenant setting and
+    no API call reaches it."""
+    from app import env_vars
+
+    return env_vars.BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED.flag()
+
+
+def is_self_approval(contract: AISystemContract, actor: Actor) -> bool:
+    """Whether `actor` acting on the draft is the person who minted it."""
+    return _minted_by_a_person(contract) and _is_the_minter(contract, actor)
+
+
+def refuse_the_minter(contract: AISystemContract, actor: Actor, verb: str) -> bool:
+    """Separation of duty: a draft a person minted is approved and promoted
+    by another person. A draft automation minted (a CI service account) may
+    be approved by any person holding `ai_system_contract:approve`.
+    Rejecting stays open to the minter.
+
+    An installation with a single administrator may allow the minter to
+    act (`self_approval_allowed`); then this returns True, and the caller
+    records the act as a self-approval: it is never silent. Returns False
+    when another person acts."""
+    if not is_self_approval(contract, actor):
+        return False
+    if not (actor.is_person and self_approval_allowed()):
+        raise SelfApprovalRefused(
+            f"You minted contract v{contract.version}: another person holding "
+            f"ai_system_contract:approve must {verb} it"
+        )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +192,7 @@ def mint(
     system: ResourceGroup,
     *,
     created_by: Optional[str] = None,
+    minter: Optional[Actor] = None,
     force: bool = False,
 ) -> Tuple[AISystemContract, bool]:
     """Resolve current config into a contract.
@@ -165,10 +237,47 @@ def mint(
         diff_from_version=latest.version if latest is not None else None,
         diff_summary=summary,
         created_by=created_by,
+        created_by_principal=minter.principal if minter is not None else None,
+        created_by_id=str(minter.id) if minter is not None else None,
     )
     db.add(contract)
     db.flush()
     return contract, True
+
+
+def actor_of(admin: Any, admin_type: Any) -> Actor:
+    """The caller as separation of duty compares them."""
+    from app.composition.principals import HUMAN_SESSION, PRINCIPALS
+
+    name = getattr(admin_type, "value", admin_type)
+    spec = PRINCIPALS.get(name)
+    return Actor(
+        principal=str(name),
+        id=str(admin.id),
+        username=getattr(admin, "username", None),
+        is_person=spec is not None and spec.credential_class == HUMAN_SESSION,
+    )
+
+
+def mint_contract(request: Any, db: Session, admin: Any, admin_type: Any, tenant_id: str,
+                  system: ResourceGroup, *, force: bool = False) -> Tuple[AISystemContract, bool]:
+    """Mint a draft from the system's resolved configuration on behalf of
+    the caller (the minter separation of duty compares with), with the
+    `ai_system_contract_mint` audit record when a version was made. The
+    caller commits. Answers `(contract, created)` as `mint` does."""
+
+    contract, created = mint(
+        db, system, created_by=getattr(admin, "username", None),
+        minter=actor_of(admin, admin_type), force=force,
+    )
+    if created:
+        after = contract.to_dict()
+        after.pop("resolved_closure", None)
+        after.pop("tenant_id", None)
+        admin_audit.record(request, db, admin, admin_type, action="ai_system_contract_mint",
+                           resource_type="ai_system_contract", after=after,
+                           resource_id=contract.id, tenant_id=tenant_id)
+    return contract, created
 
 
 # ---------------------------------------------------------------------------
@@ -1170,6 +1279,8 @@ def _diff_agent_implementation(before, after, widened, narrowed) -> None:
       approval starting to bite (narrowed); going from some to none returns
       the identity to observe-only (widened) — the per-pattern entries would
       read backwards there, so those two are one entry each.
+    * an approved build ADDED widens, one REMOVED narrows; none to some
+      (builds now pinned) narrows, some to none widens.
     * `require_release` turned on narrows, off widens.
     * `implementation_name` declared narrows, cleared widens, renamed is a
       change an approver must read (widened: other software is now accepted).
@@ -1207,6 +1318,22 @@ def _diff_agent_implementation(before, after, widened, narrowed) -> None:
                 for v in sorted(o_ver - n_ver):
                     narrowed.append({**base, "field": "approved_versions", "version": v,
                                      "detail": f"release {v} no longer approved"})
+
+        o_bld = set(old.get("approved_builds") or [])
+        n_bld = set(new.get("approved_builds") or [])
+        if o_bld != n_bld:
+            if not o_bld:
+                narrowed.append({**base, "field": "approved_builds", "detail":
+                                 f"builds are now pinned: {len(n_bld)} approved"})
+            elif not n_bld:
+                widened.append({**base, "field": "approved_builds", "detail":
+                                "builds are no longer pinned (only versions are checked)"})
+            else:
+                for d in sorted(n_bld - o_bld):
+                    widened.append({**base, "field": "approved_builds", "build": d, "detail": f"build {d} approved"})
+                for d in sorted(o_bld - n_bld):
+                    narrowed.append({**base, "field": "approved_builds", "build": d,
+                                     "detail": f"build {d} no longer approved"})
 
         o_req, n_req = bool(old.get("require_release")), bool(new.get("require_release"))
         if o_req != n_req:
@@ -1561,15 +1688,19 @@ def _diff_attributes(before, after, changed) -> None:
 
 
 def approve(
-    db: Session, contract: AISystemContract, *, approved_by: str
+    db: Session, contract: AISystemContract, *, approver: Actor
 ) -> AISystemContract:
     if contract.status not in (CONTRACT_DRAFT,):
         raise ContractError(
             f"only a draft contract can be approved; v{contract.version} is "
             f"{contract.status}"
         )
-    contract.approved_by = approved_by
+    self_approved = refuse_the_minter(contract, approver, "approve")
+    contract.approved_by = approver.username or str(approver.id)
+    contract.approved_by_principal = approver.principal
+    contract.approved_by_id = str(approver.id)
     contract.approved_at = datetime.now(timezone.utc)
+    contract.self_approved = self_approved
     db.flush()
     return contract
 
@@ -1592,9 +1723,11 @@ def promote(
     db: Session,
     contract: AISystemContract,
     *,
+    promoter: Actor,
     lifecycle_stage: Optional[str] = None,
 ) -> AISystemContract:
-    """Make this contract the one governing runs.
+    """Make this contract the one governing runs. The person who minted
+    it may not (`refuse_the_minter`).
 
     Supersedes the current active contract rather than deleting it: the
     superseded row is the only evidence of what the rules were while
@@ -1610,6 +1743,7 @@ def promote(
     # draft would make the answer "nobody" — the lifecycle gate checks
     # `approver_recorded` on the *latest* contract, but promotion is its
     # own write path and used to accept any draft.
+    refuse_the_minter(contract, promoter, "promote")
     if not contract.is_approved:
         raise ContractError(
             f"contract v{contract.version} has not been approved; record the "
@@ -1745,8 +1879,10 @@ __all__ = [
     "current_contract",
     "diff_closures",
     "is_config_drifted",
+    "actor_of",
     "latest_contract",
     "mint",
+    "mint_contract",
     "promote",
     "reject",
 ]

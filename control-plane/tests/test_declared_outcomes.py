@@ -25,6 +25,7 @@ Every consumer of THE run classification, hand-computed:
 
 from __future__ import annotations
 
+from tests.contract_actors import person
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:1/test")
@@ -927,8 +928,8 @@ class TestContracts:
             assert closure["outcomes"] == CATALOGUE
             v1, created = contracts.mint(s, system, created_by="a")
             assert created
-            contracts.approve(s, v1, approved_by="b")
-            contracts.promote(s, v1)
+            contracts.approve(s, v1, approver=person("b"))
+            contracts.promote(s, v1, promoter=person("promoter"))
             s.commit()
 
             # The poll now counts (narrowing) and the applied variant's bound rises
@@ -950,8 +951,8 @@ class TestContracts:
             assert ("outcome_variant_added", "application_processed.loan_referred") in kinds_w
             assert ("outcome_expect_loosened", APPLIED) in kinds_w
             assert ("outcome_baseline_flag", POLL) in kinds_n
-            contracts.approve(s, v2, approved_by="b")
-            contracts.promote(s, v2)
+            contracts.approve(s, v2, approver=person("b"))
+            contracts.promote(s, v2, promoter=person("promoter"))
             s.commit()
             epochs = s.query(AISystemBaselineEpoch).filter(
                 AISystemBaselineEpoch.ai_system_id == sid).all()

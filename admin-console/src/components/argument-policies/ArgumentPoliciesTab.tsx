@@ -15,9 +15,7 @@ import { TABLE_TH_TYPE } from '../ui/tableStyles';
 import {
     AlertCircle,
     Code2,
-    Download,
     Edit,
-    FileUp,
     Loader2,
     Plus,
     RefreshCw,
@@ -28,6 +26,9 @@ import {
     XCircle,
 } from 'lucide-react';
 import { useGateway } from '../../hooks/useGateway';
+import { useConfigOwnership } from '../../hooks/useConfigOwnership';
+import { ManagedAsCodeBadge } from '../common/ManagedAsCode';
+import { useManagedEditGuard } from '../../hooks/useManagedEditGuard';
 import { useToast } from '../common/Toast';
 import GenericDeleteConfirmationModal from '../common/GenericDeleteConfirmationModal';
 import GroupTreeDisplay from '../common/GroupTreeDisplay';
@@ -46,9 +47,10 @@ const ArgumentPoliciesTab: React.FC = () => {
     const {
         listArgumentPolicies,
         deleteArgumentPolicy,
-        exportArgumentPoliciesYaml,
-        importArgumentPoliciesYaml,
+        gatewayClient,
     } = useGateway();
+    const ownership = useConfigOwnership('ArgumentPolicy', gatewayClient);
+    const managed = useManagedEditGuard();
     const toast = useToast();
 
     const [policies, setPolicies] = useState<ArgumentPolicy[]>([]);
@@ -105,50 +107,6 @@ const ArgumentPoliciesTab: React.FC = () => {
             toast.error('Delete Failed', msg);
         } finally {
             setIsDeleting(false);
-        }
-    };
-
-    const handleExport = async () => {
-        try {
-            const yaml = await exportArgumentPoliciesYaml();
-            const blob = new Blob([yaml], { type: 'application/x-yaml' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `argument-policies-${new Date().toISOString().slice(0, 10)}.yaml`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
-            toast.success('Export Complete', 'Argument policies downloaded as YAML.');
-        } catch (err) {
-            toast.error('Export Failed', errorMessage(err, 'Unable to export policies'));
-        }
-    };
-
-    const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        try {
-            const yaml = await file.text();
-            const result = await importArgumentPoliciesYaml(yaml);
-            const summary =
-                `${result.created.length} created, ` +
-                `${result.updated.length} updated, ${result.unchanged.length} unchanged`;
-            if (result.errors.length || result.unresolved_groups.length) {
-                toast.warning(
-                    'Import Complete (with warnings)',
-                    `${summary} — ${result.errors.length} error(s), ` +
-                    `${result.unresolved_groups.length} unresolved group(s)`,
-                );
-            } else {
-                toast.success('Import Complete', summary);
-            }
-            await loadPolicies();
-        } catch (err) {
-            toast.error('Import Failed', errorMessage(err, 'Unable to import YAML'));
-        } finally {
-            e.target.value = '';
         }
     };
 
@@ -248,27 +206,6 @@ const ArgumentPoliciesTab: React.FC = () => {
                         <RefreshCw className={`w-5 h-5 ${loading ? 'animate-spin' : ''}`} />
                     </button>
                     <button
-                        onClick={asyncHandler(handleExport, 'click')}
-                        className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors"
-                        title="Export every policy as YAML"
-                    >
-                        <Download className="w-4 h-4" />
-                        <span>Export YAML</span>
-                    </button>
-                    <label
-                        className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-primary-700 bg-primary-50 border border-primary-200 rounded-lg hover:bg-primary-100 transition-colors cursor-pointer"
-                        title="Apply a YAML bundle (idempotent upsert by name)"
-                    >
-                        <FileUp className="w-4 h-4" />
-                        <span>Import YAML</span>
-                        <input
-                            type="file"
-                            accept=".yaml,.yml,application/x-yaml"
-                            onChange={asyncHandler(handleImport, 'change')}
-                            className="hidden"
-                        />
-                    </label>
-                    <button
                         onClick={() => { setEditing(null); setFormOpen(true); }}
                         className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
                     >
@@ -292,6 +229,13 @@ const ArgumentPoliciesTab: React.FC = () => {
                     structure of nodes (representing functions, variables, and loops). In contrast,
                     RegEx (Regular Expression) checks treat code as a flat string, looking only for
                     text patterns.
+                </p>
+                <p className="mt-2">
+                    Keep policies as code with the Brutor CLI: <code>brutor export --kind ArgumentPolicy</code>,
+                    then <code>brutor apply</code>.{' '}
+                    <a href="https://docs.brutor.ai/cli/configuration-as-code/" target="_blank" rel="noopener noreferrer" className="underline text-primary-600">
+                        Configuration as code
+                    </a>
                 </p>
             </InfoBanner>
 
@@ -416,8 +360,9 @@ const ArgumentPoliciesTab: React.FC = () => {
                                                 )}
                                             </div>
                                             <div className="min-w-0">
-                                                <div className="text-sm font-semibold text-default truncate">
-                                                    {policy.name}
+                                                <div className="flex items-center gap-2 text-sm font-semibold text-default truncate">
+                                                    <span className="truncate">{policy.name}</span>
+                                                    <ManagedAsCodeBadge owner={ownership.ownerOf(policy.id)} />
                                                 </div>
                                                 <div className="text-xs text-muted font-mono truncate" title={policy.id}>
                                                     {policy.id}
@@ -491,14 +436,14 @@ const ArgumentPoliciesTab: React.FC = () => {
                                     <td className="px-6 py-4 whitespace-nowrap text-right">
                                         <div className="flex items-center justify-end space-x-1">
                                             <button
-                                                onClick={() => { setEditing(policy); setFormOpen(true); }}
+                                                onClick={() => managed.guard(ownership.ownerOf(policy.id), 'edit', () => { setEditing(policy); setFormOpen(true); })}
                                                 className="p-1.5 text-muted hover:text-secondary hover:bg-surface-raised rounded-lg transition-colors"
                                                 title="Edit policy"
                                             >
                                                 <Edit className="w-4 h-4" />
                                             </button>
                                             <button
-                                                onClick={() => { setDeleteTarget(policy); setDeleteError(null); }}
+                                                onClick={() => managed.guard(ownership.ownerOf(policy.id), 'delete', () => { setDeleteTarget(policy); setDeleteError(null); })}
                                                 className="p-1.5 text-muted hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                                                 title="Delete policy"
                                             >
@@ -512,6 +457,8 @@ const ArgumentPoliciesTab: React.FC = () => {
                     </table>
                 </div>
             )}
+
+            {managed.dialog}
 
             {/* ============ FORM MODAL ============ */}
             {formOpen && (

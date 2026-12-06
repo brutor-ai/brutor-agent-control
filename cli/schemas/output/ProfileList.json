@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProfileList",
+  "description": "A list document: `items`, and the cursor of the next page (`null` on the last).",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "ProfileList"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProfileSummary"
+      },
+      "description": "The items of this page."
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The cursor of the next page, `null` on the last."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "items"
+  ],
+  "$defs": {
+    "ProfileSummary": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "current": {
+          "type": "boolean",
+          "description": "The one used when none is named."
+        },
+        "control_plane": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The control plane."
+        },
+        "gateway": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The gateway."
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Read-only."
+        }
+      },
+      "required": [
+        "name",
+        "current",
+        "read_only"
+      ],
+      "description": "A row of `profile list`."
+    }
+  }
+}

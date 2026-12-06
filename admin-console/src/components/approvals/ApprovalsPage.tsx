@@ -136,7 +136,7 @@ function TenantApprovals() {
         const read = async () => {
             try {
                 const [list, count] = await Promise.all([
-                    gatewayClient.listToolApprovals({ status_filter: filter, page_size: 100 }),
+                    gatewayClient.listToolApprovals({ status_filter: filter, limit: 100 }),
                     gatewayClient.getToolApprovalsPendingCount(),
                 ]);
                 if (cancelled) return;
@@ -171,7 +171,7 @@ function TenantApprovals() {
         let cancelled = false;
         const read = async () => {
             try {
-                const list = await gatewayClient.listToolApprovals({ status_filter: 'all', trace_root_id: selectedRoot, page_size: 100 });
+                const list = await gatewayClient.listToolApprovals({ status_filter: 'all', trace_root_id: selectedRoot, limit: 100 });
                 if (!cancelled) setSameCall(list.items.filter((hold) => hold.id !== selectedId));
             } catch {
                 // The detail stands without the list; the queue says when reading fails.

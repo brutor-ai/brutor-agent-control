@@ -49,12 +49,25 @@ interface AuditLog {
     resource_id: string | null;
     ip_address: string | null;
     user_agent: string | null;
+    /** Verified: decided by the server from the credential the action came through. */
+    channel?: string | null;
+    /** Self-reported: the client's own label (X-Brutor-Client). */
+    client?: string | null;
     request_method: string | null;
     request_path: string | null;
     success: boolean;
     details: Record<string, any> | null;
     timestamp: string;
 }
+
+/** The audit channels, in words. */
+const CHANNEL_LABELS: Record<string, string> = {
+    console: 'Console',
+    cli: 'CLI',
+    api_token: 'API token',
+    service_account: 'Service account',
+    system: 'System',
+};
 
 interface LogViewerProps {
     isLive?: boolean;
@@ -635,6 +648,7 @@ const AuditLogViewer: React.FC<LogViewerProps> = ({
                             <th className={TABLE_TH}>Resource</th>
                             <th className={TABLE_TH}>IP Address</th>
                             <th className={TABLE_TH}>Method</th>
+                            <th className={TABLE_TH} title="Verified: decided by the server from the credential">Channel</th>
                         </tr>
                         </thead>
                         <tbody className="bg-surface divide-y divide-default">
@@ -693,12 +707,17 @@ const AuditLogViewer: React.FC<LogViewerProps> = ({
                                             <span className="text-muted">—</span>
                                         )}
                                     </td>
+                                    <td className="px-4 py-3 whitespace-nowrap text-sm text-secondary">
+                                        {log.channel
+                                            ? (CHANNEL_LABELS[log.channel] ?? log.channel)
+                                            : <span className="text-muted">—</span>}
+                                    </td>
                                 </tr>
 
                                 {/* Expanded Row Details */}
                                 {expandedRow === log.id && (
                                     <tr className="bg-surface-alt">
-                                        <td colSpan={8} className="px-4 py-4">
+                                        <td colSpan={9} className="px-4 py-4">
                                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                                 {/* Request Details */}
                                                 <div>
@@ -708,6 +727,15 @@ const AuditLogViewer: React.FC<LogViewerProps> = ({
                                                             <div className="flex items-start">
                                                                 <dt className="text-xs font-medium text-muted w-24">Path:</dt>
                                                                 <dd className="text-xs text-default font-mono flex-1 min-h-0 min-w-0">{log.request_path}</dd>
+                                                            </div>
+                                                        )}
+                                                        {log.client && (
+                                                            <div className="flex items-start">
+                                                                <dt className="text-xs font-medium text-muted w-24" title="Self-reported by the client (X-Brutor-Client): a label, never an identity">Client:</dt>
+                                                                <dd className="text-xs text-secondary flex-1 break-words min-h-0 min-w-0">
+                                                                    <span className="font-mono">{log.client}</span>
+                                                                    <span className="text-muted"> (self-reported)</span>
+                                                                </dd>
                                                             </div>
                                                         )}
                                                         {log.user_agent && (

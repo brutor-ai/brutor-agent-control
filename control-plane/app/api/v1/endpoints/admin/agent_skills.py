@@ -26,6 +26,7 @@ Follows the same patterns as LLM Models admin endpoints:
 - UnifiedAdminAuditLogger for audit trail
 """
 
+from app.api.v1.pagination import offset_pagination
 from app.constants import agent_skill as skill_constants
 import hashlib
 from ulid import ULID
@@ -37,30 +38,23 @@ from sqlalchemy.orm import Session
 
 from app.core.sync_bridge import block_on
 from app.constants.agent_skill import SkillStatus, SkillResourceType, ScriptLanguage, ScriptExecutionMode, AssetType, SkillDisclosureMode
-from app.constants.system_server import AgentSkillServer
 from app.constants.tenant import TenantResourceTypes
 from app.services.tenant.tenant_service import TenantService
 from app.services import (
     admin_audit, agent_skill_egress, agent_skill_lifecycle, agent_skill_paths, agent_skill_size,
-    agent_skill_identity, agent_skill_provenance, agent_skill_versions,
+    agent_skill_identity, agent_skill_versions,
 )
 from app.core.refusal import Refusal
 from app.services.agent_skill_format import archive as skill_archive
 from app.services.agent_skill_format import report as skill_report
-from app.services.agent_skill_format.diagnostics import BRUTOR, Diagnostic, FormatRefused
+from app.services.agent_skill_format.diagnostics import BRUTOR, Diagnostic
 from app.database import skill_version_lock
-from app.constants.groups import ResourceGroupName
 from app.database import get_db
 from app.database.models.agent_skill import AgentSkill, resource_group_agent_skills
 from app.database.models.agent_skill_execution import AgentSkillExecution
 from app.database.models.agent_skill_resource import AgentSkillResource
 from app.database.models.agent_skill_script import AgentSkillScript
 from app.database.models.agent_skill_asset import AgentSkillAsset
-from app.database.models.resource_group import (
-    ResourceGroup,
-    resource_group_server_configs,
-)
-from app.database.models.server_config import ServerConfig
 from app.database.models.admin import TenantAdmin
 from app.core.admin_user.admin_principal import AdminPrincipal
 from app.database.models.resource_mixins import actor_name
@@ -72,11 +66,13 @@ from app.core.admin_user.dependencies import (
 )
 from app.core.admin_user.services.audit_logger import UnifiedAdminAuditLogger
 from app.api.v1.models.admin.agent_skill import (
+    SkillRunnerStatusResponse,
     AgentSkillCreate,
     AgentSkillUpdate,
     AgentSkillResponse,
     AgentSkillDetailResponse,
     AgentSkillListResponse,
+    SkillImportResponse,
     AgentSkillCatalogResponse,
     AgentSkillExecutionListResponse,
     AgentSkillExecutionDetailResponse,
@@ -110,233 +106,27 @@ from app.services.mcp.server.system_server_capability_sync import SystemServerCa
 from app.services import currency_rates
 from app.services.cache_invalidation import invalidate_proxy_cache
 from app.services import admin_audit, fact_source_trust
-from app.services.agent_skill_admission import service as admission_service
-from app.constants.agent_skill_admission import SkillOrigin
-from app.services.notifications import notify_group_members_about_resource_change
 from app.core.logging_system import BrutorLogger
 from app.middleware.trusted_proxies import client_ip
 
 
-# =============================================================================
-# Default group resolution (mirrors LLMAccessService pattern)
-# =============================================================================
-
-DEFAULT_GROUP_SENTINEL = "default"
-
-
-def _resolve_default_group_id(db: Session, tenant_id: str) -> str:
-    """Look up the real Default group ID for a tenant."""
-    from sqlalchemy import and_
-    default_group = db.query(ResourceGroup).filter(
-        and_(
-            ResourceGroup.tenant_id == tenant_id,
-            ResourceGroup.name == ResourceGroupName.DEFAULT.value,
-            ResourceGroup.is_system == True,
-        )
-    ).first()
-    if not default_group:
-        raise ValueError(
-            f"Default system group not found for tenant {tenant_id}. "
-            "This is a critical configuration error."
-        )
-    return default_group.id
-
-
-def _resolve_group_ids(db: Session, group_ids: list, tenant_id: str) -> list:
-    """Resolve group IDs, replacing the 'default' sentinel with the real
-    Default group UUID.
-
-    Respects the caller's selection — if the admin unchecks Default in the
-    form, Default is NOT silently re-added here. Seed paths that want
-    Default coverage pass the sentinel (or the real id) explicitly.
-    """
-    real_default_id = _resolve_default_group_id(db, tenant_id)
-
-    resolved: list = []
-    seen = set()
-    for gid in group_ids:
-        target = real_default_id if gid == DEFAULT_GROUP_SENTINEL else gid
-        if target not in seen:
-            resolved.append(target)
-            seen.add(target)
-
-    return resolved
-
-
-def _ensure_agent_skill_server_bound(
-    db: Session,
-    group_ids: list,
-    tenant_id: str,
-    created_by: Optional[str] = None,
-) -> List[str]:
-    """Bind the system Agent Skill MCP server to each group if missing.
-
-    Every Agent Skill is executed via the system MCP server identified
-    by `AgentSkillServer.SERVER_ID` (tenant-suffixed). Without that
-    server bound to the same Resource Group the skill is assigned to,
-    the runtime returns 403 to the portal user when they try to call
-    the skill — the failure surfaces far from the admin who caused
-    it. We close that gap here: any group that lacks the binding gets
-    it added as part of the same assign-skill operation.
-
-    Idempotent — already-bound groups are skipped. Tenant-scoped —
-    the system server's id includes the tenant id so cross-tenant
-    contamination is impossible. Returns the list of group IDs that
-    actually had the binding inserted (i.e. the side effect), so the
-    caller can audit-log and surface the change to the admin.
-    """
-    if not group_ids:
-        return []
-
-    # Resolve the system Agent Skill server config for this tenant.
-    # Stable per-tenant IDs are produced by `seed_system_servers.py`
-    # at tenant-provisioning time.
-    config_id = f"{AgentSkillServer.CONFIG_ID}-{tenant_id}"
-    config = db.query(ServerConfig).filter(
-        ServerConfig.id == config_id,
-        ServerConfig.tenant_id == tenant_id,
-    ).first()
-
-    if not config:
-        # Tenant has not been provisioned with the system server (e.g.
-        # very old tenants from before AgentSkillServer existed). Bail
-        # out without raising — this is a non-fatal side effect; the
-        # assign-skill call should still succeed and the admin will
-        # see the 403 the first time they try to use the skill, at
-        # which point the provisioning gap becomes visible.
-        return []
-
-    # Find groups that already have the binding so we only insert
-    # the missing ones. Idempotency matters because the assign-skill
-    # flow re-runs the binding on every save.
-    already_bound = {
-        row[0]
-        for row in db.query(resource_group_server_configs.c.resource_group_id)
-        .filter(
-            resource_group_server_configs.c.server_config_id == config.id,
-            resource_group_server_configs.c.resource_group_id.in_(group_ids),
-        )
-        .all()
-    }
-
-    missing = [gid for gid in group_ids if gid not in already_bound]
-    if not missing:
-        return []
-
-    import uuid
-    now = datetime.now(timezone.utc)
-    for gid in missing:
-        db.execute(
-            resource_group_server_configs.insert().values(
-                id=str(uuid.uuid4()),
-                resource_group_id=gid,
-                server_config_id=config.id,
-                created_at=now,
-                created_by=created_by,
-            )
-        )
-
-    return missing
-
-
-def _assign_skill_to_groups(
-    db: Session,
-    skill_id: str,
-    group_ids: list,
-    tenant_id: str,
-    created_by: Optional[str] = None
-) -> dict:
-    """
-    Make `group_ids` the skill's groups: assignments that are new are
-    inserted, those that are gone are deleted, and every other row is left as
-    it is, with its per-skill `limits` and `governance` (an assignment is
-    never re-created, so its settings survive any change of the others).
-
-    Returns a dict describing the side effects of the call so callers
-    can audit-log + surface them in the API response:
-        {
-            "assigned_group_ids": [...],           # groups the skill is now bound to
-            "auto_bound_server_group_ids": [...],  # subset that also had the
-                                                   # system Agent Skill MCP
-                                                   # server auto-bound this call
-        }
-    """
-    resolved_ids = _resolve_group_ids(db, group_ids, tenant_id)
-
-    # Validate all group IDs exist in tenant
-    existing = db.query(ResourceGroup.id).filter(
-        ResourceGroup.id.in_(resolved_ids),
-        ResourceGroup.tenant_id == tenant_id
-    ).all()
-    existing_ids = {row[0] for row in existing}
-
-    invalid = set(resolved_ids) - existing_ids
-    if invalid:
-        raise ValueError(f"Resource group(s) not found: {', '.join(invalid)}")
-
-    current = {
-        row[0] for row in db.query(resource_group_agent_skills.c.resource_group_id).filter(
-            resource_group_agent_skills.c.agent_skill_id == skill_id
-        ).all()
-    }
-    gone = current - set(resolved_ids)
-    if gone:
-        db.query(resource_group_agent_skills).filter(
-            resource_group_agent_skills.c.agent_skill_id == skill_id,
-            resource_group_agent_skills.c.resource_group_id.in_(gone),
-        ).delete(synchronize_session=False)
-
-    import uuid
-    now = datetime.now(timezone.utc)
-    for gid in [g for g in resolved_ids if g not in current]:
-        db.execute(
-            resource_group_agent_skills.insert().values(
-                id=str(uuid.uuid4()),
-                resource_group_id=gid,
-                agent_skill_id=skill_id,
-                created_at=now,
-                created_by=created_by
-            )
-        )
-
-    # Auto-bind the system Agent Skill MCP server to any of these
-    # groups that lack it — see `_ensure_agent_skill_server_bound`.
-    # Done AFTER the skill binding so a group that didn't exist (and
-    # raised) above never gets a stray server binding it doesn't
-    # need.
-    auto_bound = _ensure_agent_skill_server_bound(
-        db=db,
-        group_ids=resolved_ids,
-        tenant_id=tenant_id,
-        created_by=created_by,
-    )
-
-    return {
-        "assigned_group_ids": resolved_ids,
-        "auto_bound_server_group_ids": auto_bound,
-    }
-
+# The assignments of a skill's groups: one path with configuration as code.
+from app.services import agent_skill_groups as skill_groups  # noqa: E402
+from app.services.agent_skill_groups import _assign_skill_to_groups  # noqa: E402
+from app.services import agent_skill_admin as skill_admin  # noqa: E402
 
 # =============================================================================
 # Serialization Helpers
 # =============================================================================
 
-def _skill_trust(db: Session, tenant_id: str, name: str) -> bool:
-    """The skill's trust as a fact source: one flag across its versions."""
-    row = (
-        db.query(AgentSkill.trusted_fact_source)
-        .filter(AgentSkill.tenant_id == tenant_id, AgentSkill.name == name)
-        .order_by(AgentSkill.trusted_fact_source.desc())
-        .first()
-    )
-    return bool(row[0]) if row is not None else False
+_skill_trust = skill_admin.skill_trust
+_set_skill_trust = skill_admin.set_skill_trust
 
 
-def _set_skill_trust(db: Session, tenant_id: str, name: str, trusted: bool) -> None:
-    """Set the trust of every version of the skill."""
-    for row in db.query(AgentSkill).filter(AgentSkill.tenant_id == tenant_id, AgentSkill.name == name).all():
-        row.trusted_fact_source = trusted
-    db.flush()
+#: The most skills one page of the list holds. It is also the default page, so a
+#: tenant's whole configuration (a few hundred skills) is one call, as the Admin
+#: Console reads it.
+SKILL_LIST_LIMIT_MAX = 500
 
 
 def _skill_to_response(
@@ -459,12 +249,16 @@ def create_agent_skills_admin_router(
     @router.get(
         "",
         response_model=AgentSkillListResponse,
+        openapi_extra=offset_pagination(items="skills", limit_max=SKILL_LIST_LIMIT_MAX),
         summary="List Agent Skills",
         description="""
-        List Agent Skills with tenant isolation.
-        
+        List Agent Skills with tenant isolation, newest first, a page at a time
+        (`limit`, `offset`; `total` counts every match over all pages).
+
         Supports filtering by status, enabled, and category.
-        Group filtering: use include_groups=true to get group membership info.
+        include_groups (default true) fills each skill's `groups`;
+        include_content (default false) fills its `skill_md_content`,
+        `skill_md`, `skill_sidecar` and `content_manifest`.
         """
     )
     def list_skills(
@@ -474,6 +268,8 @@ def create_agent_skills_admin_router(
         category: Optional[str] = Query(None, description="Filter by category tag"),
         include_groups: bool = Query(True, description="Include group information"),
         include_content: bool = Query(False, description="Include SKILL.md body"),
+        limit: int = Query(SKILL_LIST_LIMIT_MAX, ge=1, le=SKILL_LIST_LIMIT_MAX, description="Page size"),
+        offset: int = Query(0, ge=0, description="Matching skills to skip"),
         db: Session = Depends(get_db),
         admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)),
         admin: AdminPrincipal = Depends(require_permission(Permission.AGENT_SKILL_READ))
@@ -494,14 +290,19 @@ def create_agent_skills_admin_router(
             if enabled is not None:
                 query = query.filter(AgentSkill.enabled == enabled)
 
-            skills = query.order_by(AgentSkill.created_at.desc()).all()
+            # A total order (the unique id last): pages never overlap or skip.
+            query = query.order_by(AgentSkill.created_at.desc(), AgentSkill.id.desc())
 
-            # Category filter (metadata JSON field)
             if category:
-                skills = [
-                    s for s in skills
-                    if s.get_gateway_value("category") == category
-                ]
+                # The category lives in the gateway settings (JSON): the
+                # filter, the count and the slice are made in Python, after
+                # the total order.
+                matching = [s for s in query.all() if s.get_gateway_value("category") == category]
+                total = len(matching)
+                skills = matching[offset:offset + limit]
+            else:
+                total = query.order_by(None).count()
+                skills = query.offset(offset).limit(limit).all()
 
             logger.debug("Agent Skills listed", context={
                 "admin_id": admin_id,
@@ -512,9 +313,12 @@ def create_agent_skills_admin_router(
                 "category_filter": category
             })
 
-            return AgentSkillListResponse(
-                limits=_skill_limits(),
-                skills={
+            # The handler's own dict: the response model filters it (an
+            # answer built as the model would drop undeclared members
+            # before anything could notice).
+            return {
+                "limits": skill_admin.skill_limits(),
+                "skills": {
                     skill.id: _skill_to_response(
                         skill,
                         include_content=include_content,
@@ -522,8 +326,10 @@ def create_agent_skills_admin_router(
                     )
                     for skill in skills
                 },
-                total=len(skills)
-            )
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
 
         except Exception as e:
             logger.error("Failed to list Agent Skills", context={
@@ -531,6 +337,32 @@ def create_agent_skills_admin_router(
                 "error": str(e)
             }, exc_info=True)
             raise HTTPException(status_code=500, detail="Failed to list Agent Skills")
+
+    # =========================================================================
+    # The skill runner's state (before /{skill_id}, which would take the name)
+    # =========================================================================
+
+    @router.get(
+        "/runner-status",
+        response_model=SkillRunnerStatusResponse,
+        summary="The skill runner's state",
+        description="""
+        Whether Agent Skill scripts can run: the skill runner's state as the
+        Core Gateway sees it (`ready`, `unavailable`, `unreachable`,
+        `not_configured`; `unknown` when the gateway does not answer), why,
+        and what it means. `unavailable` is a runner whose sandbox self-test
+        fails (a kernel without Landlock, for one): every script is refused
+        (`sandbox_unavailable`) and the detail names the remedy. Kept for
+        ten seconds.
+        """,
+    )
+    def get_runner_status(
+        admin_and_tenant: tuple = Depends(require_tenant_resource_access(TenantResourceTypes.AGENT_SKILLS)),
+        admin: AdminPrincipal = Depends(require_permission(Permission.AGENT_SKILL_READ)),
+    ):
+        from app.services.skill_runner_status import skill_runner_status
+
+        return skill_runner_status()
 
     # =========================================================================
     # Get Skill Detail
@@ -823,7 +655,6 @@ def create_agent_skills_admin_router(
     ):
         """Update Agent Skill with tenant verification"""
         admin, tenant_id, admin_type = admin_and_tenant
-        admin_id = admin.id
 
         try:
             skill = db.query(AgentSkill).filter(
@@ -834,154 +665,8 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            before_state = admin_audit.snapshot(skill)
-
-            # Track changes for audit
-            changes = {}
-            update_data = skill_data.model_dump(exclude_unset=True, exclude={'group_ids'})
-
-            # A published, deprecated or archived version's content is fixed;
-            # an edit of a validated one returns it to draft. Group
-            # assignments, tenant-wide limits/policies, whether
-            # the skill is served (`enabled`) and its declared price (the
-            # operator's term, a property of the skill and not of a version)
-            # are governance, not content: always allowed, like group_ids. The
-            # database holds the same rules. Trust is the operator's, per
-            # skill across its versions: changed on every version at once,
-            # and needs run_policy:manage too.
-            trust_change = None
-            if "trusted_fact_source" in update_data:
-                wanted = update_data.pop("trusted_fact_source")
-                if wanted is not None and bool(wanted) != bool(skill.trusted_fact_source):
-                    fact_source_trust.require_trust_permission(admin, Permission.AGENT_SKILL_UPDATE)
-                    trust_change = (bool(skill.trusted_fact_source), bool(wanted))
-                    changes["trusted_fact_source"] = {"old": trust_change[0], "new": trust_change[1]}
-
-            content_changes = {
-                k: v for k, v in update_data.items()
-                if k not in ("tenant_limits", "tenant_governance", "enabled", "pricing")
-            }
-            if content_changes and agent_skill_versions.require_editable(skill, "its content"):
-                changes["status"] = {"old": SkillStatus.VALIDATED.value, "new": SkillStatus.DRAFT.value}
-
-            # Renaming or renumbering must not collide with another skill.
-            # name+version is the pair operators and the runtime address a
-            # skill by, so two rows sharing it makes dispatch ambiguous.
-            # Only reachable for drafts.
-            if "name" in update_data or "version" in update_data:
-                new_name = update_data.get("name", skill.name)
-                new_version = update_data.get("version", skill.version)
-                clash = db.query(AgentSkill).filter(
-                    AgentSkill.tenant_id == tenant_id,
-                    AgentSkill.name == new_name,
-                    AgentSkill.version == new_version,
-                    AgentSkill.id != skill.id,
-                ).first()
-                if clash:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"Agent Skill '{new_name}' version '{new_version}' "
-                            f"already exists"
-                        ),
-                    )
-
-            if update_data.get("skill_md_content") is not None:
-                agent_skill_size.refuse_if_too_large(
-                    db, skill, agent_skill_size.content_bytes(update_data["skill_md_content"]),
-                    replacing=("skill_md", None),
-                )
-
-            # The declared price: converted to US dollars at the tenant's
-            # rate in effect (or refused with 422) before it is compared.
-            if "pricing" in update_data:
-                update_data["pricing"] = currency_rates.normalise_table(
-                    db, tenant_id, currency_rates.KIND_SKILL, update_data["pricing"],
-                )
-
-            for field_name, value in update_data.items():
-                db_field = field_name
-                # Map 'metadata' to the ORM attribute 'skill_metadata'
-                if field_name == 'metadata':
-                    db_field = 'skill_metadata'
-
-                # Coerce the disclosure-mode string to its enum (SQLEnum column
-                # rejects a bare string at flush; mirror the script handler).
-                if field_name == 'disclosure_mode' and value is not None:
-                    value = SkillDisclosureMode(value)
-
-                if hasattr(skill, db_field):
-                    old_value = getattr(skill, db_field)
-                    if old_value != value:
-                        changes[field_name] = {
-                            "old": old_value.value if hasattr(old_value, "value") else old_value,
-                            "new": value.value if hasattr(value, "value") else value,
-                        }
-                        setattr(skill, db_field, value)
-
-            # Recompute hash if content changed
-            if 'skill_md_content' in update_data:
-                skill.skill_md_hash = hashlib.sha256(
-                    skill.skill_md_content.encode()
-                ).hexdigest()
-
-            skill.updated_by = actor_name(admin)
-            skill.updated_at = datetime.now(timezone.utc)
-
-            # Handle group assignments if explicitly sent. We also
-            # capture the auto-bound-server side effect from
-            # `_assign_skill_to_groups` so the audit log and the
-            # response surface the change uniformly with the create
-            # path.
-            auto_bound_server_groups: List[str] = []
-            if 'group_ids' in skill_data.model_fields_set:
-                try:
-                    assign_result = _assign_skill_to_groups(
-                        db=db,
-                        skill_id=skill.id,
-                        group_ids=skill_data.group_ids if skill_data.group_ids is not None else [],
-                        tenant_id=tenant_id,
-                        created_by=admin_id
-                    )
-                except ValueError as e:
-                    # A group outside this tenant: the caller's error.
-                    raise HTTPException(status_code=404, detail=str(e)) from None
-                auto_bound_server_groups = assign_result["auto_bound_server_group_ids"]
-                changes['group_ids'] = {"new": skill_data.group_ids}
-                if auto_bound_server_groups:
-                    changes['auto_bound_server_group_ids'] = auto_bound_server_groups
-
-            db.flush()
-
-            logger.info("Agent Skill updated", context={
-                "skill_id": skill_id,
-                "skill_name": skill.name,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id,
-                "changes": list(changes.keys()),
-                "auto_bound_server_group_ids": auto_bound_server_groups,
-            })
-
-            # Audit
-            admin_audit.record(
-                request, db, admin, admin_type,
-                action="agent_skill_update",
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                tenant_id=tenant_id,
-                before=before_state,
-                after=skill,
-                details={"skill_name": skill.name, "changes": changes},
-            )
-
-            block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill_id, "update"))
-            if trust_change is not None:
-                _set_skill_trust(db, tenant_id, skill.name, trust_change[1])
-                fact_source_trust.record_change(
-                    request, db, admin, admin_type, source_kind=fact_source_trust.SOURCE_SKILL, source_id=skill.name,
-                    before=trust_change[0], after=trust_change[1], tenant_id=tenant_id,
-                )
-                block_on(fact_source_trust.publish(request, tenant_id))
+            auto_bound_server_groups = skill_admin.update(request, db, admin, admin_type, tenant_id, skill,
+                                                          skill_data, logger)
 
             return AgentSkillDetailResponse(
                 skill=_skill_to_response(skill, include_content=True, include_groups=True),
@@ -1023,7 +708,6 @@ def create_agent_skills_admin_router(
     ):
         """Delete Agent Skill with tenant verification"""
         admin, tenant_id, admin_type = admin_and_tenant
-        admin_id = admin.id
 
         try:
             skill = db.query(AgentSkill).filter(
@@ -1034,61 +718,7 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            skill_name = skill.name
-            skill_version = skill.version
-
-            # Guard: Published skills must be deprecated/archived before deletion
-            if skill.status == SkillStatus.PUBLISHED:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Cannot delete published skill '{skill_name}'. "
-                           f"Deprecate it first, then archive, then delete."
-                )
-            # A revocation is audit history: the revoked version is kept.
-            if skill.status == SkillStatus.REVOKED:
-                raise Refusal(
-                    409, agent_skill_lifecycle.REVOKED_RETAINED_CODE,
-                    f"Skill '{skill_name}' v{skill_version} is revoked: its record (and the reason) is kept.",
-                    skill_id=skill_id,
-                )
-
-            # Remove group assignments before deletion
-            db.query(resource_group_agent_skills).filter(
-                resource_group_agent_skills.c.agent_skill_id == skill_id
-            ).delete(synchronize_session=False)
-
-            db.delete(skill)
-            db.flush()
-
-            logger.info("Agent Skill deleted", context={
-                "skill_id": skill_id,
-                "skill_name": skill_name,
-                "version": skill_version,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id
-            })
-
-            # Audit
-            audit.log(
-                action="agent_skill_delete",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                details={"skill_name": skill_name, "version": skill_version},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill_id, "delete"))
-
-            # Sync system server capabilities
-            capability_sync.sync_single_skill(db, tenant_id, skill)
+            skill_admin.delete(request, db, admin, admin_type, tenant_id, skill, audit, logger)
 
         except HTTPException:
             raise
@@ -1253,19 +883,8 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            # Run validation.
-            errors = skill.validate_for_publishing()
-            now = datetime.now(timezone.utc)
-
-            skill.validation_errors = errors if errors else None
-            skill.last_validated_at = now
-            skill.updated_at = now
-
-            if not errors:
-                if skill.status == SkillStatus.DRAFT:
-                    skill.status = SkillStatus.VALIDATED
-
-            db.flush()
+            errors = skill_admin.validate(db, skill)
+            now = skill.last_validated_at
 
             logger.debug("Agent Skill validated", context={
                 "skill_id": skill_id,
@@ -1275,27 +894,7 @@ def create_agent_skills_admin_router(
                 "tenant_id": tenant_id
             })
 
-            audit.log(
-                action="agent_skill_validate",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                details={
-                    "skill_name": skill.name,
-                    "valid": len(errors) == 0,
-                    "error_count": len(errors),
-                    "status": skill.status.value if hasattr(skill.status, "value") else str(skill.status),
-                    "content_hash": skill.content_hash,
-                },
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
+            skill_admin.audit_validate(request, db, admin, admin_type, tenant_id, audit, skill, errors)
 
             return SkillValidationResponse(
                 skill_id=skill.id,
@@ -1340,7 +939,6 @@ def create_agent_skills_admin_router(
     ):
         """Publish skill"""
         admin, tenant_id, admin_type = admin_and_tenant
-        admin_id = admin.id
 
         try:
             # Locked for the transition: a concurrent edit of the same
@@ -1354,75 +952,7 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            try:
-                decision = admission_service.publish(
-                    db, skill, publisher=admission_service.principal_ids(admin), published_by=admin_id
-                )
-            except ValueError as ve:
-                raise HTTPException(status_code=409, detail=str(ve))
-            except admission_service.AdmissionRefused as refused:
-                refusal = refused.decision.as_dict()
-                audit.log(
-                    action="agent_skill_publish",
-                    admin=admin,
-                    admin_type=admin_type,
-                    tenant_id=tenant_id,
-                    success=False,
-                    resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                    resource_id=skill_id,
-                    details={"skill_name": skill.name, "version": skill.version,
-                             "content_hash": refusal["content_hash"], "origin": refusal["origin"],
-                             "policy_version": refusal["policy_version"],
-                             "refused": [r["requirement"] + ":" + r["state"]
-                                         for r in refusal["requirements"] if not r["satisfied"]]},
-                    ip_address=client_ip(request),
-                    user_agent=request.headers.get('user-agent'),
-                    request_method=request.method,
-                    request_path=str(request.url.path),
-                    db=db
-                )
-                raise Refusal(
-                    409, "admission_refused",
-                    f"The admission policy does not admit this version: {refused}",
-                    admission=refusal,
-                )
-
-            skill.updated_at = datetime.now(timezone.utc)
-            db.flush()
-
-            logger.info("Agent Skill published", context={
-                "skill_id": skill_id,
-                "skill_name": skill.name,
-                "version": skill.version,
-                "tenant_id": tenant_id,
-                "admin_id": admin_id
-            })
-
-            audit.log(
-                action="agent_skill_publish",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                details={"skill_name": skill.name, "version": skill.version,
-                         "content_hash": skill.content_hash, "origin": decision.origin,
-                         "policy_version": decision.policy_version,
-                         "admitted_by": [r.requirement + ":" + r.state for r in decision.requirements],
-                         "evidence_ids": [r.evidence_id for r in decision.requirements if r.evidence_id],
-                         "exception_ids": [r.exception_id for r in decision.requirements if r.exception_id]},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            # Sync system server capabilities
-            capability_sync.sync_single_skill(db, tenant_id, skill)
-            # The version a name reaches may change (a higher published version).
-            block_on(invalidate_proxy_cache(request, "skill", tenant_id, skill_id, "publish"))
+            skill_admin.publish(request, db, admin, admin_type, tenant_id, skill, audit, logger)
 
             return AgentSkillDetailResponse(
                 skill=_skill_to_response(skill, include_content=True, include_groups=True)
@@ -1849,54 +1379,8 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            # Get current group IDs and merge with new ones
-            current_ids = [g.id for g in skill.resource_groups]
-            merged_ids = list(set(current_ids + assignment.group_ids))
-            actually_added = set(assignment.group_ids) - set(current_ids)
-
-            try:
-                _assign_skill_to_groups(
-                    db=db,
-                    skill_id=skill.id,
-                    group_ids=merged_ids,
-                    tenant_id=tenant_id,
-                    created_by=admin.id
-                )
-            except ValueError as e:
-                # A group outside this tenant, or none at all: the caller's error.
-                raise HTTPException(status_code=404, detail=str(e))
-            db.flush()
-
-            if actually_added:
-                notify_group_members_about_resource_change(
-                    db=db,
-                    tenant_id=tenant_id,
-                    group_ids=actually_added,
-                    resource_kind="agent_skill",
-                    resource_id=skill.id,
-                    resource_name=skill.name,
-                    action="added",
-                    actor_username=admin.username,
-                    logger=logger,
-                )
-
-            audit.log(
-                action="agent_skill_group_assign",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                details={"added_group_ids": assignment.group_ids},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            block_on(invalidate_proxy_cache(request, "assign", tenant_id, skill_id, "assign"))
+            skill_groups.add_skill_groups(request, db, admin, admin_type, tenant_id, skill, assignment.group_ids,
+                                          audit, logger)
 
             return AgentSkillDetailResponse(
                 skill=_skill_to_response(skill, include_groups=True)
@@ -1938,50 +1422,8 @@ def create_agent_skills_admin_router(
             if not skill:
                 raise HTTPException(status_code=404, detail=f"Agent Skill {skill_id} not found")
 
-            # Get current group IDs and remove specified ones
-            current_ids = [g.id for g in skill.resource_groups]
-            remaining_ids = [gid for gid in current_ids if gid not in unassignment.group_ids]
-            actually_removed = set(current_ids) & set(unassignment.group_ids)
-
-            _assign_skill_to_groups(
-                db=db,
-                skill_id=skill.id,
-                group_ids=remaining_ids,
-                tenant_id=tenant_id,
-                created_by=admin.id
-            )
-            db.flush()
-
-            if actually_removed:
-                notify_group_members_about_resource_change(
-                    db=db,
-                    tenant_id=tenant_id,
-                    group_ids=actually_removed,
-                    resource_kind="agent_skill",
-                    resource_id=skill.id,
-                    resource_name=skill.name,
-                    action="removed",
-                    actor_username=admin.username,
-                    logger=logger,
-                )
-
-            audit.log(
-                action="agent_skill_group_unassign",
-                admin=admin,
-                admin_type=admin_type,
-                tenant_id=tenant_id,
-                success=True,
-                resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-                resource_id=skill_id,
-                details={"removed_group_ids": unassignment.group_ids},
-                ip_address=client_ip(request),
-                user_agent=request.headers.get('user-agent'),
-                request_method=request.method,
-                request_path=str(request.url.path),
-                db=db
-            )
-
-            block_on(invalidate_proxy_cache(request, "assign", tenant_id, skill_id, "assign"))
+            skill_groups.remove_skill_groups(request, db, admin, admin_type, tenant_id, skill, unassignment.group_ids,
+                                             audit, logger)
 
             return AgentSkillDetailResponse(
                 skill=_skill_to_response(skill, include_groups=True)
@@ -2960,305 +2402,6 @@ def create_agent_skills_admin_router(
     # Import Skills from Zip
     # =========================================================================
 
-    def _detect_script_language(filename: str) -> str:
-        """Detect script language from file extension."""
-        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-        return {
-            'py': 'python',
-            'js': 'javascript',
-            'ts': 'typescript',
-            'sh': 'bash',
-            'ps1': 'bash',  # PowerShell treated as bash for storage
-        }.get(ext, 'bash')
-
-    def _detect_mime_type(filename: str) -> str:
-        """Detect MIME type from file extension."""
-        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-        return {
-            'md': 'text/markdown',
-            'json': 'application/json',
-            'yaml': 'text/yaml',
-            'yml': 'text/yaml',
-            'txt': 'text/plain',
-            'py': 'text/x-python',
-            'js': 'text/javascript',
-            'ts': 'text/typescript',
-            'sh': 'text/x-shellscript',
-            'ps1': 'text/x-powershell',
-            'csv': 'text/csv',
-            'xml': 'application/xml',
-            'html': 'text/html',
-        }.get(ext, 'text/plain')
-
-    def _is_script_file(filename: str) -> bool:
-        """Check if a file should be treated as a script."""
-        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-        return ext in ('py', 'js', 'ts', 'sh', 'ps1')
-
-    def _classify_resource_type(rel_path: str, filename: str) -> str:
-        """Classify resource type based on path and filename."""
-        lower_path = rel_path.lower()
-        lower_name = filename.lower()
-
-        if 'example' in lower_name or lower_name == 'examples.md':
-            return 'example'
-        if 'test_prompts' in lower_name:
-            return 'example'
-        if 'template' in lower_name or lower_path.startswith('templates/'):
-            return 'template'
-        if lower_name.endswith('.json') and 'schema' in lower_name:
-            return 'schema'
-        if 'form' in lower_name:
-            return 'form'
-        if lower_path.startswith('agents/'):
-            return 'reference'
-        return 'reference'
-
-    def _skill_limits() -> dict:
-        """The skill size limits, from `app/constants/agent_skill.py`."""
-        return {
-            "skill_max_bytes": skill_constants.SKILL_MAX_BYTES,
-            "archive_max_bytes": skill_constants.ARCHIVE_MAX_BYTES,
-            "archive_max_skills": skill_constants.ARCHIVE_MAX_SKILLS,
-            "skill_max_files": skill_constants.SKILL_MAX_FILES,
-            "file_max_bytes": skill_constants.FILE_MAX_BYTES,
-            "archive_max_entries": skill_constants.ARCHIVE_MAX_ENTRIES,
-        }
-
-    def _skill_result(
-        zip_filename: str,
-        folder: Optional[str],
-        status: str,
-        *,
-        skill_name: Optional[str] = None,
-        skill_id: Optional[str] = None,
-        error: Optional[str] = None,
-        reason: Optional[str] = None,
-        resources_count: int = 0,
-        scripts_count: int = 0,
-        skipped_files: Optional[List[str]] = None,
-        diagnostics: Optional[List[dict]] = None,
-    ) -> dict:
-        """One skill of an import: `imported`, `refused` (with `reason` and
-        every `diagnostics` entry of the format's rules) or `skipped`.
-        `folder` is the skill's top-level folder in the zip ("" for a root
-        SKILL.md; None when the whole archive is refused). `skipped_files`
-        is always empty: a file that cannot be stored refuses its skill."""
-        return {
-            "zip_filename": zip_filename,
-            "folder": folder,
-            "status": status,
-            "success": status == "imported",
-            "skill_name": skill_name or folder or zip_filename,
-            "skill_id": skill_id,
-            "error": error,
-            "reason": reason,
-            "resources_count": resources_count,
-            "scripts_count": scripts_count,
-            "skipped_files": skipped_files or [],
-            "diagnostics": diagnostics or [],
-        }
-
-    def _import_zip(
-        zip_bytes: bytes,
-        zip_filename: str,
-        db: Session,
-        tenant_id: str,
-        admin_id: str,
-        actor: str,
-        logger: BrutorLogger
-    ) -> tuple:
-        """
-        Import the skills of one zip, as `agent_skill_format.archive`
-        finds them: the archive is checked whole from its directory, then
-        each skill alone, before anything is written. A skill that does not
-        conform is refused with every diagnostic; the others go on.
-
-        Returns (results, archive): one result per skill (`_skill_result`),
-        and {zip_filename, error, diagnostics, unassigned_files,
-        ignored_files}: the files that belong to no skill folder (reported,
-        never attached to a skill) and the archiver's own (`__MACOSX/`,
-        `.DS_Store`).
-        """
-        inspection = skill_archive.inspect_archive(zip_bytes, zip_filename)
-        archive = {
-            "zip_filename": zip_filename,
-            "error": None,
-            "diagnostics": [d.to_dict() for d in inspection.diagnostics],
-            "unassigned_files": list(inspection.unassigned_files),
-            "ignored_files": list(inspection.ignored_files),
-        }
-        if inspection.diagnostics:
-            refusal = FormatRefused(inspection.diagnostics)
-            archive["error"] = refusal.summary()
-            return [_skill_result(zip_filename, None, "refused", error=refusal.summary(), reason=refusal.reason,
-                                  diagnostics=archive["diagnostics"])], archive
-        provenance = agent_skill_provenance.zip_archive(zip_bytes, zip_filename)
-        results = [
-            _import_inspected_skill(zip_filename, skill, db, tenant_id, admin_id, actor, logger, provenance)
-            for skill in inspection.skills
-        ]
-        return results, archive
-
-    def _import_inspected_skill(
-        zip_filename: str,
-        inspected: "skill_archive.InspectedSkill",
-        db: Session,
-        tenant_id: str,
-        admin_id: str,
-        actor: str,
-        logger: BrutorLogger,
-        provenance: "agent_skill_provenance.Provenance",
-    ) -> dict:
-        """Write one conforming skill of a zip: its row (the six fields, the
-        body only, the settings of its `brutor.skill.yaml`), its files at
-        their paths, and its provenance (the archive's digest and name)."""
-        root_dir = inspected.folder
-        if not inspected.conforms or inspected.skill_md is None or inspected.settings is None:
-            refusal = FormatRefused(inspected.diagnostics)
-            return _skill_result(zip_filename, root_dir, "refused", skill_name=inspected.name,
-                                 error=refusal.summary(), reason=refusal.reason,
-                                 diagnostics=[d.to_dict() for d in inspected.diagnostics])
-        fields = inspected.skill_md.fields
-        settings = inspected.settings
-        skill_name = fields.name
-        version = settings.version
-
-        existing = db.query(AgentSkill).filter(
-            AgentSkill.tenant_id == tenant_id,
-            AgentSkill.name == skill_name,
-            AgentSkill.version == version
-        ).first()
-        if existing:
-            return _skill_result(zip_filename, root_dir, "skipped", skill_name=skill_name,
-                                 error=f"Skill '{skill_name}' version '{version}' already exists",
-                                 reason="already_exists")
-
-        # One more skill of the tenant's quota, asked as the create route
-        # asks it and before anything of this skill is written. A
-        # refusal is this file's result; the other files go on.
-        try:
-            TenantService.check_quota(db, tenant_id, TenantResourceTypes.AGENT_SKILLS)
-        except HTTPException as refusal:
-            return _skill_result(zip_filename, root_dir, "refused", skill_name=skill_name,
-                                 error=TenantService.quota_refusal_reason(refusal), reason="quota_exceeded")
-
-        body = inspected.skill_md.body
-        now = datetime.now(timezone.utc)
-        skill = AgentSkill(
-            id=str(ULID()),
-            tenant_id=tenant_id,
-            name=skill_name,
-            description=fields.description,
-            license=fields.license,
-            compatibility=fields.compatibility,
-            allowed_tools=fields.allowed_tools,
-            skill_metadata=dict(fields.metadata) if fields.metadata else None,
-            skill_md_content=body,
-            skill_md_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
-            version=version,
-            disclosure_mode=settings.disclosure_mode,
-            risk_classes=settings.risk_classes,
-            egress_allowlist=list(settings.egress_allowlist),
-            gateway_config=dict(settings.gateway),
-            status=SkillStatus.DRAFT,
-            # Imported content reaches no caller until an operator decides:
-            # it is not enabled and assigned to no group (the operator
-            # assigns and enables it, before or after publishing it).
-            enabled=False,
-            # Imported content: the admission policy's rule for zip.
-            origin_type=SkillOrigin.ZIP.value,
-            created_by=actor,
-            updated_by=actor,
-            created_at=now,
-            updated_at=now,
-            **provenance.columns(),
-        )
-        db.add(skill)
-        db.flush()
-
-        resources_count = 0
-        scripts_count = 0
-        for file in inspected.files:
-            rel_path, file_bytes = file.path, file.data
-            try:
-                # NUL is valid UTF-8 but Postgres text refuses it. It marks a
-                # binary file, so it is stored as one.
-                if b"\x00" in file_bytes:
-                    raise UnicodeDecodeError("utf-8", file_bytes, 0, 1, "NUL byte")
-                file_content = file_bytes.decode('utf-8')
-            except UnicodeDecodeError:
-                import base64
-                db.add(AgentSkillAsset(
-                    id=f"asa-{ULID()}",
-                    tenant_id=tenant_id,
-                    skill_id=skill.id,
-                    filename=rel_path,
-                    asset_type="data",
-                    content=base64.b64encode(file_bytes).decode('ascii'),
-                    content_hash=hashlib.sha256(file_bytes).hexdigest(),
-                    mime_type=_detect_mime_type(rel_path),
-                    encoding="base64",
-                    size_bytes=len(file_bytes),
-                    description=f"Imported from {zip_filename}"
-                ))
-                resources_count += 1
-                continue
-
-            filename_only = rel_path.rsplit('/', 1)[-1]
-            content_hash = hashlib.sha256(file_bytes).hexdigest()
-            if _is_script_file(filename_only) and 'scripts/' in rel_path.lower():
-                try:
-                    language_enum = ScriptLanguage(_detect_script_language(filename_only))
-                except ValueError:
-                    language_enum = ScriptLanguage.BASH
-                db.add(AgentSkillScript(
-                    id=f"ass-{ULID()}",
-                    tenant_id=tenant_id,
-                    skill_id=skill.id,
-                    filename=rel_path,
-                    description=f"Imported from {zip_filename}",
-                    script_content=file_content,
-                    script_hash=content_hash,
-                    language=language_enum,
-                    execution_mode=ScriptExecutionMode.SANDBOX
-                ))
-                scripts_count += 1
-            else:
-                try:
-                    resource_type_enum = SkillResourceType(_classify_resource_type(rel_path, filename_only))
-                except ValueError:
-                    resource_type_enum = SkillResourceType.REFERENCE
-                db.add(AgentSkillResource(
-                    id=f"asr-{ULID()}",
-                    tenant_id=tenant_id,
-                    skill_id=skill.id,
-                    filename=rel_path,
-                    resource_type=resource_type_enum,
-                    content=file_content,
-                    content_hash=content_hash,
-                    mime_type=_detect_mime_type(filename_only),
-                    size_bytes=len(file_bytes)
-                ))
-                resources_count += 1
-
-        db.flush()
-
-        logger.info("Skill imported from zip", context={
-            "skill_id": skill.id,
-            "skill_name": skill_name,
-            "version": version,
-            "resources_count": resources_count,
-            "scripts_count": scripts_count,
-            "zip_filename": zip_filename,
-            "tenant_id": tenant_id
-        })
-
-        return _skill_result(
-            zip_filename, root_dir, "imported", skill_name=skill_name, skill_id=skill.id,
-            resources_count=resources_count, scripts_count=scripts_count,
-        )
-
     def _read_uploads(files: List[UploadFile], tenant_id: str) -> List[tuple]:
         """(filename, bytes or None, refusal or None) per upload: at most the
         archive limit is read, so a zip larger than what it may unpack to is
@@ -3287,6 +2430,7 @@ def create_agent_skills_admin_router(
 
     @router.post(
         "/import",
+        response_model=SkillImportResponse,
         summary="Import Agent Skills from Zip files",
         description="""
         Import Agent Skills from one or more zip archives.
@@ -3343,11 +2487,11 @@ def create_agent_skills_admin_router(
         for filename, zip_bytes, refusal in _read_uploads(files, tenant_id):
             if refusal is not None:
                 reason, error = refusal
-                results.append(_skill_result(filename, None, "refused", reason=reason, error=error))
+                results.append(skill_admin.skill_result(filename, None, "refused", reason=reason, error=error))
                 archives.append({"zip_filename": filename, "error": error, "diagnostics": [],
                                  "unassigned_files": [], "ignored_files": []})
                 continue
-            skill_results, archive = _import_zip(
+            skill_results, archive = skill_admin.import_zip(
                 zip_bytes=zip_bytes,
                 zip_filename=filename,
                 db=db,
@@ -3369,41 +2513,9 @@ def create_agent_skills_admin_router(
             db.commit()
 
             # Sync capabilities after import
-            try:
-                capability_sync.sync_agent_skill_capabilities(db, tenant_id)
-            except Exception as sync_err:
-                logger.warning("Capability sync after import failed", context={
-                    "error": str(sync_err), "tenant_id": tenant_id
-                })
+            skill_admin.sync_capabilities_after_import(db, tenant_id, logger)
 
-        # Audit log
-        audit.log(
-            action="agent_skill_import",
-            admin=admin,
-            admin_type=admin_type,
-            tenant_id=tenant_id,
-            success=success_count > 0,
-            resource_type=TenantResourceTypes.AGENT_SKILLS.value,
-            resource_id=None,
-            details={
-                "files_uploaded": len(files),
-                "success_count": success_count,
-                "refused_count": refused_count,
-                "skipped_count": skipped_count,
-                "imported_skills": [r["skill_name"] for r in results if r["status"] == "imported"],
-                "failed_skills": [
-                    {"name": r["skill_name"], "zip_filename": r["zip_filename"], "status": r["status"],
-                     "reason": r["reason"], "error": r["error"]}
-                    for r in results if r["status"] != "imported"
-                ],
-                "unassigned_files": {a["zip_filename"]: a["unassigned_files"] for a in archives if a["unassigned_files"]},
-            },
-            ip_address=client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            request_method=request.method,
-            request_path=str(request.url.path),
-            db=db
-        )
+        skill_admin.audit_import(request, db, admin, admin_type, tenant_id, audit, len(files), results, archives)
 
         logger.info("Skill import completed", context={
             "success_count": success_count,
@@ -3424,7 +2536,7 @@ def create_agent_skills_admin_router(
             "skipped_count": skipped_count,
             "results": results,
             "archives": archives,
-            "limits": _skill_limits()
+            "limits": skill_admin.skill_limits()
         }
 
     # =========================================================================

@@ -97,10 +97,11 @@ pub static BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND: EnvVar = EnvVar {
     secret: false,
     edition: Edition::Both,
     description: "How each script is confined. native: user, mount, PID, IPC, UTS and network \
-                  namespaces, no capability, no_new_privs, a seccomp allow-list and Landlock, on \
-                  the host's kernel. gvisor: the same inside gVisor, with a root of the \
-                  sandbox's own in place of Landlock; the runner's container must run under \
-                  the runsc runtime, or the self-test fails and nothing runs. Either way a \
+                  namespaces, a private root of the sandbox's own, no capability, no_new_privs, \
+                  a seccomp allow-list, and Landlock where the kernel has it, on the host's \
+                  kernel. gvisor: the same inside gVisor, which has no Landlock; the runner's \
+                  container must run under the runsc runtime, or the self-test fails and \
+                  nothing runs. Either way a \
                   script reaches the network only through the egress proxy, and only the \
                   destinations its version allows.",
     example: "gvisor",

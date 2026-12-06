@@ -20,11 +20,14 @@ From `deploy/compose/` (see [its README](compose/README.md) for the
 prerequisites, ports and memory):
 
 ```bash
-docker compose up -d
+./docker-start.sh          # .\docker-start.ps1 on Windows
 ```
 
-or `./start.sh` (`.\start.ps1` on Windows). Build from a clone with
-`COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./start.sh`.
+It checks Docker, the resources, the ports and the skill sandbox first, then
+starts the stack and waits for it; `docker compose up -d` is the manual way,
+without the checks, and `./docker-cleanup.sh` removes the installation. Build
+from a clone with
+`COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml ./docker-start.sh`.
 
 ## Development
 
@@ -37,7 +40,7 @@ The end-to-end scripts need Docker with Compose v2 and bash; run them from
 ```
 
 CI: `.github/workflows/compose.yml` (Compose from source) builds the stack with
-`deploy/compose/start.sh`, waits until it is healthy, then runs
+`deploy/compose/docker-start.sh`, waits until it is healthy, then runs
 `e2e/spire-https.sh` and `e2e/spire-pop.sh`.
 
 ## Project layout

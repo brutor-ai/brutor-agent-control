@@ -11,8 +11,9 @@ container with nothing worth stealing in it: no database credentials, no encrypt
 provider or OAuth tokens. The Core Gateway sends it one self-contained request per run, signed
 with a short-lived token that carries the skill version's content hash, and gets the captured
 output back. The runner checks the content against that hash before it writes or runs anything,
-runs every script in a sandbox of its own (user, mount, PID, IPC, UTS and network namespaces, no
-capabilities, `no_new_privs`, Landlock, a seccomp allow-list), and lets it reach only what the
+runs every script in a sandbox of its own (user, mount, PID, IPC, UTS and network namespaces, a
+private root, no capabilities, `no_new_privs`, Landlock where the kernel has it, a seccomp
+allow-list), and lets it reach only what the
 version's egress allow-list names, through its egress proxy.
 
 - Adversary, assets, controls and residual risks: [THREAT-MODEL.md](THREAT-MODEL.md).
@@ -23,7 +24,8 @@ version's egress allow-list names, through its egress proxy.
 
 - **Rust 1.100.0** (the version the `Dockerfile` builds with; Rust edition 2024). There is no
   `rust-toolchain.toml` in this directory.
-- Linux for the sandbox (user namespaces and Landlock; see "Sandbox backends"). Outside Linux the
+- Linux for the sandbox (user namespaces, and the private root or Landlock; see "Sandbox
+  backends"). Outside Linux the
   runner logs a warning at start: its own environment is readable by the scripts it runs, so use
   a throwaway secret.
 - To run scripts outside the image: `python3`, `node`, `tsx` and `bash` in `/usr/local/bin`,
@@ -62,7 +64,7 @@ are generated (reference: <https://docs.brutor.ai/agent-skills/sandbox/>) from t
 | `BRUTOR_SKILL_RUNNER_TRUSTED_TIMEOUT_SECS` | integer | `120` | both | Advanced. Wall-clock limit, in seconds, of a script in TRUSTED mode. | a whole number of seconds | `300` |
 | `BRUTOR_SKILL_RUNNER_WORKSPACE_ROOT` | path | none | both | Advanced. Directory under which session workspaces live (&lt;root&gt;/&lt;tenant&gt;/&lt;session&gt;). Unset: brutor-skill-workspaces under the temporary directory (TMPDIR). | a directory the runner can write to | `/var/lib/brutor/skill-workspaces` |
 | `BRUTOR_SKILL_RUNNER_TRUSTED_ENV_ALLOWLIST` | list | `OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_SERVICE_NAME,LC_ALL,TZ` | both | Names of the runner's environment variables a TRUSTED script is handed, when set. Setting it replaces the default list. Proxy variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and the lower-case forms) and OTEL_EXPORTER_OTLP_HEADERS may carry credentials and are handed on only when named here. The runner's own variables (this table) cannot be added. SANDBOX scripts see none. | comma-separated variable names | `OTEL_EXPORTER_OTLP_ENDPOINT,OTEL_SERVICE_NAME,LC_ALL,TZ,HTTPS_PROXY,NO_PROXY` |
-| `BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND` | string | `native` | both | How each script is confined. native: user, mount, PID, IPC, UTS and network namespaces, no capability, no_new_privs, a seccomp allow-list and Landlock, on the host's kernel. gvisor: the same inside gVisor, with a root of the sandbox's own in place of Landlock; the runner's container must run under the runsc runtime, or the self-test fails and nothing runs. Either way a script reaches the network only through the egress proxy, and only the destinations its version allows. | native or gvisor | `gvisor` |
+| `BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND` | string | `native` | both | How each script is confined. native: user, mount, PID, IPC, UTS and network namespaces, a private root of the sandbox's own, no capability, no_new_privs, a seccomp allow-list, and Landlock where the kernel has it, on the host's kernel. gvisor: the same inside gVisor, which has no Landlock; the runner's container must run under the runsc runtime, or the self-test fails and nothing runs. Either way a script reaches the network only through the egress proxy, and only the destinations its version allows. | native or gvisor | `gvisor` |
 | `BRUTOR_SKILL_RUNNER_EGRESS_PRIVATE_NETWORKS` | list | none | both | The private destinations skills may reach: networks that are not public (RFC 1918, shared 100.64/10, link-local, unique-local fc00::/7, ...) as CIDRs, and the names that may resolve into them (db.corp.example, or *.svc.cluster.local for every name below). Unset: none, whatever a skill's egress allow-list says. The Control Plane reads the same setting: a tenant administrator saves a rule for a private destination only inside it, and a skill still reaches only what its version's allow-list names. An address that is not public is reached only inside a declared network and, by a name, only when that name is declared too: a name alone opens nothing. A cloud metadata address (169.254.169.254, fd00:ec2::254, 100.100.100.200) opens only when named exactly (/32 or /128). Loopback, unspecified, multicast and broadcast, the runner's own and the Core Gateway's addresses stay closed. Only the operator sets this; no skill or tenant setting can. | comma-separated networks (&lt;address&gt;/&lt;prefix&gt;, host bits clear) and names (host.domain or *.domain, at least two labels) | `10.20.0.0/16,fd12:3456::/48,*.svc.cluster.local,git.corp.example` |
 | `BRUTOR_SKILL_RUNNER_SCRIPT_MEMORY_MB` | integer | `256` | both | Memory, in MiB, a script may use: the memory of every process of its sandbox together (address space only reserved does not count). A script past it is stopped (the run fails, saying so); Node is told it (--max-old-space-size, three quarters of it). With a cgroup v2 subtree delegated to the runner's user (native backend) the kernel caps each sandbox at it (memory.max, no swap), however short a burst; otherwise the runner sums them every 20 ms, and on the native backend each process is also capped at it plus what V8 and Python reserve and never use (RLIMIT_DATA; 2304 MiB more on x86_64, 1280 MiB on aarch64). GET /health names which (sandbox.memory_limit: cgroup, rlimit, or poll under gvisor). | a whole number of MiB, at least 16 | `512` |
 | `BRUTOR_SKILL_RUNNER_SCRIPT_MAX_PROCESSES` | integer | `64` | both | Processes and threads a script's sandbox may hold at once, the sandbox's own two included (a TypeScript script needs about 40: tsx, a second node and esbuild) (RLIMIT_NPROC in the sandbox's user namespace). A fork beyond it fails (EAGAIN). native backend only (Linux 5.14 or later); under gvisor the container's process limit bounds a script. Keep BRUTOR_SKILL_RUNNER_MAX_CONCURRENT_RUNS times this, plus the runner's own threads (about 16), within the container's process limit (160 in the packages). | a whole number, at least 4 | `96` |
@@ -156,11 +158,11 @@ src/
 ├── verify.rs     the content check: hash, manifest, every file
 ├── sandbox.rs    starting a script's sandbox (--sandbox-init), the self-test
 ├── confine.rs    no capabilities, no_new_privs, Landlock, seccomp; the self-test's probes (Linux)
+├── rootfs.rs     the sandbox's private root (both backends; Linux)
 ├── egress.rs     the egress allow-list and the per-sandbox egress proxy
 ├── metrics.rs    Prometheus counters and histogram
 ├── scan.rs, scan_skillspector.rs  the scan route: installed scanners run in the sandbox
 ├── quota.rs, diskwatch.rs, memcap.rs, memwatch.rs  workspace quotas and the script memory cap
-├── rootfs.rs     the gvisor backend's sandbox root
 ├── logging.rs    log setup (text or JSON)
 └── types.rs      wire types
 tests/
@@ -232,14 +234,28 @@ A deployment that drops any of these weakens the sandbox; read
 `BRUTOR_SKILL_RUNNER_SANDBOX_BACKEND` chooses how scripts are confined:
 
 - `native` (default): namespaces, no capability, `no_new_privs`, seccomp and
-  Landlock on the host's kernel. Needs user namespaces (on Ubuntu 23.10 and
-  later, `kernel.apparmor_restrict_unprivileged_userns=0` on the host when
-  AppArmor leaves the runner unconfined, as it does run directly on the host
-  or in a container with `apparmor=unconfined`; Docker's default profile does
-  not restrict them. The self-test names that setting when it is the cause)
-  and Landlock.
-- `gvisor`: the container runs under gVisor (`runsc`); each
-  sandbox gets a root of its own in place of Landlock (`src/rootfs.rs`).
+  two file-system layers, each used wherever it is available: the sandbox's
+  **private root** (`src/rootfs.rs`: bind mounts and `pivot_root` in its own
+  user and mount namespaces; only the system paths read-only, a minimal
+  `/dev`, the run's own folders; nothing of other runs, other tenants or the
+  runner) and **Landlock** (any ABI). A run needs one: the private root, or
+  Landlock ABI 3 (Linux 6.2) or later. The private root needs `mount`,
+  `umount2` and `pivot_root` in the container's seccomp profile (the
+  packages' and the chart's allow them to the runner's process; scripts'
+  own filter refuses them) and a container policy that lets the runner mount
+  in its own namespaces (AppArmor's `docker-default` and SELinux refuse it:
+  there the runner uses Landlock alone). `GET /health` reports
+  `private_root` and `landlock` each as `pass` or `pass (absent: covered by
+  ...; why)`; with neither the self-test fails and names both causes and
+  their remedies (THREAT-MODEL.md, "File-system layers"). Needs user
+  namespaces (on Ubuntu 23.10 and later,
+  `kernel.apparmor_restrict_unprivileged_userns=0` on the host when AppArmor
+  leaves the runner unconfined, as it does run directly on the host or in a
+  container with `apparmor=unconfined`; Docker's default profile does not
+  restrict them. The self-test names that setting when it is the cause).
+- `gvisor`: the container runs under gVisor (`runsc`); the same private root
+  confines each sandbox's file system (gVisor has no Landlock, so it is
+  required there).
   Compose: `docker-compose.gvisor.yml` overlay in `deploy/compose/` (the Enterprise package has its own); on Kubernetes, a RuntimeClass of handler `runsc` (the Enterprise Helm chart: `skillRunner.sandbox.backend: gvisor`). Under any other runtime the self-test fails and nothing runs.
   Every process of a sandbox then costs the host about two of its own and
   gVisor stops when the host refuses it one, so the container's process

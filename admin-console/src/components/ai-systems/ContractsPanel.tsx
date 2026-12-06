@@ -420,6 +420,8 @@ export function ContractsPanel({ aiSystemId, initialSubTab, selectedPolicyId, on
                     aiSystemId={aiSystemId}
                     contract={c}
                     busy={busy === c.id}
+                    mintedByYou={mintedBy(c, currentAdmin)}
+                    selfApprovalAllowed={contracts?.self_approval_allowed === true}
                     onApprove={() =>
                         void run(c.id, () => approveContract(c.id), 'Approval recorded.')
                     }
@@ -945,10 +947,29 @@ function ClosureView({
     );
 }
 
+/**
+ * Whether the signed-in person minted this draft: separation of duty keeps
+ * its approval and promotion for another person (the Control Plane refuses
+ * them with `self_approval_refused`). A draft automation minted is anyone's.
+ */
+function mintedBy(contract: AISystemContract, admin: string | null | undefined): boolean {
+    return (
+        !!admin &&
+        contract.created_by === admin &&
+        contract.created_by_principal !== 'service_account'
+    );
+}
+
+const MINTED_BY_YOU = 'You minted this draft: another person holding ai_system_contract:approve approves and promotes it.';
+const SELF_APPROVAL =
+    'You minted this draft. This installation allows self-approval: your approval is recorded as self-approved, with no second person.';
+
 function ContractRow({
     aiSystemId,
     contract,
     busy,
+    mintedByYou,
+    selfApprovalAllowed,
     onApprove,
     onReject,
     onPromote,
@@ -958,6 +979,8 @@ function ContractRow({
     aiSystemId: string;
     contract: AISystemContract;
     busy: boolean;
+    mintedByYou: boolean;
+    selfApprovalAllowed: boolean;
     onApprove: () => void;
     onReject: (reason: string) => void;
     onPromote: () => void;
@@ -967,6 +990,10 @@ function ContractRow({
     const [rejecting, setRejecting] = useState(false);
     const [reason, setReason] = useState('');
     const diff = contract.diff_summary;
+    // Separation of duty holds unless the installation waives it; then the
+    // minter may act, and is told the act is recorded as self-approved.
+    const refused = mintedByYou && !selfApprovalAllowed;
+    const actionTitle = mintedByYou ? (refused ? MINTED_BY_YOU : SELF_APPROVAL) : undefined;
 
     return (
         <div
@@ -984,6 +1011,15 @@ function ContractRow({
                     <p className="text-xs text-muted mt-1">
                         {contract.created_by ? `Minted by ${contract.created_by}` : 'Minted'}
                         {contract.approved_by ? ` · approved by ${contract.approved_by}` : ''}
+                        {contract.self_approved === true && (
+                            <span
+                                className="ml-1 inline-flex px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-800"
+                                title="The person who minted this version approved it: no second person did."
+                                data-testid={`self-approved-v${contract.version}`}
+                            >
+                                self-approved
+                            </span>
+                        )}
                         {contract.promoted_at
                             ? ` · promoted ${new Date(contract.promoted_at).toLocaleString()}`
                             : ''}
@@ -1092,12 +1128,19 @@ function ContractRow({
                 </div>
             )}
 
+            {contract.status === 'draft' && mintedByYou && selfApprovalAllowed && (
+                <p className="text-xs text-amber-800" data-testid="self-approval-notice">
+                    {SELF_APPROVAL}
+                </p>
+            )}
+
             {contract.status === 'draft' && (
                 <div className="flex flex-wrap gap-2 pt-1">
                     {!contract.is_approved && (
                         <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || refused}
+                            title={actionTitle}
                             onClick={onApprove}
                             className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded-lg disabled:opacity-50"
                             data-testid="approve-button"
@@ -1107,7 +1150,8 @@ function ContractRow({
                     )}
                     <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || refused}
+                        title={actionTitle}
                         onClick={onPromote}
                         className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded-lg disabled:opacity-50"
                         data-testid="promote-button"

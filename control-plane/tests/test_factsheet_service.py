@@ -174,9 +174,11 @@ _PROVIDER_SEEDED: set = set()
 
 
 def _model(db, model_id, *, tenant_id=TENANT, provider_id=None,
-           routing_group_id=None, name="M", model_name="m", enabled=True):
+           routing_group_id=None, name=None, model_name="m", enabled=True):
     """Add an LLModel, ensuring a default provider exists (provider_id is
-    NOT NULL on llm_model)."""
+    NOT NULL on llm_model). Its name, unique in the tenant, defaults to
+    its id."""
+    name = model_id if name is None else name
     if provider_id is None:
         provider_id = f"prov-default-{tenant_id}"
         if (tenant_id, provider_id) not in _PROVIDER_SEEDED:

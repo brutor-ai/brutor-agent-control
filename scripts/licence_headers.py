@@ -46,9 +46,13 @@ LINE_COMMENT = {
     "shell": re.compile(r"^(\s*)(#)(.*)$"),
     "powershell": re.compile(r"^(\s*)(#)(.*)$"),
     "yaml": re.compile(r"^(\s*)(#)(.*)$"),
+    "ruby": re.compile(r"^(\s*)(#)(.*)$"),
     "docker": re.compile(r"^(\s*)(#)(.*)$"),
     "sql": re.compile(r"^(\s*)(--)(.*)$"),
+    # cmd.exe: REM (any case, @REM not echoed) followed by a blank or the end of the line, or ::
+    "batch": re.compile(r"^(\s*)(@?[Rr][Ee][Mm](?=[ \t]|$)|::)(.*)$"),
 }
+ECHO_OFF_RE = re.compile(r"^@echo\s+off$", re.I)
 BLOCK_SYNTAXES = {"rust", "js", "css", "sql"}
 
 
@@ -201,6 +205,8 @@ def scan(lines, syntax):
             pre = "@charset"
         elif syntax == "docker" and only_pre_so_far and DOCKER_DIRECTIVE_RE.match(s):
             pre = "parser directive"
+        elif syntax == "batch" and only_pre_so_far and ECHO_OFF_RE.match(st):
+            pre = "@echo off"         # before it, cmd.exe echoes every line, the header's included
         if pre:
             out.append(Line("pre", pre=pre))
             prev_lc = None

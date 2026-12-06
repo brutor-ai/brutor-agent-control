@@ -23,10 +23,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ulid import ULID
 
+from app.api.v1.pagination import offset_pagination
 from app.core.refusal import Refusal
 from app.api.v1.models.admin.ai_system_gate_exceptions import (
     GateException,
@@ -118,6 +120,9 @@ def create_ai_system_gate_exceptions_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "/admin/ai-systems/{ai_system_id}/gate-exceptions",
         response_model=GateExceptionList,
+        # A system holds at most one active exception at a time and each one
+        # lasts at most 180 days, so its whole history fits one page of 500.
+        openapi_extra=offset_pagination(items="items", limit_max=500),
         summary="List an AI System's gate exceptions",
         description=(
             "Every exception to the system's workload-identity gate requirement, newest first, "
@@ -127,19 +132,25 @@ def create_ai_system_gate_exceptions_router(logger: BrutorLogger) -> APIRouter:
     def list_gate_exceptions(
         ai_system_id: str,
         request: Request,
+        limit: int = Query(500, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         admin=Depends(require_permission(Permission.IDENTITY_POLICY_READ)),
     ):
         tenant_id = acting_tenant_id(request, admin)
         system = _system(db, tenant_id, ai_system_id)
+        matching = db.query(AISystemGateException).filter(
+            AISystemGateException.tenant_id == tenant_id, AISystemGateException.ai_system_id == system.id
+        )
+        total = matching.with_entities(func.count(AISystemGateException.id)).scalar() or 0
         rows = (
-            db.query(AISystemGateException)
-            .filter(AISystemGateException.tenant_id == tenant_id, AISystemGateException.ai_system_id == system.id)
-            .order_by(AISystemGateException.granted_at.desc(), AISystemGateException.id.desc())
+            matching.order_by(AISystemGateException.granted_at.desc(), AISystemGateException.id.desc())
+            .offset(offset)
+            .limit(limit)
             .all()
         )
         now = datetime.now(timezone.utc)
-        return {"items": [gate_exception_dict(r, now) for r in rows], "total": len(rows)}
+        return {"items": [gate_exception_dict(r, now) for r in rows], "total": total, "limit": limit, "offset": offset}
 
     @router.post(
         "/admin/ai-systems/{ai_system_id}/gate-exceptions",
@@ -171,7 +182,7 @@ def create_ai_system_gate_exceptions_router(logger: BrutorLogger) -> APIRouter:
         expires_at = _aware(body.expires_at)
         if not now < expires_at <= now + timedelta(days=MAX_EXCEPTION_DAYS):
             raise _refuse(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "exception_window_invalid",
                 f"expires_at must be in the future and at most {MAX_EXCEPTION_DAYS} days from now",
             )
@@ -182,7 +193,7 @@ def create_ai_system_gate_exceptions_router(logger: BrutorLogger) -> APIRouter:
         high = [g for g in chain if is_high_risk_tier(g.eu_ai_act_risk_tier, blocks.get(g.id))]
         if high:
             raise _refuse(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "exception_not_allowed_for_high_risk",
                 f"'{high[0].name}' is high risk: its production floor is never lowered",
             )

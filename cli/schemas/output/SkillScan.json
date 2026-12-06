@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillScan",
+  "description": "Queued scans and the admission decision.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "description": "The version of the document contract.",
+      "type": "string",
+      "const": "ai.brutor/cli/v1"
+    },
+    "kind": {
+      "description": "The kind of the document.",
+      "type": "string",
+      "const": "SkillScan"
+    },
+    "requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "description": "The scan requests queued (or already pending), as the server sent them."
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The admission decision, as the server sent it; with `--wait`, the\nlast one read."
+    },
+    "pending": {
+      "type": "boolean",
+      "description": "Derived: whether any scanner's state is still `queued` or `running`."
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "requests",
+    "admission",
+    "pending"
+  ]
+}

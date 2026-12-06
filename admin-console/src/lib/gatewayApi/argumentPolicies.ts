@@ -69,27 +69,4 @@ export class ArgumentPoliciesApi extends GatewayApiBase {
             body: JSON.stringify({ group_ids, revision } satisfies ApiRequestBody<'/v1/admin/argument-policies/{policy_id}/groups', 'patch'>),
         });
     }
-
-    async exportArgumentPoliciesYaml(): Promise<string> {
-        return this.request<string>('/v1/admin/argument-policies/export.yaml', {
-            method: 'GET',
-            headers: { Accept: 'application/x-yaml' },
-            responseType: 'text',
-        });
-    }
-
-    async importArgumentPoliciesYaml(yaml: string) {
-        return this.request<{
-            created: string[];
-            updated: string[];
-            unchanged: string[];
-            errors: { index: number; name?: string; error: string }[];
-            unresolved_groups: string[];
-        }>('/v1/admin/argument-policies/import.yaml', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-yaml', Accept: 'application/json' },
-            body: yaml,
-            responseType: 'json',
-        });
-    }
 }

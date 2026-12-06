@@ -30,14 +30,16 @@ export class ToolApprovalsApi extends GatewayApiBase {
         status_filter?: ToolApprovalFilter;
         /** Only the holds raised by the call with this trace root. */
         trace_root_id?: string;
-        page?: number;
-        page_size?: number;
+        /** Requests per page (at most 200). */
+        limit?: number;
+        /** Matching requests to skip. */
+        offset?: number;
     }): Promise<ToolApprovalListResponse> {
         const search = new URLSearchParams();
         if (params?.status_filter) search.append('status_filter', params.status_filter);
         if (params?.trace_root_id) search.append('trace_root_id', params.trace_root_id);
-        if (params?.page) search.append('page', String(params.page));
-        if (params?.page_size) search.append('page_size', String(params.page_size));
+        if (params?.limit) search.append('limit', String(params.limit));
+        if (params?.offset) search.append('offset', String(params.offset));
         const query = search.toString();
         return await this.request<ToolApprovalListResponse>(
             `/v1/admin/approvals${query ? `?${query}` : ''}`,

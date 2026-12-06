@@ -23,8 +23,9 @@
 //! # Where the scanner runs
 //!
 //! In a sandbox of its own ([`crate::sandbox`]): new user, mount, PID, IPC,
-//! UTS and network namespaces, no capabilities, Landlock (the bundle
-//! read-only, nothing of the runner readable), the seccomp allow-list, and
+//! UTS and network namespaces, no capabilities, a private root (the bundle
+//! read-only, nothing of the runner in it; Landlock too where the kernel has
+//! it), the seccomp allow-list, and
 //! resource limits ([`limits`]). Its network namespace has loopback and the
 //! egress proxy only, and the proxy is given **no rule**, so every
 //! connection it is asked for is refused (`not_allowed`): the scanner has no

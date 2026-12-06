@@ -325,12 +325,14 @@ REPORT_TRIGGER_MANUAL = "manual"
 REPORT_TRIGGER_SCHEDULED = "scheduled"
 REPORT_TRIGGER_EXPORT = "export"
 REPORT_TRIGGER_LIFECYCLE = "lifecycle"  # captured at a stage transition
+REPORT_TRIGGER_RELEASE_GATE = "release_gate"  # captured by a release gate (`snapshot`)
 
 REPORT_TRIGGERS = frozenset({
     REPORT_TRIGGER_MANUAL,
     REPORT_TRIGGER_SCHEDULED,
     REPORT_TRIGGER_EXPORT,
     REPORT_TRIGGER_LIFECYCLE,
+    REPORT_TRIGGER_RELEASE_GATE,
 })
 
 

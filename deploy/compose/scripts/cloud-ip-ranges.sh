@@ -6,7 +6,7 @@
 # The Community and the Enterprise package carry this same file, but for its
 # licence lines: each download is one folder. It works from the package
 # folder; its caller sets
-#   CLOUD_RANGES_SCRIPT        how a reader runs the start script (./start.sh)
+#   CLOUD_RANGES_SCRIPT        how a reader runs the start script (./docker-start.sh)
 #   CLOUD_RANGES_BINARY        the gateway's binary in its image
 #   CLOUD_RANGES_INVOKED_FROM  where a relative --azure-file is read from
 #

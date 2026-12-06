@@ -326,6 +326,7 @@ pub fn response() -> Outcome {
 }
 
 pub async fn insert_policy(pool: &PgPool, tenant: &str, sys: &str, rule: &Value, enabled: bool) {
+    crate::common::seed_names_a_policy_names(pool, tenant, rule).await;
     let stored = run_policy::StoredPolicy::from_rule(rule, 1, enabled);
     sqlx::query(
         "INSERT INTO run_policies (tenant_id, group_id, id, kind, definition, effect, mode, version, enabled) \
@@ -349,17 +350,8 @@ async fn insert_extractor(pool: &PgPool, tenant: &str, sys: &str) {
         {"name": "verified", "path": "/structuredContent/verified", "type": "boolean"},
         {"name": "applicant_id", "path": "/structuredContent/applicant_id", "type": "string", "sensitive": true}
     ]);
-    sqlx::query(
-        "INSERT INTO run_fact_extractors (id, tenant_id, group_id, action, phase, facts) VALUES ($1, $2, $3, $4, 'response', $5)",
-    )
-    .bind(format!("rfx_{}", uuid::Uuid::new_v4().simple()))
-    .bind(tenant)
-    .bind(sys)
-    .bind(VERIFY)
-    .bind(ex)
-    .execute(pool)
-    .await
-    .unwrap();
+    crate::common::seed_run_fact_extractor(pool, tenant, sys, "verify", VERIFY, "response", &ex)
+        .await;
 }
 
 #[sqlx::test(migrations = "./tests/migrations")]

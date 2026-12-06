@@ -1422,12 +1422,95 @@ pub(crate) async fn cancel_execution(
 // Skill Catalog
 // ============================================================================
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct CatalogQuery {
+    /// Only the skills of this category.
     pub category: Option<String>,
+    /// Only the skills carrying this tag.
     pub tag: Option<String>,
-    /// Set to "llm" to get a compact text format optimized for LLM context injection.
+    /// Set to "llm" to get a compact text format optimized for LLM context injection
+    /// (`text/plain`, the whole catalog up to a size budget; `limit` and `offset` do not apply).
     pub format: Option<String>,
+    /// The most skills one page holds (1 to 1000, default 1000).
+    #[param(minimum = 1, maximum = 1000, default = 1000)]
+    pub limit: Option<i64>,
+    /// How many matching skills come before the page (0 or more, default 0).
+    #[param(minimum = 0, default = 0)]
+    pub offset: Option<i64>,
+}
+
+/// What a skill's invocation is charged in, when it was declared in another
+/// currency than US dollars.
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillListPrice {
+    /// The currency it was declared in.
+    pub currency: String,
+    /// The declared amount, a decimal string.
+    pub amount: String,
+    /// US dollars per unit of that currency, a decimal string.
+    pub usd_per_unit: String,
+}
+
+/// The price a skill's invocation is charged (absent: no price declared).
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillPrice {
+    /// Always `USD`: what is charged.
+    pub currency: String,
+    /// The charge in US dollars, a decimal string.
+    pub amount: String,
+    /// The charge in millionths of a US dollar.
+    pub amount_micros: i64,
+    /// The unit it is per (`invocation`).
+    pub per: String,
+    /// When it is charged: `dispatch` or `success`.
+    pub charge_on: String,
+    /// What it was declared as, when not US dollars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<SkillListPrice>,
+}
+
+/// A skill's catalog entry (Progressive Disclosure Level 1).
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub status: String,
+    pub license: Option<String>,
+    pub tags: Vec<String>,
+    pub category: Option<String>,
+    pub icon_name: Option<String>,
+    pub approval_required: bool,
+    pub compatibility: Option<String>,
+    pub execution_count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<SkillPrice>,
+}
+
+/// The skill catalog: a page of the skills the caller may execute.
+#[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillCatalog {
+    /// The page's skills, in the order of their name then id.
+    pub skills: Vec<SkillCatalogEntry>,
+    /// Every skill that matches, over all pages.
+    #[schema(minimum = 0)]
+    pub total: i64,
+    /// The most skills this page holds.
+    #[schema(minimum = 1)]
+    pub limit: i64,
+    /// How many skills come before this page.
+    #[schema(minimum = 0)]
+    pub offset: i64,
+    /// The group the catalog is scoped to.
+    pub group_id: Option<String>,
+    /// That group's name.
+    pub group_name: Option<String>,
 }
 
 #[utoipa::path(
@@ -1437,8 +1520,18 @@ pub struct CatalogQuery {
     summary = "List available skills",
     description = "Lightweight catalog for skill discovery (Progressive Disclosure Level 1). \
                    Returns published, enabled skills accessible to the authenticated user's group. \
-                   ~50-100 tokens per entry — designed for agent context injection.",
-    responses((status = 200, description = "Skill catalog", body = Value)),
+                   ~50-100 tokens per entry — designed for agent context injection. \
+                   In the order of name then id; `limit` (1 to 1000, default 1000) and `offset` \
+                   choose a page, and `total` counts every skill that matches.",
+    params(CatalogQuery),
+    responses(
+        (status = 200, description = "Skill catalog", content(
+            (SkillCatalog = "application/json"),
+            (String = "text/plain")
+        )),
+        (status = 400, description = "`limit` outside 1 to 1000 or `offset` below 0"),
+    ),
+    extensions(("x-brutor-pagination" = json!({"style": "offset", "limit_max": 1000, "items": "skills"}))),
     security(("api_key" = []), ("bearer" = []))
 )]
 pub(crate) async fn get_catalog(
@@ -1448,6 +1541,12 @@ pub(crate) async fn get_catalog(
     tenant: Option<axum::Extension<TenantContext>>,
     Query(params): Query<CatalogQuery>,
 ) -> Response {
+    let Some(bounds) = crate::routes::offset_page::bounds(params.limit, params.offset) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            crate::routes::offset_page::BAD_PAGE,
+        );
+    };
     let tenant_id = match route_helpers::extract_tenant_id(tenant) {
         Ok(t) => t,
         Err(r) => return r.into(),
@@ -1543,12 +1642,33 @@ pub(crate) async fn get_catalog(
             .into_response();
     }
 
-    let body = json!({
-        "skills": catalog.skills,
-        "total": catalog.total,
-        "group_id": catalog.group_id,
-        "group_name": catalog.group_name,
-    });
+    // The declared entries, from the very values the text format reads: an
+    // entry the declaration cannot hold is a defect, refused (never served
+    // with a member the document does not declare).
+    let mut entries: Vec<SkillCatalogEntry> = Vec::with_capacity(catalog.skills.len());
+    for skill in catalog.skills {
+        match serde_json::from_value(skill) {
+            Ok(entry) => entries.push(entry),
+            Err(e) => {
+                tracing::error!(error = %e, "skill catalog entry does not match its declaration");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The skill catalog could not be built",
+                );
+            }
+        }
+    }
+    // A total order (name, then id) so pages never overlap or skip.
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let total = entries.len() as i64;
+    let body = SkillCatalog {
+        skills: bounds.slice(entries),
+        total,
+        limit: bounds.limit,
+        offset: bounds.offset,
+        group_id: catalog.group_id,
+        group_name: catalog.group_name,
+    };
 
     (StatusCode::OK, Json(body)).into_response()
 }

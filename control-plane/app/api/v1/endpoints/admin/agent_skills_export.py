@@ -30,10 +30,11 @@ from __future__ import annotations
 import io
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import and_
 from sqlalchemy.orm import Session
 
+from app.api.v1.idempotency import IDEMPOTENT
 from app.constants.tenant import TenantResourceTypes
 from app.core.admin_user.dependencies import (
     require_permission,
@@ -55,9 +56,15 @@ def create_agent_skills_export_router(logger: BrutorLogger) -> APIRouter:
         tags=["Agent Skills Admin"],
     )
 
+    # Safe to repeat (`app/api/v1/idempotency.py`): the export reads and
+    # writes nothing, and the same version exports to the same bytes. A
+    # client that the export limit (`admin_export`) answers with 429 waits
+    # for `Retry-After` and asks again, as it does for a `GET` export.
     @router.post(
         "/{skill_id}/export",
         summary="Download skill as portable SKILL.md ZIP bundle",
+        openapi_extra=IDEMPOTENT,
+        response_class=Response,
         responses={
             200: {
                 "content": {"application/zip": {}},

@@ -53,6 +53,8 @@
   ".ps1": "powershell",
   ".sql": "sql",
   ".css": "css",
+  ".bat": "batch",
+  ".cmd": "batch",
   ".html": "html"
  },
  "syntax_by_name_glob": {
@@ -62,7 +64,9 @@
  },
  "syntax_by_path_glob": {
   "/.github/workflows/*.yml": "yaml",
-  "/.github/workflows/*.yaml": "yaml"
+  "/.github/workflows/*.yaml": "yaml",
+  "/cli/packaging/*.yaml.in": "yaml",
+  "/cli/packaging/*.rb.in": "ruby"
  },
  "styles": {
   "rust": {
@@ -100,6 +104,12 @@
    "open": "<!--",
    "line": "  ",
    "close": "-->"
+  },
+  "ruby": {
+   "line": "# "
+  },
+  "batch": {
+   "line": "REM "
   }
  },
  "exclusions": [
@@ -231,7 +241,8 @@
   ".env",
   ".template",
   ".tmpl",
-  ".hbs"
+  ".hbs",
+  ".tpl"
  ],
  "non_source_names": [
   "LICENSE",

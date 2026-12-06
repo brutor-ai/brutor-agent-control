@@ -77,7 +77,7 @@ function shortLabel(key: string): string {
 }
 
 interface StageDiagramProps {
-    /** The system's current stage; unset systems mark nothing. */
+    /** The system's current stage. */
     currentStage?: string | null;
     /** The reachable transitions with their live checklists. */
     transitions?: TransitionOption[];

@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.api.v1.pagination import offset_pagination
 from app.database.models.ai_system_run import AISystemRun
 from app.services.ai_system_lifecycle_gate import (
     DEFAULT_RETIREMENT_QUIET_DAYS,
@@ -67,11 +68,11 @@ from app.database.models.resource_group import (
 )
 
 # Attributes an AI System should carry before anyone tries to assure it.
-# Ordered for stable output — the UI renders these as chips.
+# Ordered for stable output — the UI renders these as chips. The lifecycle
+# stage is not one: every AI System has one (born `proposed`).
 GOVERNANCE_ATTRIBUTES = (
     "owner",
     "intended_use",
-    "lifecycle_stage",
     "eu_ai_act_risk_tier",
 )
 
@@ -95,6 +96,7 @@ def create_ai_systems_router(logger: BrutorLogger) -> APIRouter:
     @router.get(
         "",
         response_model=AISystemFleetResponse,
+        openapi_extra=offset_pagination(items="systems", limit_max=500),
         summary="List AI Systems (fleet board)",
         description=(
             "Every Resource Group with group_type='ai_system' in the tenant, "
@@ -191,7 +193,7 @@ def create_ai_systems_router(logger: BrutorLogger) -> APIRouter:
         # fleet of AI Systems in a tenant is small (tens, not millions), so
         # the stats pass below already materialises them all.
         all_matching = query.order_by(
-            ResourceGroup.hierarchy_path.asc(), ResourceGroup.name.asc()
+            ResourceGroup.hierarchy_path.asc(), ResourceGroup.name.asc(), ResourceGroup.id.asc()
         ).all()
         # One tenant-wide composition pass feeds the role filter,
         # the governance-gap filter and every row's composition fields, so a
@@ -397,9 +399,8 @@ def create_ai_systems_router(logger: BrutorLogger) -> APIRouter:
         fully_documented = 0
         for g in all_matching:
             by_kind[g.system_kind or "unset"] = by_kind.get(g.system_kind or "unset", 0) + 1
-            by_stage[g.lifecycle_stage or "unset"] = (
-                by_stage.get(g.lifecycle_stage or "unset", 0) + 1
-            )
+            # Every AI System has a stage: no "unset" bucket.
+            by_stage[g.lifecycle_stage] = by_stage.get(g.lifecycle_stage, 0) + 1
             by_tier[g.eu_ai_act_risk_tier or "unset"] = (
                 by_tier.get(g.eu_ai_act_risk_tier or "unset", 0) + 1
             )

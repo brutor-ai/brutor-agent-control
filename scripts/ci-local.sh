@@ -13,7 +13,9 @@
 #
 # Linux jobs run in `act` (brew install act) with the runner image pinned in
 # scripts/ci_local.py; macOS jobs run natively on a Mac; the logs and the
-# summary go to .scratch/ci-local/<run>/. It exits 1 when any job failed.
+# summary go to .scratch/ci-local/<run>/. It exits 1 when any job failed. A cell that
+# passed is recorded (.scratch/ci-local/results/): run the same command again after an
+# outage or Ctrl-C and only the other cells run (REUSED names the rest); --fresh runs all.
 #
 # The runner itself is scripts/ci_local.py. Its one dependency, PyYAML, is
 # installed here by hash (scripts/ci-local-constraints.hashes.txt) into a

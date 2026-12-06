@@ -285,7 +285,7 @@ async fn llm_tenant_rate_blocks_across_two_groups(pool: PgPool) {
     common::set_llm_tenant_limits(
         &pool,
         "m1",
-        json!({"frequency": {"max_calls_per_minute": 1}}),
+        json!({"throughput": {"max_requests_per_minute": 1}}),
     )
     .await;
 

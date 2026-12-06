@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProviderDescription",
+  "description": "`brutor-<name> config describe --json`.",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": "ai.brutor/provider/v1",
+      "description": "`ai.brutor/provider/v1`"
+    },
+    "kind": {
+      "const": "ProviderDescription"
+    },
+    "provider": {
+      "description": "The provider.",
+      "$ref": "#/$defs/ProviderInfo"
+    },
+    "kinds": {
+      "description": "The kinds it owns.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProviderKind"
+      }
+    },
+    "endpoints": {
+      "description": "Its endpoints.",
+      "$ref": "#/$defs/ProviderEndpoints"
+    },
+    "service": {
+      "description": "The profile service whose URL the endpoints are relative to (`services.<service>`).",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "provider",
+    "kinds",
+    "endpoints",
+    "service"
+  ],
+  "$defs": {
+    "ProviderInfo": {
+      "description": "A provider's name and version.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The name: `brutor-<name>`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its version (the cache key of its description).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "ProviderKind": {
+      "description": "A kind a provider owns.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind (`UpperCamelCase`); never an Agent Control kind or `Stack`.",
+          "type": "string"
+        },
+        "schema": {
+          "description": "The JSON Schema of its documents (draft 2020-12, self-contained:\nno reference outside it), for `validate` offline."
+        },
+        "expands": {
+          "description": "Its documents expand into Agent Control documents (`endpoints.expand`).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema"
+      ]
+    },
+    "ProviderEndpoints": {
+      "description": "A provider's endpoints, relative to its service URL.",
+      "type": "object",
+      "properties": {
+        "plan": {
+          "description": "`POST`: a `PlanRequest`, answered by a `Plan`.",
+          "type": "string"
+        },
+        "apply": {
+          "description": "`POST`: an `ApplyRequest`, answered by an `ApplyResult`.",
+          "type": "string"
+        },
+        "export": {
+          "description": "`GET`: the provider's documents (`kind`, `stack`, `full`, `generated` as query), answered by an `Export`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expand": {
+          "description": "`POST`: an `ExpandRequest`, answered by an `ExpandResult` (required when a kind `expands`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "plan",
+        "apply"
+      ]
+    }
+  },
+  "$id": "https://docs.brutor.ai/schemas/provider/v1/ProviderDescription.json"
+}

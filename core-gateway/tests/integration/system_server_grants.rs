@@ -270,6 +270,43 @@ async fn a_list_shows_an_agent_with_no_grant_no_system_tool(pool: PgPool) {
     assert!(tools.is_empty(), "{body}");
 }
 
+/// The list is rewritten after the system server answers it (the caller's
+/// view, and every tool's price stamped), so it grows: the answer's
+/// `Content-Length` is the body it sends. It once kept the server's own
+/// length, and a client (the Portal, curl) got the list cut off there, as
+/// JSON that does not parse.
+#[sqlx::test]
+async fn a_listed_answer_carries_the_length_of_the_body_it_sends(pool: PgPool) {
+    let (state, key) = setup(&pool, "rg-sysgrant-length", Caller::ApiKey, &[]).await;
+    let resp = app(&state, Surface::SkillServerList)
+        .oneshot(rpc(SKILL_SERVER, "tools/list", json!({}), &key))
+        .await
+        .expect("router call");
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let declared = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .map(|v| {
+            v.to_str()
+                .expect("ascii")
+                .parse::<usize>()
+                .expect("a length")
+        });
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    if let Some(declared) = declared {
+        assert_eq!(
+            declared,
+            bytes.len(),
+            "Content-Length is not the body's length"
+        );
+    }
+    let v: Value = serde_json::from_slice(&bytes).expect("a whole JSON-RPC answer");
+    assert!(
+        v.pointer("/result/tools/0/_meta/brutor~1price").is_some(),
+        "{v}"
+    );
+}
+
 #[sqlx::test]
 async fn a_caller_that_is_not_an_agent_needs_no_grant(pool: PgPool) {
     let (status, body) = call(&pool, "rg-sysgrant-key", Caller::ApiKey, &[], |k| {

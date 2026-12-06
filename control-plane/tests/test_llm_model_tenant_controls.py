@@ -26,8 +26,9 @@ from app.api.v1.models.admin.llm_model import (
 )
 from app.database.models.llm_model import LLModel
 
-LIMITS = {"budget": {"monthly_limit_usd": 500.0}, "throughput": {"rpm": 60}}
-GOV = {"parameters": {"max_output_tokens": 2048, "temperature_max": 0.7}}
+LIMITS = {"budget": {"monthly_limit_usd": 500.0}, "throughput": {"max_requests_per_minute": 60}}
+# A chat model's tenant governance: the LLM governance document the gateway folds in.
+GOV = {"temperature": {"max": 0.7}, "context_window": {"max_output_tokens": 2048}}
 
 
 def test_tenant_control_columns_present_and_json():

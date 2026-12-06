@@ -33,7 +33,7 @@ const PREDICATE: &str = "model_available_sql!(";
 
 /// `(file, reads of llm_model, of which use the predicate, why the rest do
 /// not need it)`.
-const READS: [(&str, usize, usize, &str); 20] = [
+const READS: [(&str, usize, usize, &str); 21] = [
     (
         "src/services/cache/model_cache.rs",
         3,
@@ -44,6 +44,14 @@ const READS: [(&str, usize, usize, &str); 20] = [
     ("src/services/llm_router.rs", 4, 4, ""),
     ("src/services/llm_preflight.rs", 2, 2, ""),
     ("src/services/semantic_policy.rs", 3, 3, ""),
+    (
+        "src/services/agent_authz.rs",
+        1,
+        0,
+        "reads every model's name and provider model name to match an llm_call grant written \
+         on either to the model a call names; which model may be called is decided where the \
+         request's model is resolved, not by a grant",
+    ),
     (
         "src/routes/llm.rs",
         4,

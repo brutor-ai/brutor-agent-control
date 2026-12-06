@@ -463,7 +463,7 @@ export const errorUtils = {
    */
   getUserFriendlyMessage: (error: any): string => {
     if (errorUtils.isNetworkError(error)) {
-      return 'Network connection error. Please check your internet connection.';
+      return 'The Admin Console could not reach the Control Plane.';
     }
     
     if (errorUtils.isAuthError(error)) {
@@ -490,7 +490,7 @@ export const errorUtils = {
    */
   getRecommendedAction: (error: any): string => {
     if (errorUtils.isNetworkError(error)) {
-      return 'Check your internet connection and try again.';
+      return 'Check that the Control Plane is running and that this page is open at an address listed in its BRUTOR_CORS_ORIGINS, then try again.';
     }
     
     if (errorUtils.isAuthError(error)) {

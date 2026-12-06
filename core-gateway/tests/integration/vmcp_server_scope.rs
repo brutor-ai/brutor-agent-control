@@ -113,15 +113,13 @@ async fn world(pool: &PgPool, system: Option<&str>, grants: &[(&str, &str)]) -> 
     common::seed_tenant(pool, T).await;
     common::seed_resource_group(pool, RG, T).await;
     if let Some(continuity) = system {
-        sqlx::query(
-            "UPDATE resource_groups SET group_type = 'AI_SYSTEM', system_kind = 'agent', \
-             run_continuity = $2 WHERE id = $1",
-        )
-        .bind(RG)
-        .bind(continuity)
-        .execute(pool)
-        .await
-        .expect("the AI System");
+        common::make_ai_system(pool, RG, Some("agent")).await;
+        sqlx::query("UPDATE resource_groups SET run_continuity = $2 WHERE id = $1")
+            .bind(RG)
+            .bind(continuity)
+            .execute(pool)
+            .await
+            .expect("the AI System");
     }
     common::seed_end_user(pool, USER, T).await;
     common::add_direct_membership(pool, USER, RG, T).await;
