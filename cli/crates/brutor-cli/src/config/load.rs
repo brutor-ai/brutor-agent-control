@@ -859,7 +859,13 @@ mod tests {
         let l = load(&[d.path().display().to_string()], &mut no_stdin).unwrap();
         let names: Vec<String> = l.docs.iter().map(Doc::id).collect();
         assert_eq!(names, ["Guardrail/g1", "Agent/screener", "EvalSuite/smoke"]);
-        assert!(l.docs[1].source.file.ends_with("screener/agent.yaml"));
+        // By components: the file as this platform names it (`\` on Windows).
+        let file = Path::new(&l.docs[1].source.file);
+        assert!(
+            file.ends_with(Path::new("screener").join("agent.yaml")),
+            "{}",
+            file.display()
+        );
         // The agent directory itself given.
         let l = load(
             &[d.path().join("screener").display().to_string()],

@@ -43,6 +43,13 @@ fn home(host: &TestHost) -> PathBuf {
     host.config.path().to_owned()
 }
 
+/// `rel` (`/`-separated) under `base`, joined segment by segment as the CLI
+/// joins a skills directory: the path the CLI reports, `\`-separated on
+/// Windows (`Path::join(".claude/skills/x")` would keep the `/`).
+fn under(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_owned(), |p, s| p.join(s))
+}
+
 /// A person's profile `local`, and Claude Code, Codex and Gemini CLI on the machine.
 #[cfg(test)] // helpers of the tests: a panic is how a test fails
 fn host() -> TestHost {
@@ -116,8 +123,8 @@ fn walkdir(dir: &Path) -> Vec<PathBuf> {
 fn installs_for_each_detected_agent_and_creates_the_read_only_profile() {
     let host = host();
     let h = home(&host);
-    let claude = h.join(".claude/skills/brutor-cli");
-    let shared = h.join(".agents/skills/brutor-cli");
+    let claude = under(&h, ".claude/skills/brutor-cli");
+    let shared = under(&h, ".agents/skills/brutor-cli");
 
     // A script must say yes; nothing is written before.
     let r = run(&host, &["--json", "setup", "--agent-skill"]);
@@ -184,7 +191,7 @@ fn installs_for_each_detected_agent_and_creates_the_read_only_profile() {
 
     // Recorded as the CLI's own install.
     let state: Value = serde_json::from_str(
-        &std::fs::read_to_string(h.join("state/brutor/installed-skills.json")).unwrap(),
+        &std::fs::read_to_string(under(&h, "state/brutor/installed-skills.json")).unwrap(),
     )
     .unwrap();
     let records = state["skills"].as_array().unwrap();
@@ -228,7 +235,7 @@ fn a_named_tool_writes_its_documented_directory_only() {
             "--yes",
         ],
     ));
-    let copilot = h.join(".copilot/skills/brutor-cli");
+    let copilot = under(&h, ".copilot/skills/brutor-cli");
     assert_eq!(
         installs(&d),
         [(
@@ -238,7 +245,7 @@ fn a_named_tool_writes_its_documented_directory_only() {
         )]
     );
     assert_is_the_shipped_skill(&copilot);
-    assert!(!h.join(".claude/skills").exists());
+    assert!(!under(&h, ".claude/skills").exists());
 
     // CLAUDE_CONFIG_DIR relocates Claude Code's directory.
     let elsewhere = tempfile::tempdir().unwrap();
@@ -256,9 +263,7 @@ fn a_named_tool_writes_its_documented_directory_only() {
     ));
     assert_eq!(
         installs(&d)[0].0,
-        elsewhere
-            .path()
-            .join("skills/brutor-cli")
+        under(elsewhere.path(), "skills/brutor-cli")
             .display()
             .to_string()
     );
@@ -277,7 +282,7 @@ fn host_with_env(name: &str, value: &Path) -> TestHost {
 fn a_directory_brutor_did_not_write_is_a_conflict_and_left() {
     let host = host();
     let h = home(&host);
-    let theirs = h.join(".claude/skills/brutor-cli");
+    let theirs = under(&h, ".claude/skills/brutor-cli");
     std::fs::create_dir_all(&theirs).unwrap();
     std::fs::write(theirs.join("SKILL.md"), "mine\n").unwrap();
     let r = run(&host, &["--json", "setup", "--agent-skill", "--yes"]);
@@ -297,7 +302,7 @@ fn a_directory_brutor_did_not_write_is_a_conflict_and_left() {
     );
     // The other directory is still installed.
     assert_eq!(i[1].2, "installed");
-    assert_is_the_shipped_skill(&h.join(".agents/skills/brutor-cli"));
+    assert_is_the_shipped_skill(&under(&h, ".agents/skills/brutor-cli"));
 }
 
 #[test]
@@ -405,10 +410,10 @@ fn update_brings_it_to_this_binary_and_uninstall_and_undo_remove_it() {
     let host = host();
     let h = home(&host);
     setup_doc(&run(&host, &["--json", "setup", "--agent-skill", "--yes"]));
-    let shared = h.join(".agents/skills/brutor-cli");
+    let shared = under(&h, ".agents/skills/brutor-cli");
 
     // An install of an older binary: another digest, a changed file.
-    let state_path = h.join("state/brutor/installed-skills.json");
+    let state_path = under(&h, "state/brutor/installed-skills.json");
     let text = std::fs::read_to_string(&state_path).unwrap();
     std::fs::write(
         &state_path,
@@ -457,12 +462,12 @@ fn update_brings_it_to_this_binary_and_uninstall_and_undo_remove_it() {
     assert_eq!(
         installs(&d),
         [(
-            h.join(".claude/skills/brutor-cli").display().to_string(),
+            under(&h, ".claude/skills/brutor-cli").display().to_string(),
             vec!["claude-code".to_owned()],
             "removed".to_owned()
         )]
     );
-    assert!(!h.join(".claude/skills/brutor-cli").exists());
+    assert!(!under(&h, ".claude/skills/brutor-cli").exists());
     assert!(host.config_text().contains("[profiles.agent]"));
     assert!(
         d["agent_skill"]["notes"][0]
@@ -483,8 +488,8 @@ fn a_person_at_a_terminal_is_asked_first() {
     let r = run(&host, &["--json", "setup", "--agent-skill"]);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(host.prompts.lock().unwrap()[0].contains("read-only profile \"agent\""));
-    assert!(!h.join(".claude/skills/brutor-cli").exists());
+    assert!(!under(&h, ".claude/skills/brutor-cli").exists());
     host.answers.lock().unwrap().push_back("y".into());
     setup_doc(&run(&host, &["--json", "setup", "--agent-skill"]));
-    assert_is_the_shipped_skill(&h.join(".claude/skills/brutor-cli"));
+    assert_is_the_shipped_skill(&under(&h, ".claude/skills/brutor-cli"));
 }

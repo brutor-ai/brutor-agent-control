@@ -343,8 +343,9 @@ impl HttpTransport {
         let idempotency = Idempotency::of(request.method(), request.operation.is_idempotent());
         let deadline = Instant::now() + self.timeout;
         let mut retrier = Retrier::new(self.policy, idempotency, deadline);
+        let mut refused: Option<String> = None;
         loop {
-            let result = self.attempt(&request, deadline).await;
+            let result = settled(self.attempt(&request, deadline).await, &mut refused);
             let failure = match &result {
                 Ok(r) => Failure::Status {
                     status: r.status,
@@ -375,6 +376,31 @@ impl HttpTransport {
                 None => return result,
             }
         }
+    }
+}
+
+/// One attempt's result, as the request's failure so far. A connection the
+/// server refused (`refused` keeps its message) stays the reason when a later
+/// attempt only runs out of the time budget: the server could not be reached
+/// (`network`), it did not fail to answer in time. A timeout with no refusal
+/// before it stays a timeout.
+fn settled(
+    result: Result<Response, HttpFailure>,
+    refused: &mut Option<String>,
+) -> Result<Response, HttpFailure> {
+    match result {
+        Err(e) if e.failure == TransportFailure::Connect => {
+            *refused = Some(e.message.clone());
+            Err(e)
+        }
+        Err(e) if e.failure == TransportFailure::Timeout => match refused {
+            Some(first) => Err(HttpFailure {
+                failure: TransportFailure::Connect,
+                message: format!("{first} (then the time budget ran out while retrying)"),
+            }),
+            None => Err(e),
+        },
+        other => other,
     }
 }
 
@@ -428,6 +454,45 @@ mod tests {
             Credential::ApiKey(s)
         );
         assert!(!text.contains("supersecret"), "{text}");
+    }
+
+    fn failed(failure: TransportFailure, message: &str) -> Result<Response, HttpFailure> {
+        Err(HttpFailure {
+            failure,
+            message: message.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_refused_server_stays_unreachable_when_a_retry_runs_out_of_time() {
+        // Windows takes about two seconds to report a refused loopback
+        // connection: the retry after a refusal can end on the budget.
+        let mut refused = None;
+        let first = settled(
+            failed(TransportFailure::Connect, "connection refused"),
+            &mut refused,
+        );
+        assert_eq!(first.unwrap_err().failure, TransportFailure::Connect);
+        let last = settled(
+            failed(TransportFailure::Timeout, "operation timed out"),
+            &mut refused,
+        )
+        .unwrap_err();
+        assert_eq!(last.failure, TransportFailure::Connect);
+        assert!(last.message.starts_with("connection refused"), "{last}");
+        // A server that never answered, with no refusal before: a timeout.
+        let mut none = None;
+        let only = settled(
+            failed(TransportFailure::Timeout, "operation timed out"),
+            &mut none,
+        );
+        assert_eq!(only.unwrap_err().failure, TransportFailure::Timeout);
+        // TLS failures are their own.
+        let tls = settled(
+            failed(TransportFailure::Tls, "bad certificate"),
+            &mut refused,
+        );
+        assert_eq!(tls.unwrap_err().failure, TransportFailure::Tls);
     }
 
     #[test]

@@ -1414,7 +1414,11 @@ fn a_server_that_cannot_be_reached_is_exit_11() {
     host.write_config("current = \"x\"\n[profiles.x]\ncontrol_plane = \"http://127.0.0.1:9\"\n");
     host.keychain()
         .put(CredentialKind::Admin, "x@http://127.0.0.1:9", TOKEN);
-    let r = run(&host, &["--timeout", "2s", "--json", "whoami"]);
+    // Nothing listens on port 9: every attempt is refused. A refusal is
+    // immediate on Linux and macOS but takes Windows about two seconds (it
+    // retries the connection), so the budget is well above it: the refusal,
+    // not the budget, must decide the code.
+    let r = run(&host, &["--timeout", "30s", "--json", "whoami"]);
     assert_eq!(r.code, 11, "{}", r.err);
     assert_eq!(r.error()["error"]["code"], "network");
     r.assert_hides(TOKEN);
